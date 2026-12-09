@@ -138,7 +138,13 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
     }
 
     if (next.state === "complete") {
-      if (completedForTransfer) return;
+      if (completedForTransfer) {
+        if (!sheenActive && !settledForTransfer && sawActive) {
+          settledForTransfer = true;
+          next.onsettled?.();
+        }
+        return;
+      }
       completedForTransfer = true;
 
       if (!sawActive) {

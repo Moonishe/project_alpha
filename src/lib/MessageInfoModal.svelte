@@ -122,14 +122,16 @@
   let headerInspectError = $state("");
   let headerInspectTruncated = $state(false);
   let headerInspect = $state<ImageHeaderInspection | null>(null);
-  let inspectedMsgId = $state<number | null>(null);
+  let inspectedKey = $state<string | null>(null);
   let headerAbort: AbortController | null = null;
 
+  const inspectIdentity = $derived(`${infoMsg.peerId}:${infoMsg.id}:${infoMsg.mediaPath ?? ""}`);
+
   $effect(() => {
-    if (inspectedMsgId !== infoMsg.id) {
+    if (inspectedKey !== inspectIdentity) {
       headerAbort?.abort();
       headerAbort = null;
-      inspectedMsgId = infoMsg.id;
+      inspectedKey = inspectIdentity;
       headerInspect = null;
       headerInspectError = "";
       headerInspectTruncated = false;
@@ -171,7 +173,7 @@
 
   async function inspectCachedMediaHeader() {
     if (!infoMsg.mediaPath || headerInspectBusy) return;
-    const msgId = infoMsg.id;
+    const key = inspectIdentity;
     headerAbort?.abort();
     const ctrl = new AbortController();
     headerAbort = ctrl;
@@ -234,18 +236,18 @@
           truncated = true;
         }
       }
-      if (ctrl.signal.aborted || inspectedMsgId !== msgId) return;
+      if (ctrl.signal.aborted || inspectedKey !== key) return;
       headerInspectTruncated = truncated;
       headerInspect = inspectImageHeaderMetadata(buf);
     } catch (err) {
-      if (ctrl.signal.aborted || inspectedMsgId !== msgId) return;
+      if (ctrl.signal.aborted || inspectedKey !== key) return;
       headerInspectError =
         err instanceof Error && err.message === "FILE_TOO_LARGE_FOR_HEADER_READ"
           ? "Файл слишком велик для безопасного чтения заголовков"
           : "Локальный файл недоступен для чтения заголовков";
     } finally {
       if (headerAbort === ctrl) headerAbort = null;
-      if (inspectedMsgId === msgId) headerInspectBusy = false;
+      if (inspectedKey === key) headerInspectBusy = false;
     }
   }
   const exactDateLabel = $derived(

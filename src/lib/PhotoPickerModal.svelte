@@ -554,6 +554,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -724,7 +725,7 @@
             <button
               type="button"
               class="ghost"
-              onclick={() => void loadMedia()}
+              onclick={() => void reloadFolders()}
               use:squish={{ dragPull: true, scale: 0.94 }}
             >Повторить</button>
           </div>

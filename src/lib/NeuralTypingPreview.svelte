@@ -15,6 +15,32 @@
 
   let manualReplay = $state(0);
   let previewSide = $state<"in" | "out">("in");
+  let inBtnEl = $state<HTMLButtonElement | null>(null);
+  let outBtnEl = $state<HTMLButtonElement | null>(null);
+
+  function selectSide(side: "in" | "out", moveFocus = false) {
+    previewSide = side;
+    manualReplay += 1;
+    if (moveFocus) {
+      (side === "in" ? inBtnEl : outBtnEl)?.focus();
+    }
+  }
+
+  function onSideKeyDown(e: KeyboardEvent) {
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      e.preventDefault();
+      selectSide(previewSide === "in" ? "out" : "in", true);
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault();
+      selectSide(previewSide === "out" ? "in" : "out", true);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      selectSide("in", true);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      selectSide("out", true);
+    }
+  }
 
   // Snapshot key properties so any preset/slider tweak in Settings replays live.
   const configSig = $derived(
@@ -53,12 +79,12 @@
           type="button"
           role="radio"
           aria-checked={previewSide === "in"}
+          tabindex={previewSide === "in" ? 0 : -1}
+          bind:this={inBtnEl}
           class="nt-side-pill"
           class:on={previewSide === "in"}
-          onclick={() => {
-            previewSide = "in";
-            manualReplay += 1;
-          }}
+          onclick={() => selectSide("in")}
+          onkeydown={onSideKeyDown}
         >
           Входящее
         </button>
@@ -66,12 +92,12 @@
           type="button"
           role="radio"
           aria-checked={previewSide === "out"}
+          tabindex={previewSide === "out" ? 0 : -1}
+          bind:this={outBtnEl}
           class="nt-side-pill"
           class:on={previewSide === "out"}
-          onclick={() => {
-            previewSide = "out";
-            manualReplay += 1;
-          }}
+          onclick={() => selectSide("out")}
+          onkeydown={onSideKeyDown}
         >
           Исходящее
         </button>
@@ -197,6 +223,7 @@
   .nt-bubble.out {
     border-radius: var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-inner-radius, 6px) var(--bubble-radius, 18px);
     background: var(--bubble-out, #2b5278);
+    color: var(--bubble-out-text, #fff);
   }
 
   :global(:root[data-theme="light"]) .nt-bubble.out {
@@ -217,6 +244,12 @@
 
   :global(:root[data-theme="light"]) .nt-bubble.out .nt-meta {
     color: #092540;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .nt-side-pill,
+  :global(:root[data-reduced-motion="true"]) .nt-replay,
+  :global(:root[data-reduced-motion="true"]) .nt-bubble {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

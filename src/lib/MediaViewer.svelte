@@ -140,8 +140,6 @@
     tx = 0;
     ty = 0;
     rotate = 0;
-    naturalW = 0;
-    naturalH = 0;
     oneToOneActive = false;
   }
 
@@ -442,6 +440,12 @@
       return;
     }
     if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (
+      event.target instanceof HTMLVideoElement &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")
+    ) {
+      return;
+    }
     if (event.key === "ArrowLeft") {
       if (hasPrev) {
         event.preventDefault();

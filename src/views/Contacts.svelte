@@ -156,7 +156,7 @@
         <VirtualList items={shown} rowHeight={58} key={(contact) => contact.id}>
           {#snippet row(contact)}
             <button class="contact" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onpick(contact)}>
-              <Avatar peerId={contact.id} photoId={contact.photoId} title={contact.title} size={42} />
+              <Avatar peerId={contact.id} photoId={contact.photoId} title={contact.title} size={42} {slot} />
               <span class="body">
                 <span class="title">{sanitizeDisplayLabel(contact.title) || "Без имени"}</span>
                 <span class="status" class:online={isOnline(contact.presence, now)}

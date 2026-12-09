@@ -33,7 +33,7 @@
     }
   }
 
-  :global(:root[data-eco="true"]) .animated {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .animated {
     animation: none;
   }
 

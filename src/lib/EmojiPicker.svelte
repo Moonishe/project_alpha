@@ -670,12 +670,10 @@
       if (activeEmoji) stops.push(activeEmoji);
     } else if (pickerTab === "stickers") {
       stops.push(...visiblePanelControls(".sticker-packs button.sticker-pack-pill"));
-      const firstSticker = visiblePanelControls(".sticker-grid button.sticker-cell")[0];
-      if (firstSticker) stops.push(firstSticker);
+      stops.push(...visiblePanelControls(".sticker-grid button.sticker-cell"));
       stops.push(...visiblePanelControls(".picker-more-btn"));
     } else if (pickerTab === "gifs") {
-      const firstGif = visiblePanelControls(".gif-grid button.gif-cell")[0];
-      if (firstGif) stops.push(firstGif);
+      stops.push(...visiblePanelControls(".gif-grid button.gif-cell"));
       stops.push(...visiblePanelControls(".picker-more-btn"));
     }
     return stops;
@@ -701,6 +699,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -740,14 +739,14 @@
       if (performance.now() < suppressScrollUntil) return;
       const headings = [...scrollEl.querySelectorAll<HTMLElement>("[data-group]")];
       if (headings.length === 0) return;
+      const scrollTopEdge = scrollEl.getBoundingClientRect().top;
       if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 4) {
         const currentTarget = scrollEl.querySelector<HTMLElement>(`[data-group="${activeCat}"]`);
-        if (currentTarget && currentTarget.offsetTop >= scrollEl.scrollTop - 4) return;
+        if (currentTarget && currentTarget.getBoundingClientRect().top >= scrollTopEdge - 4) return;
       }
-      const topThreshold = scrollEl.scrollTop + 12;
       let current = headings[0].dataset.group ?? activeCat;
       for (const heading of headings) {
-        if (heading.offsetTop <= topThreshold) {
+        if (heading.getBoundingClientRect().top <= scrollTopEdge + 12) {
           current = heading.dataset.group ?? current;
         } else {
           break;

@@ -5260,7 +5260,7 @@
                   <label class="pref-row compact">
                     <span class="pref-copy">
                       <span class="pref-title">Фильтр Zalgo и краш-символов</span>
-                      <span class="pref-note">Блокирует 𒐫, ﷽, bidi, Zalgo и невидимый флуд</span>
+                      <span class="pref-note">Блокирует Cuneiform/Arabic-краш, bidi, Zalgo и невидимый флуд</span>
                     </span>
                     <input
                       type="checkbox"
@@ -6496,7 +6496,7 @@
   }
 
   :global(:root[data-theme="light"]) .settings-hub {
-    background: color-mix(in srgb, var(--glass-panel-solid) 96%, transparent);
+    background: color-mix(in srgb, var(--glass-panel-solid) 98%, transparent);
   }
 
   @keyframes settings-backdrop-in {
@@ -9606,17 +9606,29 @@
     position: relative;
   }
 
+  .settings-hub :global([data-has-hold-desc="true"] .pref-title),
+  .settings-hub :global([data-has-hold-desc="true"] .action-title),
+  .settings-hub :global([data-has-hold-desc="true"] .tr-title),
+  .settings-hub :global([data-has-hold-desc="true"] .sec-title) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    align-self: flex-start;
+  }
+
   .settings-hub :global([data-has-hold-desc="true"] .pref-title::after),
   .settings-hub :global([data-has-hold-desc="true"] .action-title::after),
   .settings-hub :global([data-has-hold-desc="true"] .tr-title::after),
   .settings-hub :global([data-has-hold-desc="true"] .sec-title::after) {
     content: "?";
     display: inline-flex;
+    flex: none;
     align-items: center;
     justify-content: center;
     width: 14px;
     height: 14px;
-    margin-left: 6px;
+    margin-left: 0;
     border-radius: 50%;
     border: 1px solid var(--hairline);
     background: color-mix(in srgb, var(--text-dim) 10%, transparent);

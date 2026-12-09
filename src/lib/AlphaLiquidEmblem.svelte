@@ -67,8 +67,10 @@
     motion && phase === "downloading" && !isIndeterminate && clampedProgress > 0.02 && clampedProgress < 0.99,
   );
 
+  let sheenSeq = $state(0);
+
   $effect(() => {
-    if (!motion && sheenActive) {
+    if ((!motion || phase !== "ready") && sheenActive) {
       clearSheenTimer();
       sheenActive = false;
     }
@@ -85,6 +87,7 @@
       return;
     }
     clearSheenTimer();
+    sheenSeq += 1;
     sheenActive = true;
     sheenTimer = setTimeout(() => {
       sheenTimer = null;
@@ -140,15 +143,20 @@
           />
         </g>
         {#if sheenActive}
-          <rect
-            class="alpha-emblem__sheen"
-            x="-40"
-            y="-10"
-            width="64"
-            height="120"
-            fill="url(#{id}-sheen)"
-            onanimationend={() => (sheenActive = false)}
-          />
+          {#key sheenSeq}
+            <rect
+              class="alpha-emblem__sheen"
+              x="-40"
+              y="-10"
+              width="64"
+              height="120"
+              fill="url(#{id}-sheen)"
+              onanimationend={() => {
+                clearSheenTimer();
+                sheenActive = false;
+              }}
+            />
+          {/key}
         {/if}
       </g>
     {/if}

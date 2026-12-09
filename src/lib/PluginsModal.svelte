@@ -441,7 +441,7 @@
       const raw = await pluginEngine.exportBackup();
       backupJson = raw;
       await navigator.clipboard?.writeText?.(raw).catch(() => {});
-      showToast("Бэкап экспортирован и скопирован");
+      showToast("Бэкап экспортирован");
     } catch (err) {
       backupError = err instanceof Error ? err.message : String(err);
     } finally {

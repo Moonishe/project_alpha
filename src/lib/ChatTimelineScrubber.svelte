@@ -171,7 +171,7 @@
     gap: 6px;
     opacity: 0.56;
     pointer-events: auto;
-    transition: opacity 180ms ease;
+    transition: opacity calc(180ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .timeline-scrubber:hover,

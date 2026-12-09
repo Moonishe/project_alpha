@@ -839,7 +839,9 @@
 
   .hold-ico {
     position: relative;
-    transition: color 180ms ease, transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+    transition:
+      color calc(180ms * var(--anim-speed-scale, 1)) ease,
+      transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
   button.morphed .hold-ico {
@@ -852,7 +854,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: opacity 200ms ease;
+    transition: opacity calc(200ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .hold-ico.swapped .ico-layer.alt {
@@ -884,8 +886,8 @@
     min-width: 0;
     transform-origin: left center;
     transition:
-      opacity 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-      transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+      opacity calc(220ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      transform calc(220ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
   .morph-layer.alt {
@@ -934,7 +936,7 @@
     opacity: 0.45;
     animation: none;
     transform: scaleX(1);
-    transition: opacity 220ms ease;
+    transition: opacity calc(220ms * var(--anim-speed-scale, 1)) ease;
   }
 
   @keyframes morph-charge-fill {
@@ -982,7 +984,9 @@
   }
 
   .menu.glass-wrap .ico {
-    transition: transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), color 140ms ease;
+    transition:
+      transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      color calc(140ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .menu.glass-wrap button:hover:not(:disabled):not(.danger) .ico,
@@ -997,7 +1001,7 @@
 
   .menu.glass-wrap .emoji {
     border-radius: 9999px;
-    transition: transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+    transition: transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
   .menu.glass-wrap .emoji:hover {

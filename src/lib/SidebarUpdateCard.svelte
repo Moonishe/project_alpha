@@ -306,6 +306,16 @@
     animation: none;
   }
 
+  .update-card[data-motion="reduced"] .update-card__ghost,
+  .update-card[data-motion="reduced"] .update-card__primary {
+    transition: none;
+  }
+
+  .update-card[data-motion="reduced"] .update-card__ghost:active:not(:disabled),
+  .update-card[data-motion="reduced"] .update-card__primary:active:not(:disabled) {
+    transform: none;
+  }
+
   .update-card__summary {
     display: flex;
     align-items: center;
@@ -476,13 +486,33 @@
     }
   }
 
-  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-hq="false"])) .update-card {
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"])) .update-card {
     animation: none !important;
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"])) .update-card__ghost,
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"])) .update-card__primary {
+    transition: none;
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"])) .update-card__ghost:active:not(:disabled),
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"])) .update-card__primary:active:not(:disabled) {
+    transform: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .update-card {
       animation: none !important;
+    }
+
+    .update-card__ghost,
+    .update-card__primary {
+      transition: none;
+    }
+
+    .update-card__ghost:active:not(:disabled),
+    .update-card__primary:active:not(:disabled) {
+      transform: none;
     }
   }
 </style>

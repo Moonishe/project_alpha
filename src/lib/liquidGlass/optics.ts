@@ -192,8 +192,8 @@ export function geometryAt(
     const q2y = qy * qy;
     const domeRadius = Math.sqrt(clamp(q2x + q2y - q2x * q2y, 0, 1));
     opticalDepth = mix(depth, (1 - domeRadius) * band, domeWeight);
-    const gx = qx * (1 - q2y);
-    const gy = qy * (1 - q2x);
+    const gx = (qx * (1 - q2y)) / Math.max(hx, 1e-4);
+    const gy = (qy * (1 - q2x)) / Math.max(hy, 1e-4);
     const len = Math.hypot(gx, gy);
     if (len > 1e-4) {
       const mx = mix(n[0], gx / len, domeWeight);

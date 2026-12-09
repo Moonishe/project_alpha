@@ -250,17 +250,17 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
 
     const glassHeader = ruleBody(css, "header:not(.ios-capsule).glass-surface");
     expect(declaration(glassHeader, "--chat-header-surface-alpha")).toContain(
-      "clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84)",
+      "clamp(0.84, calc(var(--glass-surface-alpha, 0.38) + 0.44), 0.94)",
     );
     expect(declaration(glassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
-    expect(declaration(glassHeader, "backdrop-filter")).toBe("blur(18px) saturate(1.45) brightness(1.02)");
+    expect(declaration(glassHeader, "backdrop-filter")).toBe("blur(22px) saturate(1.48) brightness(1.02)");
 
     const lightGlassHeader = ruleBody(
       css,
       ':global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface',
     );
     expect(declaration(lightGlassHeader, "--chat-header-surface-alpha")).toContain(
-      "clamp(0.72, calc(var(--glass-surface-alpha, 0.56) + 0.16), 0.90)",
+      "clamp(0.88, calc(var(--glass-surface-alpha, 0.56) + 0.30), 0.96)",
     );
     expect(declaration(lightGlassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
 

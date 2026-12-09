@@ -133,7 +133,7 @@
   });
 
   $effect(() => {
-    const identity = `${message.peerId}:${message.id}`;
+    const identity = `${cacheSlot}:${message.peerId}:${message.id}`;
     const hasPath = Boolean(message.mediaPath);
     if (lastIdentity && lastIdentity !== identity) {
       releaseSrc();
@@ -212,6 +212,7 @@
     const el = box;
     const { peerId, id } = message;
     const stkKey = stickerKey;
+    const activeSlot = cacheSlot;
     const loopToken = Symbol("loop");
     let current = true;
     let pending = false;
@@ -225,7 +226,7 @@
       if (loopSrc || pending || !hasLoopSlot) return;
       pending = true;
       if (message.deleted && message.mediaPath) {
-        deletedMediaUrl(peerId, id, slot).then(
+        deletedMediaUrl(peerId, id, activeSlot).then(
           (url) => {
             pending = false;
             if (current && visible && hasLoopSlot) loopSrc = url;
@@ -235,7 +236,7 @@
           },
         );
       } else if (stkKey) {
-        stickerFileUrl(peerId, id, stkKey, slot).then(
+        stickerFileUrl(peerId, id, stkKey, activeSlot).then(
           (url) => {
             pending = false;
             if (current && visible && hasLoopSlot) loopSrc = url;
@@ -246,7 +247,7 @@
         );
       } else {
         releaseLoopFile();
-        const handle = acquireMessageFileUrl(peerId, id, undefined, slot, true);
+        const handle = acquireMessageFileUrl(peerId, id, undefined, activeSlot, true);
         fileHandle = handle;
         handle.promise.then(
           (url) => {
@@ -335,7 +336,7 @@
     const generation = retry;
     const { peerId, id } = message;
     const stkKey = stickerKey;
-    const activeSlot = slot;
+    const activeSlot = cacheSlot;
     let current = true;
     let nearState = untrack(() => nearViewport);
     let pending = false;
@@ -387,8 +388,10 @@
               // fired while the fetch was in flight must not leave the bubble
               // disabled with a src that then gets cleared again.
               if (current && generation === retry && nearState) {
+                const original = originalSrc;
                 releaseSrc();
                 src = url;
+                originalSrc = original;
               }
               // A late re-encode (unmount, far-release, row replacement) produced
               // a blob URL nobody will ever display or revoke — release it here.
@@ -461,6 +464,7 @@
   class:cover
   class:round={message.kind === "round"}
   bind:this={box}
+  aria-label={onopen ? "Открыть медиа" : "Загрузить изображение"}
   style:aspect-ratio={cover ? undefined : `${message.imageW || 320} / ${message.imageH || 240}`}
   style:width={cover ? undefined : `${width}px`}
   disabled={cacheState === "pending" || (wanted && !failed && !onopen && !src && !playable)}

@@ -67,8 +67,13 @@
   const cursorText = $derived(cursorGlyph(config.cursorStyle));
   const hellasMode = $derived(isHellasScramble(config));
   const noBlur = $derived(config.blurLevel <= 0 || tokens.length > 40);
-  const hellasHoldMs = $derived(Math.max(190, Math.min(420, Math.round(config.glyphMs * 8.5))));
-  const hellasMorphMs = $derived(Math.max(210, Math.min(420, Math.round(config.glyphMs * 8.5))));
+  let runSpeedScale = $state(1);
+  const hellasHoldMs = $derived(
+    Math.round(Math.max(190, Math.min(420, Math.round(config.glyphMs * 8.5))) * runSpeedScale),
+  );
+  const hellasMorphMs = $derived(
+    Math.round(Math.max(210, Math.min(420, Math.round(config.glyphMs * 8.5))) * runSpeedScale),
+  );
 
   let revealedCount = $state(0);
   let frameTick = $state(0);
@@ -122,9 +127,18 @@
     revealTimes.length = total;
     revealTimes.fill(0);
 
+    const rawScale =
+      typeof document !== "undefined"
+        ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"))
+        : 1;
+    const speedScale = Number.isFinite(rawScale) && rawScale > 0 ? Math.min(4, rawScale) : 1;
+    runSpeedScale = speedScale;
+
     const cps = effectiveCps(total, config);
     const isHellas = isHellasScramble(config);
-    const tailBudgetMs = isHellas ? hellasHoldMs + hellasMorphMs + 24 : 0;
+    const effHoldMs = Math.round(Math.max(190, Math.min(420, Math.round(config.glyphMs * 8.5))) * speedScale);
+    const effMorphMs = Math.round(Math.max(210, Math.min(420, Math.round(config.glyphMs * 8.5))) * speedScale);
+    const tailBudgetMs = isHellas ? effHoldMs + effMorphMs + Math.round(24 * speedScale) : 0;
     let lastTime = performance.now();
     let elapsedMs = 0;
     let accMs = 0;
@@ -154,11 +168,6 @@
         if (!isHellas || elapsedMs - allRevealedAtMs >= tailBudgetMs) {
           finished = true;
           // Match final token entrance duration (including --anim-speed-scale) so the last glyph isn't cut off.
-          const rawScale =
-            typeof document !== "undefined"
-              ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"))
-              : 1;
-          const speedScale = Number.isFinite(rawScale) && rawScale > 0 ? Math.min(4, rawScale) : 1;
           const baseSettleMs = isHellas ? 90 : Math.max(120, Math.min(480, config.glyphMs * 6));
           const settleMs = Math.round(baseSettleMs * speedScale);
           clearSettleTimer();

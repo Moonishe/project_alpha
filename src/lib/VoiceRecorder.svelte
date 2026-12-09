@@ -218,6 +218,7 @@
       // analysis. The microphone still records the original stream.
       if (
         !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+        document.documentElement.dataset.reducedMotion !== "true" &&
         document.documentElement.dataset.eco !== "true" &&
         document.documentElement.dataset.hq !== "false"
       ) {

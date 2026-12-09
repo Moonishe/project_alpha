@@ -46,7 +46,7 @@ const dialogs: Row[] = [
   dialog(1006, "group", "Дизайн-ревью", "Иконку обновил, глянь", now - 9 * hour, true, 0, { readOutbox: 99, photo: "p1006" }),
   dialog(1007, "user", "Игорь", "Спасибо!", now - day, false, 0, { presence: { kind: "week", at: 0 } }),
   dialog(SAVED, "saved", "", "Список идей для релиза", now - 2 * day, true, 0, {}),
-  dialog(1008, "channel", "project_alpha Updates", "project_alpha 0.1.0: tray improvements", now - 3 * day, false, 0, { photo: "p1008" }),
+  dialog(1008, "channel", "project_alpha Updates", "α 0.0.0.1 «Исток»: Fluid Liquid Glass 2.0", now - 3 * day, false, 0, { photo: "p1008" }),
   dialog(1009, "user", "Ольга Белова", "Договорились 👍", now - 4 * day, false, 0, { photo: "p1009" }),
 ];
 
@@ -132,7 +132,7 @@ const burstAt = now - 5 * min;
 const stickerBurstAt = now - 6 * min;
 annaChat.push(
   message(ANNA, true, "Есть: реакции, ответы, пересылка, правка, галочки прочтения", t0 + 22 * min, { replyToId: replyTarget }),
-  message(ANNA, true, "Код тут: github.com/Timon2306/project_alpha — пиши @anna_design. Секрет: работает без TDLib, а сборка — npm run build", t0 + 30 * min, {
+  message(ANNA, true, "Код тут: github.com/Moonishe/project_alpha — пиши @anna_design. Секрет: работает без TDLib, а сборка — npm run build", t0 + 30 * min, {
     entities: [{"kind":"bold","offset":0,"length":7},{"kind":"url","offset":9,"length":34},{"kind":"mention","offset":51,"length":12},{"kind":"spoiler","offset":73,"length":18},{"kind":"code","offset":104,"length":13}],
     web: { url: "https://example.com/project_alpha", site: "GitHub", title: "project_alpha", description: "Лёгкий клиент Telegram на Rust: около 70 МБ ОЗУ, 7 МБ exe." },
   }),
@@ -306,7 +306,7 @@ mockIPC((cmd, args) => {
     case "get_state":
       return { stage: "ready", me: ME };
     case "plugin:app|version":
-      return "0.1.0";
+      return "0.0.1-alpha.1";
     case "cached_dialogs":
       return dialogs;
     case "load_dialogs":

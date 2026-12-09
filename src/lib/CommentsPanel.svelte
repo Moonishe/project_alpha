@@ -219,13 +219,13 @@
     const currentPostId = post.id;
     const gen = threadGen;
     const beforeId = nextOffsetId;
-    const prevHeight = listEl?.scrollHeight ?? 0;
-    const prevTop = listEl?.scrollTop ?? 0;
     loadingMore = true;
     error = null;
     try {
       const raw = await loadMore(discussionPeerId, topMsgId, beforeId);
       if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
+      const prevHeight = listEl?.scrollHeight ?? 0;
+      const prevTop = listEl?.scrollTop ?? 0;
       const page = normalizeMorePage(raw, beforeId);
       if (page.rows.length > 0) {
         replies = mergeChronological(replies, [...page.rows].reverse());
@@ -595,6 +595,12 @@
     animation: none;
   }
 
+  :global(:root[data-reduced-motion="true"]) .reply-btn,
+  :global(:root[data-reduced-motion="true"]) .reply-chip-cancel,
+  :global(:root[data-reduced-motion="true"]) .send-btn {
+    transition: none;
+  }
+
   .comments-head {
     flex: none;
     display: flex;
@@ -679,7 +685,7 @@
 
   .comments-list {
     flex: 1 1 auto;
-    min-height: 160px;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
@@ -1109,6 +1115,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .comments-backdrop,
     .comments-box {
       animation: none;
     }

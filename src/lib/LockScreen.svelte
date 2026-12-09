@@ -112,10 +112,11 @@
       !event.altKey &&
       !event.shiftKey &&
       (keyLower === "a" || keyLower === "c" || keyLower === "v" || keyLower === "x" || keyLower === "z");
+    const allowedAltGraph = inOverlay && event.getModifierState("AltGraph");
     if (
       !inOverlay ||
       event.key === "Escape" ||
-      ((event.ctrlKey || event.metaKey || event.altKey) && !allowedEditChord)
+      ((event.ctrlKey || event.metaKey || event.altKey) && !allowedEditChord && !allowedAltGraph)
     ) {
       event.preventDefault();
       event.stopPropagation();

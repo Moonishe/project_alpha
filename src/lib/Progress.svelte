@@ -51,7 +51,7 @@
   style:height="{size}px"
   role="progressbar"
   aria-label={label}
-  aria-valuenow={percent ?? undefined}
+  aria-valuenow={effectiveState === "complete" ? 100 : percent ?? undefined}
   aria-valuemin={0}
   aria-valuemax={100}
 >
@@ -143,6 +143,10 @@
 
   svg.spin {
     animation: var(--glass-spin-name, spin) calc(0.9s * var(--anim-speed-scale, 1)) linear infinite;
+  }
+
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"], [data-hq="false"], [data-reduced-motion="true"])) svg.spin {
+    animation: none;
   }
 
   @keyframes spin {

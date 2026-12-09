@@ -76,7 +76,8 @@ describe("Composer context menu, formatting & shortcuts", () => {
 
     expect(ev.defaultPrevented).toBe(true);
     expect(document.querySelector(".menu[role='menu']")).not.toBeNull();
-    expect(document.querySelectorAll(".menu [role='separator']")).toHaveLength(1);
+    expect(document.querySelectorAll(".menu [role='separator']")).toHaveLength(2);
+    expect(menuButton("Команды (Wiki / GitHub)")).toBeTruthy();
     expect(menuButton("Жирный").querySelector(".shortcut")?.textContent).toBe("Ctrl+B");
     expect(menuButton("Добавить ссылку").querySelector(".shortcut")?.textContent).toBe("Ctrl+K");
   });
