@@ -194,6 +194,10 @@
   function createCategory() {
     const name = newCatName.trim().slice(0, 32);
     if (!name || newCatPeers.size === 0) return;
+    if (settings.feedCategories.length >= 20) {
+      showToast("Можно создать не больше 20 категорий");
+      return;
+    }
     const emoji = newCatEmoji.trim().slice(0, 8) || "📁";
     const cat: FeedCategory = {
       id: `cat-${Date.now().toString(36)}`,
@@ -216,6 +220,14 @@
   }
 
   let markAllGen = 0;
+  let localLoadSeq = 0;
+
+  async function loadLocalChannels(slotSnap: string) {
+    const seq = ++localLoadSeq;
+    const list = await api.listLocalChannels(slotSnap);
+    if (!alive || accountSlot !== slotSnap || seq !== localLoadSeq) return;
+    localChannels = Array.isArray(list) ? list : [];
+  }
 
   async function markAllFeedRead() {
     if (markingAllRead || (unreadFeedChannels.length === 0 && unreadLocalChannels.length === 0)) return;
@@ -225,6 +237,7 @@
     let marked = 0;
     try {
       const targets = [...unreadFeedChannels];
+      const localTargets = [...unreadLocalChannels];
       for (const ch of targets) {
         if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
         try {
@@ -236,19 +249,24 @@
           // Continue marking remaining channels.
         }
       }
-      const localTargets = [...unreadLocalChannels];
+      let markedLocal = false;
       for (const lc of localTargets) {
         if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
         try {
           await api.markLocalChannelRead(lc.peerId, slotSnap);
           if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
+          localLoadSeq += 1;
           localChannels = localChannels.map((item) =>
             item.peerId === lc.peerId ? { ...item, unreadCount: 0 } : item,
           );
           marked += 1;
+          markedLocal = true;
         } catch {
           // Continue marking remaining local channels.
         }
+      }
+      if (markedLocal && alive && accountSlot === slotSnap && opGen === markAllGen) {
+        void loadLocalChannels(slotSnap).catch(() => {});
       }
       if (alive && accountSlot === slotSnap && opGen === markAllGen && marked > 0) {
         showToast(`Прочитано каналов: ${marked}`, "ok");
@@ -265,21 +283,20 @@
     loadingMore = false;
     errorText = "";
     try {
-      const [page, locals] = await Promise.all([
+      const [page] = await Promise.all([
         api.channelFeed({
           slot: slotSnap,
           limit: PAGE_SIZE,
           peerId: selectedPeerId,
           includeArchived: settings.feedIncludeArchived,
         }),
-        api.listLocalChannels(slotSnap).catch(() => [] as LocalChannelRow[]),
+        loadLocalChannels(slotSnap).catch(() => undefined),
       ]);
       if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
       const cleaned = page.map((p) =>
         p.message.stripped ? { ...p, message: { ...p.message, stripped: null } } : p,
       );
       posts = cleaned;
-      localChannels = Array.isArray(locals) ? locals : [];
       mergeKnownChannels(cleaned);
       hasMore = page.length === PAGE_SIZE;
     } catch (err) {

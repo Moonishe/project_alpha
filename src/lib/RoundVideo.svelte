@@ -13,7 +13,7 @@
   } from "./ipc";
   import { skipsPosterFetch } from "./mediaPoster";
   import { allowMessageCacheLoad, messageCacheState } from "./messageMediaCache.svelte";
-  import { roundPlayback, type RoundSession } from "./roundPlayback.svelte";
+  import { roundPlayback, roundSessionId, type RoundSession } from "./roundPlayback.svelte";
   import { settings } from "./settings.svelte";
   import { sanitizeDisplayLabel } from "./textSanitize";
   import { observeInViewport, pageVisible } from "./viewport.svelte";
@@ -22,7 +22,7 @@
   type RoundApiExt = {
     roundWindowOpen?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
     roundWindowUpdate?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
-    roundWindowClose?: () => Promise<void>;
+    roundWindowClose?: (sessionId?: string | null) => Promise<void>;
   };
 
   let {
@@ -103,9 +103,11 @@
     return fn ? fn(scale, session) : invoke<void>("round_window_update", { scale, session });
   }
 
-  function closeRoundWindow(): Promise<void> {
+  function closeRoundWindow(sessionId?: string | null): Promise<void> {
     const fn = (api as unknown as RoundApiExt).roundWindowClose;
-    return fn ? fn() : invoke<void>("round_window_close");
+    return fn
+      ? fn(sessionId ?? null)
+      : invoke<void>("round_window_close", { sessionId: sessionId ?? null });
   }
 
   function buildFloatingPayload(
@@ -113,9 +115,14 @@
     pos: number,
     muted: boolean,
     rate: number,
+    sessionId?: string | null,
   ): RoundWindowSession | null {
     if (!src) return null;
+    const activeSess = roundPlayback.session;
+    const resolvedId =
+      sessionId ?? (matchesSession(activeSess) ? roundSessionId(activeSess) : null);
     return {
+      sessionId: resolvedId,
       peerId: message.peerId,
       messageId: message.id,
       slot: slot ?? null,
@@ -206,7 +213,13 @@
       return;
     }
 
-    const payload = buildFloatingPayload(true, currentPos, currentMuted, currentRate);
+    const payload = buildFloatingPayload(
+      true,
+      currentPos,
+      currentMuted,
+      currentRate,
+      roundSessionId(handedOff),
+    );
     if (!payload) {
       roundPlayback.rollback(handedOff.generation);
       handoffBusy = false;
@@ -238,21 +251,24 @@
     const wasPlaying = sess.playing;
     const pos = sess.position;
     const vol = sess.volume;
+    const closingSessionId = roundSessionId(sess);
     const handedBack = roundPlayback.handoffToInline(sess.generation);
 
     handoffBusy = true;
     try {
-      await closeRoundWindow().catch(() => {});
+      await closeRoundWindow(closingSessionId).catch(() => {});
     } finally {
       handoffBusy = false;
     }
 
     if (destroyed) return;
-    if (handedBack) {
-      roundPlayback.confirmHandoff(handedBack.generation);
-      if (!resumeIfPlaying) {
-        roundPlayback.updateProgress(handedBack.generation, pos, vol, false);
-      }
+    const current = roundPlayback.session;
+    if (!handedBack || !matchesSession(current) || current.generation !== handedBack.generation) {
+      return;
+    }
+    roundPlayback.confirmHandoff(handedBack.generation);
+    if (!resumeIfPlaying) {
+      roundPlayback.updateProgress(handedBack.generation, pos, vol, false);
     }
 
     position = pos;
@@ -273,11 +289,12 @@
     if (!matchesSession(sess)) return;
     const pos = reason === "ended" ? 0 : sess.position;
     const vol = sess.volume;
+    const closingSessionId = roundSessionId(sess);
 
     handoffBusy = true;
     try {
       if (sess.owner === "floating") {
-        await closeRoundWindow().catch(() => {});
+        await closeRoundWindow(closingSessionId).catch(() => {});
       }
     } finally {
       handoffBusy = false;
@@ -391,6 +408,7 @@
     const onLeave = () => {
       inPip = false;
       if (!withinFar && !isFloatingOwner()) {
+        releaseFileHandle();
         releaseVideo(el);
         src = null;
         playing = false;
@@ -536,21 +554,35 @@
           if (!matchesSession(sess)) return;
           const cmd = event.payload;
           if (!cmd || typeof cmd.command !== "string") return;
-
+          const expectedId = roundSessionId(sess);
+          const expectedSlot = sess.slot || null;
           if (cmd.command === "ready") {
+            if (
+              cmd.sessionId != null &&
+              (cmd.sessionId !== expectedId || (cmd.slot ?? null) !== expectedSlot)
+            ) {
+              return;
+            }
             if (sess.owner === "floating") {
               const payload = buildFloatingPayload(
-                sess.playing,
+                handoffBusy ? true : sess.playing,
                 sess.position,
                 Boolean(video?.muted),
                 video && Number.isFinite(video.playbackRate) && video.playbackRate > 0
                   ? video.playbackRate
                   : 1,
+                expectedId,
               );
               if (payload) {
                 void updateRoundWindow(payload, settings.floatingRoundScale).catch(() => {});
               }
             }
+            return;
+          }
+          if (
+            cmd.sessionId !== expectedId ||
+            (cmd.slot ?? null) !== expectedSlot
+          ) {
             return;
           }
 

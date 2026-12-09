@@ -55,6 +55,8 @@ pub struct MonitorWorkArea {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RoundWindowSession {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub peer_id: i64,
     pub message_id: i32,
     pub slot: Option<String>,
@@ -74,6 +76,10 @@ pub struct RoundWindowSession {
 pub struct RoundWindowCommand {
     pub command: String,
     pub value: Option<f64>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub slot: Option<String>,
 }
 
 struct GeometrySave {
@@ -415,14 +421,22 @@ pub fn open_or_update(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError>
     Ok(())
 }
 
-/// Async variant of [`open_or_update`] for async Tauri commands: awaits
-/// `save_geometry` on `tokio::task::spawn_blocking` off the Win32 UI thread.
+/// Async variant of [`open_or_update`] for async Tauri commands: dispatches
+/// lifecycle + Win32 window work onto the main UI thread (preventing a lock-order
+/// deadlock with UI-thread `close_sync`), then awaits `save_geometry` off the UI thread.
 pub async fn open_or_update_async(app: &tauri::AppHandle, scale: u32) -> Result<(), UiError> {
-    let save = {
-        let state = app.try_state::<RoundWindowState>();
-        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
-        open_or_update_in_memory(app, scale)?
-    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<GeometrySave>, UiError>>();
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let res = {
+            let state = app_handle.try_state::<RoundWindowState>();
+            let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+            open_or_update_in_memory(&app_handle, scale)
+        };
+        let _ = tx.send(res);
+    })
+    .map_err(UiError::internal)?;
+    let save = rx.await.map_err(UiError::internal)??;
     if let Some(save) = save {
         persist_geometry_blocking(save).await;
     }
@@ -478,10 +492,34 @@ pub fn close(app: &tauri::AppHandle) -> Result<(), UiError> {
 /// Clears the latest playback session and closes `"round-pip"` under a single
 /// non-reentrant `lifecycle` lock acquisition, persisting geometry off the UI thread.
 pub fn close_and_clear_session(app: &tauri::AppHandle) -> Result<(), UiError> {
+    close_for_session_and_clear(app, None)
+}
+
+/// Closes `"round-pip"` only if `expected_session_id` is `None` or matches the
+/// currently active session's `session_id` (or the current session has no ID).
+/// Prevents a delayed close from an older round playback session from killing a
+/// newly opened floating round window.
+pub fn close_for_session_and_clear(
+    app: &tauri::AppHandle,
+    expected_session_id: Option<&str>,
+) -> Result<(), UiError> {
     let save = {
         let state = app.try_state::<RoundWindowState>();
         let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+        if let (Some(req_id), Some(state_ref)) = (expected_session_id, state.as_deref()) {
+            let current_id = state_ref
+                .latest_session()
+                .and_then(|s| s.session_id);
+            if let Some(cur_id) = current_id.as_deref() {
+                if cur_id != req_id {
+                    return Ok(());
+                }
+            }
+        }
         if let Some(state_ref) = state.as_deref() {
+            if expected_session_id.is_some() {
+                state_ref.bump_close_epoch();
+            }
             state_ref.set_latest_session(None);
         }
         close_in_memory(app)?
@@ -582,14 +620,22 @@ pub fn close_sync(app: &tauri::AppHandle) {
     }
 }
 
-/// Async variant of [`close`] for async Tauri commands: awaits `save_geometry`
-/// on `tokio::task::spawn_blocking` off the Win32 UI thread.
+/// Async variant of [`close`] for async Tauri commands: dispatches lifecycle +
+/// Win32 close work onto the main UI thread (avoiding deadlock with UI-thread
+/// `close_sync`), then awaits `save_geometry` off the UI thread.
 pub async fn close_async(app: &tauri::AppHandle) -> Result<(), UiError> {
-    let save = {
-        let state = app.try_state::<RoundWindowState>();
-        let _guard = state.as_deref().map(|s| s.lock_lifecycle());
-        close_in_memory(app)?
-    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<GeometrySave>, UiError>>();
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let res = {
+            let state = app_handle.try_state::<RoundWindowState>();
+            let _guard = state.as_deref().map(|s| s.lock_lifecycle());
+            close_in_memory(&app_handle)
+        };
+        let _ = tx.send(res);
+    })
+    .map_err(UiError::internal)?;
+    let save = rx.await.map_err(UiError::internal)??;
     if let Some(save) = save {
         persist_geometry_blocking(save).await;
     }
@@ -862,17 +908,23 @@ mod tests {
         assert!(validate_round_command(&RoundWindowCommand {
             command: "seek".into(),
             value: Some(12.5),
+            session_id: Some("1:2:default".into()),
+            slot: Some("default".into()),
         })
         .is_ok());
         assert!(validate_round_command(&RoundWindowCommand {
             command: "ready".into(),
             value: None,
+            session_id: None,
+            slot: None,
         })
         .is_ok());
         assert_eq!(
             validate_round_command(&RoundWindowCommand {
                 command: "eval_arbitrary".into(),
                 value: None,
+                session_id: None,
+                slot: None,
             })
             .unwrap_err()
             .code,
@@ -883,6 +935,8 @@ mod tests {
                 validate_round_command(&RoundWindowCommand {
                     command: "seek".into(),
                     value: Some(bad),
+                    session_id: None,
+                    slot: None,
                 })
                 .unwrap_err()
                 .code,

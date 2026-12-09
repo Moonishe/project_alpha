@@ -20,7 +20,12 @@ export function startAudioFadeIn(
     (document.documentElement.dataset.reducedMotion === "true" ||
       window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
 
-  if (durationMs <= 0 || reducedMotion) {
+  if (
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0 ||
+    reducedMotion ||
+    (typeof document !== "undefined" && document.hidden)
+  ) {
     audio.volume = safeTarget;
     return () => {};
   }
@@ -30,6 +35,10 @@ export function startAudioFadeIn(
   const start = performance.now();
   audio.volume = 0;
 
+  const onVisibilityChange = () => {
+    if (typeof document !== "undefined" && document.hidden) onInterrupt();
+  };
+
   const stop = () => {
     if (cancelled) return;
     cancelled = true;
@@ -37,6 +46,9 @@ export function startAudioFadeIn(
     audio.removeEventListener("pause", onInterrupt);
     audio.removeEventListener("seeking", onInterrupt);
     audio.removeEventListener("ended", onInterrupt);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
   };
 
   const onInterrupt = () => {
@@ -47,6 +59,9 @@ export function startAudioFadeIn(
   audio.addEventListener("pause", onInterrupt, { once: true });
   audio.addEventListener("seeking", onInterrupt, { once: true });
   audio.addEventListener("ended", onInterrupt, { once: true });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
 
   const step = (now: number) => {
     if (cancelled) return;

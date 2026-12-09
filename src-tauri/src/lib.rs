@@ -197,6 +197,8 @@ pub fn run() {
             app.manage(currency::CurrencyCache::new(config_dir.join("currency-rates.json")));
             app.manage(vault::SecretVault::new(config_dir.clone()));
             app.manage(vault::AppPasscodeStore::new(config_dir.clone()));
+            #[cfg(windows)]
+            windows_shell::init_recording_mute_recovery(&config_dir);
             let round_window_state = round_window::RoundWindowState::new(config_dir);
             app.manage(round_window_state);
             // Connect the active account right away, not when the window first

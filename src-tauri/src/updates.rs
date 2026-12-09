@@ -514,6 +514,7 @@ pub async fn run(
             atomic: bool,
             final_state: Option<UpdatesState>,
         },
+        Sync(UpdatesSyncEvent),
         Disconnected,
         Dropped,
     }
@@ -523,11 +524,51 @@ pub async fn run(
         let initial_backoff = Duration::from_secs(1);
         let mut backoff = initial_backoff;
         let mut in_error = false;
+        let mut sync_closed = false;
         loop {
-            match stream.next_raw().await {
+            // Pin `stream.next_raw()` inside an inner block so waking on `sync_rx`
+            // never cancels an in-flight update fetch, while releasing the mutable
+            // borrow of `stream` before reading subsequent items of a multi-item batch.
+            let next_res = {
+                let next_fut = stream.next_raw();
+                tokio::pin!(next_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_sync = sync_rx.recv(), if !sync_closed => {
+                            match maybe_sync {
+                                Some(ev) => {
+                                    if raw_tx.send(ForwardedRaw::Sync(ev)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                None => sync_closed = true,
+                            }
+                        }
+                        res = &mut next_fut => break res,
+                    }
+                }
+            };
+            match next_res {
                 Ok(first_item) => {
                     in_error = false;
                     backoff = initial_backoff;
+                    // Drain any sync event emitted before this batch yielded so
+                    // checkpoints never overtake the batch that follows them.
+                    while !sync_closed {
+                        match sync_rx.try_recv() {
+                            Ok(ev) => {
+                                if raw_tx.send(ForwardedRaw::Sync(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                sync_closed = true;
+                                break;
+                            }
+                        }
+                    }
                     let meta = meta_rx.try_recv().ok();
                     let expected_count = meta.as_ref().map_or(1, |m| m.count.max(1));
                     let atomic = meta.as_ref().is_some_and(|m| m.atomic);
@@ -612,49 +653,22 @@ pub async fn run(
     let mut stashed = None;
     let mut refresh_block_list = true;
     let mut next_block_refresh = tokio::time::Instant::now();
-    let mut raw_streak: usize = 0;
-    const MAX_RAW_STREAK: usize = 32;
     loop {
-        enum NextStep<T> {
-            Raw(Option<ForwardedRaw<T>>),
-            Sync(UpdatesSyncEvent),
-        }
-        let next_step = if let Some(item) = stashed.take() {
-            NextStep::Raw(Some(item))
-        } else if raw_streak < MAX_RAW_STREAK {
-            tokio::select! {
-                biased;
-                maybe_raw = raw_rx.recv() => {
-                    raw_streak += 1;
-                    NextStep::Raw(maybe_raw)
-                }
-                maybe_sync = sync_rx.recv() => {
-                    raw_streak = 0;
-                    match maybe_sync {
-                        Some(ev) => NextStep::Sync(ev),
-                        None => NextStep::Raw(raw_rx.recv().await),
-                    }
-                }
-            }
+        let next_item = if let Some(item) = stashed.take() {
+            Some(item)
         } else {
-            raw_streak = 0;
-            tokio::select! {
-                maybe_sync = sync_rx.recv() => match maybe_sync {
-                    Some(ev) => NextStep::Sync(ev),
-                    None => NextStep::Raw(raw_rx.recv().await),
-                },
-                maybe_raw = raw_rx.recv() => NextStep::Raw(maybe_raw),
-            }
+            raw_rx.recv().await
         };
 
-        if let NextStep::Sync(sync_ev) = next_step {
+        if let Some(ForwardedRaw::Sync(sync_ev)) = next_item {
             let (state, needs_resync) = match sync_ev {
                 UpdatesSyncEvent::SyncAlive { state } => (state, false),
                 UpdatesSyncEvent::DifferenceTooLong { state } => (state, true),
             };
             // Persist empty-difference / GetState cursor advances (#026) and
             // restore online status on silent reconnects (#028) without waiting for
-            // a non-empty user message.
+            // a non-empty user message. Because `Sync` travels on the same FIFO
+            // channel as `Batch`, preceding updates are guaranteed durable first.
             let db_bg = db.clone();
             let state_bg = UpdateState::All(state);
             let durable = tokio::task::spawn_blocking(move || match db_bg.lock() {
@@ -690,7 +704,6 @@ pub async fn run(
             continue;
         }
 
-        let NextStep::Raw(next_item) = next_step else { unreachable!() };
         let (first_items, first_atomic, first_final_state) = match next_item {
             Some(ForwardedRaw::Batch { items, atomic, final_state }) => {
                 (items, atomic, final_state)
@@ -708,6 +721,7 @@ pub async fn run(
                 }
                 continue;
             }
+            Some(ForwardedRaw::Sync(_)) => unreachable!(),
         };
 
         let mut watermark = BatchWatermark::default();

@@ -6,12 +6,13 @@
     "Привет! Это живая анимация тайпинга: плавное свечение, упругие буквы и магнитный курсор";
 
   let {
-    config = settings.neuralTyping,
+    config: configProp,
     sampleText = DEFAULT_SAMPLE,
   }: {
     config?: NeuralTypingSettings;
     sampleText?: string;
   } = $props();
+  const config = $derived(configProp ?? settings.neuralTyping);
 
   let manualReplay = $state(0);
   let previewSide = $state<"in" | "out">("in");

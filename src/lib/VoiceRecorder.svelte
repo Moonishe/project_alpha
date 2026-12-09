@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { api, formatDuration } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
   import Icon from "./Icon.svelte";
@@ -216,73 +217,82 @@
 
       // When motion is disabled, leave the recorder at rest and skip audio
       // analysis. The microphone still records the original stream.
-      if (
-        !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
-        document.documentElement.dataset.reducedMotion !== "true" &&
-        document.documentElement.dataset.eco !== "true" &&
-        document.documentElement.dataset.hq !== "false"
-      ) {
-        audio = new AudioContext();
-        const node = audio.createAnalyser();
-        node.fftSize = 256;
-        audio.createMediaStreamSource(stream).connect(node);
-        analyser = node;
-        const data = new Uint8Array(node.fftSize);
-        const freq =
-          typeof node.getByteFrequencyData === "function"
-            ? new Uint8Array(node.frequencyBinCount)
-            : null;
-        let lastPulseMs = 0;
-        const pulse = () => {
-          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-          if (lastPulseMs !== 0 && nowMs - lastPulseMs < 45) {
+      // Isolate optional level-meter setup so AudioContext errors never abort
+      // an active MediaRecorder capture.
+      try {
+        if (
+          !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+          document.documentElement.dataset.reducedMotion !== "true" &&
+          document.documentElement.dataset.eco !== "true" &&
+          document.documentElement.dataset.hq !== "false"
+        ) {
+          audio = new AudioContext();
+          if (audio.state === "suspended") {
+            void audio.resume().catch(() => {});
+          }
+          const node = audio.createAnalyser();
+          node.fftSize = 256;
+          audio.createMediaStreamSource(stream).connect(node);
+          analyser = node;
+          const data = new Uint8Array(node.fftSize);
+          const freq =
+            typeof node.getByteFrequencyData === "function"
+              ? new Uint8Array(node.frequencyBinCount)
+              : null;
+          let lastPulseMs = 0;
+          const pulse = () => {
+            const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+            if (lastPulseMs !== 0 && nowMs - lastPulseMs < 45) {
+              frame = requestAnimationFrame(pulse);
+              return;
+            }
+            lastPulseMs = nowMs;
+            node.getByteTimeDomainData(data);
+            // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
+            let sum = 0;
+            for (const byte of data) {
+              const centered = byte - 128;
+              sum += centered * centered;
+            }
+            level = Math.min(1, Math.sqrt(sum / data.length) / 64);
+            if (freq) {
+              node.getByteFrequencyData(freq);
+              const usable = Math.max(WAVE_BARS, Math.floor(freq.length * 0.25));
+              const step = Math.max(1, Math.floor(usable / WAVE_BARS));
+              const next = new Array<number>(WAVE_BARS);
+              for (let i = 0; i < WAVE_BARS; i++) {
+                let peak = 0;
+                const start = i * step;
+                const end = Math.min(freq.length, start + step);
+                for (let j = start; j < end; j++) {
+                  if (freq[j] > peak) peak = freq[j];
+                }
+                const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
+                next[i] = Math.max(floor, Math.min(1, peak / 200));
+              }
+              bars = next;
+            } else {
+              const step = Math.max(1, Math.floor(data.length / WAVE_BARS));
+              const next = new Array<number>(WAVE_BARS);
+              for (let i = 0; i < WAVE_BARS; i++) {
+                let peak = 0;
+                const start = i * step;
+                const end = Math.min(data.length, start + step);
+                for (let j = start; j < end; j++) {
+                  const amp = Math.abs(data[j] - 128);
+                  if (amp > peak) peak = amp;
+                }
+                const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
+                next[i] = Math.max(floor, Math.min(1, peak / 60));
+              }
+              bars = next;
+            }
             frame = requestAnimationFrame(pulse);
-            return;
-          }
-          lastPulseMs = nowMs;
-          node.getByteTimeDomainData(data);
-          // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
-          let sum = 0;
-          for (const byte of data) {
-            const centered = byte - 128;
-            sum += centered * centered;
-          }
-          level = Math.min(1, Math.sqrt(sum / data.length) / 64);
-          if (freq) {
-            node.getByteFrequencyData(freq);
-            const usable = Math.max(WAVE_BARS, Math.floor(freq.length * 0.25));
-            const step = Math.max(1, Math.floor(usable / WAVE_BARS));
-            const next = new Array<number>(WAVE_BARS);
-            for (let i = 0; i < WAVE_BARS; i++) {
-              let peak = 0;
-              const start = i * step;
-              const end = Math.min(freq.length, start + step);
-              for (let j = start; j < end; j++) {
-                if (freq[j] > peak) peak = freq[j];
-              }
-              const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
-              next[i] = Math.max(floor, Math.min(1, peak / 200));
-            }
-            bars = next;
-          } else {
-            const step = Math.max(1, Math.floor(data.length / WAVE_BARS));
-            const next = new Array<number>(WAVE_BARS);
-            for (let i = 0; i < WAVE_BARS; i++) {
-              let peak = 0;
-              const start = i * step;
-              const end = Math.min(data.length, start + step);
-              for (let j = start; j < end; j++) {
-                const amp = Math.abs(data[j] - 128);
-                if (amp > peak) peak = amp;
-              }
-              const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
-              next[i] = Math.max(floor, Math.min(1, peak / 60));
-            }
-            bars = next;
-          }
+          };
           frame = requestAnimationFrame(pulse);
-        };
-        frame = requestAnimationFrame(pulse);
+        }
+      } catch {
+        stopPulse();
       }
 
       const began = Date.now();
@@ -305,12 +315,14 @@
     }
   }
 
-  $effect(() => () => {
-    disposed = true;
-    teardown();
+  onMount(() => {
+    void start();
+    return () => {
+      disposed = true;
+      pending = null;
+      teardown();
+    };
   });
-
-  start();
 </script>
 
 <svelte:window {onkeydown} />

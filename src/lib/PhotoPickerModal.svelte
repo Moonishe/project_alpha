@@ -325,13 +325,15 @@
     }
   }
 
+  let folderGen = 0;
+
   async function reloadFolders(preferPath?: string) {
-    const gen = ++loadGen;
+    const fGen = ++folderGen;
     loading = true;
     errorMsg = "";
     try {
       const nextFolders = await api.listLocalMediaFolders(settings.photoPickerCustomFolders);
-      if (unmounted || gen !== loadGen) return;
+      if (unmounted || fGen !== folderGen) return;
       folders = nextFolders;
 
       if (preferPath) {
@@ -343,7 +345,7 @@
 
       await loadMedia();
     } catch (err) {
-      if (unmounted || gen !== loadGen) return;
+      if (unmounted || fGen !== folderGen) return;
       folders = [];
       items = [];
       loading = false;

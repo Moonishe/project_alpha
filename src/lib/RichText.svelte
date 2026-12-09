@@ -92,6 +92,9 @@
       cuts.add(clampTo(m.end, cleanText.length));
     }
     const edges = [...cuts].sort((a, b) => a - b);
+    const spanWholes = spans.map((span) =>
+      cleanText.slice(span.offset, span.offset + span.length),
+    );
     const out: Piece[] = [];
     for (let i = 0; i < edges.length - 1; i++) {
       const start = edges[i];
@@ -100,9 +103,10 @@
       const slice = cleanText.slice(start, end);
       const currency = currencyMatches.find((m) => m.start <= start && m.end >= end);
       const piece: Piece = { text: slice, styles: new Set(), spoiler: -1, ...(currency ? { currency } : {}) };
-      spans.forEach((span, index) => {
-        if (span.offset > start || span.offset + span.length < end) return;
-        const whole = cleanText.slice(span.offset, span.offset + span.length);
+      for (let index = 0; index < spans.length; index++) {
+        const span = spans[index];
+        if (span.offset > start || span.offset + span.length < end) continue;
+        const whole = spanWholes[index];
         switch (span.kind) {
           case "url":
             piece.link = { kind: "url", value: whole, label: whole };
@@ -133,7 +137,7 @@
               if (/^https?:\/\/[^\s]+$/i.test(url) && URL.canParse(url)) piece.copyUrl = url;
             }
         }
-      });
+      }
       out.push(piece);
     }
     return groupPieces(out);
@@ -268,12 +272,14 @@
       onclick={() => reveal(piece)}
       role={piece.spoiler >= 0 ? "button" : undefined}
       tabindex={piece.spoiler >= 0 ? 0 : undefined}
+      aria-label={piece.spoiler >= 0 && !revealed.has(piece.spoiler) ? "Скрытый текст, нажмите чтобы открыть" : undefined}
+      aria-expanded={piece.spoiler >= 0 ? revealed.has(piece.spoiler) : undefined}
       onkeydown={(event) => {
         if ((event.key === "Enter" || event.key === " ") && piece.spoiler >= 0) {
           event.preventDefault();
           reveal(piece);
         }
-      }}>{outText}</span
+      }}>{#if piece.spoiler >= 0 && !revealed.has(piece.spoiler)}<span aria-hidden="true">{outText}</span>{:else}{outText}{/if}</span
     >
   {:else}
     {outText}

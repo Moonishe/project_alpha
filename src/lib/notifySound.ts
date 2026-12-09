@@ -1,7 +1,7 @@
 export const NOTIFY_SOUND_PRESETS = ["default", "chime", "pop", "bell", "mute"] as const;
 export type NotifySoundPreset = (typeof NOTIFY_SOUND_PRESETS)[number];
 
-let lastPlayAt = 0;
+let lastPlayAt = -Infinity;
 let activeCtx: AudioContext | null = null;
 let activeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -25,7 +25,7 @@ function closeActiveContext() {
 export function playCustomNotifySound(preset: NotifySoundPreset | string): void {
   if (!preset || preset === "default" || preset === "mute") return;
   if (typeof window === "undefined") return;
-  const nowMs = Date.now();
+  const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
   if (nowMs - lastPlayAt < 250) return;
   lastPlayAt = nowMs;
 
@@ -55,6 +55,8 @@ export function playCustomNotifySound(preset: NotifySoundPreset | string): void 
 
     const startOsc = () => {
       if (activeCtx !== ctx) return;
+      if (activeTimer !== null) clearTimeout(activeTimer);
+      activeTimer = setTimeout(cleanup, 600);
       const now = ctx.currentTime;
       const gain = ctx.createGain();
       gain.connect(ctx.destination);

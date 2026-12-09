@@ -901,6 +901,7 @@ pub struct Accounts {
     /// cannot race each other while rebuilding pools.
     reconnect_lock: tokio::sync::Mutex<()>,
     route_syncing: Arc<std::sync::atomic::AtomicBool>,
+    route_sync_pending: Arc<std::sync::atomic::AtomicBool>,
     last_proxy_rotation: std::sync::Mutex<Option<Instant>>,
     /// Test-only network injection: forces `is_authorized`/`fetch_me` results
     /// so the identity-boundary paths can be exercised offline (A-C1/A-C2).
@@ -1956,6 +1957,7 @@ impl Accounts {
             desired_active_view: std::sync::Mutex::new(crate::updates::ActiveView::default()),
             reconnect_lock: tokio::sync::Mutex::new(()),
             route_syncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            route_sync_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_proxy_rotation: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_net: std::sync::Mutex::new(TestNet::default()),
@@ -2331,33 +2333,72 @@ impl Accounts {
     }
 
     pub async fn sync_route_if_drifted(&self) -> bool {
-        let app = self.settings.get();
-        let desired = self.net.current_route_signature(&app);
-        let stale = {
-            let inner = self.inner.lock().await;
-            Self::stale_route_slots(&inner, &desired)
-        };
-        if stale.is_empty() {
-            return false;
-        }
-        if self
-            .route_syncing
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return false;
-        }
-        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::Release);
+        let mut any_reconnected = false;
+        loop {
+            let app = self.settings.get();
+            let desired = self.net.current_route_signature(&app);
+            let stale = {
+                let inner = self.inner.lock().await;
+                Self::stale_route_slots(&inner, &desired)
+            };
+            if stale.is_empty() {
+                return any_reconnected;
+            }
+            // Dekker-style SeqCst handoff: publish pending BEFORE testing
+            // `route_syncing` so a concurrent runner releasing `route_syncing`
+            // is guaranteed to observe either `pending == true` or let us win
+            // `swap(true)`, making lost wakeups impossible.
+            self.route_sync_pending
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .route_syncing
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return any_reconnected;
+            }
+            struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            {
+                let _reset = Reset(&self.route_syncing);
+                loop {
+                    self.route_sync_pending
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    let cur_app = self.settings.get();
+                    let cur_desired = self.net.current_route_signature(&cur_app);
+                    let cur_stale = {
+                        let inner = self.inner.lock().await;
+                        Self::stale_route_slots(&inner, &cur_desired)
+                    };
+                    if cur_stale.is_empty() {
+                        if !self
+                            .route_sync_pending
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    crate::net::http_client::clear_client_cache();
+                    crate::net::webproxy::clear_client_cache();
+                    crate::net::hysteria2::clear_connection_pool();
+                    self.reconnect_slots(cur_stale).await;
+                    any_reconnected = true;
+                }
+            }
+            // `_reset` released `route_syncing` with SeqCst; check `pending`
+            // with SeqCst so any contender that published pending right before
+            // release is served without waiting for another trigger.
+            if !self
+                .route_sync_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return any_reconnected;
             }
         }
-        let _reset = Reset(&self.route_syncing);
-        crate::net::http_client::clear_client_cache();
-        crate::net::webproxy::clear_client_cache();
-        crate::net::hysteria2::clear_connection_pool();
-        self.reconnect_slots(stale).await;
-        true
     }
 
     pub async fn reconnect_all(&self) {

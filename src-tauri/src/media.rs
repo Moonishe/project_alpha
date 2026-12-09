@@ -782,6 +782,23 @@ fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Resu
     drop(file);
     let result = (|| {
         written?;
+        // Re-verify leaf + cache-local ancestors right before rename to close TOCTOU window.
+        let mut recheck = Some(path);
+        for _ in 0..3 {
+            let Some(cur) = recheck else {
+                break;
+            };
+            if std::fs::symlink_metadata(cur)
+                .map(|m| crate::tg::is_link(&m))
+                .unwrap_or(false)
+            {
+                return Err(UiError::new(
+                    "MEDIA_PATH_INVALID",
+                    "refusing to write media cache through symlink path",
+                ));
+            }
+            recheck = cur.parent();
+        }
         std::fs::rename(&partial, path)?;
         Ok(())
     })();

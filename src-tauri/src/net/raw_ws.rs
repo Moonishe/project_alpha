@@ -414,21 +414,35 @@ impl RawWebSocket {
     }
 
     pub async fn send_batch_binary(&self, parts: &[Vec<u8>]) -> Result<(), String> {
+        struct CancelCloseGuard<'a> {
+            closed: &'a std::sync::atomic::AtomicBool,
+            armed: bool,
+        }
+        impl Drop for CancelCloseGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let mut writer = self.writer.lock().await;
         if self.is_closed() {
             return Err("WS closed".to_owned());
         }
+        let mut guard = CancelCloseGuard {
+            closed: &self.closed,
+            armed: true,
+        };
         for part in parts {
             let frame = encode_client_frame(OP_BINARY, part);
             if let Err(e) = writer.write_all(&frame).await {
-                self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(e.to_string());
             }
         }
         if let Err(e) = writer.flush().await {
-            self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(e.to_string());
         }
+        guard.armed = false;
         Ok(())
     }
 
@@ -449,19 +463,33 @@ impl RawWebSocket {
     }
 
     async fn write_frame(&self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        struct CancelCloseGuard<'a> {
+            closed: &'a std::sync::atomic::AtomicBool,
+            armed: bool,
+        }
+        impl Drop for CancelCloseGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let frame = encode_client_frame(opcode, payload);
         let mut writer = self.writer.lock().await;
         if opcode != OP_CLOSE && self.is_closed() {
             return Err("WS closed".to_owned());
         }
+        let mut guard = CancelCloseGuard {
+            closed: &self.closed,
+            armed: true,
+        };
         if let Err(e) = writer.write_all(&frame).await {
-            self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(e.to_string());
         }
         if let Err(e) = writer.flush().await {
-            self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(e.to_string());
         }
+        guard.armed = false;
         Ok(())
     }
 

@@ -25,6 +25,7 @@
   let items = $state<BlockedPeerDetail[]>([]);
   let busyId = $state<number | null>(null);
   let destroyed = false;
+  let loadGen = 0;
 
   const hiddenBotCount = $derived(items.filter((p) => p.isBot).length);
   const nonBotItems = $derived(
@@ -45,39 +46,50 @@
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
-    void loadList();
     return () => {
       destroyed = true;
       if (invoker?.isConnected) invoker.focus();
     };
   });
 
-  async function loadList() {
+  // Reload whenever the active account slot changes so Account A's blacklist
+  // can never remain visible or unblock users inside Account B.
+  $effect(() => {
+    const activeSlot = slot;
+    items = [];
+    busyId = null;
+    void loadList(activeSlot);
+  });
+
+  async function loadList(reqSlot = slot) {
+    const gen = ++loadGen;
     loading = true;
     errorText = "";
     try {
-      const next = await loadBlockedPeerDetails(slot);
-      if (!destroyed) items = next;
+      const next = await loadBlockedPeerDetails(reqSlot);
+      if (!destroyed && gen === loadGen && slot === reqSlot) items = next;
     } catch (err) {
-      if (!destroyed) errorText = describeError(err);
+      if (!destroyed && gen === loadGen && slot === reqSlot) errorText = describeError(err);
     } finally {
-      if (!destroyed) loading = false;
+      if (!destroyed && gen === loadGen && slot === reqSlot) loading = false;
     }
   }
 
   async function unblock(peer: BlockedPeerDetail) {
     if (busyId !== null) return;
+    const reqSlot = slot;
+    const gen = loadGen;
     busyId = peer.id;
     try {
-      await setPeerBlocked(slot, peer.id, false);
-      if (!destroyed) {
+      await setPeerBlocked(reqSlot, peer.id, false);
+      if (!destroyed && gen === loadGen && slot === reqSlot) {
         items = items.filter((p) => p.id !== peer.id);
         showToast("Пользователь разблокирован");
       }
     } catch (err) {
-      if (!destroyed) showToast(describeError(err), "error");
+      if (!destroyed && gen === loadGen && slot === reqSlot) showToast(describeError(err), "error");
     } finally {
-      if (!destroyed) busyId = null;
+      if (!destroyed && gen === loadGen && slot === reqSlot) busyId = null;
     }
   }
 

@@ -12,6 +12,12 @@ export type RoundSession = {
   owner: RoundOwner;
 };
 
+export function roundSessionId(
+  session: Pick<RoundSession, "generation" | "slot" | "peerId" | "messageId">,
+): string {
+  return `${session.generation}:${session.slot}:${session.peerId}:${session.messageId}`;
+}
+
 type HandoffSnapshot = {
   fromGeneration: number;
   toGeneration: number;

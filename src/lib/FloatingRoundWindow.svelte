@@ -51,8 +51,17 @@
     }
   }
 
-  function sendCommand(command: string, value: number | null = null): void {
-    const payload: RoundWindowCommand = { command, value };
+  function sendCommand(
+    command: string,
+    value: number | null = null,
+    origin: RoundWindowSession | null = session,
+  ): void {
+    const payload: RoundWindowCommand = {
+      command,
+      value,
+      sessionId: origin?.sessionId ?? null,
+      slot: origin?.slot ?? null,
+    };
     const fn = (api as unknown as RoundApiExt).roundWindowCommand;
     const req = fn
       ? fn(payload)
@@ -65,11 +74,11 @@
       video?.pause();
       error = true;
       playing = false;
-      sendCommand("error", null);
+      sendCommand("error", null, next ?? session);
       return;
     }
 
-    const mediaKey = `${next.peerId}:${next.messageId}:${next.src}`;
+    const mediaKey = `${next.sessionId ?? ""}:${next.peerId}:${next.messageId}:${next.src}`;
     const sameMedia = mediaKey === lastSentMediaKey;
     lastSentMediaKey = mediaKey;
 

@@ -149,6 +149,7 @@
         channels = channels.map((item) =>
           item.peerId === ch.peerId ? { ...item, unreadCount: 0 } : item,
         );
+        void loadChannels();
         onchanged?.(totalUnread(channels));
       }
     } catch {
@@ -169,6 +170,7 @@
       if (!alive || slotKey !== reqSlot) return;
       channels = channels.filter((ch) => ch.peerId !== peerId);
       softWarning = channels.length > 30;
+      void loadChannels();
       onchanged?.(totalUnread(channels));
     } catch (err) {
       if (!alive || slotKey !== reqSlot) return;

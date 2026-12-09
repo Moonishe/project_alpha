@@ -6561,8 +6561,16 @@
   }
 
   async function onpaste(event: ClipboardEvent) {
+    // Handle pasted images/files before URL tracking cleanup so a clipboard
+    // containing both an image and a tracked URL never drops the image.
+    const files = event.clipboardData?.files;
+    if (files && files.length > 0) {
+      event.preventDefault();
+      pick(files);
+      return;
+    }
     // Tracking params are stripped from pasted URLs before they reach the
-    // draft; untouched text falls through to the native paste / file path.
+    // draft; untouched text falls through to the native paste path.
     const raw = event.clipboardData?.getData("text/plain");
     if (stripOnPaste && raw) {
       const cleaner = getTrackingCleaner();
@@ -6578,11 +6586,6 @@
         field?.setSelectionRange(start + cleaned.length, start + cleaned.length);
         return;
       }
-    }
-    const files = event.clipboardData?.files;
-    if (files && files.length > 0) {
-      event.preventDefault();
-      pick(files);
     }
   }
 
@@ -7492,13 +7495,39 @@
         action: async () => {
           if (!selectionCurrent()) return;
           try {
+            if (typeof navigator.clipboard?.read === "function" && typeof DataTransfer !== "undefined") {
+              const items = await navigator.clipboard.read();
+              if (!selectionCurrent()) return;
+              const imgItem = items.find((item) => item.types.some((t) => t.startsWith("image/")));
+              if (imgItem) {
+                const imgType = imgItem.types.includes("image/png")
+                  ? "image/png"
+                  : imgItem.types.find((t) => t.startsWith("image/"))!;
+                const blob = await imgItem.getType(imgType);
+                if (!selectionCurrent()) return;
+                const ext = imgType.split("/")[1]?.split(";")[0] || "png";
+                const transfer = new DataTransfer();
+                transfer.items.add(new File([blob], `clipboard.${ext}`, { type: imgType }));
+                pick(transfer.files);
+                return;
+              }
+            }
             const raw = await navigator.clipboard?.readText?.();
             if (!raw || !selectionCurrent()) return;
             const cleaner = getTrackingCleaner();
             const text = stripOnPaste && cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
             await insertAtRange(selStart, selEnd, text);
           } catch {
-            // Clipboard read denied or unavailable.
+            // Fallback to text-only paste when clipboard.read() is unavailable or denied.
+            try {
+              const raw = await navigator.clipboard?.readText?.();
+              if (!raw || !selectionCurrent()) return;
+              const cleaner = getTrackingCleaner();
+              const text = stripOnPaste && cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
+              await insertAtRange(selStart, selEnd, text);
+            } catch {
+              // Clipboard read denied or unavailable.
+            }
           }
         },
       },

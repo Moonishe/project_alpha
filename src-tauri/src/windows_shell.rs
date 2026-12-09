@@ -114,6 +114,83 @@ struct RecordingMute {
 }
 
 static RECORDING_MUTE_LOCK: Mutex<Option<RecordingMute>> = Mutex::new(None);
+static RECORDING_MUTE_RECOVERY_PATH: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
+fn encode_endpoint_marker(endpoint: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(endpoint.len() * 2);
+    for &unit in endpoint {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+fn decode_endpoint_marker(bytes: &[u8]) -> Option<Vec<u16>> {
+    if bytes.len() < 2 || bytes.len() % 2 != 0 || bytes.len() > 2048 {
+        return None;
+    }
+    let mut out: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if out.last().copied() != Some(0) {
+        out.push(0);
+    }
+    Some(out)
+}
+
+/// Registers the crash-recovery marker path and unmutes any audio endpoint left
+/// muted by a previous process crash during voice recording.
+pub fn init_recording_mute_recovery(config_dir: &std::path::Path) {
+    let marker = config_dir.join("recording_mute.flag");
+    let _ = RECORDING_MUTE_RECOVERY_PATH.set(marker.clone());
+    let Ok(bytes) = std::fs::read(&marker) else {
+        return;
+    };
+    let Some(endpoint) = decode_endpoint_marker(&bytes) else {
+        let _ = std::fs::remove_file(&marker);
+        return;
+    };
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComGuard(com_hr.is_ok());
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return;
+    };
+    let Ok(device) = (unsafe {
+        enumerator.GetDevice(windows::core::PCWSTR(endpoint.as_ptr()))
+    }) else {
+        return;
+    };
+    if let Ok(volume) = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+        if unsafe { volume.SetMute(false, std::ptr::null()) }.is_ok() {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+}
+
+fn persist_mute_marker(endpoint: Option<&[u16]>) {
+    let Some(path) = RECORDING_MUTE_RECOVERY_PATH.get() else {
+        return;
+    };
+    match endpoint {
+        Some(units) => {
+            let _ = std::fs::write(path, encode_endpoint_marker(units));
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 pub(crate) fn compute_mute_transition(
     already_applied: bool,
@@ -222,6 +299,15 @@ pub fn set_recording_system_mute(muted: bool) {
         if unsafe { volume.SetMute(target, std::ptr::null()) }.is_err() {
             return;
         }
+        if target {
+            if let Some(rec) = next.as_ref() {
+                persist_mute_marker(Some(&rec.endpoint));
+            }
+        } else {
+            persist_mute_marker(None);
+        }
+    } else if !muted {
+        persist_mute_marker(None);
     }
     *recording = next;
 }

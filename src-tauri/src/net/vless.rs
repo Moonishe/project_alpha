@@ -582,7 +582,10 @@ async fn relay_ws_vless(
                 break;
             };
             if n == 0 {
-                break;
+                // Client half-closed its write side; keep the tunnel alive so
+                // pending downstream response bytes finish draining (bounded by
+                // `idle` and `guard`).
+                std::future::pending::<()>().await;
             }
             let Ok(Ok(())) = tokio::time::timeout(IDLE_TIMEOUT, ws.send_binary(&buf[..n])).await else {
                 break;
@@ -594,6 +597,25 @@ async fn relay_ws_vless(
                 .record_up(n, Instant::now());
         }
     };
+
+    async fn write_all_notifying<W: AsyncWriteExt + Unpin>(
+        writer: &mut W,
+        mut data: &[u8],
+        progress: &tokio::sync::Notify,
+    ) -> std::io::Result<()> {
+        while !data.is_empty() {
+            let n = writer.write(data).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            progress.notify_one();
+            data = &data[n..];
+        }
+        Ok(())
+    }
 
     let down = async {
         let mut header_buf = Vec::new();
@@ -612,7 +634,7 @@ async fn relay_ws_vless(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .record_down(data.len(), Instant::now());
-                    if cw.write_all(&data).await.is_err() {
+                    if write_all_notifying(&mut cw, &data, &progress).await.is_err() {
                         break;
                     }
                 }
@@ -629,7 +651,7 @@ async fn relay_ws_vless(
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .record_down(tail.len(), Instant::now());
-                            if cw.write_all(tail).await.is_err() {
+                            if write_all_notifying(&mut cw, tail, &progress).await.is_err() {
                                 break;
                             }
                         }

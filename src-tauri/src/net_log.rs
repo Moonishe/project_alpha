@@ -141,20 +141,26 @@ pub fn redact_secrets(input: &str) -> String {
         "secret=",
         "password=",
         "passwd=",
+        "pass=",
         "key=",
         "bootstrap=",
         "bridge=",
-        "\"access_token\":",
-        "\"client_secret\":",
-        "\"api_key\":",
-        "\"apikey\":",
-        "\"api_hash\":",
-        "\"token\":",
-        "\"secret\":",
-        "\"password\":",
-        "\"authorization\":",
     ] {
         out = redact_after_marker_ci(&out, prefix);
+    }
+    for json_key in [
+        "\"access_token\"",
+        "\"client_secret\"",
+        "\"api_key\"",
+        "\"apikey\"",
+        "\"api_hash\"",
+        "\"token\"",
+        "\"secret\"",
+        "\"password\"",
+        "\"pass\"",
+        "\"authorization\"",
+    ] {
+        out = redact_json_key_ci(&out, json_key);
     }
     out
 }
@@ -219,12 +225,63 @@ fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
             continue;
         }
         let end = after
-            .find(|c: char| matches!(c, '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ',' | ';'))
+            .find(|c: char| matches!(c, '&' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\''))
             .unwrap_or(after.len());
         if end > 0 {
             result.push_str("***");
         }
         cursor = start + end;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+/// Redacts JSON `"key" : <value>` entries even when whitespace appears before `:`.
+fn redact_json_key_ci(input: &str, key_lower: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(key_lower) {
+        let pos = cursor + rel;
+        let after_key = pos + key_lower.len();
+        let rest = &input[after_key..];
+        let ws_before_colon = rest.len() - rest.trim_start_matches([' ', '\t', '\r', '\n']).len();
+        let after_ws = &rest[ws_before_colon..];
+        if !after_ws.starts_with(':') {
+            result.push_str(&input[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+        let colon_end = after_key + ws_before_colon + 1;
+        result.push_str(&input[cursor..colon_end]);
+        let after_colon = &input[colon_end..];
+        let ws_after_colon =
+            after_colon.len() - after_colon.trim_start_matches([' ', '\t', '\r', '\n']).len();
+        result.push_str(&after_colon[..ws_after_colon]);
+        let val_start = colon_end + ws_after_colon;
+        let val = &input[val_start..];
+        if let Some(b'"') = val.as_bytes().first() {
+            let mut escaped = false;
+            result.push('"');
+            result.push_str("***");
+            cursor = input.len();
+            for (i, &byte) in val.as_bytes().iter().enumerate().skip(1) {
+                if !escaped && byte == b'"' {
+                    result.push('"');
+                    cursor = val_start + i + 1;
+                    break;
+                }
+                escaped = !escaped && byte == b'\\';
+            }
+        } else {
+            let end = val
+                .find(|c: char| matches!(c, ',' | '}' | ']' | '\r' | '\n'))
+                .unwrap_or(val.len());
+            if end > 0 {
+                result.push_str("***");
+            }
+            cursor = val_start + end;
+        }
     }
     result.push_str(&input[cursor..]);
     result
@@ -286,5 +343,18 @@ mod tests {
                 "secret {leaked} leaked into redacted output: {clean}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_socks_pass_comma_passwords_and_spaced_json_keys() {
+        let raw = r#"tg://socks?server=proxy&port=1080&pass=hunter2&user=me https://host/?password=alpha,beta;gamma {"password" : "json_secret_9", "access_token"	: "tok_space_7"}"#;
+        let clean = redact_secrets(raw);
+        for leaked in ["hunter2", "alpha", "beta", "gamma", "json_secret_9", "tok_space_7"] {
+            assert!(
+                !clean.contains(leaked),
+                "secret {leaked} leaked into redacted output: {clean}"
+            );
+        }
+        assert!(clean.contains("user=me"), "non-secret query param should stay visible: {clean}");
     }
 }
