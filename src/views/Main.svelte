@@ -79,6 +79,7 @@
   import ThemeGlyph from "../lib/ThemeGlyph.svelte";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
+  import type { MentionAvatarInfo } from "../lib/RichText.svelte";
 
   const InfoPanelLazy = lazyComponent(() => import("./InfoPanel.svelte"));
   const ForumSidebarLazy = lazyComponent(() => import("../lib/ForumSidebar.svelte"));
@@ -276,6 +277,31 @@
   // `$state.raw`: these arrays are replaced wholesale, so Svelte does not
   // need to wrap every dialog in a deep reactive proxy.
   let dialogs = $state.raw<Dialog[]>([]);
+  let resolvedMentionCache = $state<Record<string, MentionAvatarInfo>>({});
+
+  const mentionLookup = $derived.by(() => {
+    const map = new Map<string, MentionAvatarInfo>();
+    if (me?.username) {
+      map.set(me.username.toLowerCase(), {
+        peerId: me.id,
+        photoId: me.photoId,
+        title: me.name || me.username,
+      });
+    }
+    for (const acc of accounts) {
+      if (acc.username) {
+        map.set(acc.username.toLowerCase(), {
+          peerId: acc.userId,
+          photoId: acc.photoId,
+          title: acc.name || acc.username,
+        });
+      }
+    }
+    for (const [k, v] of Object.entries(resolvedMentionCache)) {
+      if (!map.has(k)) map.set(k, v);
+    }
+    return map;
+  });
   /** unlimitedPins mode: the pinned block sorts by the device-only order. */
   let unlimitedPins = $state(false);
 
@@ -1028,6 +1054,15 @@
       let found: FoundChat | null = null;
       if (target.username) found = await api.resolveUsername(target.username, activeSlot);
       if (destroyed || !accountJobIsCurrent(job) || nav !== navGen) return;
+      if (found && target.username) {
+        const key = target.username.replace(/^@/, "").toLowerCase();
+        if (key && Object.keys(resolvedMentionCache).length < 200) {
+          resolvedMentionCache = {
+            ...resolvedMentionCache,
+            [key]: { peerId: found.id, photoId: found.photoId, title: found.title },
+          };
+        }
+      }
       const id = found?.id ?? target.id;
       if (id === undefined) {
         showToast("Чат или ссылка не найдены", "error");
@@ -2752,7 +2787,12 @@
       const sent = result.rows;
       const last = sent[sent.length - 1];
       if (!isCross && last) showLatest(last);
-      if (result.skipped > 0) {
+      if (result.partialError) {
+        showToast(
+          `Переслано ${sent.length} из ${sent.length + result.skipped}: ${result.partialError}`,
+          "error",
+        );
+      } else if (result.skipped > 0) {
         showToast(
           `Скопировано ${sent.length} из ${sent.length + result.skipped}: остальное скопировать нельзя`,
         );
@@ -3733,6 +3773,7 @@
           onsettingsUpdated={(next) => (privacy = next)}
           selfName={me.name}
           selfUsername={me.username}
+          {mentionLookup}
           {now}
           typing={forumTopic
             ? topicTyping[`${active.id}:${forumTopic.id}`] ?? (forumTopic.id === GENERAL_TOPIC_ID ? typing[active.id] : null) ?? null

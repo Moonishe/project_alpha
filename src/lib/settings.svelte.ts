@@ -14,6 +14,7 @@ import {
 import { HIDE_PHONE_MODES, type HidePhoneMode } from "./phoneMask";
 import { PLUGIN_PROTECTION_LEVELS, type PluginProtectionLevel } from "./plugins/types";
 import { NOTIFY_SOUND_PRESETS, type NotifySoundPreset } from "./notifySound";
+import { AUDIO_CROSSFADE_OPTIONS, type AudioCrossfadeMs } from "./audioCrossfade";
 import { setUnicodeShieldEnabled } from "./textSanitize";
 
 const KEY = "project_alpha.settings";
@@ -304,7 +305,19 @@ type Stored = {
   collapseHeaderOnScroll: boolean;
   chatTimelineScrubber: boolean;
   muteSystemOnRecord: boolean;
+  // Wave 7 (Native AyuGram plugin adaptations).
+  stripMediaMetadata: boolean;
+  showForwardDate: boolean;
+  reactionsTotalMode: ReactionsTotalMode;
+  betterPreviews: boolean;
+  showOwedRings: boolean;
+  showMentionAvatars: boolean;
+  audioCrossfadeMs: AudioCrossfadeMs;
+  touchRippleFx: boolean;
 };
+
+export const REACTIONS_TOTAL_MODES = ["off", "heart", "number"] as const;
+export type ReactionsTotalMode = (typeof REACTIONS_TOTAL_MODES)[number];
 
 export type FeedCategory = {
   id: string;
@@ -502,6 +515,14 @@ const DEFAULTS: Stored = {
   collapseHeaderOnScroll: false,
   chatTimelineScrubber: true,
   muteSystemOnRecord: true,
+  stripMediaMetadata: false,
+  showForwardDate: true,
+  reactionsTotalMode: "off",
+  betterPreviews: false,
+  showOwedRings: false,
+  showMentionAvatars: false,
+  audioCrossfadeMs: 0,
+  touchRippleFx: false,
 };
 
 const SIZES: readonly TextSize[] = ["small", "normal", "large"];
@@ -601,6 +622,12 @@ const BOOL_KEYS = [
   "collapseHeaderOnScroll",
   "chatTimelineScrubber",
   "muteSystemOnRecord",
+  "stripMediaMetadata",
+  "showForwardDate",
+  "betterPreviews",
+  "showOwedRings",
+  "showMentionAvatars",
+  "touchRippleFx",
 ] as const;
 
 function pickEnum<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
@@ -980,6 +1007,17 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   out.currencyLensTarget = pickEnum(raw.currencyLensTarget, CURRENCY_LENS_TARGETS, DEFAULTS.currencyLensTarget);
   out.pressStyle = pickEnum(raw.pressStyle, PRESS_STYLES, DEFAULTS.pressStyle);
   out.animSpeed = pickEnum(raw.animSpeed, ANIM_SPEEDS, DEFAULTS.animSpeed);
+  out.reactionsTotalMode = pickEnum(
+    raw.reactionsTotalMode,
+    REACTIONS_TOTAL_MODES,
+    DEFAULTS.reactionsTotalMode,
+  );
+  if (
+    typeof raw.audioCrossfadeMs === "number" &&
+    (AUDIO_CROSSFADE_OPTIONS as readonly number[]).includes(raw.audioCrossfadeMs)
+  ) {
+    out.audioCrossfadeMs = raw.audioCrossfadeMs as AudioCrossfadeMs;
+  }
   out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
   if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
     out.keywordRadarWords = raw.keywordRadarWords;

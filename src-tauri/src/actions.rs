@@ -1117,6 +1117,36 @@ fn has_cross_chat_non_channel_id(
     Ok(false)
 }
 
+const MAX_TG_BATCH_IDS: usize = 100;
+const BATCH_PACE_MS: u64 = 160;
+const MAX_AUTO_FLOOD_WAIT_SECS: u32 = 10;
+
+/// Validates positive message IDs and deduplicates while preserving order.
+/// Rejects non-positive IDs explicitly so invalid caller input never silently succeeds.
+fn normalize_batch_ids(ids: &[i32]) -> Result<Vec<i32>, UiError> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if id <= 0 {
+            return Err(UiError::new(
+                "INVALID_MESSAGE_ID",
+                format!("Некорректный ID сообщения: {id}"),
+            ));
+        }
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+fn flood_wait_seconds(err: &grammers_client::InvocationError) -> Option<u32> {
+    match err {
+        grammers_client::InvocationError::Rpc(rpc) if rpc.name == "FLOOD_WAIT" => rpc.value,
+        _ => None,
+    }
+}
+
 pub async fn delete_messages(
     tg: &Telegram,
     slot: Option<&str>,
@@ -1125,10 +1155,16 @@ pub async fn delete_messages(
     for_everyone: bool,
     keep_locally: Option<bool>,
 ) -> Result<(), UiError> {
+    let clean_ids = normalize_batch_ids(ids)?;
+    if clean_ids.is_empty() {
+        return Ok(());
+    }
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
     if peer.id.kind() != PeerKind::Channel
-        && with_db(&handles.db, |conn| has_cross_chat_non_channel_id(conn, peer_id, ids))?
+        && with_db(&handles.db, |conn| {
+            has_cross_chat_non_channel_id(conn, peer_id, &clean_ids)
+        })?
     {
         return Err(UiError::new(
             "INVALID_MESSAGE_PEER",
@@ -1140,24 +1176,82 @@ pub async fn delete_messages(
     if snapshot.shred_before_delete
         && for_everyone
         && matches!(peer.id.kind(), PeerKind::User | PeerKind::Chat)
-        && shred_before_delete(&handles, &peer, peer_id, ids).await
+        && shred_before_delete(&handles, &peer, peer_id, &clean_ids).await
         && slot_privacy.ghost_online
     {
         tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
     }
-    if peer.id.kind() == PeerKind::Channel {
-        handles.client.delete_messages(peer, ids).await?;
-    } else {
-        let request = tl::functions::messages::DeleteMessages {
-            revoke: for_everyone,
-            id: ids.to_vec(),
-        };
-        handles.client.invoke(&request).await?;
-    }
     let save = keep_locally.unwrap_or(slot_privacy.save_deleted);
+    let total_chunks = clean_ids.len().div_ceil(MAX_TG_BATCH_IDS);
+    let mut confirmed_deleted: Vec<i32> = Vec::with_capacity(clean_ids.len());
+    for (idx, chunk) in clean_ids.chunks(MAX_TG_BATCH_IDS).enumerate() {
+        let mut attempt = 0u8;
+        loop {
+            let res: Result<(), grammers_client::InvocationError> =
+                if peer.id.kind() == PeerKind::Channel {
+                    handles
+                        .client
+                        .delete_messages(peer, chunk)
+                        .await
+                        .map(|_| ())
+                } else {
+                    let request = tl::functions::messages::DeleteMessages {
+                        revoke: for_everyone,
+                        id: chunk.to_vec(),
+                    };
+                    handles.client.invoke(&request).await.map(|_| ())
+                };
+            match res {
+                Ok(()) => break,
+                Err(err)
+                    if attempt == 0
+                        && flood_wait_seconds(&err)
+                            .is_some_and(|secs| secs <= MAX_AUTO_FLOOD_WAIT_SECS) =>
+                {
+                    let wait = flood_wait_seconds(&err).unwrap_or(1).max(1);
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(wait))).await;
+                }
+                Err(err) => {
+                    let ui_err: UiError = err.into();
+                    if !confirmed_deleted.is_empty() {
+                        if let Err(db_err) = with_db(&handles.db, |conn| {
+                            cache::delete_messages(conn, save, Some(peer_id), &confirmed_deleted)?;
+                            refresh_deleted_dialog_preview(conn, peer_id, &confirmed_deleted)
+                        }) {
+                            return Err(UiError::new(
+                                "PARTIAL_DELETE_CACHE_FAILED",
+                                format!(
+                                    "Удалено {} из {} сообщений, но не удалось обновить локальный кэш ({}) после ошибки: {}",
+                                    confirmed_deleted.len(),
+                                    clean_ids.len(),
+                                    db_err.message,
+                                    ui_err.message
+                                ),
+                            ));
+                        }
+                        return Err(UiError::new(
+                            "PARTIAL_DELETE",
+                            format!(
+                                "Удалено {} из {} сообщений: {}",
+                                confirmed_deleted.len(),
+                                clean_ids.len(),
+                                ui_err.message
+                            ),
+                        ));
+                    }
+                    return Err(ui_err);
+                }
+            }
+        }
+        confirmed_deleted.extend_from_slice(chunk);
+        if idx + 1 < total_chunks {
+            tokio::time::sleep(std::time::Duration::from_millis(BATCH_PACE_MS)).await;
+        }
+    }
     with_db(&handles.db, |conn| {
-        cache::delete_messages(conn, save, Some(peer_id), ids)?;
-        refresh_deleted_dialog_preview(conn, peer_id, ids)
+        cache::delete_messages(conn, save, Some(peer_id), &confirmed_deleted)?;
+        refresh_deleted_dialog_preview(conn, peer_id, &confirmed_deleted)
     })?;
     Ok(())
 }
@@ -1183,12 +1277,11 @@ pub async fn pin_message(
     Ok(())
 }
 
-/// Outcome of a forward. `rows` are the messages that landed; `skipped` is
-/// non-zero only on the copy-resend path (a noforwards channel), counting the
-/// selected messages that cannot be reproduced (polls, service messages, TTL
-/// media with saving off, failed downloads). The normal forward path always
-/// reports `skipped = 0`; its echo may legitimately be empty or short without
-/// meaning anything was skipped.
+/// Outcome of a forward. `rows` are the messages that landed; `skipped` counts
+/// messages that could not be reproduced on the copy-resend path (polls,
+/// service messages, TTL media) OR remained unforwarded after a mid-batch
+/// chunk error (in which case `partial_error` carries the reason and
+/// `forwarded_source_ids` lists only the IDs confirmed forwarded).
 #[derive(Clone, Debug, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1197,11 +1290,14 @@ pub struct ForwardResult {
     pub skipped: u32,
     #[serde(default)]
     pub forwarded_source_ids: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_error: Option<String>,
 }
 
 /// Forwards messages into another chat and returns them as they appear there.
-/// `drop_author` hides the original sender; both modes share the same raw,
-/// non-panicking response path.
+/// Automatically chunks selections larger than Telegram's 100-message TL limit
+/// sequentially, preserves order, handles short flood-waits, falls back to
+/// copy-resend only for unforwarded remainders, and surfaces partial completion.
 pub async fn forward(
     tg: &Telegram,
     slot: Option<&str>,
@@ -1213,79 +1309,147 @@ pub async fn forward(
     topic_id: Option<i32>,
 ) -> Result<ForwardResult, UiError> {
     crate::forum::validate_optional_topic(to_peer_id, topic_id)?;
+    let clean_ids = normalize_batch_ids(ids)?;
+    if clean_ids.is_empty() {
+        return Ok(ForwardResult {
+            rows: Vec::new(),
+            skipped: 0,
+            forwarded_source_ids: Vec::new(),
+            partial_error: None,
+        });
+    }
     let handles = handles_for_action(tg, slot).await?;
     let source = resolve_peer(&handles, from_peer_id).await?;
     let destination = resolve_peer(&handles, to_peer_id).await?;
-    let source_ids = ids.to_vec();
-    let random_ids = generate_random_ids(ids.len());
     // Telegram requires `drop_author` whenever `drop_media_captions` is set.
     let effective_drop_author = drop_author || drop_caption;
-    let request = tl::functions::messages::ForwardMessages {
-        silent: false,
-        background: false,
-        with_my_score: false,
-        drop_author: effective_drop_author,
-        drop_media_captions: drop_caption,
-        noforwards: false,
-        allow_paid_floodskip: false,
-        from_ephemeral: false,
-        from_peer: (&source).into(),
-        id: ids.to_vec(),
-        random_id: random_ids.clone(),
-        to_peer: (&destination).into(),
-        top_msg_id: topic_id.filter(|id| *id != crate::forum::GENERAL_TOPIC),
-        reply_to: None,
-        schedule_date: None,
-        schedule_repeat_period: None,
-        send_as: None,
-        quick_reply_shortcut: None,
-        effect: None,
-        video_timestamp: None,
-        allow_paid_stars: None,
-        suggested_post: None,
-    };
-    let response = match handles.client.invoke(&request).await {
-        Ok(response) => response,
-        // Telegram refuses the forward from a channel that forbids saving its
-        // content; a member can still read it, so copy-and-resend instead.
-        Err(err) if forwards_restricted(&err) => {
-            return copy_resend(
-                tg,
-                &handles,
-                source,
-                ids,
-                to_peer_id,
-                destination,
-                topic_id,
-                drop_caption,
-            )
-            .await;
+    let total_chunks = clean_ids.len().div_ceil(MAX_TG_BATCH_IDS);
+
+    let mut all_rows: Vec<MessageRow> = Vec::new();
+    let mut all_skipped: u32 = 0;
+    let mut all_forwarded_source_ids: Vec<i32> = Vec::with_capacity(clean_ids.len());
+    let mut partial_error: Option<String> = None;
+
+    for (chunk_idx, chunk) in clean_ids.chunks(MAX_TG_BATCH_IDS).enumerate() {
+        let offset = chunk_idx * MAX_TG_BATCH_IDS;
+        let random_ids = generate_random_ids(chunk.len());
+        let mut attempt = 0u8;
+        let response = loop {
+            let request = tl::functions::messages::ForwardMessages {
+                silent: false,
+                background: false,
+                with_my_score: false,
+                drop_author: effective_drop_author,
+                drop_media_captions: drop_caption,
+                noforwards: false,
+                allow_paid_floodskip: false,
+                from_ephemeral: false,
+                from_peer: (&source).into(),
+                id: chunk.to_vec(),
+                random_id: random_ids.clone(),
+                to_peer: (&destination).into(),
+                top_msg_id: topic_id.filter(|id| *id != crate::forum::GENERAL_TOPIC),
+                reply_to: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            };
+            match handles.client.invoke(&request).await {
+                Ok(resp) => break Some(resp),
+                Err(err)
+                    if attempt == 0
+                        && flood_wait_seconds(&err)
+                            .is_some_and(|secs| secs <= MAX_AUTO_FLOOD_WAIT_SECS) =>
+                {
+                    let wait = flood_wait_seconds(&err).unwrap_or(1).max(1);
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(wait))).await;
+                }
+                // Telegram refuses the forward from a channel that forbids saving its
+                // content; fall back to copy-resend ONLY for the remaining unforwarded IDs.
+                Err(err) if forwards_restricted(&err) => {
+                    match copy_resend(
+                        tg,
+                        &handles,
+                        source,
+                        &clean_ids[offset..],
+                        to_peer_id,
+                        destination,
+                        topic_id,
+                        drop_caption,
+                    )
+                    .await
+                    {
+                        Ok(copied) => {
+                            all_rows.extend(copied.rows);
+                            all_skipped = all_skipped.saturating_add(copied.skipped);
+                            all_forwarded_source_ids.extend(copied.forwarded_source_ids);
+                            if copied.partial_error.is_some() {
+                                partial_error = copied.partial_error;
+                            }
+                        }
+                        Err(copy_err) => {
+                            if all_forwarded_source_ids.is_empty() {
+                                return Err(copy_err);
+                            }
+                            let remaining = (clean_ids.len().saturating_sub(offset)) as u32;
+                            all_skipped = all_skipped.saturating_add(remaining);
+                            partial_error = Some(copy_err.message);
+                        }
+                    }
+                    break None;
+                }
+                Err(err) => {
+                    if all_forwarded_source_ids.is_empty() {
+                        return Err(err.into());
+                    }
+                    let remaining = (clean_ids.len().saturating_sub(offset)) as u32;
+                    all_skipped = all_skipped.saturating_add(remaining);
+                    partial_error = Some(UiError::from(err).message);
+                    break None;
+                }
+            }
+        };
+
+        let Some(response) = response else {
+            break;
+        };
+
+        let echoed_ids = match classify_send_response(response, &random_ids) {
+            SendEcho::Ids(ids) => ids,
+            SendEcho::Short(short) => vec![short.id],
+            SendEcho::Pending => Vec::new(),
+        };
+        let rows = fetch_message_rows(&handles, destination, &echoed_ids, to_peer_id).await;
+        cache_sent_rows(&handles, &rows);
+        all_rows.extend(rows);
+        all_forwarded_source_ids.extend_from_slice(chunk);
+
+        if chunk_idx + 1 < total_chunks {
+            tokio::time::sleep(std::time::Duration::from_millis(BATCH_PACE_MS)).await;
         }
-        Err(err) => return Err(err.into()),
-    };
+    }
+
     schedule_send_offline(tg, &handles);
-    let ids = match classify_send_response(response, &random_ids) {
-        SendEcho::Ids(ids) => ids,
-        SendEcho::Short(short) => vec![short.id],
-        SendEcho::Pending => Vec::new(),
-    };
-    // No id means accepted-pending: do not manufacture id=0 and do not issue
-    // get_messages_by_id(&[]) just to confirm what the update stream owns.
-    let rows = fetch_message_rows(&handles, destination, &ids, to_peer_id).await;
-    cache_sent_rows(&handles, &rows);
     crate::chats::maybe_mark_read_after_send(
         tg,
         &handles,
         to_peer_id,
         topic_id,
-        rows.last().map(|r| r.id),
+        all_rows.last().map(|r| r.id),
         false,
     )
     .await;
     Ok(ForwardResult {
-        rows,
-        skipped: 0,
-        forwarded_source_ids: source_ids,
+        rows: all_rows,
+        skipped: all_skipped,
+        forwarded_source_ids: all_forwarded_source_ids,
+        partial_error,
     })
 }
 
@@ -1339,6 +1503,7 @@ pub async fn cross_account_forward(
             rows: Vec::new(),
             skipped: 0,
             forwarded_source_ids: Vec::new(),
+            partial_error: None,
         });
     }
     let from_handles = handles_for_action(tg, from_slot).await?;
@@ -1430,6 +1595,7 @@ pub async fn cross_account_forward(
         rows,
         skipped,
         forwarded_source_ids,
+        partial_error: first_error.map(|e| e.message),
     })
 }
 
@@ -2074,12 +2240,16 @@ async fn copy_resend(
 ) -> Result<ForwardResult, UiError> {
     let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
     let disable_link_previews = tg.settings.get().disable_link_previews;
-    // get_messages_by_id takes at most 100 ids per request.
+    // get_messages_by_id takes at most 100 ids per request; pace multi-chunk fetches.
     let mut source_messages = Vec::new();
-    for chunk in ids.chunks(100) {
+    let total_fetch_chunks = ids.len().div_ceil(MAX_TG_BATCH_IDS);
+    for (idx, chunk) in ids.chunks(MAX_TG_BATCH_IDS).enumerate() {
         match handles.client.get_messages_by_id(source, chunk).await {
             Ok(list) => source_messages.extend(list),
             Err(err) => return Err(UiError::from(err)),
+        }
+        if idx + 1 < total_fetch_chunks {
+            tokio::time::sleep(std::time::Duration::from_millis(BATCH_PACE_MS)).await;
         }
     }
     let mut rows = Vec::new();
@@ -2138,6 +2308,7 @@ async fn copy_resend(
         rows,
         skipped,
         forwarded_source_ids,
+        partial_error: first_error.map(|e| e.message),
     })
 }
 
@@ -4766,6 +4937,21 @@ pub async fn reorder_folders(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalize_batch_ids_deduplicates_preserves_order_and_rejects_non_positive() {
+        let out = super::normalize_batch_ids(&[42, 7, 42, 101, 7, 1]).unwrap();
+        assert_eq!(out, vec![42, 7, 101, 1]);
+        assert!(super::normalize_batch_ids(&[0, 1]).is_err());
+        assert!(super::normalize_batch_ids(&[-5, 1]).is_err());
+        let many: Vec<i32> = (1..=250).collect();
+        let chunks: Vec<usize> = super::normalize_batch_ids(&many)
+            .unwrap()
+            .chunks(super::MAX_TG_BATCH_IDS)
+            .map(|c| c.len())
+            .collect();
+        assert_eq!(chunks, vec![100, 100, 50]);
+    }
+
     #[test]
     fn upload_io_preserves_network_errors_for_the_outbox() {
         let interruption = grammers_client::InvocationError::Io(std::io::Error::other("connection lost"));

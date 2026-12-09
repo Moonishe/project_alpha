@@ -17,6 +17,7 @@
   import { closeMenu } from "./lib/menu.svelte";
   import { squish } from "./lib/liquidGlass";
   import { initPerfEco } from "./lib/liquidGlass/perfEco.svelte";
+  import { touchRippleFx } from "./lib/touchRipple";
 
   const FloatingRoundWindowLazy = lazyComponent(() => import("./lib/FloatingRoundWindow.svelte"));
   const KeysLazy = lazyComponent(() => import("./views/Keys.svelte"));
@@ -410,7 +411,7 @@
     style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none"
   ><defs></defs></svg>
 
-  <main>
+  <main use:touchRippleFx={settings.touchRippleFx}>
     {#if ui === null || (ui.stage === "needKeys" && !KeysLazy.current) || (ui.stage === "ready" && !MainLazy.current) || (ui.stage !== "needKeys" && ui.stage !== "ready" && !LoginLazy.current)}
       <section class="center">
         {#if startupError}

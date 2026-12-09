@@ -2,11 +2,10 @@
 import type { MessageRow } from "./MessageRow";
 
 /**
- * Outcome of a forward. `rows` are the messages that landed; `skipped` is
- * non-zero only on the copy-resend path (a noforwards channel), counting the
- * selected messages that cannot be reproduced (polls, service messages, TTL
- * media with saving off, failed downloads). The normal forward path always
- * reports `skipped = 0`; its echo may legitimately be empty or short without
- * meaning anything was skipped.
+ * Outcome of a forward. `rows` are the messages that landed; `skipped` counts
+ * messages that could not be reproduced on the copy-resend path (polls,
+ * service messages, TTL media) OR remained unforwarded after a mid-batch
+ * chunk error (in which case `partial_error` carries the reason and
+ * `forwarded_source_ids` lists only the IDs confirmed forwarded).
  */
-export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, };
+export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, partialError?: string | null, };

@@ -356,14 +356,13 @@ export type ForumTopic = { id: number, title: string, iconColor: number, iconEmo
 export type ForumTopicsPage = { topics: Array<ForumTopic>, deletedIds: Array<number>, next: ForumCursor | null, };
 
 /**
- * Outcome of a forward. `rows` are the messages that landed; `skipped` is
- * non-zero only on the copy-resend path (a noforwards channel), counting the
- * selected messages that cannot be reproduced (polls, service messages, TTL
- * media with saving off, failed downloads). The normal forward path always
- * reports `skipped = 0`; its echo may legitimately be empty or short without
- * meaning anything was skipped.
+ * Outcome of a forward. `rows` are the messages that landed; `skipped` counts
+ * messages that could not be reproduced on the copy-resend path (polls,
+ * service messages, TTL media) OR remained unforwarded after a mid-batch
+ * chunk error (in which case `partial_error` carries the reason and
+ * `forwarded_source_ids` lists only the IDs confirmed forwarded).
  */
-export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, };
+export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, partialError?: string | null, };
 
 /**
  * A chat found by its public @username.
@@ -374,6 +373,8 @@ export type FoundChat = { id: number, kind: "user" | "saved" | "group" | "channe
  * A message found by the global search, with the chat it is in.
  */
 export type FoundMessage = { message: MessageRow, peer: PeerSummary, };
+
+export type GithubLookupResult = { kind: string, title: string, subtitle: string, bio: string, url: string, language: string, primaryMetricLabel: string, primaryMetricValue: number, secondaryMetricLabel: string, secondaryMetricValue: number, tertiaryMetricLabel: string, tertiaryMetricValue: number, };
 
 /**
  * One member row returned by the `@all` group/supergroup scanner.
@@ -759,3 +760,5 @@ export type UiEventEnvelope = { account: string, event: UiEvent, };
 export type UiState = { "stage": "needKeys" } | { "stage": "needPhone" } | { "stage": "needCode", phone: string, } | { "stage": "needPassword", hint: string | null, } | { "stage": "needQr", token: string, expires: number, } | { "stage": "ready", me: Me, };
 
 export type WebPreview = { url: string, site: string, title: string, description: string, };
+
+export type WikiLookupResult = { title: string, description: string, extract: string, url: string, lang: string, };

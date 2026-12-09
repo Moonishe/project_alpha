@@ -161,8 +161,10 @@
     type ReadParticipant,
     type Revision,
     type TranslatedMessage,
+    type GithubLookupResult,
     type TranslatedPoll,
     type TypingAction,
+    type WikiLookupResult,
     typingText,
   } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
@@ -174,7 +176,15 @@
   import type { ViewerState } from "../lib/MediaViewer.svelte";
   import { lazyComponent } from "../lib/lazy.svelte";
   import RoundVideo from "../lib/RoundVideo.svelte";
-  import RichText from "../lib/RichText.svelte";
+  import RichText, { type MentionAvatarInfo } from "../lib/RichText.svelte";
+  import { rewriteBetterPreviewLinks } from "../lib/betterPreviews";
+  import { startAudioFadeIn } from "../lib/audioCrossfade";
+  import {
+    formatGithubInsertText,
+    formatWikiInsertText,
+    parseComposerLookupCommand,
+    type ComposerLookupCommand,
+  } from "../lib/quickLookup";
   import RichMessageBlocks from "../lib/RichMessageBlocks.svelte";
   import { outboxApi, type QueueEntry } from "../lib/outbox";
   import type { RichDocument } from "../lib/richMessage";
@@ -282,11 +292,13 @@
     selfName = "",
     selfUsername = null,
     onopensettings = undefined,
+    mentionLookup = null,
   }: {
     /** Live app settings from Main; null keeps the open() snapshot. */
     appSettings?: AppSettings | null;
     onsettingsUpdated?: (next: AppSettings) => void;
     onopensettings?: (tab: SettingsTab) => void;
+    mentionLookup?: ReadonlyMap<string, MentionAvatarInfo> | null;
     selfName?: string;
     selfUsername?: string | null;
     /** Scroll to this message once the history is loaded. */
@@ -1019,6 +1031,67 @@
   let activeAudioKind = $state<string>("voice");
   let fullAudioOpen = $state(false);
   let audioEl = $state<HTMLAudioElement>();
+  let cancelAudioFade: (() => void) | null = null;
+  let skipBetterPreviewDraft = $state<string | null>(null);
+  type LookupCardState = {
+    loading: boolean;
+    source: "Wikipedia" | "GitHub";
+    error: string;
+    wiki: WikiLookupResult | null;
+    github: GithubLookupResult | null;
+  };
+  let lookupCard = $state<LookupCardState | null>(null);
+  let lookupSeq = 0;
+
+  const betterPreviewMatch = $derived.by(() => {
+    if (!prefs.betterPreviews || !draft || skipBetterPreviewDraft === draft) return null;
+    const res = rewriteBetterPreviewLinks(draft);
+    return res.rewrites.length > 0 ? res : null;
+  });
+
+  async function runComposerLookup(cmd: ComposerLookupCommand) {
+    const seq = ++lookupSeq;
+    const source = cmd.kind === "wiki" ? "Wikipedia" : "GitHub";
+    lookupCard = { loading: true, source, error: "", wiki: null, github: null };
+    try {
+      if (cmd.kind === "wiki") {
+        const wiki = await api.lookupWikiSummary(cmd.query, cmd.lang ?? null);
+        if (destroyed || seq !== lookupSeq) return;
+        lookupCard = { loading: false, source, error: "", wiki, github: null };
+      } else {
+        const github = await api.lookupGithubInfo(cmd.target);
+        if (destroyed || seq !== lookupSeq) return;
+        lookupCard = { loading: false, source, error: "", wiki: null, github };
+      }
+    } catch (err) {
+      if (destroyed || seq !== lookupSeq) return;
+      lookupCard = {
+        loading: false,
+        source,
+        error: describeError(err),
+        wiki: null,
+        github: null,
+      };
+    }
+  }
+
+  function applyLookupCard(sendImmediately: boolean) {
+    if (!lookupCard || lookupCard.loading) return;
+    const formatted = lookupCard.wiki
+      ? formatWikiInsertText(lookupCard.wiki)
+      : lookupCard.github
+        ? formatGithubInsertText(lookupCard.github)
+        : "";
+    lookupCard = null;
+    if (!formatted) return;
+    draft = formatted;
+    draftRevision += 1;
+    if (sendImmediately) {
+      void send();
+    } else {
+      void tick().then(() => input?.focus());
+    }
+  }
   const isVoicePlayerKind = $derived(activeAudioKind === "voice" || activeAudioKind === "round");
   const VALID_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
   function normalizePlaybackRate(rate: number): number {
@@ -5454,6 +5527,8 @@
     // invalidates draftJob first, so an unmount cannot resurrect a purged draft.
     flushDraft();
     destroyed = true;
+    cancelAudioFade?.();
+    cancelAudioFade = null;
     cancelAvatarHold();
     revokeAll();
     closeMenuForOwner(menuOwner);
@@ -6977,11 +7052,25 @@
     const source = draft;
     const text = source.trim();
     if (!text || sending || p2pBusy || destroyed || forumTopic?.closed) return;
+    if (!editing && !sendOpts?.silent && sendOpts?.scheduleDate == null) {
+      const lookupCmd = parseComposerLookupCommand(text);
+      if (lookupCmd) {
+        void runComposerLookup(lookupCmd);
+        return;
+      }
+    }
     if (!editing) {
       const scope = outgoingScope();
       const capturedReply = replyTo;
       const capturedRevision = draftRevision;
-      let expandedText = cleanOutgoingText(expandMentionsForSend(text));
+      const baseText = cleanOutgoingText(expandMentionsForSend(text));
+      let expandedText =
+        prefs.betterPreviews && skipBetterPreviewDraft !== source
+          ? rewriteBetterPreviewLinks(baseText).text
+          : baseText;
+      if (skipBetterPreviewDraft === source) {
+        skipBetterPreviewDraft = null;
+      }
       if (pluginEngine.hasSendHooks) {
         sending = true;
         try {
@@ -7626,6 +7715,14 @@
       {#if prefs.showForwardCount && (message.forwards ?? 0) > 0}
         <span class="fwd-count"><Icon name="forward" size={11} /> {formatCount(message.forwards!)}</span> ·
       {/if}
+      {#if prefs.reactionsTotalMode !== "off" && message.reactions.length >= 2}
+        {@const totalReact = message.reactions.reduce((sum, r) => sum + (r.count ?? 0), 0)}
+        {#if totalReact > 0}
+          <span class="react-total-count" title={`Всего реакций: ${totalReact}`}>
+            {#if prefs.reactionsTotalMode === "heart"}♥ {/if}{formatCount(totalReact)}
+          </span> ·
+        {/if}
+      {/if}
       {#if rc}
         {#key rc.badge}
           <span class="round-client-tag" class:inspected-device={!!inspectedDevice} role="img" aria-label={rc.label} title={rc.label} data-device={rc.badge}>
@@ -7663,10 +7760,23 @@
   {#if message.fwdName || message.fwdDate}
     {@const fwdToday = !!message.fwdDate && dayKey(message.fwdDate) === dayKey(now)}
     {@const fwdAuthor = message.fwdName ? sanitizeDisplayLabel(message.fwdName) : ""}
-    <span class="fwd"
-      >{fwdAuthor ? `Переслано от ${fwdAuthor}` : "Переслано"}{#if dateOfForwardedMsg && message.fwdDate} · {fwdToday
+    {@const fullFwdTitle = message.fwdDate ? `Оригинал: ${formatDay(message.fwdDate)} ${formatTime(message.fwdDate)}` : undefined}
+    <span class="fwd" title={fullFwdTitle}
+      ><span class="fwd-label">{fwdAuthor ? `Переслано от ${fwdAuthor}` : "Переслано"}{#if prefs.showForwardDate && dateOfForwardedMsg && message.fwdDate} · {fwdToday
           ? formatTime(message.fwdDate)
           : `${formatDay(message.fwdDate)} ${formatTime(message.fwdDate)}`}{/if}</span
+      >{#if fwdAuthor}<button
+          type="button"
+          class="fwd-copy-btn"
+          aria-label="Скопировать имя источника"
+          title="Скопировать имя источника"
+          onclick={(event) => {
+            event.stopPropagation();
+            const anchor =
+              event.clientX > 0 || event.clientY > 0 ? { x: event.clientX, y: event.clientY } : null;
+            void copyToClipboard(fwdAuthor, `Имя скопировано: ${fwdAuthor}`, anchor);
+          }}
+        ><Icon name="copy" size={11} tone="solid" /></button>{/if}</span
     >
   {/if}
 {/snippet}
@@ -8430,6 +8540,10 @@
             onplay={(e) => {
               e.currentTarget.playbackRate = playbackRate;
               if (audio[msg.id]) audio[msg.id].playing = true;
+              if (msg.kind === "audio" && prefs.audioCrossfadeMs > 0) {
+                cancelAudioFade?.();
+                cancelAudioFade = startAudioFadeIn(e.currentTarget, prefs.audioCrossfadeMs);
+              }
             }}
             onpause={(e) => {
               const el = e.currentTarget;
@@ -8896,6 +9010,8 @@
                         oncopyurl={copyLink}
                         onmention={(username) => onopenchat({ username })}
                         onmentionid={(id) => onopenchat({ id })}
+                        {mentionLookup}
+                        slot={accountSlot}
                       />{/if}</span
                   >{/if}{/each}
                 {#if itemTranslation(renderParts, item.first.id)}
@@ -9012,6 +9128,10 @@
                       onplay={(e) => {
                         e.currentTarget.playbackRate = playbackRate;
                         if (audio[file.id]) audio[file.id].playing = true;
+                        if (file.kind === "audio" && prefs.audioCrossfadeMs > 0) {
+                          cancelAudioFade?.();
+                          cancelAudioFade = startAudioFadeIn(e.currentTarget, prefs.audioCrossfadeMs);
+                        }
                       }}
                       onpause={(e) => {
                         const el = e.currentTarget;
@@ -9181,6 +9301,8 @@
                           oncopyurl={copyLink}
                           onmention={(username) => onopenchat({ username })}
                           onmentionid={(id) => onopenchat({ id })}
+                          {mentionLookup}
+                          slot={accountSlot}
                         />{/if}</span
                     >{/if}{/each}
                   {#if itemTranslation(renderParts, item.first.id)}
@@ -9526,6 +9648,71 @@
           onmousedown={(e) => e.preventDefault()}
           onclick={() => openLinkModal()}
         ><Icon name="link" size={14} /></button>
+      </div>
+    {/if}
+    {#if lookupCard}
+      <div class="lookup-card glass-surface" role="status">
+        <div class="lookup-head">
+          <span class="lookup-badge">{lookupCard.source}</span>
+          {#if lookupCard.loading}
+            <span class="lookup-title">Поиск через {lookupCard.source}…</span>
+          {:else if lookupCard.error}
+            <span class="lookup-err">{lookupCard.error}</span>
+          {:else if lookupCard.wiki}
+            <span class="lookup-title">{lookupCard.wiki.title}</span>
+          {:else if lookupCard.github}
+            <span class="lookup-title">{lookupCard.github.title}</span>
+          {/if}
+          <button
+            type="button"
+            class="lookup-close"
+            aria-label="Закрыть карточку поиска"
+            onclick={() => {
+              lookupSeq += 1;
+              lookupCard = null;
+            }}
+          ><Icon name="close" size={14} /></button>
+        </div>
+        {#if !lookupCard.loading && !lookupCard.error}
+          {#if lookupCard.wiki}
+            {#if lookupCard.wiki.description}
+              <div class="lookup-sub">{lookupCard.wiki.description}</div>
+            {/if}
+            {#if lookupCard.wiki.extract}
+              <p class="lookup-body">{lookupCard.wiki.extract}</p>
+            {/if}
+          {:else if lookupCard.github}
+            {#if lookupCard.github.subtitle}
+              <div class="lookup-sub">{lookupCard.github.subtitle}</div>
+            {/if}
+            {#if lookupCard.github.bio}
+              <p class="lookup-body">{lookupCard.github.bio}</p>
+            {/if}
+            <div class="lookup-metrics">
+              <span>{lookupCard.github.primaryMetricLabel}: <b>{formatCount(lookupCard.github.primaryMetricValue)}</b></span>
+              <span>{lookupCard.github.secondaryMetricLabel}: <b>{formatCount(lookupCard.github.secondaryMetricValue)}</b></span>
+              <span>{lookupCard.github.tertiaryMetricLabel}: <b>{formatCount(lookupCard.github.tertiaryMetricValue)}</b></span>
+            </div>
+          {/if}
+          <div class="lookup-actions">
+            <button type="button" class="lookup-btn" onclick={() => applyLookupCard(false)}>Вставить</button>
+            <button type="button" class="lookup-btn primary" onclick={() => applyLookupCard(true)}>Отправить</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+    {#if betterPreviewMatch}
+      {@const firstRewrite = betterPreviewMatch.rewrites[0]}
+      <div class="mention-suggest glass-surface better-preview-pill">
+        <span class="ms-tag">Предпросмотр</span>
+        <span class="ms-desc"
+          >{firstRewrite.fromHost} → {firstRewrite.toHost}{#if betterPreviewMatch.rewrites.length > 1} (+{betterPreviewMatch.rewrites.length - 1}){/if}</span
+        >
+        <button
+          type="button"
+          class="bp-skip-btn"
+          onclick={() => (skipBetterPreviewDraft = draft)}
+        >Как есть</button>
       </div>
     {/if}
     {#if inlineMathHint}
@@ -11847,7 +12034,9 @@
   /* Forward header: who the message came from, and (when the toggle is on)
      the original date — today shows the time only, like the dialog list. */
   .fwd {
-    display: block;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     max-width: 100%;
     min-width: 0;
     color: var(--link);
@@ -11855,6 +12044,46 @@
     font-weight: 600;
     overflow-wrap: anywhere;
     unicode-bidi: isolate;
+  }
+
+  .fwd-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .fwd-copy-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: currentColor;
+    opacity: 0.6;
+    cursor: pointer;
+    transition: opacity 140ms ease, background-color 140ms ease;
+  }
+
+  .fwd-copy-btn:hover,
+  .fwd-copy-btn:focus-visible {
+    opacity: 1;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
+
+  .fwd-copy-btn:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 1px;
+  }
+
+  .react-total-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-variant-numeric: tabular-nums;
   }
 
   /* Polls: question, answer buttons before the vote, result bars after
@@ -13298,6 +13527,7 @@
   .chat-bottom-chrome > :global(.outgoing-queue),
   .chat-bottom-chrome > :global(.upload),
   .chat-bottom-chrome > .mention-suggest,
+  .chat-bottom-chrome > .lookup-card,
   .chat-bottom-chrome > .local-channel-bar,
   .chat-bottom-chrome > :global(.private-overlays),
   .chat-bottom-chrome > :global(.undo-bar),
@@ -13371,6 +13601,161 @@
     max-width: min(820px, calc(100% - 8px));
     align-self: flex-start;
     border-radius: 999px;
+  }
+
+  .chat-bottom-chrome > .better-preview-pill {
+    width: fit-content;
+    max-width: min(820px, calc(100% - 8px));
+    align-self: flex-start;
+    border-radius: 999px;
+    cursor: default;
+  }
+
+  .bp-skip-btn {
+    margin-left: 4px;
+    padding: 2px 8px;
+    border: 1px solid var(--contour-edge);
+    border-radius: 999px;
+    background: var(--field-bg);
+    color: var(--text);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .bp-skip-btn:hover {
+    background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--contour-edge));
+  }
+
+  .lookup-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 18px;
+    color: var(--text);
+    max-width: min(820px, 100%);
+    animation: chat-surface-in calc(var(--dur-reveal, 160ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .lookup-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .lookup-badge {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+    color: var(--accent);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 700;
+  }
+
+  .lookup-title {
+    flex: 1;
+    min-width: 0;
+    font-weight: 600;
+    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lookup-err {
+    flex: 1;
+    color: var(--danger);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .lookup-close {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .lookup-close:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .lookup-sub {
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .lookup-body {
+    margin: 0;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.42;
+    color: var(--text);
+    display: -webkit-box;
+    line-clamp: 3;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .lookup-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .lookup-metrics b {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .lookup-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .lookup-btn {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: var(--field-bg);
+    color: var(--text);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, transform 110ms ease;
+  }
+
+  .lookup-btn:hover {
+    background: var(--bg-hover);
+  }
+
+  .lookup-btn:active {
+    transform: scale(0.97);
+  }
+
+  .lookup-btn.primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--accent-text);
+    font-weight: 600;
   }
 
   .ms-tag {
@@ -14909,6 +15294,7 @@
   :global(:root[data-eco="true"]) .chat-search-wrap,
   :global(:root[data-eco="true"]) .audio-mini-player,
   :global(:root[data-eco="true"]) .mention-suggest,
+  :global(:root[data-eco="true"]) .lookup-card,
   :global(:root[data-eco="true"]) .p2p-popover,
   :global(:root[data-eco="true"]) .reaction.burst,
   :global(:root[data-eco="true"]) .reaction.burst .react-glyph,
@@ -14936,6 +15322,9 @@
   :global(:root[data-reduced-motion="true"]) .amp-wave-bg.playing .amp-wave-edge,
   :global(:root[data-reduced-motion="true"]) .audio-mini-player,
   :global(:root[data-reduced-motion="true"]) .mention-suggest,
+  :global(:root[data-reduced-motion="true"]) .lookup-card,
+  :global(:root[data-reduced-motion="true"]) .fwd-copy-btn,
+  :global(:root[data-reduced-motion="true"]) .lookup-btn,
   :global(:root[data-reduced-motion="true"]) .p2p-popover,
   :global(:root[data-reduced-motion="true"]) .reaction.burst,
   :global(:root[data-reduced-motion="true"]) .reaction.burst .react-glyph {
@@ -14964,6 +15353,7 @@
   @media (prefers-reduced-motion: reduce) {
     .audio-mini-player,
     .mention-suggest,
+    .lookup-card,
     .p2p-popover {
       animation: none !important;
     }

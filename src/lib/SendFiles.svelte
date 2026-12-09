@@ -11,6 +11,7 @@
     type RotateDeg,
   } from "./jpegQuality";
   import { saveSettings, settings } from "./settings.svelte";
+  import { stripImageMetadataFile, supportsMetadataStrip } from "./metadataStrip";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
@@ -772,13 +773,58 @@
     return `Отправить ${files.length} ${fileWord(files.length)}`;
   });
 
-  function confirmFallbackSend() {
+  // svelte-ignore state_referenced_locally
+  let stripMetadata = $state(settings.stripMediaMetadata);
+  const hasStrippableImages = $derived(files.some((f) => supportsMetadataStrip(f)));
+
+  async function prepareAndDispatchSend(list: File[], photoMode: boolean) {
+    let finalList = list;
+    if (stripMetadata) {
+      const strippedFiles: File[] = [];
+      let failedCount = 0;
+      for (const f of list) {
+        if (!supportsMetadataStrip(f)) {
+          strippedFiles.push(f);
+          continue;
+        }
+        const res = await stripImageMetadataFile(f);
+        if (unmounted) return;
+        if (!res.stripped && res.reason) {
+          failedCount += 1;
+        } else {
+          strippedFiles.push(res.file);
+        }
+      }
+      if (failedCount > 0) {
+        encodeFallbackWarning =
+          failedCount === 1
+            ? "Не удалось безопасно очистить метаданные изображения (повреждённый контейнер или размер >24 МБ). Отключите очистку метаданных или уберите файл."
+            : `Не удалось безопасно очистить метаданные у ${failedCount} файлов. Отключите очистку метаданных или уберите эти файлы.`;
+        return;
+      }
+      finalList = strippedFiles;
+    }
+    if (unmounted) return;
+    await Promise.resolve(onsend(finalList, caption, photoMode));
+  }
+
+  async function confirmFallbackSend() {
     if (!pendingFallbackFiles || encoding) return;
     const filesToSend = pendingFallbackFiles;
     const photoMode = pendingFallbackAsPhoto;
     encodeFallbackWarning = "";
     pendingFallbackFiles = null;
-    onsend(filesToSend, caption, photoMode);
+    encoding = true;
+    try {
+      await prepareAndDispatchSend(filesToSend, photoMode);
+    } catch (err) {
+      console.warn("SendFiles fallback send failed:", err);
+      if (!unmounted) {
+        encodeFallbackWarning = "Не удалось отправить файлы.";
+      }
+    } finally {
+      encoding = false;
+    }
   }
 
   async function submit() {
@@ -797,7 +843,7 @@
     if (!sendAsPhoto && !hasImageTransform) {
       encoding = true;
       try {
-        await Promise.resolve(onsend(orderedFiles, caption, false));
+        await prepareAndDispatchSend(orderedFiles, false);
       } catch (err) {
         console.warn("SendFiles send failed:", err);
         if (!unmounted) {
@@ -864,7 +910,7 @@
         }
         return;
       }
-      onsend(processed, caption, sendAsPhoto);
+      await prepareAndDispatchSend(processed, sendAsPhoto);
     } catch (err) {
       console.warn("SendFiles reencode failed:", err);
       if (!unmounted) {
@@ -1136,6 +1182,20 @@
           </label>
         </div>
       </details>
+    {/if}
+
+    {#if hasStrippableImages}
+      <label
+        class="check metadata-strip-row"
+        title="Удаляет EXIF, GPS, XMP и комментарии из JPEG/PNG/WebP без перекодирования. Для JPEG может сброситься EXIF-ориентация."
+      >
+        <span class="meta-strip-copy">
+          <span>Очистить метаданные</span>
+          <small>EXIF, GPS, XMP · JPEG/PNG/WebP · поворот EXIF может сброситься</small>
+        </span>
+        <input type="checkbox" class="sr-only-input" bind:checked={stripMetadata} />
+        <span class="os-switch compact" class:on={stripMetadata} aria-hidden="true"></span>
+      </label>
     {/if}
 
     <textarea
@@ -1753,6 +1813,37 @@
 
   :global(:root[data-theme="light"]) .primary:hover:not(:disabled) {
     filter: brightness(0.95);
+  }
+
+  .metadata-strip-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 11px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: var(--field-bg);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .meta-strip-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .meta-strip-copy > span {
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .meta-strip-copy > small {
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
   }
 
   .encode-warning {

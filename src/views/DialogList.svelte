@@ -43,6 +43,13 @@
   import BirthdaysPill from "../lib/BirthdaysPill.svelte";
   import Icon from "../lib/Icon.svelte";
   import { folderIcon } from "../lib/folderIcons";
+  import {
+    computeOwedStatus,
+    dismissOwedPeer,
+    loadOwedState,
+    snoozeOwedPeer,
+    toggleIgnoreOwedPeer,
+  } from "../lib/owedTracker";
 
   let {
     dialogs,
@@ -1699,6 +1706,11 @@
     return "чатов";
   }
 
+  let owedState = $state(loadOwedState(""));
+  $effect(() => {
+    owedState = loadOwedState(slot ?? "");
+  });
+
   function menuFor(event: MouseEvent, dialog: Dialog) {
     const capturedSlot = slot;
     const capturedFolderId = activeFolderId;
@@ -1744,6 +1756,41 @@
               action: () => onmute(dialog),
             },
           ]),
+      ...(settings.showOwedRings && !settings.streamerMode && dialog.kind === "user" && !dialog.bot
+        ? (() => {
+            const owedNow = computeOwedStatus(dialog, owedState, now * 1000, {
+              streamerMode: settings.streamerMode,
+            });
+            const ignored = owedState.ignored.includes(dialog.id);
+            const extra: Array<{ label: string; icon: string; action: () => void }> = [];
+            if (owedNow) {
+              extra.push(
+                {
+                  label: "Ответ не нужен",
+                  icon: "check-circle",
+                  action: () => {
+                    owedState = dismissOwedPeer(capturedSlot ?? "", dialog.id, dialog.lastId);
+                  },
+                },
+                {
+                  label: "Отложить напоминание (2 ч)",
+                  icon: "clock",
+                  action: () => {
+                    owedState = snoozeOwedPeer(capturedSlot ?? "", dialog.id, 2 * 3600 * 1000);
+                  },
+                },
+              );
+            }
+            extra.push({
+              label: ignored ? "Отслеживать ответы" : "Не отслеживать ответы",
+              icon: ignored ? "bell" : "bell-off",
+              action: () => {
+                owedState = toggleIgnoreOwedPeer(capturedSlot ?? "", dialog.id);
+              },
+            });
+            return extra;
+          })()
+        : []),
       {
         // ghost_exceptions = chats where read receipts are ALLOWED even when
         // the global ghost_read switch is on. So "allow here" = add exception.
@@ -1917,6 +1964,10 @@
 {#snippet dialogRow(dialog: Dialog)}
   {@const active = dialog.id === activeId}
   {@const avatarOnly = compact && !compactSearchOpen}
+  {@const owed =
+    settings.showOwedRings && !settings.streamerMode
+      ? computeOwedStatus(dialog, owedState, now * 1000, { streamerMode: settings.streamerMode })
+      : null}
   <button
     type="button"
     class="dialog"
@@ -1924,7 +1975,7 @@
     class:drag-origin={dragActive && dragDialog?.id === dialog.id}
     data-dialog-id={dialog.id}
     aria-current={active ? "true" : undefined}
-    title={avatarOnly ? dialogTitle(dialog) : undefined}
+    title={avatarOnly ? dialogTitle(dialog) : owed ? `Ждёт ответа: ${owed.label}` : undefined}
     onpointerdown={(event) => handleRowPointerDown(event, dialog)}
     onclick={() => {
       if (suppressDragClick) {
@@ -1942,7 +1993,21 @@
       menuFor(event, dialog);
     }}
   >
-    <span class="ava">
+    <span class="ava" class:has-owed={Boolean(owed)}>
+      {#if owed}
+        {@const circ = 2 * Math.PI * 22}
+        <svg class="owed-ring" viewBox="0 0 48 48" aria-hidden="true">
+          <circle class="owed-ring-track" cx="24" cy="24" r="22" />
+          <circle
+            class="owed-ring-arc"
+            cx="24"
+            cy="24"
+            r="22"
+            stroke={owed.stroke}
+            stroke-dasharray={`${(owed.ratio * circ).toFixed(1)} ${circ.toFixed(1)}`}
+          />
+        </svg>
+      {/if}
       <Avatar
         peerId={dialog.id}
         photoId={dialog.photoId}
@@ -1951,6 +2016,9 @@
         size={avatarSize}
         {slot}
       />
+      {#if owed}
+        <span class="owed-pill owed-{owed.tier}" title={`Ждёт ответа: ${owed.label}`}>{owed.label}</span>
+      {/if}
       {#if isOnline(dialog.presence, now)}<span class="online"></span>{/if}
       {#if avatarOnly && (dialog.unread > 0 || dialog.unreadMark)}
         {#if dialog.unread > 0}
@@ -3930,6 +3998,75 @@
     height: var(--list-avatar-size, 48px);
     align-items: center;
     justify-content: center;
+  }
+
+  .owed-ring {
+    position: absolute;
+    inset: -3px;
+    width: calc(100% + 6px);
+    height: calc(100% + 6px);
+    transform: rotate(-90deg);
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .owed-ring-track {
+    fill: none;
+    stroke: color-mix(in srgb, var(--text) 12%, transparent);
+    stroke-width: 2.2;
+  }
+
+  .owed-ring-arc {
+    fill: none;
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    transition: stroke-dasharray 240ms ease, stroke 240ms ease;
+  }
+
+  .owed-pill {
+    position: absolute;
+    left: -3px;
+    bottom: -3px;
+    z-index: 3;
+    padding: 0 5px;
+    min-height: 16px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.2;
+    background: var(--bg-raised);
+    border: 1px solid var(--contour-edge);
+    color: var(--text);
+    box-shadow: 0 2px 6px rgb(0 0 0 / 22%);
+    pointer-events: none;
+  }
+
+  .owed-pill.owed-calm {
+    border-color: color-mix(in srgb, var(--cat-emerald-fg, #3ecf8e) 55%, var(--contour-edge));
+    color: var(--cat-emerald-fg, #3ecf8e);
+  }
+
+  .owed-pill.owed-warm {
+    border-color: color-mix(in srgb, var(--warning-fg, #f0a43c) 58%, var(--contour-edge));
+    color: var(--warning-fg, #f0a43c);
+  }
+
+  .owed-pill.owed-urgent {
+    border-color: color-mix(in srgb, var(--danger, #ff6b7a) 62%, var(--contour-edge));
+    color: var(--danger, #ff6b7a);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .owed-ring-arc {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .owed-ring-arc {
+      transition: none;
+    }
   }
 
   :global(:root[data-density="compact"]) .dialog,
