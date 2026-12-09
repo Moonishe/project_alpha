@@ -120,40 +120,57 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .item(&quit)
         .build()?;
 
-    let tray = TrayIconBuilder::with_id(MAIN)
-        .tooltip(tooltip(unread))
-        .menu(&menu)
-        // Left click opens the window; the menu is for the right button only.
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_main(app),
-            // A real exit: `Some` code is not stopped by `prevent_exit`.
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_main(tray.app_handle());
-            }
-        });
-    #[cfg(windows)]
-    let tray = tray.icon(native_image(tray_badge::tray_pixels(
-        status.unread,
-        status.frame,
-        status.appearance,
-    )));
-    #[cfg(not(windows))]
-    let tray = if let Some(icon) = app.default_window_icon() {
-        tray.icon(icon.clone())
-    } else {
-        tray
+    let build_tray = || {
+        TrayIconBuilder::with_id(MAIN)
+            .tooltip(tooltip(unread))
+            .menu(&menu)
+            // Left click opens the window; the menu is for the right button only.
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "open" => show_main(app),
+                // A real exit: `Some` code is not stopped by `prevent_exit`.
+                "quit" => app.exit(0),
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    show_main(tray.app_handle());
+                }
+            })
     };
-    tray.build(app)?;
+    #[cfg(windows)]
+    {
+        let primary = build_tray()
+            .icon(native_image(tray_badge::tray_pixels(
+                status.unread,
+                status.frame,
+                status.appearance,
+            )))
+            .build(app);
+        if let Err(primary_err) = primary {
+            tracing::warn!(%primary_err, "primary Windows tray icon build failed; retrying with default window icon");
+            let fallback = if let Some(icon) = app.default_window_icon() {
+                build_tray().icon(icon.clone())
+            } else {
+                build_tray()
+            };
+            fallback.build(app)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let tray = if let Some(icon) = app.default_window_icon() {
+            build_tray().icon(icon.clone())
+        } else {
+            build_tray()
+        };
+        tray.build(app)?;
+    }
     AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
@@ -282,9 +299,15 @@ fn apply_taskbar_badge<R: Runtime>(window: &tauri::WebviewWindow<R>, status: Tra
 
 #[cfg(windows)]
 fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) -> bool {
-    let applied = window
+    let applied = match window
         .set_icon(native_image(tray_badge::window_pixels(status.appearance)))
-        .is_ok();
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "could not update the Windows window icon");
+            false
+        }
+    };
     WINDOW_ICON_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
     applied
 }
@@ -475,7 +498,7 @@ fn show_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     let _ = window.set_focus();
     crate::mem::wake();
     #[cfg(windows)]
-    if unread_total() != 0 {
+    if unread_total() != 0 || TASKBAR_BADGE_DIRTY.load(std::sync::atomic::Ordering::Relaxed) {
         // The taskbar button is registered asynchronously when a new window is shown.
         let window = window.clone();
         tauri::async_runtime::spawn(async move {

@@ -28,8 +28,10 @@ function applyEcoState(): void {
   currentSuspended = nextSuspended;
 
   const { dataset } = document.documentElement;
-  dataset.eco = nextEco ? "true" : "false";
-  dataset.bgIdle = nextBgIdle ? "true" : "false";
+  const nextEcoStr = nextEco ? "true" : "false";
+  const nextBgStr = nextBgIdle ? "true" : "false";
+  if (dataset.eco !== nextEcoStr) dataset.eco = nextEcoStr;
+  if (dataset.bgIdle !== nextBgStr) dataset.bgIdle = nextBgStr;
 
   if (nextSuspended && !wasSuspended) {
     evictAllGlass();

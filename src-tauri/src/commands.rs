@@ -1103,9 +1103,10 @@ pub async fn delete_chat(
     queue: State<'_, crate::outbox::Queue>,
     slot: Option<String>,
     peer_id: i64,
+    revoke: Option<bool>,
 ) -> Done {
     ensure_main_window(&window)?;
-    actions::delete_chat_with_outbox(&tg, Some(&queue), slot.as_deref(), peer_id).await
+    actions::delete_chat_with_outbox(&tg, Some(&queue), slot.as_deref(), peer_id, revoke).await
 }
 
 #[tauri::command]

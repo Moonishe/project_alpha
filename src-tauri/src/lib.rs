@@ -300,7 +300,9 @@ pub fn run() {
                 app.state::<tg::Telegram>().settings.get().streamer_mode,
             );
             // A missing tray is not fatal: the app then quits when closed.
-            let _ = tray::init(app.handle());
+            if let Err(error) = tray::init(app.handle()) {
+                tracing::error!(%error, "tray initialization failed");
+            }
             // The main window has `create: false` in `tauri.conf.json` so
             // starting into the tray never spawns WebView2 at all.
             let minimized = std::env::args_os()

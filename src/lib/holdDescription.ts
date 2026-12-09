@@ -424,6 +424,7 @@ export function holdDescription(
   }
 
   function onPointerDown(e: PointerEvent): void {
+    clearSwallow();
     if (current.disabled || !current.text) return;
     if (activePointerId !== null) return;
     if (e.pointerType !== "touch" && e.button > 0) return;
@@ -483,6 +484,11 @@ export function holdDescription(
     if (e.pointerId !== activePointerId) return;
     const triggered = holdTriggered;
     clearHoldTimers();
+    if (e.type === "pointercancel") {
+      holdTriggered = false;
+      clearSwallow();
+      return;
+    }
     if (triggered) {
       holdTriggered = false;
       armSwallow(SWALLOW_SAFETY_MS);
@@ -490,7 +496,7 @@ export function holdDescription(
   }
 
   function onClickCapture(e: MouseEvent): void {
-    if (!swallowNextClick) return;
+    if (!swallowNextClick || (e.isTrusted && e.detail === 0)) return;
     clearSwallow();
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -718,6 +724,7 @@ export function holdDescriptionScope(
   }
 
   function onPointerDown(e: PointerEvent): void {
+    clearSwallow();
     if (current.disabled) return;
     if (activePointerId !== null) return;
     if (e.pointerType !== "touch" && e.button > 0) return;
@@ -749,6 +756,10 @@ export function holdDescriptionScope(
         deadzoneTimer = null;
       }
       delete target.dataset.holding;
+      if (!target.isConnected || target.closest("[inert]")) {
+        clearHoldTimers();
+        return;
+      }
       holdTriggered = true;
       armSwallow(target, SWALLOW_HELD_MAX_MS);
       emitShow(target, resolved, { x: startX, y: startY });
@@ -781,6 +792,11 @@ export function holdDescriptionScope(
     const target = activeEl;
     const triggered = holdTriggered;
     clearHoldTimers();
+    if (e.type === "pointercancel") {
+      holdTriggered = false;
+      clearSwallow();
+      return;
+    }
     if (triggered) {
       holdTriggered = false;
       armSwallow(target, SWALLOW_SAFETY_MS);
@@ -788,7 +804,7 @@ export function holdDescriptionScope(
   }
 
   function onClickCapture(e: MouseEvent): void {
-    if (!swallowEl) return;
+    if (!swallowEl || (e.isTrusted && e.detail === 0)) return;
     const target = e.target instanceof Node ? e.target : null;
     if (target && (target === swallowEl || swallowEl.contains(target))) {
       clearSwallow();
@@ -814,7 +830,9 @@ export function holdDescriptionScope(
   annotateAll();
   const observer =
     typeof MutationObserver !== "undefined"
-      ? new MutationObserver(() => scheduleAnnotate())
+      ? new MutationObserver(() => {
+          if (!current.disabled) scheduleAnnotate();
+        })
       : null;
   observer?.observe(container, {
     childList: true,

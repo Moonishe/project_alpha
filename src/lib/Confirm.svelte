@@ -11,8 +11,10 @@
     secondCheckbox = "",
     secondChecked = false,
     confirmLabel,
+    secondaryConfirmLabel = "",
     tone = "danger",
     onconfirm,
+    onsecondaryconfirm = undefined,
     oncancel,
   }: {
     title: string;
@@ -24,8 +26,11 @@
     /** Initial state for the secondary checkbox. */
     secondChecked?: boolean;
     confirmLabel: string;
+    /** Optional secondary confirm button (e.g. «Удалить у себя» alongside «Удалить у всех»). */
+    secondaryConfirmLabel?: string;
     tone?: "danger" | "primary";
     onconfirm: (checked: boolean, secondChecked: boolean) => void | Promise<void>;
+    onsecondaryconfirm?: (checked: boolean, secondChecked: boolean) => void | Promise<void>;
     oncancel: () => void;
   } = $props();
 
@@ -51,11 +56,11 @@
     if (!busy) oncancel();
   }
 
-  function confirm() {
+  function runAction(handler: (c: boolean, s: boolean) => void | Promise<void>) {
     if (busy) return;
     busy = true;
     try {
-      const result = onconfirm(checked, secondState);
+      const result = handler(checked, secondState);
       if (result && typeof result.then === "function") {
         // Rejections belong to the caller's operation handling; the dialog
         // must still become actionable again instead of staying latched busy.
@@ -70,6 +75,14 @@
       busy = false;
       throw error;
     }
+  }
+
+  function confirm() {
+    runAction(onconfirm);
+  }
+
+  function secondaryConfirm() {
+    if (onsecondaryconfirm) runAction(onsecondaryconfirm);
   }
 
   function trapTab(event: KeyboardEvent) {
@@ -160,6 +173,16 @@
         disabled={busy}
         use:squish={{ dragPull: true, scale: 0.94 }}
       >Отмена</button>
+      {#if secondaryConfirmLabel && onsecondaryconfirm}
+        <button
+          type="button"
+          class="secondary-action"
+          onclick={secondaryConfirm}
+          disabled={busy}
+          aria-busy={busy}
+          use:squish={{ dragPull: true, scale: 0.94 }}
+        >{secondaryConfirmLabel}</button>
+      {/if}
       <button
         type="button"
         class={tone === "primary" ? "primary" : "danger"}
@@ -272,9 +295,20 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
     margin-top: 4px;
+  }
+
+  .secondary-action {
+    border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--contour-edge));
+    background: color-mix(in srgb, var(--danger) 12%, var(--bg-input));
+    color: var(--text);
+  }
+
+  .secondary-action:hover {
+    background: color-mix(in srgb, var(--danger) 20%, var(--bg-input));
   }
 
   .danger {

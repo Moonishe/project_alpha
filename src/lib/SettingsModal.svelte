@@ -520,6 +520,8 @@
     }, 500);
   }
 
+  let lastPreviewTheme: Theme | "" = "";
+
   $effect(() => {
     const el = stageEl;
     const sig = `${theme}|${prefs.atmosphere}|${prefs.accentPalette}|${prefs.systemAccentSync ? "dwm" : "pal"}`;
@@ -529,12 +531,21 @@
     }
     if (!lastPreviewSig) {
       lastPreviewSig = sig;
+      lastPreviewTheme = theme;
       cachedStageBg = readStageBg();
       return;
     }
     if (sig !== lastPreviewSig) {
+      const themeChanged = lastPreviewTheme !== "" && lastPreviewTheme !== theme;
       lastPreviewSig = sig;
-      if (cachedStageBg) {
+      lastPreviewTheme = theme;
+      if (themeChanged) {
+        if (previewAtmTimer !== null) {
+          clearTimeout(previewAtmTimer);
+          previewAtmTimer = null;
+        }
+        prevStageBg = "";
+      } else if (cachedStageBg) {
         triggerStageCrossfade(cachedStageBg);
       }
       void tick().then(() => {
@@ -792,7 +803,13 @@
   const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
   const isSearching = $derived(normalizedQuery.length > 0);
   const activeTabMeta = $derived(TABS.find((t) => t.id === activeTab) ?? TABS[0]);
-  const railInitial = $derived((me.name?.trim()?.[0] || "A").toUpperCase());
+  const railDisplayName = $derived.by(() => {
+    const clean = sanitizeDisplayLabel(me.name).trim();
+    if (!clean || /^[?\uFFFD\u25A1\u25A0\s]+$/u.test(clean)) {
+      return me.username ? `@${me.username}` : `ID ${me.id}`;
+    }
+    return clean;
+  });
   const netQuickLabel = $derived(privacy?.tgWsProxyEnabled ? "WS-обход" : privacy?.proxyEnabled ? "Прокси" : "Напрямую");
   const iconPackQuickLabel = $derived(ICON_PACK_OPTIONS.find((option) => option.id === prefs.iconPack)?.label ?? "Стандартные");
 
@@ -1858,9 +1875,11 @@
           use:squish={{ scale: 0.98 }}
           use:glassShine
         >
-          <span class="rail-avatar" aria-hidden="true">{railInitial}</span>
+          <span class="rail-avatar-wrap" aria-hidden="true">
+            <Avatar peerId={me.id} photoId={me.photoId} title={railDisplayName} size={34} slot={accountSlot} />
+          </span>
           <span class="rail-profile-copy">
-            <span class="rail-profile-name">{me.name}</span>
+            <span class="rail-profile-name">{railDisplayName}</span>
             <span class="rail-profile-sub">{me.username ? "@" + me.username : "ID " + me.id}</span>
           </span>
         </button>
@@ -1956,24 +1975,6 @@
                 <span>{activeTabAnyOpen ? "Свернуть все" : "Развернуть все"}</span>
               </button>
             </div>
-            <div class="quick-strip" aria-label="Быстрый обзор настроек">
-              <button type="button" class="quick-chip" use:squish={{ scale: 0.95 }} use:glassShine onclick={ontoggleTheme}>
-                <ThemeGlyph {theme} size={14} />
-                <span>{THEME_LABEL[theme]}</span>
-              </button>
-              <button type="button" class="quick-chip" class:on={ghostMasterOn} use:squish={{ scale: 0.95 }} use:glassShine onclick={() => selectTab("privacy")}>
-                <Icon name="ghost" size={13} />
-                <span>Невидимка: {ghostMasterOn ? "вкл" : "выкл"}</span>
-              </button>
-              <button type="button" class="quick-chip" class:on={Boolean(privacy?.tgWsProxyEnabled || privacy?.proxyEnabled)} use:squish={{ scale: 0.95 }} use:glassShine onclick={() => selectTab("memory")}>
-                <Icon name={privacy?.tgWsProxyEnabled ? "wifi" : privacy?.proxyEnabled ? "server" : "globe"} size={13} />
-                <span>Сеть: {netQuickLabel}</span>
-              </button>
-              <button type="button" class="quick-chip" use:squish={{ scale: 0.95 }} use:glassShine onclick={() => selectTab("appearance")}>
-                <Icon name="star" size={13} />
-                <span>Иконки: {iconPackQuickLabel}</span>
-              </button>
-            </div>
           {/if}
           {#if isSearching || activeTab === "privacy"}
             <div class="stage-section">
@@ -2017,7 +2018,15 @@
                       class="ghost-chevron-btn"
                       aria-expanded={ghostOpen || Boolean(searchOpenKeys["ghost"])}
                       aria-label={ghostOpen || Boolean(searchOpenKeys["ghost"]) ? "Свернуть Ghost Мод" : "Развернуть Ghost Мод"}
-                      onclick={() => (ghostOpen = !ghostOpen)}
+                      onclick={() => {
+                        if (normalizedQuery) {
+                          const next = !(ghostOpen || Boolean(searchOpenKeys["ghost"]));
+                          ghostOpen = next;
+                          searchOpenKeys = { ...searchOpenKeys, ghost: next };
+                        } else {
+                          ghostOpen = !ghostOpen;
+                        }
+                      }}
                     >
                       <span class="ghost-chevron-ico" class:open={ghostOpen || Boolean(searchOpenKeys["ghost"])} aria-hidden="true">
                         <Icon name="chevron-down" size={14} />
@@ -3804,7 +3813,9 @@
               </div>
               {#if isWindowsDesktop()}
                 <div class="acc-inner-pad">
-                  <TrayIconPreview />
+                  {#if isSectionOpen("appearance-icons")}
+                    <TrayIconPreview />
+                  {/if}
                 </div>
               {/if}
 
@@ -4347,7 +4358,9 @@
               ontoggle={() => toggleSection("appearance-typing")}
             >
                 <div class="pref-stack">
-                  <NeuralTypingPreview config={prefs.neuralTyping} />
+                  {#if isSectionOpen("appearance-typing")}
+                    <NeuralTypingPreview config={prefs.neuralTyping} />
+                  {/if}
                 </div>
 
                 <label class="pref-row">
@@ -7086,19 +7099,13 @@
     background: color-mix(in srgb, var(--accent) 12%, var(--bg-raised));
   }
 
-  .rail-avatar {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
+  .rail-avatar-wrap {
     flex: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
-    background: color-mix(in srgb, var(--accent) 22%, var(--bg-active));
-    color: var(--accent);
-    border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
   }
 
   .rail-profile-copy {
@@ -7319,40 +7326,6 @@
     font-size: calc(12.2px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     line-height: 1.38;
-  }
-
-  .quick-strip {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 7px;
-    margin-top: -6px;
-  }
-
-  .quick-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--hairline);
-    background: color-mix(in srgb, var(--bg-raised) 80%, transparent);
-    color: var(--text-dim);
-    font-size: calc(11.6px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
-    cursor: pointer;
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-  }
-
-  .quick-chip:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-    border-color: color-mix(in srgb, var(--accent) 36%, var(--hairline));
-  }
-
-  .quick-chip.on {
-    color: var(--ok);
-    background: var(--ok-bg);
-    border-color: var(--ok-border);
   }
 
   .rail-pill {
@@ -9830,8 +9803,7 @@
   }
 
   .rail-profile:focus-visible,
-  .rail-theme-btn:focus-visible,
-  .quick-chip:focus-visible {
+  .rail-theme-btn:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }

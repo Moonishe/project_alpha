@@ -5,6 +5,7 @@
     accountJobIsCurrent,
     acquireMessageFileUrl,
     api,
+    avatarUrl,
     deletedMediaUrl,
     describeError,
     formatDay,
@@ -209,6 +210,13 @@
   let infoRetry = $state(0);
   let visibilityVersion = $state(0);
   let viewer = $state<Message | null>(null);
+  let avatarViewerUrl = $state<string | null>(null);
+  let avatarViewerTitle = $state("");
+  let avatarOpening = $state(false);
+  let avatarViewerSeq = 0;
+  let avatarViewerEl = $state<HTMLDivElement>();
+  let avatarViewerOpened = false;
+  let avatarViewerReturn: HTMLElement | null = null;
   let scamMatch = $state<ScamRegistryMatch | null>(null);
   type PendingLinkConfirm = {
     decision: Extract<LinkDecision, { kind: "confirm" }>;
@@ -223,6 +231,9 @@
   let linkOpenSeq = 0;
   let sentinel = $state<HTMLElement>();
   let tabsEl = $state<HTMLElement>();
+  let tabsDragging = $state(false);
+  let tabsFadeLeft = $state(false);
+  let tabsFadeRight = $state(false);
   let pillEl = $state<HTMLElement>();
   let pillSpring: ReturnType<typeof createPillSpring> | null = null;
   let lastPillActive: SharedKind | null = null;
@@ -244,18 +255,31 @@
   function scrollTabIntoView(button: HTMLElement) {
     clearProgrammaticScrollSync();
     const strip = tabsEl;
+    if (!strip) return;
     programmaticScrollUntil = performance.now() + 360;
     const reduceMotion =
       document.documentElement.dataset.reducedMotion === "true" ||
       (typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-    button.scrollIntoView({
-      block: "nearest",
-      inline: "nearest",
-      behavior: reduceMotion ? "instant" : "smooth",
-    });
-    if (!strip) return;
+    const pad = 12;
+    const left = button.offsetLeft;
+    const right = left + button.offsetWidth;
+    let targetLeft = strip.scrollLeft;
+    if (left - pad < strip.scrollLeft) {
+      targetLeft = Math.max(0, left - pad);
+    } else if (right + pad > strip.scrollLeft + strip.clientWidth) {
+      targetLeft = Math.min(
+        Math.max(0, strip.scrollWidth - strip.clientWidth),
+        right + pad - strip.clientWidth,
+      );
+    }
+    if (Math.abs(targetLeft - strip.scrollLeft) >= 1) {
+      strip.scrollTo({
+        left: targetLeft,
+        behavior: reduceMotion ? "instant" : "smooth",
+      });
+    }
 
     const finish = () => {
       clearProgrammaticScrollSync();
@@ -322,6 +346,10 @@
     pages = {};
     saved = {};
     viewer = null;
+    avatarViewerSeq += 1;
+    avatarViewerUrl = null;
+    avatarViewerTitle = "";
+    avatarOpening = false;
     muteError = "";
     muteBusy = false;
     blockBusy = false;
@@ -912,10 +940,70 @@
     };
   });
 
+  function closeAvatarViewer() {
+    avatarViewerSeq += 1;
+    avatarViewerUrl = null;
+    avatarViewerTitle = "";
+    avatarOpening = false;
+  }
+
+  async function openHeroAvatar() {
+    if (!info || !info.photoId || avatarOpening) return;
+    if (info.kind === "saved" && !profile) return;
+    const reqPeerId = info.id;
+    const reqPhotoId = info.photoId;
+    const reqSlot = accountSlot;
+    const reqTitle = title;
+    const reqGen = generation;
+    const reqSeq = ++avatarViewerSeq;
+    const job = startAccountJob(reqSlot);
+    avatarOpening = true;
+    try {
+      const url = await avatarUrl(reqPeerId, reqPhotoId, reqSlot);
+      if (
+        !infoAlive ||
+        reqSeq !== avatarViewerSeq ||
+        reqGen !== generation ||
+        !accountJobIsCurrent(job) ||
+        info?.id !== reqPeerId ||
+        info?.photoId !== reqPhotoId
+      ) {
+        return;
+      }
+      avatarViewerTitle = reqTitle;
+      avatarViewerUrl = url;
+    } catch (err) {
+      if (infoAlive && reqSeq === avatarViewerSeq && reqGen === generation) {
+        showToast(describeError(err), "error");
+      }
+    } finally {
+      if (reqSeq === avatarViewerSeq) {
+        avatarOpening = false;
+      }
+    }
+  }
+
+  $effect(() => {
+    if (avatarViewerUrl && avatarViewerEl && !avatarViewerOpened) {
+      avatarViewerOpened = true;
+      avatarViewerReturn =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      avatarViewerEl.focus();
+    } else if (!avatarViewerUrl && avatarViewerOpened) {
+      avatarViewerOpened = false;
+      if (avatarViewerReturn?.isConnected) avatarViewerReturn.focus();
+      avatarViewerReturn = null;
+    }
+  });
+
+  function trapAvatarViewerTab(event: KeyboardEvent) {
+    trapFocusInContainer(event, avatarViewerEl);
+  }
+
   function onkeydown(event: KeyboardEvent) {
     if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Tab") {
-      if (!docked && !viewer && !pendingLinkConfirm && !overlayAboveDrawerOpen()) {
+      if (!docked && !viewer && !avatarViewerUrl && !pendingLinkConfirm && !overlayAboveDrawerOpen()) {
         trapFocusInContainer(event, panelEl);
       }
       return;
@@ -929,6 +1017,10 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       resolvePendingLinkConfirm(false);
+    } else if (avatarViewerUrl) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeAvatarViewer();
     } else if (viewer) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -948,15 +1040,116 @@
    */
   function sidewaysWheel(strip: HTMLElement) {
     const onwheel = (event: WheelEvent) => {
-      if (strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
+      if (event.ctrlKey || strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
+      const lineScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
+      const delta = event.deltaY * lineScale;
       const max = strip.scrollWidth - strip.clientWidth;
-      const next = Math.max(0, Math.min(max, strip.scrollLeft + event.deltaY));
+      const next = Math.max(0, Math.min(max, strip.scrollLeft + delta));
       if (Math.abs(next - strip.scrollLeft) < 0.5) return;
       event.preventDefault();
       strip.scrollLeft = next;
     };
     strip.addEventListener("wheel", onwheel, { passive: false });
     return () => strip.removeEventListener("wheel", onwheel);
+  }
+
+  /**
+   * LMB click-and-drag scrolling for the horizontal shared-media tab strip.
+   * Captures the pointer only after a 6px horizontal threshold so normal tab
+   * clicks and keyboard navigation remain immediate and unblocked.
+   */
+  function dragTabs(node: HTMLElement) {
+    const controller = new AbortController();
+    const listen = { signal: controller.signal };
+    let gesture: { id: number; x: number; y: number; left: number; dragging: boolean } | null = null;
+    let suppressClick = false;
+    let clickReset = 0;
+
+    function finish() {
+      const current = gesture;
+      if (!current) return;
+      gesture = null;
+      tabsDragging = false;
+      if (current.dragging) {
+        suppressClick = true;
+        window.clearTimeout(clickReset);
+        clickReset = window.setTimeout(() => {
+          suppressClick = false;
+        }, 0);
+      }
+      if (node.hasPointerCapture?.(current.id)) {
+        node.releasePointerCapture(current.id);
+      }
+    }
+
+    node.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (
+          event.pointerType !== "mouse" ||
+          !event.isPrimary ||
+          event.button !== 0 ||
+          gesture ||
+          node.scrollWidth <= node.clientWidth
+        ) {
+          return;
+        }
+        suppressClick = false;
+        window.clearTimeout(clickReset);
+        gesture = {
+          id: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          left: node.scrollLeft,
+          dragging: false,
+        };
+      },
+      listen,
+    );
+
+    window.addEventListener(
+      "pointermove",
+      (event) => {
+        const current = gesture;
+        if (!current || event.pointerId !== current.id) return;
+        const dx = event.clientX - current.x;
+        const dy = event.clientY - current.y;
+        if (!current.dragging) {
+          if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(dy)) return;
+          current.dragging = true;
+          tabsDragging = true;
+          node.setPointerCapture?.(current.id);
+        }
+        event.preventDefault();
+        node.scrollLeft = current.left - dx;
+      },
+      { ...listen, passive: false },
+    );
+
+    const finishPointer = (event: PointerEvent) => {
+      if (gesture?.id === event.pointerId) finish();
+    };
+    window.addEventListener("pointerup", finishPointer, listen);
+    window.addEventListener("pointercancel", finishPointer, listen);
+    node.addEventListener("lostpointercapture", finishPointer, listen);
+    window.addEventListener("blur", finish, listen);
+
+    node.addEventListener(
+      "click",
+      (event) => {
+        if (!suppressClick || (event.isTrusted && event.detail === 0)) return;
+        suppressClick = false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      },
+      { ...listen, capture: true },
+    );
+
+    return () => {
+      controller.abort();
+      finish();
+      window.clearTimeout(clickReset);
+    };
   }
 
   $effect(() => {
@@ -973,7 +1166,14 @@
     const initialActive = untrack(() => active);
     lastPillActive = initialActive;
 
+    const updateEdgeFades = () => {
+      const overflow = strip.scrollWidth - strip.clientWidth > 2;
+      tabsFadeLeft = overflow && strip.scrollLeft > 4;
+      tabsFadeRight = overflow && strip.scrollLeft < strip.scrollWidth - strip.clientWidth - 4;
+    };
+
     const syncImmediate = (currentActive = untrack(() => active)) => {
+      updateEdgeFades();
       spring.sync(currentActive ? strip.querySelector<HTMLElement>('[role="tab"].on') : null, true);
     };
 
@@ -987,8 +1187,7 @@
     };
 
     const onScroll = () => {
-      if (performance.now() < programmaticScrollUntil) return;
-      scheduleSync();
+      updateEdgeFades();
     };
 
     syncImmediate(initialActive);
@@ -1058,15 +1257,37 @@
     <p class="dim loading">Загрузка…</p>
   {:else}
     <div class="hero" style:--hero-tint={AVATAR_TINTS[Math.abs(info.id) % AVATAR_TINTS.length]}>
-      <div class="hero-avatar-bloom">
-        <Avatar
-          peerId={info.id}
-          photoId={info.photoId}
-          {title}
-          saved={info.kind === "saved" && !profile}
-          size={120}
-        />
-      </div>
+      {#if info.photoId && !(info.kind === "saved" && !profile)}
+        <button
+          type="button"
+          class="hero-avatar-bloom hero-avatar-trigger"
+          aria-label="Открыть фотографию профиля"
+          title="Открыть фотографию профиля"
+          aria-busy={avatarOpening}
+          disabled={avatarOpening}
+          onclick={() => void openHeroAvatar()}
+        >
+          <Avatar
+            peerId={info.id}
+            photoId={info.photoId}
+            {title}
+            saved={false}
+            size={120}
+            slot={accountSlot}
+          />
+        </button>
+      {:else}
+        <div class="hero-avatar-bloom">
+          <Avatar
+            peerId={info.id}
+            photoId={info.photoId}
+            {title}
+            saved={info.kind === "saved" && !profile}
+            size={120}
+            slot={accountSlot}
+          />
+        </div>
+      {/if}
       <div class="profile-name">
         <h2>{title}</h2>
         {#if info.kind === "user" || info.kind === "saved"}
@@ -1483,20 +1704,45 @@
     {#if tabs.length}
       <div
         class="tabs"
+        class:dragging={tabsDragging}
+        class:fade-left={tabsFadeLeft}
+        class:fade-right={tabsFadeRight}
         role="tablist"
+        aria-label="Вложения чата"
         tabindex="-1"
         bind:this={tabsEl}
         {@attach sidewaysWheel}
+        {@attach dragTabs}
       >
         <div class="tab-pill" bind:this={pillEl} aria-hidden="true"></div>
-        {#each tabs as tab (tab.kind)}
+        {#each tabs as tab, idx (tab.kind)}
           <button
+            type="button"
             role="tab"
             aria-selected={active === tab.kind}
+            tabindex={active === tab.kind || (!active && idx === 0) ? 0 : -1}
             class:on={active === tab.kind}
             onclick={(event) => {
               select(tab.kind);
               scrollTabIntoView(event.currentTarget);
+            }}
+            onkeydown={(event) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+              event.preventDefault();
+              const nextIdx =
+                event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                    ? tabs.length - 1
+                    : (idx + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+              const nextTab = tabs[nextIdx];
+              if (!nextTab) return;
+              select(nextTab.kind);
+              const btn = tabsEl?.querySelectorAll<HTMLElement>('[role="tab"]')[nextIdx];
+              if (btn) {
+                btn.focus();
+                scrollTabIntoView(btn);
+              }
             }}
           >
             <Icon name={TAB_ICONS[tab.kind]} size={15} tone="solid" />
@@ -1594,6 +1840,36 @@
   {#key `${accountSlot}:${peerId}`}
     <SignedGiftModal slot={accountSlot} recipientId={peerId} recipientName={info.title} onclose={() => (signedGiftOpen = false)} />
   {/key}
+{/if}
+
+{#if avatarViewerUrl}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="viewer"
+    bind:this={avatarViewerEl}
+    onkeydown={trapAvatarViewerTab}
+    onclick={closeAvatarViewer}
+    role="dialog"
+    aria-modal="true"
+    aria-label={`Фотография профиля: ${avatarViewerTitle}`}
+    tabindex="-1"
+  >
+    <div class="viewer-bar">
+      <button
+        type="button"
+        class="viewer-close"
+        onclick={(event) => {
+          event.stopPropagation();
+          closeAvatarViewer();
+        }}
+        aria-label="Закрыть"
+      ><Icon name="close" size={18} tone="solid" /></button>
+    </div>
+    <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+    <div class="stage" onclick={(event) => event.stopPropagation()}>
+      <img src={avatarViewerUrl} alt={avatarViewerTitle} class="avatar-full-img" />
+    </div>
+  </div>
 {/if}
 
 {#if viewer}
@@ -2364,12 +2640,35 @@
     position: relative;
     display: flex;
     gap: var(--space-1);
-    padding: 6px 20px 6px var(--space-3);
+    padding: 6px var(--space-3);
     overflow-x: auto;
     border-bottom: 1px solid var(--hairline);
+    background: transparent;
+    color: var(--text);
     scrollbar-width: none;
-    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+    user-select: none;
+    -webkit-user-select: none;
+    scroll-behavior: auto;
+    cursor: grab;
+  }
+
+  .tabs.dragging {
+    cursor: grabbing;
+  }
+
+  .tabs.fade-right:not(.fade-left) {
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+
+  .tabs.fade-left:not(.fade-right) {
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 100%);
+  }
+
+  .tabs.fade-left.fade-right {
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
   }
 
   .tabs::-webkit-scrollbar {
@@ -2381,10 +2680,11 @@
     top: 0;
     left: 0;
     z-index: 0;
+    box-sizing: border-box;
     pointer-events: none;
     opacity: 0;
     border-radius: var(--radius-pill, 9999px);
-    background: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+    background: color-mix(in srgb, var(--accent) 16%, var(--field-bg, var(--bg-input, var(--bg-raised))));
     border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--contour-edge));
   }
 
@@ -2396,19 +2696,56 @@
     align-items: center;
     gap: 5px;
     padding: 7px 12px;
+    border: none;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
     color: var(--text-dim);
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    cursor: inherit;
+    transition: color 140ms ease;
+  }
+
+  .tabs button:hover {
+    color: var(--text);
   }
 
   .tabs button.on {
     color: var(--accent);
   }
 
+  .hero-avatar-trigger {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: zoom-in;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .hero-avatar-trigger:hover:not(:disabled) {
+    transform: scale(1.03);
+  }
+
+  .hero-avatar-trigger:disabled {
+    cursor: default;
+  }
+
+  .hero-avatar-trigger:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 4px;
+  }
+
+  .avatar-full-img {
+    max-width: min(88vw, 720px);
+    max-height: 82vh;
+    border-radius: 16px;
+    object-fit: contain;
+    box-shadow: 0 24px 64px rgb(0 0 0 / 55%);
+  }
+
   .count {
-    opacity: 0.7;
+    opacity: 0.72;
   }
 
   .grid {
@@ -2423,6 +2760,7 @@
     min-width: 0;
     border-radius: 8px;
     overflow: hidden;
+    background: var(--bg-input);
     content-visibility: auto;
     contain-intrinsic-size: auto 120px;
   }
@@ -2441,10 +2779,7 @@
     padding: 8px 16px;
     min-width: 0;
     text-align: left;
-    /* Offscreen rows skip paint like .cell; auto remembers the rendered
-       height (56px is only the first estimate) so scrolling stays stable. */
-    content-visibility: auto;
-    contain-intrinsic-size: auto 56px;
+    color: var(--text);
   }
 
   button.item {

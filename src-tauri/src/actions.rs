@@ -555,10 +555,10 @@ pub(crate) async fn clear_history_with_outbox(
 }
 
 /// Removes the chat from the list: leaves groups and channels, deletes the
-/// history of a private chat for the user.
+/// history of a private chat for the user (or for everyone when `revoke` is true).
 #[allow(dead_code)]
 pub async fn delete_chat(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
-    delete_chat_with_outbox(tg, None, slot, peer_id).await
+    delete_chat_with_outbox(tg, None, slot, peer_id, None).await
 }
 
 fn is_already_left_dialog_error(kind: PeerKind, err: &grammers_client::InvocationError) -> bool {
@@ -572,11 +572,68 @@ fn is_already_left_dialog_error(kind: PeerKind, err: &grammers_client::Invocatio
     }
 }
 
+/// Deletes a private chat's history for both participants via `messages.deleteHistory`
+/// with `revoke: true`. Returns `(Result, any_batch_succeeded)` so partial revocation
+/// preserves the pending purge marker instead of clearing it blindly.
+async fn delete_user_dialog_for_everyone(
+    client: &grammers_client::Client,
+    peer: tl::enums::InputPeer,
+) -> (Result<(), UiError>, bool) {
+    const MAX_BATCHES: usize = 256;
+    let mut any_succeeded = false;
+
+    for _ in 0..MAX_BATCHES {
+        let response = match client
+            .invoke(&tl::functions::messages::DeleteHistory {
+                just_clear: false,
+                revoke: true,
+                peer: peer.clone(),
+                max_id: 0,
+                min_date: None,
+                max_date: None,
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // Preserve the durable purge marker after any confirmed batch OR on
+                // an ambiguous transport error where Telegram may have executed the request.
+                let preserve_pending =
+                    any_succeeded || !matches!(err, grammers_client::InvocationError::Rpc(_));
+                return (Err(err.into()), preserve_pending);
+            }
+        };
+        any_succeeded = true;
+        let tl::enums::messages::AffectedHistory::History(affected) = response;
+        if affected.offset == 0 {
+            return (Ok(()), true);
+        }
+        if affected.offset < 0 {
+            return (
+                Err(UiError::new(
+                    "DELETE_HISTORY_BAD_OFFSET",
+                    "Telegram вернул некорректное смещение при удалении истории",
+                )),
+                true,
+            );
+        }
+    }
+
+    (
+        Err(UiError::new(
+            "DELETE_HISTORY_INCOMPLETE",
+            "Удаление истории не завершилось за лимит шагов; повторите попытку",
+        )),
+        true,
+    )
+}
+
 pub(crate) async fn delete_chat_with_outbox(
     tg: &Telegram,
     queue: Option<&crate::outbox::Queue>,
     slot: Option<&str>,
     peer_id: i64,
+    revoke: Option<bool>,
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -589,19 +646,27 @@ pub(crate) async fn delete_chat_with_outbox(
     if queue.is_some() {
         crate::outbox::mark_peer_purge_pending(&handles.db, peer_id)?;
     }
-    match handles.client.delete_dialog(peer).await {
-        Ok(()) => {}
-        Err(err) if is_already_left_dialog_error(peer.id.kind(), &err) => {
-            tracing::info!(peer_id, "delete_dialog treated as already left: {err}");
-        }
-        Err(err) => {
-            if queue.is_some() {
-                if let Err(clear_err) = crate::outbox::clear_peer_purge_pending(&handles.db, peer_id) {
-                    tracing::warn!(peer_id, "failed to clear peer purge marker: {}", clear_err.message);
-                }
+    let revoke_user = revoke.unwrap_or(false) && matches!(peer.id.kind(), PeerKind::User);
+    let (remote_result, preserve_pending_on_err): (Result<(), UiError>, bool) = if revoke_user {
+        delete_user_dialog_for_everyone(&handles.client, (&peer).into()).await
+    } else {
+        let res = match handles.client.delete_dialog(peer).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_already_left_dialog_error(peer.id.kind(), &err) => {
+                tracing::info!(peer_id, "delete_dialog treated as already left: {err}");
+                Ok(())
             }
-            return Err(err.into());
+            Err(err) => Err(err.into()),
+        };
+        (res, false)
+    };
+    if let Err(err) = remote_result {
+        if queue.is_some() && !preserve_pending_on_err {
+            if let Err(clear_err) = crate::outbox::clear_peer_purge_pending(&handles.db, peer_id) {
+                tracing::warn!(peer_id, "failed to clear peer purge marker: {}", clear_err.message);
+            }
         }
+        return Err(err);
     }
     if let Some(guard) = suppress.as_mut() {
         guard.mark_remote_confirmed();

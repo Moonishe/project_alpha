@@ -1217,9 +1217,17 @@ fn erase_account_dir(dir: &Path, root: &Path) -> Result<(), UiError> {
     if canon.parent() != Some(root_canon.as_path()) {
         return Err(UiError::new("SLOT_INVALID", "account path escapes its root"));
     }
-    match std::fs::remove_dir_all(dir) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-        _ => {}
+    for attempt in 0..6 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < 5 => {
+                // Brief retry for Windows SQLite/WAL handles finishing their drop.
+                let _ = err;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(())
 }
@@ -3719,18 +3727,42 @@ impl Accounts {
             let inner = self.inner.lock().await;
             self.snapshot_accounts_list(&inner, &slots)
         };
+        let slot_gens_check = slot_gens.clone();
         let data_dir = self.data_dir.clone();
-        let (list, populated) = tauri::async_runtime::spawn_blocking(move || {
+        let (list, populated) = match tauri::async_runtime::spawn_blocking(move || {
             Self::build_accounts_list(&data_dir, slots, true, online, live, cached_lazy, slot_gens)
         })
         .await
-        .unwrap_or_default();
-        if !populated.is_empty() {
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::warn!("accounts_list_async blocking task failed: {err}");
+                return Vec::new();
+            }
+        };
+        let valid_slots: std::collections::HashSet<String> = {
             let mut inner = self.inner.lock().await;
-            self.commit_lazy_unread_cache(&mut inner, populated);
-        }
+            if !populated.is_empty() {
+                self.commit_lazy_unread_cache(&mut inner, populated);
+            }
+            let current_known: std::collections::HashSet<String> =
+                self.known_slots().into_iter().collect();
+            list.iter()
+                .filter(|row| {
+                    let exists =
+                        inner.accounts.contains_key(&row.slot) || current_known.contains(&row.slot);
+                    let same_gen = slot_gens_check
+                        .get(&row.slot)
+                        .is_none_or(|&g| self.lifecycle_gen(&row.slot) == g);
+                    exists && same_gen
+                })
+                .map(|row| row.slot.clone())
+                .collect()
+        };
         list.into_iter()
-            .filter(|row| !self.security.is_slot_hidden_now(&row.slot))
+            .filter(|row| {
+                valid_slots.contains(&row.slot) && !self.security.is_slot_hidden_now(&row.slot)
+            })
             .collect()
     }
 
@@ -3915,7 +3947,7 @@ impl Accounts {
                 LogoutRole::Leader { outcome, guard } => {
                     // A-M2: best-effort remote revocation OUTSIDE the lock,
                     // then the unconditional local teardown.
-                    let _ = self.revoke_remote(slot).await;
+                    let _ = self.revoke_remote(slot, expected_gen).await;
                     // The page may hold the SQLite handle; the erase below must
                     // not race it. Lock order: dialog_cursor -> inner -> local_db_locks.
                     let _slot_page = self.hold_slot_cursor(slot).await;
@@ -6175,16 +6207,17 @@ impl Accounts {
     /// from its on-disk auth key (B3). `None`: nothing to revoke through (no auth
     /// key, or the connection could not be opened) — local erase still proceeds.
     /// The outcome is reported through tracing; it never blocks the logout.
-    async fn revoke_remote(&self, slot: &str) -> Option<u64> {
-        let (expected_gen, live) = {
+    async fn revoke_remote(&self, slot: &str, expected_gen: u64) -> Option<u64> {
+        let live = {
             let inner = self.inner.lock().await;
-            let expected_gen = self.lifecycle_gen(slot);
-            let live = inner
+            if self.lifecycle_gen(slot) != expected_gen {
+                return None;
+            }
+            inner
                 .accounts
                 .get(slot)
                 .and_then(|account| account.connection.as_ref())
-                .map(|connection| connection.client.clone());
-            (expected_gen, live)
+                .map(|connection| connection.client.clone())
         };
         if let Some(client) = live {
             self.sign_out_bounded(slot, &client).await;

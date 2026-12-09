@@ -5474,7 +5474,12 @@
   let bottomPinRaf = 0;
 
   async function scrollToBottom(job?: AccountJob) {
+    if (destroyed || (job && !jobLive(job))) return;
     const token = ++bottomPinToken;
+    if (bottomPinRaf) {
+      cancelAnimationFrame(bottomPinRaf);
+      bottomPinRaf = 0;
+    }
     unreadFrom = null;
     revealState = null;
     await tick();
@@ -5507,12 +5512,8 @@
         if (destroyed || token !== bottomPinToken || (job && !jobLive(job)) || !scroller) return;
         setScrollTop(scroller, scroller.scrollHeight);
         syncScrollWindow(scroller);
-        atBottom = true;
-        unseen = 0;
       });
     }
-    atBottom = true;
-    unseen = 0;
   }
 
   /** First index of the row that carries `id` (albums: any part, as in
@@ -5579,7 +5580,7 @@
     return top !== null;
   }
 
-  function navigateDown() {
+  async function navigateDown() {
     const origin = pinReturn;
     pinReturn = null;
     const job = origin?.job ?? startAccountJob(accountSlot);
@@ -5589,13 +5590,19 @@
     revealState = null;
     if (origin) {
       bottomPinToken += 1;
+      if (bottomPinRaf) {
+        cancelAnimationFrame(bottomPinRaf);
+        bottomPinRaf = 0;
+      }
       if (scroller && restoreViewport(scroller, origin.anchor, scroller.scrollTop, job)) return;
-      if (jobLive(job)) void scrollToBottom(job);
+      if (jobLive(job)) await scrollToBottom(job);
       return;
     }
     const hadUnseen = unseen > 0;
-    void scrollToBottom(job);
-    if (hadUnseen && !ghostRead) void markRead();
+    await scrollToBottom(job);
+    if (jobLive(job) && scroller && atBottom && hadUnseen && !ghostRead) {
+      void markRead();
+    }
   }
 
   /** The id of the first unread incoming row of `rows` (oldest first): the
@@ -9600,7 +9607,6 @@
       cumHeights={layout.cum}
       totalHeight={layout.total}
       onscrub={scrubToItemIndex}
-      onbottom={() => void scrollToBottom()}
     />
   {/if}
 

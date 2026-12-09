@@ -63,6 +63,13 @@
       triggerEl?.focus({ preventScroll: true });
     }
   });
+  function handleHeadClick(event: MouseEvent) {
+    const target = event.target instanceof Element ? event.target : null;
+    // Let action buttons and the native trigger button handle their own clicks
+    // without double-toggling; clicks anywhere else on the header toggle directly.
+    if (target?.closest(".acc-actions, .acc-trigger")) return;
+    ontoggle();
+  }
 </script>
 
 <div class="stage-section">
@@ -73,7 +80,8 @@
     data-search-key={searchKey}
     data-search-notes={searchNotes || undefined}
   >
-    <div class="acc-head">
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="acc-head" data-skip-hold-desc="true" onclick={handleHeadClick}>
       <span class="acc-ico cat-badge md tone-{tone}" aria-hidden="true">
         <Icon name={icon} size={15} />
       </span>
@@ -84,6 +92,7 @@
             id={triggerId}
             type="button"
             class="acc-trigger"
+            data-skip-hold-desc="true"
             aria-expanded={open}
             aria-controls={panelId}
             onclick={ontoggle}
@@ -208,6 +217,9 @@
     gap: 10px;
     padding: 10px 12px;
     min-width: 0;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
     transition: background-color calc(140ms * var(--anim-speed-scale, 1)) ease;
   }
 
@@ -377,20 +389,29 @@
     opacity: 0;
     overflow: hidden;
     visibility: hidden;
+    border-top: 1px solid transparent;
+    contain: layout style paint;
     transition:
-      grid-template-rows calc(240ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
-      opacity calc(190ms * var(--anim-speed-scale, 1)) ease,
-      visibility 0s linear calc(240ms * var(--anim-speed-scale, 1));
+      grid-template-rows calc(200ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
+      opacity calc(160ms * var(--anim-speed-scale, 1)) ease,
+      border-top-color calc(160ms * var(--anim-speed-scale, 1)) ease,
+      visibility 0s linear calc(200ms * var(--anim-speed-scale, 1));
+  }
+
+  .acc-collapse:not(.open) .acc-inner {
+    content-visibility: hidden;
   }
 
   .acc-collapse.open {
     grid-template-rows: 1fr;
     opacity: 1;
     visibility: visible;
-    border-top: 1px solid rgb(255 255 255 / 8%);
+    border-top-color: rgb(255 255 255 / 8%);
+    contain: layout style;
     transition:
-      grid-template-rows calc(240ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
-      opacity calc(190ms * var(--anim-speed-scale, 1)) ease,
+      grid-template-rows calc(200ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
+      opacity calc(160ms * var(--anim-speed-scale, 1)) ease,
+      border-top-color calc(160ms * var(--anim-speed-scale, 1)) ease,
       visibility 0s linear 0s;
   }
 
@@ -412,28 +433,24 @@
     border-top-color: rgb(15 23 42 / 8%);
   }
 
-  .acc-embedded .acc-collapse.open {
+  .acc-embedded .acc-collapse {
     border-top: 0;
   }
 
-  .acc-embedded .acc-collapse.open .acc-inner {
+  .acc-embedded .acc-inner {
     padding: 8px 10px 10px;
     gap: 10px;
-  }
-
-  .acc-embedded .acc-collapse:not(.open) .acc-inner {
-    padding: 0;
-    gap: 0;
   }
 
   .acc-embedded .acc-inner > :global(* + *) {
     border-top: 0;
   }
 
-  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"])) .acc-collapse,
-  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"])) .acc-chevron,
-  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"])) .acc-head,
-  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"])) .cat-badge {
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .acc-card,
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .acc-collapse,
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .acc-chevron,
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .acc-head,
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .cat-badge {
     transition: none !important;
   }
 

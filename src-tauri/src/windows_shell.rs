@@ -45,7 +45,14 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
 pub fn assign(hwnd: HWND, app_id: &str, name: &str, exe: &Path, icon_id: u16) -> Result<()> {
     let store = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd)? };
     let command = format!("\"{}\"", exe.display());
-    let icon = format!("{command},-{icon_id}");
+    // Windows Shell's RelaunchIconResource expects `<path>,-<id>` without
+    // quotes unless the path itself contains a comma that PathParseIconLocationW
+    // would otherwise split on.
+    let icon = if exe.to_string_lossy().contains(',') {
+        format!("{command},-{icon_id}")
+    } else {
+        format!("{},-{icon_id}", exe.display())
+    };
     // Set all relaunch fields before the ID makes the window visible to the Shell as this app.
     for (key, value) in [
         (RELAUNCH_COMMAND, command.as_str()),
@@ -579,6 +586,14 @@ mod tests {
             assert_eq!(variant.vt, VT_LPWSTR);
             assert_eq!(unsafe { variant.Anonymous.pwszVal.to_string()? }, expected);
         }
+        // Standard path without commas must write unquoted `<exe>,-32512` for Windows Shell.
+        let plain_exe = Path::new(r"C:\Program Files\project_alpha\project_alpha.exe");
+        assign(hwnd, app_id, "project_alpha", plain_exe, 32512)?;
+        let plain_icon = unsafe { store.GetValue(&RELAUNCH_ICON)? };
+        assert_eq!(
+            unsafe { plain_icon.Anonymous.Anonymous.Anonymous.pwszVal.to_string()? },
+            format!("{},-32512", plain_exe.display())
+        );
         clear(hwnd);
         for key in [RELAUNCH_COMMAND, RELAUNCH_ICON, RELAUNCH_NAME, APP_ID] {
             let value = unsafe { store.GetValue(&key)? };
