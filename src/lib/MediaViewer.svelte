@@ -407,7 +407,7 @@
     if (!viewerEl) return;
     const items = [
       ...viewerEl.querySelectorAll<HTMLElement>(
-        'button:not([disabled]):not([tabindex="-1"]), [href], [tabindex]:not([tabindex="-1"])',
+        'button:not([disabled]):not([tabindex="-1"]), [href], video[controls]:not([tabindex="-1"]), audio[controls]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
       ),
     ];
     if (items.length === 0) {

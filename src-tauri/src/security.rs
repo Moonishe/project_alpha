@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::Sha256;
 
 use crate::error::UiError;
@@ -20,6 +22,7 @@ const PBKDF2_ITERS: u32 = 100_000;
 const MIN_PIN_LEN: usize = 4;
 const MAX_PIN_LEN: usize = 32;
 
+#[cfg(test)]
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -62,8 +65,12 @@ pub struct PinVerifyResult {
 struct SecurityFile {
     pin_hash: Option<String>,
     pin_salt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_pepper: Option<crate::vault::SealedPepper>,
     panic_pin_hash: Option<String>,
     panic_pin_salt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panic_pin_pepper: Option<crate::vault::SealedPepper>,
     hidden_slots: Vec<String>,
     safe_slot: Option<String>,
     auto_hide_timeout_sec: i32,
@@ -80,8 +87,10 @@ impl Default for SecurityFile {
         Self {
             pin_hash: None,
             pin_salt: None,
+            pin_pepper: None,
             panic_pin_hash: None,
             panic_pin_salt: None,
+            panic_pin_pepper: None,
             hidden_slots: Vec::new(),
             safe_slot: None,
             auto_hide_timeout_sec: 120,
@@ -498,11 +507,23 @@ impl SecurityStore {
         &self,
         pin: Option<&str>,
     ) -> Result<(std::sync::MutexGuard<'_, Option<SecurityFile>>, SecurityFile), UiError> {
-        let (guard, file, result) = self.checked_attempt(|f| {
+        let (mut guard, mut file, result) = self.checked_attempt(|f| {
             let result = verify_existing_pin_if_set(f, pin);
             (result.is_ok(), result)
         })?;
         result?;
+        if file.pin_hash.is_some() && file.pin_pepper.is_none() {
+            if let Some(provided) = pin.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok((salt, hash, pepper)) = hash_pin(provided) {
+                    file.pin_salt = Some(salt);
+                    file.pin_hash = Some(hash);
+                    file.pin_pepper = Some(pepper);
+                    if let Ok(saved) = self.save_locked(&mut guard, file.clone()) {
+                        file = saved;
+                    }
+                }
+            }
+        }
         Ok((guard, file))
     }
 
@@ -525,15 +546,17 @@ impl SecurityStore {
             new_pin,
             file.panic_pin_salt.as_deref(),
             file.panic_pin_hash.as_deref(),
+            file.panic_pin_pepper.as_ref(),
         ) {
             return Err(UiError::new(
                 "PIN_CONFLICT",
                 "обычный PIN и Panic PIN не могут совпадать",
             ));
         }
-        let (salt, hash) = hash_pin(new_pin);
+        let (salt, hash, pepper) = hash_pin(new_pin)?;
         file.pin_salt = Some(salt);
         file.pin_hash = Some(hash);
+        file.pin_pepper = Some(pepper);
         let saved = self.save_locked(&mut guard, file)?;
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(true, Ordering::Release);
@@ -544,8 +567,10 @@ impl SecurityStore {
         let (mut guard, mut file) = self.current_pin_locked(Some(current_pin))?;
         file.pin_hash = None;
         file.pin_salt = None;
+        file.pin_pepper = None;
         file.panic_pin_hash = None;
         file.panic_pin_salt = None;
+        file.panic_pin_pepper = None;
         file.hidden_slots.clear();
         file.safe_slot = None;
         // Remove the anti-strip marker *before* writing pinless security.json so
@@ -591,19 +616,25 @@ impl SecurityStore {
         let next_panic = match panic_pin {
             Some(pin) => {
                 validate_pin(pin)?;
-                if matches_hash(pin, file.pin_salt.as_deref(), file.pin_hash.as_deref()) {
+                if matches_hash(
+                    pin,
+                    file.pin_salt.as_deref(),
+                    file.pin_hash.as_deref(),
+                    file.pin_pepper.as_ref(),
+                ) {
                     return Err(UiError::new(
                         "PIN_CONFLICT",
                         "Panic PIN должен отличаться от обычного PIN",
                     ));
                 }
-                let (salt, hash) = hash_pin(pin);
-                (Some(salt), Some(hash))
+                let (salt, hash, pepper) = hash_pin(pin)?;
+                (Some(salt), Some(hash), Some(pepper))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         file.panic_pin_salt = next_panic.0;
         file.panic_pin_hash = next_panic.1;
+        file.panic_pin_pepper = next_panic.2;
         let saved = self.save_locked(&mut guard, file)?;
         self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(self.status_from(&saved))
@@ -622,17 +653,47 @@ impl SecurityStore {
                 failed_slots: Vec::new(),
             });
         }
-        let (_guard, file, outcome) = self.checked_attempt(|f| {
-            let outcome = if matches_hash(pin, f.panic_pin_salt.as_deref(), f.panic_pin_hash.as_deref())
-            {
+        let (mut guard, mut file, outcome) = self.checked_attempt(|f| {
+            let outcome = if matches_hash(
+                pin,
+                f.panic_pin_salt.as_deref(),
+                f.panic_pin_hash.as_deref(),
+                f.panic_pin_pepper.as_ref(),
+            ) {
                 PinOutcome::Panic
-            } else if matches_hash(pin, f.pin_salt.as_deref(), f.pin_hash.as_deref()) {
+            } else if matches_hash(
+                pin,
+                f.pin_salt.as_deref(),
+                f.pin_hash.as_deref(),
+                f.pin_pepper.as_ref(),
+            ) {
                 PinOutcome::Ok
             } else {
                 PinOutcome::Invalid
             };
             (outcome != PinOutcome::Invalid, outcome)
         })?;
+
+        // Transparently upgrade legacy unpeppered v1 PINs to OS-sealed pepper on match.
+        if outcome == PinOutcome::Ok && file.pin_pepper.is_none() {
+            if let Ok((salt, hash, pepper)) = hash_pin(pin) {
+                file.pin_salt = Some(salt);
+                file.pin_hash = Some(hash);
+                file.pin_pepper = Some(pepper);
+                if let Ok(saved) = self.save_locked(&mut guard, file.clone()) {
+                    file = saved;
+                }
+            }
+        } else if outcome == PinOutcome::Panic && file.panic_pin_pepper.is_none() {
+            if let Ok((salt, hash, pepper)) = hash_pin(pin) {
+                file.panic_pin_salt = Some(salt);
+                file.panic_pin_hash = Some(hash);
+                file.panic_pin_pepper = Some(pepper);
+                if let Ok(saved) = self.save_locked(&mut guard, file.clone()) {
+                    file = saved;
+                }
+            }
+        }
 
         match outcome {
             PinOutcome::Ok => self.revealed.store(true, Ordering::Release),
@@ -718,41 +779,48 @@ fn validate_pin(pin: &str) -> Result<(), UiError> {
 fn verify_existing_pin_if_set(file: &SecurityFile, current_pin: Option<&str>) -> Result<(), UiError> {
     if file.pin_hash.is_some() && file.pin_salt.is_some() {
         let provided = current_pin.unwrap_or("").trim();
-        if !matches_hash(provided, file.pin_salt.as_deref(), file.pin_hash.as_deref()) {
+        if !matches_hash(
+            provided,
+            file.pin_salt.as_deref(),
+            file.pin_hash.as_deref(),
+            file.pin_pepper.as_ref(),
+        ) {
             return Err(UiError::new("PIN_WRONG", "неверный текущий PIN-код"));
         }
     }
     Ok(())
 }
 
-fn hash_pin(pin: &str) -> (String, String) {
+fn hash_pin(pin: &str) -> Result<(String, String, crate::vault::SealedPepper), UiError> {
     let mut salt = [0u8; 16];
     rand::fill(&mut salt);
-    let dk = pbkdf2_hmac_sha256(pin.trim().as_bytes(), &salt, PBKDF2_ITERS);
-    (hex::encode(salt), hex::encode(dk))
+    let (dk, pepper) =
+        crate::vault::hash_pin_with_sealed_pepper(pin.trim().as_bytes(), &salt, PBKDF2_ITERS)?;
+    Ok((hex::encode(salt), hex::encode(dk), pepper))
 }
 
-fn matches_hash(pin: &str, salt_hex: Option<&str>, expected_hex: Option<&str>) -> bool {
+fn matches_hash(
+    pin: &str,
+    salt_hex: Option<&str>,
+    expected_hex: Option<&str>,
+    pepper: Option<&crate::vault::SealedPepper>,
+) -> bool {
     let (Some(salt_hex), Some(expected_hex)) = (salt_hex, expected_hex) else {
         return false;
     };
     let (Ok(salt), Ok(expected)) = (hex::decode(salt_hex), hex::decode(expected_hex)) else {
         return false;
     };
-    if expected.len() != 32 {
-        return false;
-    }
-    let derived = pbkdf2_hmac_sha256(pin.trim().as_bytes(), &salt, PBKDF2_ITERS);
-    constant_time_eq(&derived, &expected)
+    crate::vault::verify_optional_peppered_hash(
+        pin.trim().as_bytes(),
+        &salt,
+        &expected,
+        pepper,
+        PBKDF2_ITERS,
+    )
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
+#[cfg(test)]
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     let mac = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
     let mut first = mac.clone();
@@ -1173,6 +1241,39 @@ mod tests {
         let (hidden, safe) = reloaded.hidden_and_safe_slots();
         assert_eq!(hidden, vec!["hidden-b"]);
         assert_eq!(safe.as_deref(), Some("safe-1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_security_pin_migrates_to_os_sealed_pepper() {
+        let dir = test_dir("v1_pepper_upgrade");
+        fs::create_dir_all(&dir).unwrap();
+        let salt = "aabbccddeeff00112233445566778899";
+        let hash = hex::encode(pbkdf2_hmac_sha256(
+            b"4321",
+            &hex::decode(salt).unwrap(),
+            PBKDF2_ITERS,
+        ));
+        let legacy_json = serde_json::json!({
+            "pinHash": hash,
+            "pinSalt": salt,
+            "hiddenSlots": [],
+            "autoHideTimeoutSec": 120,
+            "hideNotifications": true,
+            "hideSettingsWhenMasked": true
+        });
+        fs::write(dir.join(FILE_NAME), serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let store = SecurityStore::new(dir.clone());
+        let res = store.verify_pin("4321").unwrap();
+        assert_eq!(res.outcome, PinOutcome::Ok);
+
+        let updated: SecurityFile =
+            serde_json::from_slice(&fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
+        assert!(updated.pin_pepper.is_some(), "v1 PIN must migrate to sealed pepper");
+        assert_eq!(store.verify_pin("4321").unwrap().outcome, PinOutcome::Ok);
+        assert_eq!(store.verify_pin("0000").unwrap().outcome, PinOutcome::Invalid);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

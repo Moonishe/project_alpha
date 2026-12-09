@@ -10,6 +10,10 @@ type StoredPeerKeys = {
   ownPrivJwk: JsonWebKey;
   ownPubSpki: string;
   peerPubSpki?: string;
+  /** Peer public key SPKI explicitly confirmed out-of-band by fingerprint comparison. */
+  verifiedPeerPubSpki?: string;
+  /** Persisted 128-bit SHA-256 safety fingerprint of the verified sorted key pair. */
+  verifiedFingerprint?: string;
   ownHistory?: JsonWebKey[];
   peerHistory?: string[];
   /** True once we generated an outbound offer or confirmed delivery of a reply offer for this ownPubSpki. */
@@ -150,6 +154,7 @@ function mirrorStoreToDpapiVault(store: KeyStore): void {
 let storeEpoch = 0;
 let vaultChain: Promise<void> = Promise.resolve();
 const pendingVaultDeleteSeq = new Map<string, number>();
+const slotWipeGeneration = new Map<string, number>();
 
 function enqueueSlotVaultDelete(slot: string): void {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
@@ -232,7 +237,8 @@ function writeStore(store: KeyStore): boolean {
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     writeFailed = false;
     memoryFallback.set(STORAGE_KEY, raw);
-    wipedSlotTombstones.clear();
+    // Keep any existing wipedSlotTombstones until legacy/primary localStorage
+    // plaintext copies are explicitly scrubbed by `clearP2pKeysForSlot` or vault mirror.
     mirrorStoreToDpapiVault(store);
     return true;
   }
@@ -281,9 +287,36 @@ function clearMemoryFallbackSlot(slot: string): void {
   }
 }
 
+function scrubSlotFromLocalStorageKey(storageKey: string, slot: string): boolean {
+  if (typeof localStorage === "undefined") return true;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return true;
+    const parsed = parseStoreJson(raw);
+    const prefix = `${slot}:`;
+    let changed = false;
+    for (const k of Object.keys(parsed)) {
+      if (k.startsWith(prefix)) {
+        delete parsed[k];
+        changed = true;
+      }
+    }
+    if (!changed) return true;
+    if (Object.keys(parsed).length === 0) {
+      localStorage.removeItem(storageKey);
+    } else {
+      localStorage.setItem(storageKey, JSON.stringify(parsed));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function clearP2pKeysForSlot(slot: string): boolean {
   if (!slot) return true;
   storeEpoch += 1;
+  slotWipeGeneration.set(slot, (slotWipeGeneration.get(slot) ?? 0) + 1);
   const { store, storageReadFailed } = readStoreWithStatus();
   if (storageReadFailed) {
     // Do not overwrite localStorage with an empty snapshot (which could erase
@@ -302,12 +335,17 @@ export function clearP2pKeysForSlot(slot: string): boolean {
       changed = true;
     }
   }
-  let persisted = true;
+  const scrubbedPrimary = scrubSlotFromLocalStorageKey(STORAGE_KEY, slot);
+  const scrubbedLegacy = scrubSlotFromLocalStorageKey(LEGACY_STORAGE_KEY, slot);
+  let persisted = scrubbedPrimary && scrubbedLegacy;
   if (changed || wipedSlotTombstones.has(slot)) {
-    persisted = writeStore(store);
-    if (!persisted) {
-      wipedSlotTombstones.add(slot);
-    }
+    const wrote = writeStore(store);
+    persisted = persisted && wrote;
+  }
+  if (persisted) {
+    wipedSlotTombstones.delete(slot);
+  } else {
+    wipedSlotTombstones.add(slot);
   }
   clearMemoryFallbackSlot(slot);
   enqueueSlotVaultDelete(slot);
@@ -429,6 +467,66 @@ export function hasPeerKey(slot: string, peerId: number): boolean {
   return Boolean(entry?.ownPrivJwk && entry?.peerPubSpki);
 }
 
+export function isPeerKeyVerified(slot: string, peerId: number): boolean {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  return Boolean(
+    entry?.ownPrivJwk &&
+      entry?.ownPubSpki &&
+      entry?.peerPubSpki &&
+      entry.verifiedPeerPubSpki === entry.peerPubSpki &&
+      entry.verifiedFingerprint,
+  );
+}
+
+async function computePairFingerprint(ownPubSpki: string, peerPubSpki: string): Promise<string> {
+  const ordered = ownPubSpki <= peerPubSpki ? `${ownPubSpki}|${peerPubSpki}` : `${peerPubSpki}|${ownPubSpki}`;
+  const data = toOwnedBytes(new TextEncoder().encode(`project_alpha:p2p:fp:v1:${ordered}`));
+  const digest = new Uint8Array(await requireSubtle().digest("SHA-256", data));
+  const hex = Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+  return hex.match(/.{1,4}/g)?.join("-") ?? hex;
+}
+
+/** Computes a symmetric 128-bit out-of-band safety fingerprint over the sorted
+ * `(ownPubSpki, peerPubSpki)` pair so both peers see the exact same code. */
+export async function getPeerKeyFingerprint(slot: string, peerId: number): Promise<string | null> {
+  const entry = readStore()[peerStorageKey(slot, peerId)];
+  if (!entry?.ownPubSpki || !entry?.peerPubSpki) return null;
+  return computePairFingerprint(entry.ownPubSpki, entry.peerPubSpki);
+}
+
+/** Confirms the active peer ECDH key out-of-band and persists its verified fingerprint.
+ * Must be called before `encryptInvisibleInk` / `encryptTimeCapsule` will encrypt. */
+export async function verifyPeerKey(
+  slot: string,
+  peerId: number,
+  expectedFingerprint?: string,
+): Promise<string> {
+  const key = peerStorageKey(slot, peerId);
+  const store = readStore();
+  const entry = store[key];
+  if (!entry?.ownPubSpki || !entry?.peerPubSpki) {
+    throw new Error("Сначала обменяйтесь P2P-ключом с собеседником");
+  }
+  const fp = await computePairFingerprint(entry.ownPubSpki, entry.peerPubSpki);
+  if (expectedFingerprint !== undefined && expectedFingerprint.trim().toUpperCase() !== fp) {
+    throw new Error("Отпечаток P2P-ключа не совпадает");
+  }
+  const latestStore = readStore();
+  const latest = latestStore[key];
+  if (!latest || latest.ownPubSpki !== entry.ownPubSpki || latest.peerPubSpki !== entry.peerPubSpki) {
+    throw new Error("P2P-ключ изменился во время проверки, повторите сверку");
+  }
+  latestStore[key] = {
+    ...latest,
+    verifiedPeerPubSpki: latest.peerPubSpki,
+    verifiedFingerprint: fp,
+  };
+  writeStore(latestStore);
+  return fp;
+}
+
 export function isOwnKeyOffer(slot: string, peerId: number, pubKey: string): boolean {
   const entry = readStore()[peerStorageKey(slot, peerId)];
   return Boolean(entry?.ownPubSpki && entry.ownPubSpki === pubKey);
@@ -436,8 +534,17 @@ export function isOwnKeyOffer(slot: string, peerId: number, pubKey: string): boo
 
 let keyWriteChain: Promise<unknown> = Promise.resolve();
 
-async function ensureOwnPair(slot: string, peerId: number, rotate = false): Promise<StoredPeerKeys> {
+async function ensureOwnPair(
+  slot: string,
+  peerId: number,
+  rotate = false,
+  expectedWipeGen?: number,
+): Promise<StoredPeerKeys> {
+  const myWipeGen = expectedWipeGen ?? (slotWipeGeneration.get(slot) ?? 0);
   const task = keyWriteChain.then(async () => {
+    if ((slotWipeGeneration.get(slot) ?? 0) !== myWipeGen) {
+      throw new Error("P2P-ключи слота были очищены");
+    }
     const store = readStore();
     const key = peerStorageKey(slot, peerId);
     const existing = store[key];
@@ -452,8 +559,11 @@ async function ensureOwnPair(slot: string, peerId: number, rotate = false): Prom
     );
     const ownPrivJwk = await subtle.exportKey("jwk", pair.privateKey);
     const spki = await subtle.exportKey("spki", pair.publicKey);
+    if ((slotWipeGeneration.get(slot) ?? 0) !== myWipeGen) {
+      throw new Error("P2P-ключи слота были очищены");
+    }
     const latestStore = readStore();
-    const latestExisting = latestStore[key] ?? existing;
+    const latestExisting = latestStore[key];
     const ownHistory = latestExisting?.ownPrivJwk
       ? pushUniqueKey(
           latestExisting.ownHistory,
@@ -466,6 +576,9 @@ async function ensureOwnPair(slot: string, peerId: number, rotate = false): Prom
       ...(latestExisting ?? {}),
       ownPrivJwk,
       ownPubSpki: toB64Url(new Uint8Array(spki)),
+      // Rotating own key changes the session fingerprint and requires re-verification.
+      verifiedPeerPubSpki: undefined,
+      verifiedFingerprint: undefined,
       ...(ownHistory?.length ? { ownHistory } : {}),
     };
     latestStore[key] = next;
@@ -508,6 +621,9 @@ async function deriveAesKey(slot: string, peerId: number): Promise<CryptoKey> {
   const entry = readStore()[peerStorageKey(slot, peerId)];
   if (!entry?.ownPrivJwk || !entry?.peerPubSpki) {
     throw new Error("Сначала обменяйтесь P2P-ключом с собеседником");
+  }
+  if (!entry.verifiedPeerPubSpki || entry.verifiedPeerPubSpki !== entry.peerPubSpki || !entry.verifiedFingerprint) {
+    throw new Error("Подтвердите отпечаток P2P-ключа собеседника перед шифрованием");
   }
   return deriveAesKeyFromPair(entry.ownPrivJwk, entry.peerPubSpki);
 }
@@ -561,7 +677,11 @@ export async function createKeyOffer(
   rotate = false,
   markDelivered = true,
 ): Promise<string> {
-  const entry = await ensureOwnPair(slot, peerId, rotate);
+  const myWipeGen = slotWipeGeneration.get(slot) ?? 0;
+  const entry = await ensureOwnPair(slot, peerId, rotate, myWipeGen);
+  if ((slotWipeGeneration.get(slot) ?? 0) !== myWipeGen) {
+    throw new Error("P2P-ключи слота были очищены");
+  }
   if (markDelivered) {
     markOwnKeyOfferSent(slot, peerId);
   }
@@ -605,6 +725,7 @@ export async function acceptKeyOffer(
   peerId: number,
   peerPubKey: string,
 ): Promise<{ replyOffer: string | null }> {
+  const myWipeGen = slotWipeGeneration.get(slot) ?? 0;
   const subtle = requireSubtle();
   // Validate peer SPKI before persisting.
   await subtle.importKey(
@@ -614,6 +735,9 @@ export async function acceptKeyOffer(
     false,
     [],
   );
+  if ((slotWipeGeneration.get(slot) ?? 0) !== myWipeGen) {
+    throw new Error("P2P-ключи слота были очищены");
+  }
   const store = readStore();
   const key = peerStorageKey(slot, peerId);
   const existing = store[key];
@@ -626,17 +750,23 @@ export async function acceptKeyOffer(
         existing.replySentToPeerPub === peerPubKey ||
         (existing.ownOfferDelivered === undefined && !existing.peerPubSpki)),
   );
-  const own = await ensureOwnPair(slot, peerId);
+  const own = await ensureOwnPair(slot, peerId, false, myWipeGen);
+  if ((slotWipeGeneration.get(slot) ?? 0) !== myWipeGen) {
+    throw new Error("P2P-ключи слота были очищены");
+  }
   const freshStore = readStore();
   const current = freshStore[key] ?? own;
   const prevPeer = current.peerPubSpki;
+  const peerChanged = prevPeer !== peerPubKey;
   const peerHistory =
-    prevPeer && prevPeer !== peerPubKey
+    prevPeer && peerChanged
       ? pushUniqueKey(current.peerHistory, prevPeer, (k) => k, peerPubKey)
       : current.peerHistory?.filter((k) => k !== peerPubKey);
   freshStore[key] = {
     ...current,
     peerPubSpki: peerPubKey,
+    // Any new/changed peer key invalidates prior out-of-band verification (MITM protection).
+    ...(peerChanged ? { verifiedPeerPubSpki: undefined, verifiedFingerprint: undefined } : {}),
     ownOfferDelivered: alreadyDeliveredOwn,
     ...(peerHistory?.length ? { peerHistory } : {}),
   };

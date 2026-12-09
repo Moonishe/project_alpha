@@ -36,6 +36,7 @@ const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PASSCODE_FILE_BYTES: u64 = 64 * 1024;
 const PBKDF2_ITERS: u32 = 100_000;
 const SALT_BYTES: usize = 16;
+const PEPPER_BYTES: usize = 32;
 const MIN_PASSCODE_LEN: usize = 4;
 const MAX_PASSCODE_LEN: usize = 32;
 const ALLOWED_AUTOLOCK: &[u16] = &[0, 1, 5, 15, 30, 60];
@@ -90,6 +91,80 @@ fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SealedPepper {
+    pub enc: String,
+    pub data: String,
+}
+
+pub(crate) fn create_sealed_pepper() -> Result<(Vec<u8>, SealedPepper), UiError> {
+    let mut pepper = vec![0u8; PEPPER_BYTES];
+    rand::fill(pepper.as_mut_slice());
+    let (enc, data) = match seal_bytes(&pepper) {
+        Ok(pair) => pair,
+        Err(err) => {
+            zeroize_bytes(&mut pepper);
+            return Err(err);
+        }
+    };
+    Ok((
+        pepper,
+        SealedPepper {
+            enc: enc.to_owned(),
+            data,
+        },
+    ))
+}
+
+pub(crate) fn derive_peppered_pin_hash(
+    candidate: &[u8],
+    salt: &[u8],
+    pepper: &[u8],
+    iterations: u32,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(pepper).expect("HMAC accepts any key");
+    mac.update(candidate);
+    let mut key_material = mac.finalize().into_bytes();
+    let out = pbkdf2_sha256(&key_material, salt, iterations);
+    zeroize_bytes(&mut key_material);
+    out
+}
+
+pub(crate) fn verify_optional_peppered_hash(
+    candidate: &[u8],
+    salt: &[u8],
+    expected: &[u8],
+    pepper: Option<&SealedPepper>,
+    iterations: u32,
+) -> bool {
+    if expected.len() != 32 {
+        return false;
+    }
+    let derived = match pepper {
+        Some(sp) => {
+            let Ok(mut raw_pepper) = unseal_bytes(&sp.enc, &sp.data) else {
+                return false;
+            };
+            let dk = derive_peppered_pin_hash(candidate, salt, &raw_pepper, iterations);
+            zeroize_bytes(&mut raw_pepper);
+            dk
+        }
+        None => pbkdf2_sha256(candidate, salt, iterations),
+    };
+    constant_time_eq(&derived, expected)
+}
+
+pub(crate) fn hash_pin_with_sealed_pepper(
+    candidate: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Result<([u8; 32], SealedPepper), UiError> {
+    let (mut pepper, sealed) = create_sealed_pepper()?;
+    let dk = derive_peppered_pin_hash(candidate, salt, &pepper, iterations);
+    zeroize_bytes(&mut pepper);
+    Ok((dk, sealed))
 }
 
 fn random_salt_hex() -> String {
@@ -419,8 +494,12 @@ struct AppPasscodeFile {
     version: u8,
     salt_hex: Option<String>,
     pin_hash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_pepper: Option<SealedPepper>,
     panic_salt_hex: Option<String>,
     panic_hash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panic_pepper: Option<SealedPepper>,
     #[serde(default)]
     auto_lock_minutes: u16,
     #[serde(default)]
@@ -585,11 +664,14 @@ impl AppPasscodeStore {
         let Ok(file) = serde_json::from_slice::<AppPasscodeFile>(&raw) else {
             return LoadedPasscode::Corrupt;
         };
-        if file.version != 1 {
+        if file.version != 1 && file.version != 2 {
+            return LoadedPasscode::Corrupt;
+        }
+        if file.version == 2 && file.pin_hash_hex.is_some() && file.pin_pepper.is_none() {
             return LoadedPasscode::Corrupt;
         }
         let panic_valid = match (&file.panic_salt_hex, &file.panic_hash_hex) {
-            (None, None) => true,
+            (None, None) => file.panic_pepper.is_none(),
             (Some(ps), Some(ph)) => is_valid_hex_bounded(ps, 8, 32) && is_valid_hex_bounded(ph, 32, 32),
             _ => false,
         };
@@ -681,16 +763,18 @@ impl AppPasscodeStore {
         };
         let salt_hex = random_salt_hex();
         let salt_bytes = hex::decode(&salt_hex).expect("valid hex salt");
-        let pin_hash = pbkdf2_sha256(clean_pin.as_bytes(), &salt_bytes, PBKDF2_ITERS);
+        let (pin_hash, pin_pepper) =
+            hash_pin_with_sealed_pepper(clean_pin.as_bytes(), &salt_bytes, PBKDF2_ITERS)?;
         let pin_hash_hex = hex::encode(pin_hash);
 
-        let (panic_salt_hex, panic_hash_hex) = if let Some(ref p) = clean_panic {
+        let (panic_salt_hex, panic_hash_hex, panic_pepper) = if let Some(ref p) = clean_panic {
             let ps_hex = random_salt_hex();
             let ps_bytes = hex::decode(&ps_hex).expect("valid hex salt");
-            let ph = pbkdf2_sha256(p.as_bytes(), &ps_bytes, PBKDF2_ITERS);
-            (Some(ps_hex), Some(hex::encode(ph)))
+            let (ph, pp) =
+                hash_pin_with_sealed_pepper(p.as_bytes(), &ps_bytes, PBKDF2_ITERS)?;
+            (Some(ps_hex), Some(hex::encode(ph)), Some(pp))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let mut rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -701,12 +785,17 @@ impl AppPasscodeStore {
                 "Сначала разблокируйте приложение код-паролем",
             ));
         }
-        let (final_ps, final_ph) = if panic_pin.is_none() {
+        let (final_ps, final_ph, final_pp) = if panic_pin.is_none() {
             if let LoadedPasscode::Ok(ref prev) = existing {
                 if let (Some(ps_hex), Some(ph_hex)) = (&prev.panic_salt_hex, &prev.panic_hash_hex) {
                     if let (Ok(ps_bytes), Ok(ph_bytes)) = (hex::decode(ps_hex), hex::decode(ph_hex)) {
-                        let candidate = pbkdf2_sha256(clean_pin.as_bytes(), &ps_bytes, PBKDF2_ITERS);
-                        if constant_time_eq(&candidate, &ph_bytes) {
+                        if verify_optional_peppered_hash(
+                            clean_pin.as_bytes(),
+                            &ps_bytes,
+                            &ph_bytes,
+                            prev.panic_pepper.as_ref(),
+                            PBKDF2_ITERS,
+                        ) {
                             return Err(UiError::new(
                                 "PASSCODE_CONFLICT",
                                 "Основной код не может совпадать с сохранённым Panic-кодом",
@@ -714,12 +803,16 @@ impl AppPasscodeStore {
                         }
                     }
                 }
-                (prev.panic_salt_hex.clone(), prev.panic_hash_hex.clone())
+                (
+                    prev.panic_salt_hex.clone(),
+                    prev.panic_hash_hex.clone(),
+                    prev.panic_pepper.clone(),
+                )
             } else {
-                (None, None)
+                (None, None, None)
             }
         } else {
-            (panic_salt_hex, panic_hash_hex)
+            (panic_salt_hex, panic_hash_hex, panic_pepper)
         };
         if let LoadedPasscode::Ok(ref prev) = existing {
             if rt.cooldown_remaining(prev.cooldown_until_unix, now_unix_sec()) > 0 {
@@ -730,11 +823,13 @@ impl AppPasscodeStore {
             }
         }
         let file = AppPasscodeFile {
-            version: 1,
+            version: 2,
             salt_hex: Some(salt_hex),
             pin_hash_hex: Some(pin_hash_hex),
+            pin_pepper: Some(pin_pepper),
             panic_salt_hex: final_ps,
             panic_hash_hex: final_ph,
+            panic_pepper: final_pp,
             auto_lock_minutes: normalize_autolock(auto_lock_minutes),
             failed_attempts: 0,
             cooldown_until_unix: 0,
@@ -801,8 +896,10 @@ impl AppPasscodeStore {
             version: 1,
             salt_hex: Some(salt_hex.to_ascii_lowercase()),
             pin_hash_hex: Some(pin_hash_hex.to_ascii_lowercase()),
+            pin_pepper: None,
             panic_salt_hex: valid_panic.0,
             panic_hash_hex: valid_panic.1,
+            panic_pepper: None,
             auto_lock_minutes: normalize_autolock(auto_lock_minutes),
             failed_attempts: 0,
             cooldown_until_unix: 0,
@@ -857,6 +954,7 @@ impl AppPasscodeStore {
         };
         file.panic_salt_hex = None;
         file.panic_hash_hex = None;
+        file.panic_pepper = None;
         self.save_locked(&file)?;
         Ok(self.status_from(&LoadedPasscode::Ok(file), &rt))
     }
@@ -949,25 +1047,64 @@ impl AppPasscodeStore {
                 cooldown_remaining_sec: 0,
             };
         };
-        let derived_pin = pbkdf2_sha256(candidate.as_bytes(), &salt, PBKDF2_ITERS);
-        let pin_ok = constant_time_eq(&derived_pin, &expected_pin);
+        let pin_ok = verify_optional_peppered_hash(
+            candidate.as_bytes(),
+            &salt,
+            &expected_pin,
+            file.pin_pepper.as_ref(),
+            PBKDF2_ITERS,
+        );
 
         // Always derive panic hash when configured so PIN vs panic timing stays symmetric.
         let mut panic_ok = false;
         if let (Some(ps_hex), Some(ph_hex)) = (&file.panic_salt_hex, &file.panic_hash_hex) {
             if let (Ok(ps), Ok(expected_panic)) = (hex::decode(ps_hex), hex::decode(ph_hex)) {
-                let derived_panic = pbkdf2_sha256(candidate.as_bytes(), &ps, PBKDF2_ITERS);
-                panic_ok = constant_time_eq(&derived_panic, &expected_panic);
+                panic_ok = verify_optional_peppered_hash(
+                    candidate.as_bytes(),
+                    &ps,
+                    &expected_panic,
+                    file.panic_pepper.as_ref(),
+                    PBKDF2_ITERS,
+                );
             }
         }
 
         if pin_ok || panic_ok {
-            if pin_ok {
-                rt.unlocked = true;
-            }
+            // Panic PIN MUST explicitly revoke any prior unlocked state so protected
+            // passcode mutations (`set`, `clear`, `clear_panic`) stay locked.
+            rt.unlocked = pin_ok;
             rt.clear_failures();
             file.failed_attempts = 0;
             file.cooldown_until_unix = 0;
+            // Transparently upgrade legacy unpeppered v1 verifiers to OS-sealed v2 on match.
+            if pin_ok && file.pin_pepper.is_none() {
+                let new_salt_hex = random_salt_hex();
+                if let Ok(new_salt) = hex::decode(&new_salt_hex) {
+                    if let Ok((new_hash, new_pepper)) = hash_pin_with_sealed_pepper(
+                        candidate.as_bytes(),
+                        &new_salt,
+                        PBKDF2_ITERS,
+                    ) {
+                        file.version = 2;
+                        file.salt_hex = Some(new_salt_hex);
+                        file.pin_hash_hex = Some(hex::encode(new_hash));
+                        file.pin_pepper = Some(new_pepper);
+                    }
+                }
+            } else if panic_ok && file.panic_pepper.is_none() {
+                let new_ps_hex = random_salt_hex();
+                if let Ok(new_ps) = hex::decode(&new_ps_hex) {
+                    if let Ok((new_ph, new_pp)) = hash_pin_with_sealed_pepper(
+                        candidate.as_bytes(),
+                        &new_ps,
+                        PBKDF2_ITERS,
+                    ) {
+                        file.panic_salt_hex = Some(new_ps_hex);
+                        file.panic_hash_hex = Some(hex::encode(new_ph));
+                        file.panic_pepper = Some(new_pp);
+                    }
+                }
+            }
             let _ = self.save_locked(&file);
             return AppPasscodeVerifyResult {
                 outcome: if pin_ok { "ok" } else { "panic" }.to_owned(),
@@ -1181,5 +1318,41 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir_fault);
+    }
+
+    #[test]
+    fn panic_pin_revokes_unlocked_state_and_v1_migrates_to_peppered_v2() {
+        let dir = tmp_dir("panic_revokes_and_v2");
+        let store = AppPasscodeStore::new(dir.clone());
+        store.set("1234", 5, Some("9999")).unwrap();
+        // Verify main PIN -> unlocked; then verify Panic PIN -> MUST re-lock store.
+        assert_eq!(store.verify("1234").outcome, "ok");
+        assert_eq!(store.verify("9999").outcome, "panic");
+        assert_eq!(store.clear().unwrap_err().code, "PASSCODE_LOCKED");
+        assert_eq!(store.set("5678", 5, None).unwrap_err().code, "PASSCODE_LOCKED");
+        assert_eq!(store.clear_panic().unwrap_err().code, "PASSCODE_LOCKED");
+        // Verify stored file is v2 with OS-sealed pepper (not plain PBKDF2).
+        let raw = fs::read_to_string(dir.join(PASSCODE_FILE)).unwrap();
+        let parsed: AppPasscodeFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.version, 2);
+        assert!(parsed.pin_pepper.is_some());
+        assert!(parsed.panic_pepper.is_some());
+
+        // Legacy v1 migration -> transparently upgrades to v2 on first valid verify.
+        let dir_v1 = tmp_dir("v1_upgrade");
+        let store_v1 = AppPasscodeStore::new(dir_v1.clone());
+        let salt = "11223344556677881122334455667788";
+        let hash = hex::encode(pbkdf2_sha256(b"2468", &hex::decode(salt).unwrap(), PBKDF2_ITERS));
+        store_v1.migrate_legacy(salt, &hash, None, None, 5).unwrap();
+        assert_eq!(store_v1.verify("2468").outcome, "ok");
+        let upgraded: AppPasscodeFile =
+            serde_json::from_slice(&fs::read(dir_v1.join(PASSCODE_FILE)).unwrap()).unwrap();
+        assert_eq!(upgraded.version, 2);
+        assert!(upgraded.pin_pepper.is_some());
+        assert_eq!(store_v1.verify("2468").outcome, "ok");
+        assert_eq!(store_v1.verify("0000").outcome, "wrong");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_v1);
     }
 }

@@ -721,7 +721,13 @@ function hostsMatchForLabel(labelHost: string, targetHost: string): boolean {
   if (isIpHost(labelHost) || isIpHost(targetHost)) {
     return stripIpv6Brackets(labelHost) === stripIpv6Brackets(targetHost);
   }
-  return registrableDomain(labelHost) === registrableDomain(targetHost);
+  const normLabel = normalizeHost(labelHost);
+  const normTarget = normalizeHost(targetHost);
+  if (!normLabel || !normTarget) return false;
+  // Without a complete ICANN+private PSL, require exact normalized host equality so
+  // unrelated sites sharing any unlisted public/private suffix (e.g. `com.es`, `uk.com`)
+  // can never bypass the label-host-mismatch warning.
+  return normLabel === normTarget;
 }
 
 function isHostInList(host: string, list: readonly string[] | ReadonlySet<string>): boolean {

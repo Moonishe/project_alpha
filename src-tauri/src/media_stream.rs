@@ -124,7 +124,11 @@ pub fn parse_http_range(header: Option<&str>, total: u64) -> Result<ByteRange, (
             partial: end + 1 < total,
         });
     };
-    let spec = raw.strip_prefix("bytes=").ok_or(())?.trim();
+    let (unit, rest) = raw.split_once('=').ok_or(())?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(());
+    }
+    let spec = rest.trim();
     // Multi-range requests are rejected in favor of a single clamped range.
     if spec.contains(',') {
         return Err(());
@@ -760,5 +764,17 @@ mod tests {
         assert!(!slot_dir.exists(), "deleted parent media/<slot> dir must NOT be resurrected");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_http_range_accepts_case_insensitive_bytes_unit() {
+        let r1 = parse_http_range(Some("Bytes=0-99"), 500).unwrap();
+        assert_eq!((r1.start, r1.end, r1.partial), (0, 99, true));
+        let r2 = parse_http_range(Some("BYTES=10-20"), 500).unwrap();
+        assert_eq!((r2.start, r2.end, r2.partial), (10, 20, true));
+        let r3 = parse_http_range(Some("bYtEs=-50"), 500).unwrap();
+        assert_eq!((r3.start, r3.end, r3.partial), (450, 499, true));
+        assert!(parse_http_range(Some("items=0-9"), 500).is_err());
+        assert!(parse_http_range(Some("bytes =0-9"), 500).is_err());
     }
 }

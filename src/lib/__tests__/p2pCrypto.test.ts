@@ -7,8 +7,11 @@ import {
   decryptTimeCapsule,
   encryptInvisibleInk,
   encryptTimeCapsule,
+  getPeerKeyFingerprint,
   hasPeerKey,
+  isPeerKeyVerified,
   parseP2pEnvelope,
+  verifyPeerKey,
 } from "../p2pCrypto";
 
 afterEach(() => {
@@ -30,6 +33,14 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
     if (!bobEnv || bobEnv.kind !== "key") return;
 
     await acceptKeyOffer("alice", 200, bobEnv.pubKey);
+    // Out-of-band safety fingerprint matches on both peers and is required before encrypting.
+    const aliceFp = await getPeerKeyFingerprint("alice", 200);
+    const bobFp = await getPeerKeyFingerprint("bob", 100);
+    expect(aliceFp).toBeTruthy();
+    expect(aliceFp).toBe(bobFp);
+    await expect(encryptInvisibleInk("alice", 200, "секретный текст")).rejects.toThrow(/отпечаток/i);
+    await verifyPeerKey("alice", 200, aliceFp!);
+    await verifyPeerKey("bob", 100, bobFp!);
 
     const sealed = await encryptInvisibleInk("alice", 200, "секретный текст");
     const parsedInk = parseP2pEnvelope(sealed);
@@ -53,6 +64,8 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
     if (!aKey || aKey.kind !== "key" || !bKey || bKey.kind !== "key") return;
     await acceptKeyOffer("alice", 200, bKey.pubKey);
     await acceptKeyOffer("bob", 100, aKey.pubKey);
+    await verifyPeerKey("alice", 200);
+    await verifyPeerKey("bob", 100);
 
     const unlockAt = 1_800_000_120;
     const raw = await encryptTimeCapsule("alice", 200, "привет из прошлого", unlockAt);
@@ -78,6 +91,8 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
     if (!a1 || a1.kind !== "key" || !b1 || b1.kind !== "key") return;
     await acceptKeyOffer("alice", 200, b1.pubKey);
     await acceptKeyOffer("bob", 100, a1.pubKey);
+    await verifyPeerKey("alice", 200);
+    await verifyPeerKey("bob", 100);
 
     const oldInk = parseP2pEnvelope(await encryptInvisibleInk("alice", 200, "история до ротации"));
     const unlockAt = 1_800_000_500;
@@ -92,6 +107,10 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
     if (!a2 || a2.kind !== "key" || !b2 || b2.kind !== "key") return;
     await acceptKeyOffer("alice", 200, b2.pubKey);
     await acceptKeyOffer("bob", 100, a2.pubKey);
+    // Rotating/replacing keys invalidates prior verification until re-verified out-of-band.
+    expect(isPeerKeyVerified("alice", 200)).toBe(false);
+    await verifyPeerKey("alice", 200);
+    await verifyPeerKey("bob", 100);
 
     // Historical messages still decrypt for both sender and recipient.
     expect(await decryptInvisibleInk("bob", 100, oldInk)).toBe("история до ротации");
@@ -217,6 +236,48 @@ describe("p2pCrypto ECDH + AES-GCM invisible ink & time capsule", () => {
       clearP2pKeysForSlot("alice");
       clearP2pKeysForSlot("bob");
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("blocks encryption on unverified MITM key substitution and rejects mismatched fingerprints", async () => {
+    const aOffer = parseP2pEnvelope(await createKeyOffer("alice", 500));
+    const bOffer = parseP2pEnvelope(await createKeyOffer("bob", 501));
+    const malloryOffer = parseP2pEnvelope(await createKeyOffer("mallory", 502));
+    if (
+      !aOffer || aOffer.kind !== "key" ||
+      !bOffer || bOffer.kind !== "key" ||
+      !malloryOffer || malloryOffer.kind !== "key"
+    ) {
+      return;
+    }
+    try {
+      await acceptKeyOffer("alice", 500, bOffer.pubKey);
+      const legitimateFp = await getPeerKeyFingerprint("alice", 500);
+      await expect(verifyPeerKey("alice", 500, "0000-0000-0000-0000")).rejects.toThrow(/не совпадает/i);
+      await verifyPeerKey("alice", 500, legitimateFp!);
+      expect(isPeerKeyVerified("alice", 500)).toBe(true);
+
+      // MITM swaps peer key offer -> verification MUST reset and encryption MUST fail closed.
+      await acceptKeyOffer("alice", 500, malloryOffer.pubKey);
+      expect(isPeerKeyVerified("alice", 500)).toBe(false);
+      await expect(encryptInvisibleInk("alice", 500, "secret")).rejects.toThrow(/отпечаток/i);
+
+      // Clearing a slot in Tauri mode MUST scrub plaintext localStorage copies so keys cannot resurrect.
+      const win = globalThis as unknown as Record<string, unknown>;
+      const prevTauri = win.__TAURI_INTERNALS__;
+      win.__TAURI_INTERNALS__ = {};
+      try {
+        expect(clearP2pKeysForSlot("alice")).toBe(true);
+        expect(hasPeerKey("alice", 500)).toBe(false);
+      } finally {
+        if (prevTauri === undefined) {
+          delete win.__TAURI_INTERNALS__;
+        } else {
+          win.__TAURI_INTERNALS__ = prevTauri;
+        }
+      }
+    } finally {
+      clearP2pKeysForSlot("mallory");
     }
   });
 });

@@ -20,12 +20,12 @@ describe("linkGuard assessWebLink", () => {
     });
     expect(
       assessWebLink({
-        href: "https://sub.example.com/path",
+        href: "https://example.com/path",
         label: "https://example.com/other",
       }),
     ).toEqual({
       kind: "allow",
-      href: "https://sub.example.com/path",
+      href: "https://example.com/path",
     });
   });
 
@@ -386,5 +386,33 @@ describe("isPrivateOrLocalHost and parseDomainListSnapshot", () => {
     const cleaned = cleanTextWithEntities(text, [], (u) => cleaner.clean(u));
     expect(performance.now() - t0).toBeLessThan(250);
     expect(cleaned.text).toBe(`https://example.com/a${")".repeat(20_000)}`);
+  });
+
+  it("flags label-host-mismatch for independent domains sharing a multi-label ccTLD absent from PSL", () => {
+    const decision = assessWebLink({
+      href: "https://attacker.com.es/",
+      label: "https://bank.com.es/",
+    });
+    expect(decision).toEqual({
+      kind: "confirm",
+      href: "https://attacker.com.es/",
+      host: "attacker.com.es",
+      reasons: ["label-host-mismatch"],
+    });
+    const suffixLabel = assessWebLink({
+      href: "https://attacker.com.es/",
+      label: "https://com.es/",
+    });
+    expect(suffixLabel.kind).toBe("confirm");
+    const privateSuffix = assessWebLink(
+      { href: "https://attacker.uk.com/", label: "https://uk.com/" },
+      { mode: "strict" },
+    );
+    expect(privateSuffix).toEqual({
+      kind: "confirm",
+      href: "https://attacker.uk.com/",
+      host: "attacker.uk.com",
+      reasons: ["label-host-mismatch"],
+    });
   });
 });

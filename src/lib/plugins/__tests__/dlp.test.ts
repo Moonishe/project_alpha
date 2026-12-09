@@ -91,4 +91,22 @@ describe("plugin DLP secret, phone & login-code protection", () => {
     const res = await checkPluginOutboundDlp("p1", "P1", "sendMessage", text);
     expect(res.decision).toBe("deny");
   });
+
+  it("detects a >32 KB JWT, scans dot-less eyJ floods linearly, and fails closed past 512 KB", async () => {
+    const hugeJwt = `eyJ${"A".repeat(20_000)}.eyJ${"B".repeat(20_000)}.${"C".repeat(20)}`;
+    expect(hugeJwt.length).toBeGreaterThan(32_768);
+    const findings = scanPluginDlp(`prefix ${hugeJwt} suffix`);
+    expect(findings.some((f) => f.kind === "jwt")).toBe(true);
+
+    // 524 KB dot-less `eyJAAAAAAAAAA-` flood must finish in linear time (no O(n^2) regex blowup).
+    const flood = "eyJAAAAAAAAAA-".repeat(37_449);
+    const t0 = performance.now();
+    expect(scanPluginDlp(flood)).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(150);
+
+    // Padding past 512 KB with a trailing private key must fail closed rather than auto-allowing.
+    const paddedSecret = `${"x".repeat(512 * 1024)}\n-----BEGIN PRIVATE KEY-----`;
+    const blocked = await checkPluginOutboundDlp("p1", "P1", "sendMessage", paddedSecret);
+    expect(blocked.decision).toBe("deny");
+  });
 });

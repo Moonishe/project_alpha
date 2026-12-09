@@ -127,4 +127,28 @@ describe("MediaViewer error and loading exclusivity", () => {
     expect(container.querySelector(".viewer-nav.viewer-prev.glass-surface")).not.toBeNull();
     expect(container.querySelector(".viewer-nav.viewer-next.glass-surface")).not.toBeNull();
   });
+
+  it("includes video[controls] in the Tab focus trap so focus wraps back to the first control", async () => {
+    const { container } = render(MediaViewer, {
+      props: {
+        viewer: {
+          video: true,
+          src: "blob:mock-video",
+          loading: false,
+          error: "",
+          size: 4096,
+          message: makeMessage(4, { kind: "video" }),
+        },
+        onclose: vi.fn(),
+      },
+    });
+    const video = container.querySelector("video[controls]") as HTMLVideoElement | null;
+    expect(video).not.toBeNull();
+    const firstBtn = container.querySelector(".viewer-toolbar button:not([disabled])") as HTMLButtonElement | null;
+    expect(firstBtn).not.toBeNull();
+    video!.focus();
+    expect(document.activeElement).toBe(video);
+    await fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(firstBtn);
+  });
 });

@@ -326,6 +326,26 @@ export function getPasscodeState(): PasscodeState {
 let passcodeSetEpoch = 0;
 let passcodeClearEpoch = 0;
 let panicClearEpoch = 0;
+let backendMutationTail: Promise<void> = Promise.resolve();
+
+/** Serializes Tauri passcode mutations in strict FIFO order, reserving each
+ * slot synchronously before any async import/IPC work begins. */
+function enqueueBackendMutation<T>(task: () => Promise<T>): Promise<T> {
+  const prev = backendMutationTail;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  backendMutationTail = prev.then(() => gate);
+  return (async () => {
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  })();
+}
 
 export async function setPasscode(
   pin: string,
@@ -345,6 +365,25 @@ export async function setPasscode(
     if (cleanPanic === cleanPin) {
       throw new Error("Код паники должен отличаться от основного код-пароля");
     }
+  }
+
+  if (hasTauriBackend()) {
+    const normAutoLock = normalizeAutoLock(autoLockMinutes);
+    const panicArg =
+      panicPin !== undefined ? (cleanPanic || "") : options?.keepExistingPanic ? undefined : "";
+    return enqueueBackendMutation(async () => {
+      const { api } = await import("./ipc");
+      const st = await api.appPasscodeSet(cleanPin, normAutoLock, panicArg);
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        }
+      } catch {
+        // Best-effort scrub once Rust store owns the passcode.
+      }
+      return cacheBackendStatus(st);
+    });
   }
 
   const mySetEpoch = ++passcodeSetEpoch;
@@ -386,32 +425,6 @@ export async function setPasscode(
     panicHashHex = null;
   }
 
-  if (hasTauriBackend()) {
-    const { api } = await import("./ipc");
-    const st = await api.appPasscodeSet(
-      cleanPin,
-      normalizeAutoLock(autoLockMinutes),
-      panicPin !== undefined ? (panicPin?.trim() || "") : options?.keepExistingPanic ? undefined : "",
-    );
-    if (myClearEpoch !== passcodeClearEpoch) {
-      // A concurrent clearPasscode() ran while appPasscodeSet was in flight: do not
-      // resurrect backend cache as enabled, and re-clear backend best-effort.
-      void api.appPasscodeClear().catch(() => {});
-      throw new Error("Код-пароль был сброшен во время сохранения");
-    }
-    if (mySetEpoch !== passcodeSetEpoch) {
-      throw new Error("Код-пароль был изменён во время сохранения, повторите попытку");
-    }
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.removeItem(STORAGE_KEY);
-        localStorage.removeItem(LEGACY_STORAGE_KEY);
-      }
-    } catch {
-      // Best-effort scrub once Rust store owns the passcode.
-    }
-    return cacheBackendStatus(st);
-  }
   const payload: StoredPasscode = {
     version: 1,
     saltHex,
@@ -428,15 +441,14 @@ export async function setPasscode(
   return getPasscodeState();
 }
 
-export function setPasscodeAutoLock(minutes: AutoLockMinutes): PasscodeState {
+export async function setPasscodeAutoLock(minutes: AutoLockMinutes): Promise<PasscodeState> {
   const norm = normalizeAutoLock(minutes);
-  if (hasTauriBackend() && backendStatusCache) {
-    backendStatusCache = { ...backendStatusCache, autoLockMinutes: norm };
-    void import("./ipc")
-      .then(({ api }) => api.appPasscodeSetAutolock(norm))
-      .then((st) => cacheBackendStatus(st))
-      .catch(() => {});
-    return getPasscodeState();
+  if (hasTauriBackend()) {
+    return enqueueBackendMutation(async () => {
+      const { api } = await import("./ipc");
+      const st = await api.appPasscodeSetAutolock(norm);
+      return cacheBackendStatus(st);
+    });
   }
   const stored = readStored();
   if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
@@ -451,21 +463,22 @@ export function setPasscodeAutoLock(minutes: AutoLockMinutes): PasscodeState {
   return getPasscodeState();
 }
 
-export function clearPasscode(): PasscodeState {
+export async function clearPasscode(): Promise<PasscodeState> {
   passcodeClearEpoch += 1;
   if (hasTauriBackend()) {
-    backendStatusCache = {
-      enabled: false,
-      hasPanicCode: false,
-      autoLockMinutes: 0,
-      failedAttempts: 0,
-      cooldownRemainingSec: 0,
-      corrupt: false,
-    };
-    void import("./ipc")
-      .then(({ api }) => api.appPasscodeClear())
-      .then((st) => cacheBackendStatus(st))
-      .catch(() => {});
+    return enqueueBackendMutation(async () => {
+      const { api } = await import("./ipc");
+      const st = await api.appPasscodeClear();
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore legacy storage removal errors once Rust store acknowledged clear.
+      }
+      return cacheBackendStatus(st);
+    });
   }
   try {
     if (typeof localStorage !== "undefined") {
@@ -478,15 +491,14 @@ export function clearPasscode(): PasscodeState {
   return getPasscodeState();
 }
 
-export function clearPanicCode(): PasscodeState {
+export async function clearPanicCode(): Promise<PasscodeState> {
   panicClearEpoch += 1;
-  if (hasTauriBackend() && backendStatusCache) {
-    backendStatusCache = { ...backendStatusCache, hasPanicCode: false };
-    void import("./ipc")
-      .then(({ api }) => api.appPasscodeClearPanic())
-      .then((st) => cacheBackendStatus(st))
-      .catch(() => {});
-    return getPasscodeState();
+  if (hasTauriBackend()) {
+    return enqueueBackendMutation(async () => {
+      const { api } = await import("./ipc");
+      const st = await api.appPasscodeClearPanic();
+      return cacheBackendStatus(st);
+    });
   }
   const stored = readStored();
   if (!stored) return { enabled: false, hasPanicCode: false, autoLockMinutes: 0 };
@@ -503,6 +515,10 @@ export function clearPanicCode(): PasscodeState {
 }
 
 export async function verifyPasscode(input: string): Promise<"ok" | "panic" | "wrong"> {
+  if (hasTauriBackend()) {
+    const { outcome } = await verifyPasscodeDetailed(input);
+    return outcome === "cooldown" ? "wrong" : outcome;
+  }
   const mySetEpoch = passcodeSetEpoch;
   const myClearEpoch = passcodeClearEpoch;
   const myPanicClearEpoch = panicClearEpoch;
