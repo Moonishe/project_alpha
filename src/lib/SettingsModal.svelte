@@ -7,6 +7,7 @@
   import Avatar from "./Avatar.svelte";
   import HoldDescriptionPopover from "./HoldDescriptionPopover.svelte";
   import GlassColorPicker from "./GlassColorPicker.svelte";
+  import SettingsAccordionCard from "./SettingsAccordionCard.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
@@ -394,6 +395,107 @@
   let protectionOpen = $state(false);
   let allowlistOpen = $state(false);
   let adblockDetailsOpen = $state(false);
+
+  const ACCORDION_STORAGE_KEY = "pa.settings.sections.v1";
+  const DEFAULT_SECTION_OPEN: Record<string, boolean> = {
+    // Appearance: Glass & Palette open by default; secondary visual modules collapsed
+    "appearance-glass": true,
+    "appearance-icons": false,
+    "appearance-motion": false,
+    "appearance-typing": false,
+    // Interface: Folders & Dialog List open by default; deep sub-systems collapsed
+    "interface-folders": true,
+    "interface-messages": false,
+    "interface-rounds": false,
+    "interface-context": false,
+    "interface-gestures": false,
+    // Tools: Sending & Auto-Archive open by default; heavy services collapsed
+    "tools-sending": true,
+    "tools-translation": false,
+    "tools-media": false,
+    "tools-utils": false,
+    // Memory & Network: Storage open by default; Proxy/Launch/Media collapsed
+    "memory-storage": true,
+    "memory-network": false,
+    "memory-launch": false,
+    "memory-media": false,
+    // Account: Device spoofing & Backup collapsed by default
+    "account-device": false,
+    "account-backup": false,
+  };
+
+  const TAB_SECTION_KEYS: Record<SettingsTab, readonly string[]> = {
+    privacy: ["ghost", "access", "protection"],
+    appearance: ["appearance-glass", "appearance-icons", "appearance-motion", "appearance-typing"],
+    interface: ["interface-folders", "interface-messages", "interface-rounds", "interface-context", "interface-gestures"],
+    tools: ["tools-sending", "tools-translation", "tools-media", "tools-utils"],
+    memory: ["memory-storage", "memory-network", "memory-launch", "memory-media"],
+    account: ["account-device", "account-backup"],
+  };
+
+  function loadSessionSectionOpen(): Record<string, boolean> {
+    const base = { ...DEFAULT_SECTION_OPEN };
+    try {
+      const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem(ACCORDION_STORAGE_KEY) : null;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        for (const key of Object.keys(base)) {
+          if (typeof parsed[key] === "boolean") base[key] = parsed[key];
+        }
+      }
+    } catch {
+      /* ignore sessionStorage access issues */
+    }
+    return base;
+  }
+
+  let sectionOpen = $state<Record<string, boolean>>(loadSessionSectionOpen());
+
+  function persistSessionSectionOpen() {
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.setItem(ACCORDION_STORAGE_KEY, JSON.stringify(sectionOpen));
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function isSectionOpen(key: string): boolean {
+    if (normalizedQuery) return Boolean(searchOpenKeys[key]);
+    return Boolean(sectionOpen[key]);
+  }
+
+  function toggleSection(key: string) {
+    if (normalizedQuery) {
+      searchOpenKeys = { ...searchOpenKeys, [key]: !searchOpenKeys[key] };
+      return;
+    }
+    sectionOpen[key] = !sectionOpen[key];
+    persistSessionSectionOpen();
+  }
+
+  const activeTabAnyOpen = $derived.by(() => {
+    const keys = TAB_SECTION_KEYS[activeTab];
+    if (activeTab === "privacy") {
+      return ghostOpen || accessOpen || protectionOpen;
+    }
+    return keys.some((k) => Boolean(sectionOpen[k]));
+  });
+
+  function toggleAllSectionsInActiveTab() {
+    const expand = !activeTabAnyOpen;
+    if (activeTab === "privacy") {
+      ghostOpen = expand;
+      accessOpen = expand;
+      protectionOpen = expand;
+      return;
+    }
+    for (const k of TAB_SECTION_KEYS[activeTab]) {
+      sectionOpen[k] = expand;
+    }
+    persistSessionSectionOpen();
+  }
   let prevStageBg = $state("");
   let previewAtmSeq = $state(0);
   let previewAtmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -693,6 +795,77 @@
   const railInitial = $derived((me.name?.trim()?.[0] || "A").toUpperCase());
   const netQuickLabel = $derived(privacy?.tgWsProxyEnabled ? "WS-обход" : privacy?.proxyEnabled ? "Прокси" : "Напрямую");
   const iconPackQuickLabel = $derived(ICON_PACK_OPTIONS.find((option) => option.id === prefs.iconPack)?.label ?? "Стандартные");
+
+  // Live compact summary pills shown on collapsed accordion headers
+  const glassTierLabel = $derived(
+    prefs.glassTier === "realistic" ? "Реалистичный" : prefs.glassTier === "natural" ? "Естественный" : "Мягкий",
+  );
+  const appearanceGlassPill = $derived(
+    prefs.highQuality ? `${glassTierLabel} · ${prefs.glassTransparency}%` : "Эко-режим",
+  );
+  const appearanceIconsPill = $derived(
+    `${iconPackQuickLabel} · ${bubblePctToPx(prefs.bubbleRadiusPct).outer}px`,
+  );
+  const pressStyleLabel = $derived(
+    prefs.pressStyle === "jelly" ? "Желе" : prefs.pressStyle === "spring" ? "Пружина" : "Мягко",
+  );
+  const appearanceMotionPill = $derived(`${pressStyleLabel} · ${prefs.textScalePct}%`);
+  const appearanceTypingPill = $derived(
+    prefs.neuralTyping.enabled
+      ? (NEURAL_PRESETS.find((p) => p.id === prefs.neuralTyping.preset)?.name ?? "Свой")
+      : "Выкл",
+  );
+  const interfaceFoldersPill = $derived(
+    `${prefs.folderPosition === "side" ? "Сбоку" : "Сверху"} · ${listDensityPctToMetrics(prefs.listDensityPct).rowHeight}px`,
+  );
+  const interfaceMessagesActiveCount = $derived(
+    [
+      prefs.antiSpamCollapse,
+      prefs.smartFloodCollapse,
+      prefs.inlineTextPreview,
+      prefs.inlineMathEnabled,
+      prefs.showForwardDate,
+      prefs.showReadTimeUnderMessage,
+      prefs.showForwardCount,
+      prefs.showMentionAvatars,
+      prefs.reactionsTotalMode !== "off",
+      prefs.chatWeekdayMode !== "off",
+    ].filter(Boolean).length,
+  );
+  const interfaceRoundsPill = $derived(
+    [
+      prefs.floatingRoundVideo ? "Плавающие" : null,
+      prefs.keywordRadarEnabled ? "Радар" : null,
+      prefs.localChannelsBarButton ? "Локальные" : null,
+    ]
+      .filter(Boolean)
+      .join(" · ") || "Базовые",
+  );
+  const toolsSendingPill = $derived(
+    `${prefs.undoSendEnabled ? `Отмена ${prefs.undoSendSeconds}с` : "Отмена выкл"} · ${prefs.autoArchiveEnabled ? "Архив вкл" : "Архив выкл"}`,
+  );
+  const toolsTranslationPill = $derived(
+    `${(privacy?.translationProvider || "google").toUpperCase()} · ${(privacy?.translationTargetLang || "ru").toUpperCase()}`,
+  );
+  const toolsMediaPill = $derived(
+    [
+      prefs.groqApiKey ? "Whisper" : null,
+      prefs.currencyLensEnabled ? "Валюты" : null,
+      prefs.betterPreviews ? "Превью" : null,
+      prefs.audioCrossfadeMs > 0 ? "Crossfade" : null,
+    ]
+      .filter(Boolean)
+      .join(" · ") || "Настроено",
+  );
+  const memoryStoragePill = $derived(
+    cacheBytes === null ? "Кэш …" : `Кэш: ${formatFileSize(cacheBytes)}`,
+  );
+  const memoryMediaPill = $derived(
+    `${prefs.stripMediaMetadata ? "EXIF: очистка" : "EXIF: сохр."} · JPEG ${prefs.defaultJpegQuality}%`,
+  );
+  const accountDevicePill = $derived(
+    DEVICE_PRESETS.find((p) => p.id === devicePreset)?.label ?? (deviceModelDraft.trim() || "Свой"),
+  );
 
   function onTabKeydown(event: KeyboardEvent, current: SettingsTab) {
     const idx = TABS.findIndex((t) => t.id === current);
@@ -1252,13 +1425,22 @@
 
   function selectTab(next: SettingsTab) {
     heldDesc = null;
-    if (searchQuery) searchQuery = "";
-    if (next === activeTab) return;
+    const clearedSearch = Boolean(searchQuery);
+    if (clearedSearch) searchQuery = "";
+    if (next === activeTab) {
+      if (clearedSearch) {
+        void tick().then(() => {
+          if (hubStageEl) hubStageEl.scrollTop = 0;
+        });
+      }
+      return;
+    }
     const prevIdx = TABS.findIndex((t) => t.id === activeTab);
     const nextIdx = TABS.findIndex((t) => t.id === next);
     tabDir = nextIdx >= prevIdx ? 1 : -1;
     activeTab = next;
     void tick().then(() => {
+      if (hubStageEl) hubStageEl.scrollTop = 0;
       railSpring?.sync(railEl?.querySelector<HTMLElement>(".rail-tab.on") ?? null);
       if (compactLayout) {
         railEl?.querySelector<HTMLElement>(".rail-tab.on")?.scrollIntoView({
@@ -1762,6 +1944,17 @@
                 <div class="stage-hero-title">{activeTabMeta.heroTitle}</div>
                 <p class="stage-hero-sub">{activeTabMeta.subtitle}</p>
               </div>
+              <button
+                type="button"
+                class="stage-fold-btn"
+                title={activeTabAnyOpen ? "Свернуть все разделы вкладки" : "Развернуть все разделы вкладки"}
+                onclick={toggleAllSectionsInActiveTab}
+              >
+                <span class="stage-fold-ico" class:collapsed={!activeTabAnyOpen} aria-hidden="true">
+                  <Icon name="chevron-down" size={13} />
+                </span>
+                <span>{activeTabAnyOpen ? "Свернуть все" : "Развернуть все"}</span>
+              </button>
             </div>
             <div class="quick-strip" aria-label="Быстрый обзор настроек">
               <button type="button" class="quick-chip" use:squish={{ scale: 0.95 }} use:glassShine onclick={ontoggleTheme}>
@@ -3086,8 +3279,19 @@
               </div>
             </div>
 
-            <div class="stage-section">
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="appearance-glass"
+              searchKey="appearance-glass"
+              searchNotes="стекло прозрачность блики текстуры режим атмосфера фон акцентная палитра цвет dwm windows тонирование собеседник"
+              title="Стекло, палитра и атмосфера"
+              subtitle="Режим стекла, прозрачность, блики, атмосфера фона и акцентный цвет"
+              icon="palette"
+              tone="violet"
+              pill={appearanceGlassPill}
+              pillActive={prefs.highQuality}
+              open={isSectionOpen("appearance-glass")}
+              ontoggle={() => toggleSection("appearance-glass")}
+            >
                 <label
                   class="pref-row compact"
                   use:holdDescription={{
@@ -3111,12 +3315,10 @@
                   />
                   <span class="os-switch" class:on={prefs.highQuality} aria-hidden="true"></span>
                 </label>
-              </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-cyan" aria-hidden="true"><Icon name="layers" size={13} /></span><span>Режим стекла</span></h3>
-              <div class="tier-list" class:dimmed={!prefs.highQuality} role="radiogroup" aria-label="Режим стекла">
+              <div class="sec-divider-head">Режим стекла</div>
+              <div class="acc-inner-pad">
+                <div class="tier-list" class:dimmed={!prefs.highQuality} role="radiogroup" aria-label="Режим стекла">
                 {#each TIERS as tier (tier.id)}
                   <button
                     type="button"
@@ -3138,11 +3340,9 @@
                     </span>
                   </button>
                 {/each}
+                </div>
               </div>
-            </div>
-
-            <div class="stage-section">
-              <div class="card-group" class:dimmed={!prefs.highQuality}>
+              <div class:dimmed={!prefs.highQuality}>
                 <div class="pref-stack">
                   <div class="range-head">
                     <label for="glass-transparency-pct" class="pref-title">Прозрачность стекла</label>
@@ -3189,10 +3389,7 @@
                   </div>
                 </div>
               </div>
-            </div>
-
-            <div class="stage-section">
-              <div class="card-group" class:dimmed={!prefs.highQuality}>
+              <div class:dimmed={!prefs.highQuality}>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Эффект бликов стекла</span>
@@ -3253,113 +3450,7 @@
                   </div>
                 </div>
               </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-violet" aria-hidden="true"><Icon name="hand" size={13} /></span><span>Тактильность (Glass Touch)</span></h3>
-              <div class="card-group">
-                <div class="pref-row wrap">
-                  <span class="pref-copy">
-                    <span class="pref-title">Стиль нажатия</span>
-                    <span class="pref-note">Отклик кнопок и карточек при клике</span>
-                  </span>
-                  <div class="segmented" role="radiogroup" aria-label="Стиль нажатия">
-                    {#each [["soft", "Мягко"], ["spring", "Пружина"], ["jelly", "Желе"], ["off", "Выкл"]] as [styleId, label] (styleId)}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={prefs.pressStyle === styleId}
-                        class:on={prefs.pressStyle === styleId}
-                        use:squish={{ scale: 0.94 }}
-                        onclick={() => {
-                          prefs.pressStyle = styleId as typeof prefs.pressStyle;
-                          commitVisual();
-                        }}
-                      >{label}</button>
-                    {/each}
-                  </div>
-                </div>
-                <div class="pref-row wrap">
-                  <span class="pref-copy">
-                    <span class="pref-title">Скорость анимаций</span>
-                    <span class="pref-note">Общий темп переходов и анимаций</span>
-                  </span>
-                  <div class="segmented" role="radiogroup" aria-label="Скорость анимаций">
-                    {#each [["fast", "Быстро"], ["normal", "Нормально"], ["smooth", "Плавно"]] as [speedId, label] (speedId)}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={prefs.animSpeed === speedId}
-                        class:on={prefs.animSpeed === speedId}
-                        use:squish={{ scale: 0.94 }}
-                        onclick={() => {
-                          prefs.animSpeed = speedId as typeof prefs.animSpeed;
-                          commitVisual();
-                        }}
-                      >{label}</button>
-                    {/each}
-                  </div>
-                </div>
-                {#if onreplayWelcome}
-                  <div class="pref-row">
-                    <span class="pref-copy">
-                      <span class="pref-title">Приветственная анимация</span>
-                      <span class="pref-note">
-                        Жидкое стекло, приветствие Γεια σου → язык Windows и пружинная физика · иконка по теме Windows: {$systemTheme === "light" ? "светлая" : "тёмная"}
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      class="ghost"
-                      use:squish={{ scale: 0.96 }}
-                      onclick={onreplayWelcome}
-                    >Показать</button>
-                  </div>
-                {/if}
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Живой блик за курсором</span><span class="pref-note">Подсвечивает карточки и кнопки мягким бликом при наведении</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.glassTouchShine}
-                    onchange={(event) => {
-                      prefs.glassTouchShine = event.currentTarget.checked;
-                      commitVisual();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.glassTouchShine} aria-hidden="true"></span>
-                </label>
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Стеклянная рамка выделения</span><span class="pref-note">Добавляет светящуюся окантовку выделенным сообщениям</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.glassSelectionFrame}
-                    onchange={(event) => {
-                      prefs.glassSelectionFrame = event.currentTarget.checked;
-                      commitVisual();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.glassSelectionFrame} aria-hidden="true"></span>
-                </label>
-                <label class="pref-row">
-                  <span class="pref-copy"><span class="pref-title">Стеклянная волна при нажатии</span><span class="pref-note">Лёгкий акцентный отклик на клик (автоматически скрывается в Эко и при снижении движения)</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.touchRippleFx}
-                    onchange={(event) => {
-                      prefs.touchRippleFx = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.touchRippleFx} aria-hidden="true"></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <div class="card-group">
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
                     <span class="pref-copy">
@@ -3395,32 +3486,30 @@
                     <span class="os-switch" class:on={prefs.profileAccentBackground} aria-hidden="true"></span>
                   </label>
                 </div>
-              </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-indigo" aria-hidden="true"><Icon name="sparkle" size={13} /></span><span>Атмосфера фона</span></h3>
-              <div class="atm-group" role="radiogroup" aria-label="Атмосфера фона">
-                {#each ATMOSPHERE_OPTIONS as atm (atm.id)}
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={prefs.atmosphere === atm.id}
-                    class="atm-pill"
-                    class:on={prefs.atmosphere === atm.id}
-                    use:squish={{ dragPull: true, scale: 0.94 }}
-                    onclick={() => selectAtmosphere(atm.id)}
-                  >
-                    <span class="atm-swatch" style:background={atm.swatch} aria-hidden="true"></span>
-                    <span>{atm.label}</span>
-                  </button>
-                {/each}
+              <div class="sec-divider-head">Атмосфера фона</div>
+              <div class="acc-inner-pad">
+                <div class="atm-group" role="radiogroup" aria-label="Атмосфера фона">
+                  {#each ATMOSPHERE_OPTIONS as atm (atm.id)}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={prefs.atmosphere === atm.id}
+                      class="atm-pill"
+                      class:on={prefs.atmosphere === atm.id}
+                      use:squish={{ dragPull: true, scale: 0.94 }}
+                      onclick={() => selectAtmosphere(atm.id)}
+                    >
+                      <span class="atm-swatch" style:background={atm.swatch} aria-hidden="true"></span>
+                      <span>{atm.label}</span>
+                    </button>
+                  {/each}
+                </div>
               </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-rose" aria-hidden="true"><Icon name="palette" size={13} /></span><span>Акцентная палитра</span></h3>
-              <div class="palette-grid" role="group" aria-label="Акцентная палитра">
+              <div class="sec-divider-head">Акцентная палитра</div>
+              <div class="acc-inner-pad">
+                <div class="palette-grid" role="group" aria-label="Акцентная палитра">
                 {#each ACCENT_PALETTES_UI as p (p.id)}
                   <button
                     type="button"
@@ -3511,11 +3600,23 @@
                   </label>
                 </div>
               {/if}
-            </div>
+              </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <div class="privacy-head-bar">
-                <h3 class="group-title"><span class="gt-ico cat-badge sm tone-amber" aria-hidden="true"><Icon name="star" size={13} /></span><span>Набор иконок</span></h3>
+            <SettingsAccordionCard
+              id="appearance-icons"
+              searchKey="appearance-icons"
+              searchNotes="набор иконок эллада оттенок трей стиль пузырей скругление аватаров хвостики стикеры радиус"
+              title="Иконки и стиль пузырей"
+              subtitle="Набор иконок, оттенок, трей, скругление пузырей и аватаров"
+              icon="star"
+              tone="amber"
+              pill={appearanceIconsPill}
+              open={isSectionOpen("appearance-icons")}
+              ontoggle={() => toggleSection("appearance-icons")}
+            >
+              <div class="sec-divider-bar">
+                <span class="sec-divider-head">Набор иконок</span>
                 <div class="segmented" role="radiogroup" aria-label="Оттенок иконок">
                   {#each ICON_TINT_OPTIONS as opt (opt.id)}
                     <button
@@ -3702,13 +3803,12 @@
                 </div>
               </div>
               {#if isWindowsDesktop()}
-                <TrayIconPreview />
+                <div class="acc-inner-pad">
+                  <TrayIconPreview />
+                </div>
               {/if}
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-blue" aria-hidden="true"><Icon name="chat" size={13} /></span><span>Стиль пузырей</span></h3>
-              <div class="card-group">
+              <div class="sec-divider-head">Стиль пузырей</div>
                 <div class="pref-stack">
                   <div class="range-head">
                     <label for="bubble-radius-pct" class="pref-title">Скругление пузырей</label>
@@ -3903,12 +4003,120 @@
                     }}
                   />
                 </label>
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-emerald" aria-hidden="true"><Icon name="sliders" size={13} /></span><span>Интерфейс и физика</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="appearance-motion"
+              searchKey="appearance-motion"
+              searchNotes="тактильность glass touch нажатие пружина желе скорость анимаций приветственная блик волна интерфейс физика шапка чата ночной режим тема размер текста масштаб"
+              title="Тактильность, интерфейс и физика"
+              subtitle="Отклик нажатий, скорость анимаций, шапка чата, тема и размер текста"
+              icon="sliders"
+              tone="emerald"
+              pill={appearanceMotionPill}
+              open={isSectionOpen("appearance-motion")}
+              ontoggle={() => toggleSection("appearance-motion")}
+            >
+              <div class="sec-divider-head">Тактильность (Glass Touch)</div>
+                <div class="pref-row wrap">
+                  <span class="pref-copy">
+                    <span class="pref-title">Стиль нажатия</span>
+                    <span class="pref-note">Отклик кнопок и карточек при клике</span>
+                  </span>
+                  <div class="segmented" role="radiogroup" aria-label="Стиль нажатия">
+                    {#each [["soft", "Мягко"], ["spring", "Пружина"], ["jelly", "Желе"], ["off", "Выкл"]] as [styleId, label] (styleId)}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={prefs.pressStyle === styleId}
+                        class:on={prefs.pressStyle === styleId}
+                        use:squish={{ scale: 0.94 }}
+                        onclick={() => {
+                          prefs.pressStyle = styleId as typeof prefs.pressStyle;
+                          commitVisual();
+                        }}
+                      >{label}</button>
+                    {/each}
+                  </div>
+                </div>
+                <div class="pref-row wrap">
+                  <span class="pref-copy">
+                    <span class="pref-title">Скорость анимаций</span>
+                    <span class="pref-note">Общий темп переходов и анимаций</span>
+                  </span>
+                  <div class="segmented" role="radiogroup" aria-label="Скорость анимаций">
+                    {#each [["fast", "Быстро"], ["normal", "Нормально"], ["smooth", "Плавно"]] as [speedId, label] (speedId)}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={prefs.animSpeed === speedId}
+                        class:on={prefs.animSpeed === speedId}
+                        use:squish={{ scale: 0.94 }}
+                        onclick={() => {
+                          prefs.animSpeed = speedId as typeof prefs.animSpeed;
+                          commitVisual();
+                        }}
+                      >{label}</button>
+                    {/each}
+                  </div>
+                </div>
+                {#if onreplayWelcome}
+                  <div class="pref-row">
+                    <span class="pref-copy">
+                      <span class="pref-title">Приветственная анимация</span>
+                      <span class="pref-note">
+                        Жидкое стекло, приветствие Γεια σου → язык Windows и пружинная физика · иконка по теме Windows: {$systemTheme === "light" ? "светлая" : "тёмная"}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      class="ghost"
+                      use:squish={{ scale: 0.96 }}
+                      onclick={onreplayWelcome}
+                    >Показать</button>
+                  </div>
+                {/if}
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Живой блик за курсором</span><span class="pref-note">Подсвечивает карточки и кнопки мягким бликом при наведении</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.glassTouchShine}
+                    onchange={(event) => {
+                      prefs.glassTouchShine = event.currentTarget.checked;
+                      commitVisual();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.glassTouchShine} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Стеклянная рамка выделения</span><span class="pref-note">Добавляет светящуюся окантовку выделенным сообщениям</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.glassSelectionFrame}
+                    onchange={(event) => {
+                      prefs.glassSelectionFrame = event.currentTarget.checked;
+                      commitVisual();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.glassSelectionFrame} aria-hidden="true"></span>
+                </label>
+                <label class="pref-row">
+                  <span class="pref-copy"><span class="pref-title">Стеклянная волна при нажатии</span><span class="pref-note">Лёгкий акцентный отклик на клик (автоматически скрывается в Эко и при снижении движения)</span></span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={prefs.touchRippleFx}
+                    onchange={(event) => {
+                      prefs.touchRippleFx = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.touchRippleFx} aria-hidden="true"></span>
+                </label>
+
+              <div class="sec-divider-head">Интерфейс, тема и текст</div>
                 <div class="pref-stack">
                   <span class="pref-title">Шапка чата</span>
                   <span class="pref-note">Стиль верхней панели переписки</span>
@@ -4066,11 +4274,6 @@
                     </label>
                   {/if}
                 </div>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Ночной режим</span>
@@ -4128,12 +4331,21 @@
                     </div>
                   </div>
                 </div>
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-cyan" aria-hidden="true"><Icon name="keyboard" size={13} /></span><span>Анимация тайпинга</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="appearance-typing"
+              searchKey="appearance-typing"
+              searchNotes="анимация тайпинга нейросеть эллада греческий печатная машинка расшифровка свечение курсор"
+              title="Анимация тайпинга"
+              subtitle="Живой предпросмотр, пресет «Эллада» и тонкая настройка печати"
+              icon="keyboard"
+              tone="cyan"
+              pill={appearanceTypingPill}
+              pillActive={prefs.neuralTyping.enabled}
+              open={isSectionOpen("appearance-typing")}
+              ontoggle={() => toggleSection("appearance-typing")}
+            >
                 <div class="pref-stack">
                   <NeuralTypingPreview config={prefs.neuralTyping} />
                 </div>
@@ -4372,13 +4584,21 @@
                     </div>
                   </div>
                 </details>
-              </div>
-            </div>
+            </SettingsAccordionCard>
           {/if}
           {#if isSearching || activeTab === "interface"}
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-blue" aria-hidden="true"><Icon name="folder" size={13} /></span><span>Папки</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="interface-folders"
+              searchKey="interface-folders"
+              searchNotes="папки расположение сбоку сверху плотность списка чатов дни рождения кольца ждут ответа аватар собеседника лс шапка"
+              title="Папки и список диалогов"
+              subtitle="Панель папок, плотность списка, кольца «Ждут ответа» и аватары"
+              icon="folder"
+              tone="blue"
+              pill={interfaceFoldersPill}
+              open={isSectionOpen("interface-folders")}
+              ontoggle={() => toggleSection("interface-folders")}
+            >
                 <div class="ghost-subhead">Расположение</div>
                 <div class="pref-stack">
                   <div class="layout-picker" role="radiogroup" aria-label="Расположение папок">
@@ -4453,12 +4673,8 @@
                   />
                   <span class="os-switch" class:on={prefs.countMutedInFolders} aria-hidden="true"></span>
                 </label>
-              </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-indigo" aria-hidden="true"><Icon name="chat" size={13} /></span><span>Список и чаты</span></h3>
-              <div class="card-group">
+              <div class="sec-divider-head">Список диалогов и собеседники</div>
                 <div class="pref-stack">
                   <div class="range-head">
                     <label for="list-density-pct" class="pref-title">Плотность списка чатов</label>
@@ -4580,7 +4796,21 @@
                     <span class="os-switch" class:on={prefs.hideDmHeaderAvatar} aria-hidden="true"></span>
                   </label>
                 </div>
+            </SettingsAccordionCard>
 
+            <SettingsAccordionCard
+              id="interface-messages"
+              searchKey="interface-messages"
+              searchNotes="сообщения метаданные антиспам спам флуд txt md код калькулятор математика секунды пересылка дата опросы закрепления прочтение счётчик упоминания аватары реакции"
+              title="Сообщения, метаданные и антиспам"
+              subtitle="Спам/флуд, реакции, упоминания и превью кода"
+              icon="chat"
+              tone="indigo"
+              pill={`Активно: ${interfaceMessagesActiveCount}`}
+              pillActive={interfaceMessagesActiveCount > 0}
+              open={isSectionOpen("interface-messages")}
+              ontoggle={() => toggleSection("interface-messages")}
+            >
                 <div class="ghost-subhead">Фильтры спама и флуда</div>
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
@@ -4831,7 +5061,21 @@
                     </select>
                   </div>
                 </div>
+            </SettingsAccordionCard>
 
+            <SettingsAccordionCard
+              id="interface-rounds"
+              searchKey="interface-rounds"
+              searchNotes="видеокружки кружок устройство ios android плавающий масштаб день недели даты локальные каналы радар упоминаний пинг слова keyword radar"
+              title="Видеокружки, каналы и радар"
+              subtitle="Плавающие кружки, даты, каналы и пинг-слова"
+              icon="rss"
+              tone="violet"
+              pill={interfaceRoundsPill}
+              pillActive={prefs.floatingRoundVideo || prefs.keywordRadarEnabled || prefs.localChannelsBarButton}
+              open={isSectionOpen("interface-rounds")}
+              ontoggle={() => toggleSection("interface-rounds")}
+            >
                 <div class="ghost-subhead">Видеосообщения и даты</div>
                 <div class="pref-grid-2">
                   <label
@@ -4945,12 +5189,8 @@
                     </div>
                   </div>
                 </div>
-              </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-violet" aria-hidden="true"><Icon name="rss" size={13} /></span><span>Локальные каналы</span></h3>
-              <div class="card-group">
+              <div class="sec-divider-head">Локальные каналы</div>
                 <div class="ghost-subhead">Кнопки доступа</div>
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
@@ -5050,12 +5290,8 @@
                     }}
                   />
                 </label>
-              </div>
-            </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-amber" aria-hidden="true"><Icon name="bell" size={13} /></span><span>Радар упоминаний (Keyword Radar)</span></h3>
-              <div class="card-group">
+              <div class="sec-divider-head">Радар упоминаний (Keyword Radar)</div>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Включить радар пинг-слов</span>
@@ -5116,12 +5352,20 @@
                     <span class="os-switch" class:on={prefs.keywordRadarBreakMute} aria-hidden="true"></span>
                   </label>
                 </div>
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-slate" aria-hidden="true"><Icon name="menu" size={13} /></span><span>Контекстное меню и ПКМ</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="interface-context"
+              searchKey="interface-context"
+              searchNotes="контекстное меню пкм быстрые действия иконки шапка меню"
+              title="Контекстное меню и ПКМ"
+              subtitle="Быстрые иконки в шапке меню и настройка действий правой кнопки"
+              icon="menu"
+              tone="slate"
+              pill={`${prefs.contextQuickActions.length} / 5 кнопок`}
+              open={isSectionOpen("interface-context")}
+              ontoggle={() => toggleSection("interface-context")}
+            >
                 <div class="ghost-subhead">Быстрые действия</div>
                 <div class="pref-stack">
                   <div class="range-head">
@@ -5189,12 +5433,20 @@
                     {/each}
                   </select>
                 </div>
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-emerald" aria-hidden="true"><Icon name="edit" size={13} /></span><span>Взаимодействия и текст (Nagram / exteraGram)</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="interface-gestures"
+              searchKey="interface-gestures"
+              searchNotes="взаимодействия текст двойной клик предпросмотр zalgo краш фильтр запись звук nagram exteragram"
+              title="Взаимодействия и текст"
+              subtitle="Двойной клик по сообщениям, фильтр Zalgo и поведение при записи"
+              icon="edit"
+              tone="emerald"
+              pill="Жесты и ввод"
+              open={isSectionOpen("interface-gestures")}
+              ontoggle={() => toggleSection("interface-gestures")}
+            >
                 <div class="pref-grid-2">
                   <label class="pref-stack">
                     <span class="pref-title">Двойной клик: входящее сообщение</span>
@@ -5370,69 +5622,23 @@
                     <span class="os-switch" class:on={prefs.muteSystemOnRecord} aria-hidden="true"></span>
                   </label>
                 </div>
-              </div>
-            </div>
+            </SettingsAccordionCard>
           {/if}
           {#if isSearching || activeTab === "tools"}
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-amber" aria-hidden="true"><Icon name="wrench" size={13} /></span><span>Утилиты</span></h3>
-              <div class="action-grid">
-                <button
-                  type="button"
-                  class="action-card"
-                  use:squish={{ dragPull: true, scale: 0.94 }}
-                  use:glassShine
-                  use:holdDescription={{
-                    title: "Групповые упоминания (@all)",
-                    text: "Уведомления и правила тегов в группах",
-                    onshow: (p) => (heldDesc = p),
-                  }}
-                  onclick={onopenGroupMentions}
-                >
-                  <span class="action-title">Групповые упоминания (@all)</span>
-                </button>
-                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onopenCleaner}>
-                  <span class="action-title">Очистка сообщений</span>
-                </button>
-                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onrefreshDialogs}>
-                  <span class="action-title">Обновить список чатов</span>
-                </button>
-                <button
-                  type="button"
-                  class="action-card"
-                  use:squish={{ dragPull: true, scale: 0.94 }}
-                  use:glassShine
-                  use:holdDescription={{
-                    title: "Зеркалирование чатов",
-                    text: "Автоматическое копирование сообщений между чатами и каналами",
-                    onshow: (p) => (heldDesc = p),
-                  }}
-                  onclick={() => onopenmirror?.()}
-                  disabled={!onopenmirror}
-                >
-                  <span class="action-title">Зеркалирование чатов</span>
-                </button>
-                <button
-                  type="button"
-                  class="action-card pref-span-full"
-                  use:squish={{ dragPull: true, scale: 0.94 }}
-                  use:glassShine
-                  use:holdDescription={{
-                    title: "Плагины",
-                    text: "Изолированные JS-плагины, права, фильтры и команды композера",
-                    onshow: (p) => (heldDesc = p),
-                  }}
-                  onclick={() => onopenPlugins?.()}
-                  disabled={!onopenPlugins}
-                >
-                  <span class="action-title">Плагины</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-blue" aria-hidden="true"><Icon name="clock" size={13} /></span><span>Отмена отправки</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="tools-sending"
+              searchKey="tools-sending"
+              searchNotes="отмена отправки задержка отозвать автоархив архивация архивировать неактивные чаты"
+              title="Отправка и автоархив"
+              subtitle="Пауза отмены и автоархивация старых чатов"
+              icon="clock"
+              tone="blue"
+              pill={toolsSendingPill}
+              pillActive={prefs.undoSendEnabled || prefs.autoArchiveEnabled}
+              open={isSectionOpen("tools-sending")}
+              ontoggle={() => toggleSection("tools-sending")}
+            >
+              <div class="sec-divider-head">Отмена отправки</div>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Включить отмену отправки</span>
@@ -5499,15 +5705,11 @@
                     </span>
                   </div>
                 </div>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <div class="privacy-head-bar">
-                <h3 class="group-title"><span class="gt-ico cat-badge sm tone-indigo" aria-hidden="true"><Icon name="archive" size={13} /></span><span>Автоархив</span></h3>
+              <div class="sec-divider-bar">
+                <span class="sec-divider-head">Автоархив</span>
                 <button
                   type="button"
-                  class="ghost"
+                  class="ghost compact-reset"
                   use:squish={{ dragPull: true, scale: 0.94 }}
                   onclick={triggerAutoArchive}
                   disabled={autoArchiveRunning || !onrunautoarchive}
@@ -5515,7 +5717,6 @@
                   {autoArchiveRunning ? "Архивация…" : "Архивировать сейчас"}
                 </button>
               </div>
-              <div class="card-group">
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Автоматический архив</span>
@@ -5695,12 +5896,44 @@
                     </div>
                   </div>
                 </div>
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-violet" aria-hidden="true"><Icon name="mic" size={13} /></span><span>Расшифровка Groq Whisper</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="tools-translation"
+              searchKey="tools-translation"
+              searchNotes="перевод переводчик язык автоперевод deepl google lingva словарь"
+              title="Переводчик сообщений"
+              subtitle="Автоперевод, выбор движка, исключения и локальный кэш"
+              icon="languages"
+              tone="emerald"
+              pill={toolsTranslationPill}
+              pillActive={Boolean(privacy?.translationProvider)}
+              embedded
+              open={isSectionOpen("tools-translation")}
+              ontoggle={() => toggleSection("tools-translation")}
+            >
+              <TranslationSettingsSection
+                {privacy}
+                {onprivacyUpdated}
+                ontoggleSetting={(k, v, e) => ontoggleSetting(k as SettingKey, v, e)}
+                onclearCache={() => api.clearTranslationsCache(accountSlot || undefined)}
+              />
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="tools-media"
+              searchKey="tools-media"
+              searchNotes="расшифровка голосовых whisper groq валюты currency lens курсы рубль доллар ссылки better previews crossfade музыка wiki github"
+              title="Голосовые, валюты и ссылки"
+              subtitle="Groq Whisper, Currency Lens, умные превью и плавный старт музыки"
+              icon="mic"
+              tone="violet"
+              pill={toolsMediaPill}
+              pillActive={Boolean(prefs.groqApiKey || prefs.currencyLensEnabled || prefs.betterPreviews || prefs.audioCrossfadeMs > 0)}
+              open={isSectionOpen("tools-media")}
+              ontoggle={() => toggleSection("tools-media")}
+            >
+              <div class="sec-divider-head">Расшифровка Groq Whisper</div>
                 <div class="pref-stack">
                   <label for="groq-api-key-input" class="pref-title">API-ключ</label>
                   <div class="inline-row">
@@ -5770,11 +6003,7 @@
                     </select>
                   </label>
                 </div>
-              </div>
-            </div>
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-emerald" aria-hidden="true"><Icon name="languages" size={13} /></span><span>Конвертер валют (Currency Lens)</span></h3>
-              <div class="card-group">
+              <div class="sec-divider-head">Конвертер валют (Currency Lens)</div>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Подсвечивать цены в сообщениях</span>
@@ -5833,12 +6062,7 @@
                     {currencyBusy ? "…" : "Обновить курсы"}
                   </button>
                 </div>
-              </div>
-            </div>
-
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-blue" aria-hidden="true"><Icon name="link" size={13} /></span><span>Ссылки, поиск и музыка</span></h3>
-              <div class="card-group">
+              <div class="sec-divider-head">Ссылки, поиск и музыка</div>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Умные превью ссылок (Better Previews)</span>
@@ -5882,14 +6106,73 @@
                     <span class="pref-note">ПКМ по полю ввода, кнопке отправки или сообщению → «Команды (Wiki / GitHub)», либо текстом <code>.wiki</code> / <code>.gh</code> — запросы идут через ваш прокси</span>
                   </span>
                 </div>
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="tools-utils"
+              searchKey="tools-utils"
+              searchNotes="утилиты групповые упоминания @all очистка сообщений обновить список чатов зеркалирование плагины"
+              title="Утилиты и плагины"
+              subtitle="Быстрый запуск инструментов, зеркалирования и песочницы плагинов"
+              icon="wrench"
+              tone="amber"
+              pill="5 модулей"
+              open={isSectionOpen("tools-utils")}
+              ontoggle={() => toggleSection("tools-utils")}
+            >
+              <div class="action-grid acc-pad-grid">
+                <button
+                  type="button"
+                  class="action-card"
+                  use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:glassShine
+                  use:holdDescription={{
+                    title: "Групповые упоминания (@all)",
+                    text: "Уведомления и правила тегов в группах",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                  onclick={onopenGroupMentions}
+                >
+                  <span class="action-title">Групповые упоминания (@all)</span>
+                </button>
+                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onopenCleaner}>
+                  <span class="action-title">Очистка сообщений</span>
+                </button>
+                <button type="button" class="action-card" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onrefreshDialogs}>
+                  <span class="action-title">Обновить список чатов</span>
+                </button>
+                <button
+                  type="button"
+                  class="action-card"
+                  use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:glassShine
+                  use:holdDescription={{
+                    title: "Зеркалирование чатов",
+                    text: "Автоматическое копирование сообщений между чатами и каналами",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                  onclick={() => onopenmirror?.()}
+                  disabled={!onopenmirror}
+                >
+                  <span class="action-title">Зеркалирование чатов</span>
+                </button>
+                <button
+                  type="button"
+                  class="action-card pref-span-full"
+                  use:squish={{ dragPull: true, scale: 0.94 }}
+                  use:glassShine
+                  use:holdDescription={{
+                    title: "Плагины",
+                    text: "Изолированные JS-плагины, права, фильтры и команды композера",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                  onclick={() => onopenPlugins?.()}
+                  disabled={!onopenPlugins}
+                >
+                  <span class="action-title">Плагины</span>
+                </button>
               </div>
-            </div>
-            <TranslationSettingsSection
-              {privacy}
-              {onprivacyUpdated}
-              ontoggleSetting={(k, v, e) => ontoggleSetting(k as SettingKey, v, e)}
-              onclearCache={() => api.clearTranslationsCache(accountSlot || undefined)}
-            />
+            </SettingsAccordionCard>
           {/if}
           {#if isSearching || activeTab === "memory"}
             <div class="stage-section">
@@ -5913,9 +6196,18 @@
               </div>
             </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-blue" aria-hidden="true"><Icon name="database" size={13} /></span><span>Загрузка и память</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="memory-storage"
+              searchKey="memory-storage"
+              searchNotes="загрузка память кэш экономия озу ram медиа лимит автозагрузка"
+              title="Загрузка и память"
+              subtitle="Контроль потребления ОЗУ, автозагрузка медиа и лимиты кэша"
+              icon="database"
+              tone="blue"
+              pill={memoryStoragePill}
+              open={isSectionOpen("memory-storage")}
+              ontoggle={() => toggleSection("memory-storage")}
+            >
                 <div class="pref-grid-2">
                   {#each SAVER.slice(0, 4) as option (option.key)}
                     <label
@@ -6024,11 +6316,22 @@
                     </div>
                   </div>
                 {/if}
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-amber" aria-hidden="true"><Icon name="zap" size={13} /></span><span>Сеть и запуск</span></h3>
+            <SettingsAccordionCard
+              id="memory-network"
+              searchKey="memory-network"
+              searchNotes="сеть прокси socks5 mtproto dd ee fake tls webproxy https wss doh dns vpn ws-proxy tg-ws-proxy ротация авто-выбор загрузка exe скрипты архивы инспектор сети"
+              title="Сеть, прокси и DoH"
+              subtitle="Встроенный WS-обход, пул прокси, DoH и защита загрузок"
+              icon="globe"
+              tone="cyan"
+              pill={netQuickLabel}
+              pillActive={Boolean(privacy?.tgWsProxyEnabled || privacy?.proxyEnabled)}
+              embedded
+              open={isSectionOpen("memory-network")}
+              ontoggle={() => toggleSection("memory-network")}
+            >
               <div class="card-group">
                 <div
                   class="pref-stack"
@@ -6054,7 +6357,23 @@
                     </button>
                   </div>
                 </div>
+              </div>
+              <NetworkSettingsSection {privacy} onupdated={onprivacyUpdated} />
+            </SettingsAccordionCard>
 
+            <SettingsAccordionCard
+              id="memory-launch"
+              searchKey="memory-launch"
+              searchNotes="запуск автозапуск трей система windows окно"
+              title="Запуск и поведение окна"
+              subtitle="Автостарт вместе с Windows и работа в системном трее"
+              icon="zap"
+              tone="amber"
+              pill={autostart ? "Автозапуск: вкл" : "Автозапуск: выкл"}
+              pillActive={autostart}
+              open={isSectionOpen("memory-launch")}
+              ontoggle={() => toggleSection("memory-launch")}
+            >
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Запускать с системой (в трей)</span>
@@ -6068,19 +6387,21 @@
                   />
                   <span class="os-switch" class:on={autostart} aria-hidden="true"></span>
                 </label>
-              </div>
-            </div>
-            <div
-              class="stage-section"
-              data-search-notes="сеть прокси socks5 mtproto dd ee fake tls webproxy https wss doh dns vpn ws-proxy tg-ws-proxy ротация авто-выбор загрузка exe скрипты архивы инспектор сети"
-            >
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-cyan" aria-hidden="true"><Icon name="globe" size={13} /></span><span>Сеть, Прокси, DoH и Защита загрузок</span></h3>
-              <NetworkSettingsSection {privacy} onupdated={onprivacyUpdated} />
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-violet" aria-hidden="true"><Icon name="image" size={13} /></span><span>Отправка медиа</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="memory-media"
+              searchKey="memory-media"
+              searchNotes="отправка медиа фото jpeg качество сжатие exif метаданные геолокация очистка"
+              title="Отправка медиа и EXIF"
+              subtitle="Качество JPEG, сжатие и очистка метаданных"
+              icon="image"
+              tone="violet"
+              pill={memoryMediaPill}
+              pillActive={prefs.stripMediaMetadata}
+              open={isSectionOpen("memory-media")}
+              ontoggle={() => toggleSection("memory-media")}
+            >
                 <div class="pref-stack">
                   <div class="range-head">
                     <label for="default-jpeg-quality" class="pref-title">Качество JPEG по умолчанию</label>
@@ -6118,8 +6439,7 @@
                     </div>
                   </div>
                 </div>
-              </div>
-            </div>
+            </SettingsAccordionCard>
           {/if}
           {#if isSearching || activeTab === "account"}
             <div class="stage-section">
@@ -6214,10 +6534,20 @@
               </p>
             </div>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-indigo" aria-hidden="true"><Icon name="smartphone" size={13} /></span><span>Подмена устройства (Telegram)</span></h3>
+            <SettingsAccordionCard
+              id="account-device"
+              searchKey="account-device"
+              searchNotes="подмена устройства модель система приложение сессия маскировка spoofing"
+              title="Подмена устройства (Telegram)"
+              subtitle="Модель, ОС и приложение текущей сессии"
+              icon="smartphone"
+              tone="indigo"
+              pill={accountDevicePill}
+              pillActive={devicePreset !== "default"}
+              open={isSectionOpen("account-device")}
+              ontoggle={() => toggleSection("account-device")}
+            >
               <div
-                class="card-group"
                 use:holdDescription={{
                   title: "Подмена устройства (Telegram)",
                   text: "Поля «Система» и «Приложение» обновляются при переподключении, а «Модель» Telegram фиксирует на всю сессию (для смены нужен повторный вход).",
@@ -6314,11 +6644,20 @@
                   </div>
                 {/if}
               </div>
-            </div>
+            </SettingsAccordionCard>
 
-            <div class="stage-section">
-              <h3 class="group-title"><span class="gt-ico cat-badge sm tone-emerald" aria-hidden="true"><Icon name="upload" size={13} /></span><span>Резервная копия</span></h3>
-              <div class="card-group">
+            <SettingsAccordionCard
+              id="account-backup"
+              searchKey="account-backup"
+              searchNotes="резервная копия экспорт импорт json пресеты сброс настроек"
+              title="Резервная копия и пресеты"
+              subtitle="Экспорт, импорт JSON и сохранённые профили"
+              icon="upload"
+              tone="emerald"
+              pill="Экспорт / Импорт"
+              open={isSectionOpen("account-backup")}
+              ontoggle={() => toggleSection("account-backup")}
+            >
                 <div class="ghost-subhead">Экспорт</div>
                 <label class="pref-row compact">
                   <span class="pref-copy">
@@ -6424,8 +6763,7 @@
                     </div>
                   {/each}
                 {/if}
-              </div>
-            </div>
+            </SettingsAccordionCard>
 
             <div class="stage-section">
               <div class="signout-box">
@@ -6878,10 +7216,81 @@
   }
 
   .stage-hero-copy {
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+  }
+
+  .stage-fold-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge, var(--border));
+    background: rgb(255 255 255 / 5%);
+    color: var(--text-dim);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background-color calc(140ms * var(--anim-speed-scale, 1)) ease,
+      color calc(140ms * var(--anim-speed-scale, 1)) ease,
+      border-color calc(140ms * var(--anim-speed-scale, 1)) ease;
+  }
+
+  .stage-fold-btn:hover {
+    background: rgb(255 255 255 / 11%);
+    color: var(--text);
+  }
+
+  :global(:root[data-theme="light"]) .stage-fold-btn {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .stage-fold-btn:hover {
+    background: rgb(15 23 42 / 10%);
+  }
+
+  .stage-fold-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .stage-fold-ico {
+    display: inline-flex;
+    transition: transform calc(180ms * var(--anim-speed-scale, 1)) ease;
+  }
+
+  .stage-fold-ico.collapsed {
+    transform: rotate(-90deg);
+  }
+
+  .sec-divider-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px 4px;
+  }
+
+  .sec-divider-bar > .sec-divider-head {
+    padding: 0;
+  }
+
+  .acc-inner-pad {
+    padding: 8px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .acc-pad-grid {
+    padding: 10px 12px;
   }
 
   .stage-hero-title {
@@ -7094,7 +7503,7 @@
     border-top: 1px solid var(--border);
   }
 
-  .card-group > .pref-actions {
+  .settings-hub :global(.acc-inner > .pref-actions) {
     padding: 10px 14px;
   }
 
@@ -7399,6 +7808,7 @@
 
   .hint {
     margin: 2px 0 0;
+    padding-inline: 12px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
   }
@@ -7504,7 +7914,7 @@
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
     transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
   }
 
@@ -9477,11 +9887,12 @@
   .ghost-subhead,
   .shield-subhead,
   .sec-divider-head {
-    padding: 6px 10px 3px;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
+    padding: 8px 14px 4px;
+    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 700;
     color: var(--text-dim);
-    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
   }
 
   .sec-divider-head {

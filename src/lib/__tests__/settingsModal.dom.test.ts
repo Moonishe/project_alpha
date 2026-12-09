@@ -635,7 +635,7 @@ describe("SettingsModal", () => {
 
     const masterSwitch = findSwitchByTitle("Автоматический архив");
     const cardGroup = masterSwitch.closest(".card-group")!;
-    const collapse = cardGroup.querySelector<HTMLElement>(".smooth-collapse")!;
+    const collapse = cardGroup.querySelector<HTMLElement>('.smooth-collapse[data-search-key="auto-archive"]')!;
     expect(masterSwitch.checked).toBe(false);
     expect(collapse.classList.contains("open")).toBe(false);
 
@@ -1135,5 +1135,45 @@ describe("SettingsModal", () => {
       performance.now = origNow;
       vi.useRealTimers();
     }
+  });
+
+  it("collapses and expands SettingsAccordionCard sections with inert focus guard, fold-all button, and search auto-expand", async () => {
+    sessionStorage.clear();
+    mountSettingsModal("settings");
+    await settle();
+
+    await fireEvent.click(findTab("Память и сеть"));
+    await settle();
+
+    const storageTrigger = document.querySelector<HTMLButtonElement>("#acc-trig-memory-storage")!;
+    const mediaTrigger = document.querySelector<HTMLButtonElement>("#acc-trig-memory-media")!;
+    const mediaPanel = document.querySelector<HTMLElement>("#acc-panel-memory-media")!;
+    expect(storageTrigger.getAttribute("aria-expanded")).toBe("true");
+    expect(mediaTrigger.getAttribute("aria-expanded")).toBe("false");
+    expect(mediaPanel.hasAttribute("inert")).toBe(true);
+
+    // Search "EXIF" auto-expands the collapsed memory-media card, and clearing restores collapsed state.
+    const searchInput = document.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+    await fireEvent.input(searchInput, { target: { value: "EXIF" } });
+    await settle();
+    expect(document.querySelector<HTMLElement>("#acc-panel-memory-media")?.classList.contains("open")).toBe(true);
+
+    await fireEvent.input(searchInput, { target: { value: "" } });
+    await settle();
+    expect(document.querySelector<HTMLButtonElement>("#acc-trig-memory-media")?.getAttribute("aria-expanded")).toBe("false");
+
+    // Tab-level "Свернуть все" / "Развернуть все" toggles every card on the active tab.
+    const foldBtn = document.querySelector<HTMLButtonElement>(".stage-fold-btn")!;
+    expect(foldBtn.textContent).toContain("Свернуть все");
+    await fireEvent.click(foldBtn);
+    await settle();
+    expect(document.querySelector<HTMLButtonElement>("#acc-trig-memory-storage")?.getAttribute("aria-expanded")).toBe("false");
+    expect(foldBtn.textContent).toContain("Развернуть все");
+
+    await fireEvent.click(foldBtn);
+    await settle();
+    expect(document.querySelector<HTMLButtonElement>("#acc-trig-memory-storage")?.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector<HTMLButtonElement>("#acc-trig-memory-media")?.getAttribute("aria-expanded")).toBe("true");
+    sessionStorage.clear();
   });
 });
