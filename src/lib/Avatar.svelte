@@ -80,7 +80,7 @@
     let current = true;
     let release: (() => void) | null = null;
     const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
-    avatarUrl(peerId, photoId, slot)
+    avatarUrl(peerId, photoId, effectiveSlot)
       .then((url) => {
         if (!current) return null;
         lastAssetUrl = url;

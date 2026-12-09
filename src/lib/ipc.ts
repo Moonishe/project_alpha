@@ -1483,7 +1483,8 @@ export const api = {
   archiveDialog: (peerId: number, archived: boolean, slot: string) =>
     invoke<void>("archive_dialog", { slot, peerId, archived }),
   clearHistory: (peerId: number, slot: string) => invoke<void>("clear_history", { slot, peerId }),
-  deleteChat: (peerId: number, slot: string) => invoke<void>("delete_chat", { slot, peerId }),
+  deleteChat: (peerId: number, slot: string, revoke?: boolean) =>
+    invoke<void>("delete_chat", revoke !== undefined ? { slot, peerId, revoke } : { slot, peerId }),
   /** `emoji: ""` removes the own reaction. */
   /** `null`: any emoji is allowed; a list: only these (empty: none). */
   allowedReactions: (peerId: number, slot = currentAccountSlot) => invoke<string[] | null>("allowed_reactions", { slot, peerId }),

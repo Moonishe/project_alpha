@@ -2232,6 +2232,13 @@ button.pref-row:active:not(:disabled),
   );
 }
 
+:root[data-theme-switch],
+:root[data-theme-switch] *,
+:root[data-theme-switch] *::before,
+:root[data-theme-switch] *::after {
+  transition: none !important;
+}
+
 :root[data-theme-ready="true"][data-hq="true"]:not([data-theme-switch]):not([data-reduced-motion="true"]):not([data-eco="true"]):not([data-bg-idle="true"]) {
   transition:
     --accent calc(360ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),

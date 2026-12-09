@@ -3,6 +3,7 @@
 // future defaults are respected; only explicit user choices persist.
 
 import { invoke } from "@tauri-apps/api/core";
+import { tick } from "svelte";
 import { writable, type Readable } from "svelte/store";
 import { applyVisualSettings } from "./settings.svelte";
 
@@ -144,6 +145,28 @@ export function savedTheme(): Theme {
   }
 }
 
+let themeSwitchRevision = 0;
+
+function finishThemeSwitch(root: HTMLElement): void {
+  const revision = ++themeSwitchRevision;
+  const clear = () => {
+    if (revision === themeSwitchRevision) {
+      delete root.dataset.themeSwitch;
+    }
+  };
+  void tick().then(() => {
+    if (revision !== themeSwitchRevision) return;
+    if (typeof requestAnimationFrame !== "function") {
+      clear();
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (revision !== themeSwitchRevision) return;
+      requestAnimationFrame(clear);
+    });
+  });
+}
+
 /** Applies `theme` to the DOM without writing `localStorage` unless requested. */
 export function applyTheme(theme: Theme, options?: { persist?: boolean }) {
   const root = document.documentElement;
@@ -166,10 +189,8 @@ export function applyTheme(theme: Theme, options?: { persist?: boolean }) {
   const explicit = options?.persist ? theme : explicitUserTheme();
   syncIconThemeDom(explicit);
   applyVisualSettings();
-  if (switching) {
-    // Apply the new palette before restoring transitions for accent changes.
-    getComputedStyle(root).getPropertyValue("--bubble-out");
-    delete root.dataset.themeSwitch;
+  if (root.hasAttribute("data-theme-switch")) {
+    finishThemeSwitch(root);
   }
 }
 

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import Icon from "./Icon.svelte";
   import {
     buildTimelineMarkers,
     formatScrubberDate,
@@ -24,7 +23,6 @@
     cumHeights = undefined,
     totalHeight = undefined,
     onscrub,
-    onbottom,
   }: {
     items: readonly TimelineItemLike[];
     scrollRatio?: number;
@@ -34,12 +32,14 @@
     cumHeights?: ArrayLike<number>;
     totalHeight?: number;
     onscrub: (index: number) => void;
-    onbottom: () => void;
   } = $props();
+
+  const THUMB_HALF_PX = 11;
 
   let railEl = $state<HTMLDivElement>();
   let hovering = $state(false);
   let dragging = $state(false);
+  let dragPointerId = $state<number | null>(null);
   let dragRatio = $state(1);
 
   const clampedRatio = $derived(
@@ -57,8 +57,12 @@
   function ratioFromClientY(clientY: number): number {
     if (!railEl) return 1;
     const rect = railEl.getBoundingClientRect();
-    if (rect.height <= 0) return 1;
-    return Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const usable = rect.height - THUMB_HALF_PX * 2;
+    if (usable <= 0) {
+      if (rect.height <= 0) return 1;
+      return Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    }
+    return Math.min(1, Math.max(0, (clientY - (rect.top + THUMB_HALF_PX)) / usable));
   }
 
   function scrubAtClientY(clientY: number) {
@@ -68,24 +72,30 @@
   }
 
   function handlePointerDown(event: PointerEvent) {
-    if (event.button !== 0 || items.length === 0) return;
+    if (!event.isPrimary || event.button !== 0 || items.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
     dragging = true;
+    dragPointerId = event.pointerId;
     (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
     scrubAtClientY(event.clientY);
   }
 
   function handlePointerMove(event: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || (dragPointerId !== null && event.pointerId !== dragPointerId)) return;
     event.preventDefault();
     scrubAtClientY(event.clientY);
   }
 
   function finishDrag(event: PointerEvent) {
-    if (!dragging) return;
+    if (!dragging || (dragPointerId !== null && event.pointerId !== dragPointerId)) return;
+    const target = event.currentTarget as HTMLElement | null;
+    const pid = dragPointerId;
     dragging = false;
-    (event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(event.pointerId);
+    dragPointerId = null;
+    if (pid !== null && target?.hasPointerCapture?.(pid)) {
+      target.releasePointerCapture(pid);
+    }
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -102,6 +112,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
+{#if items.length > 0}
 <div
   class="timeline-scrubber"
   class:shown
@@ -126,35 +137,29 @@
     onpointermove={handlePointerMove}
     onpointerup={finishDrag}
     onpointercancel={finishDrag}
+    onlostpointercapture={finishDrag}
   >
     {#each markers as marker (`${marker.kind}:${marker.messageId}`)}
       <span
         class="timeline-marker"
         class:pin={marker.kind === "pin"}
-        style:top="{(marker.ratio * 100).toFixed(2)}%"
+        style:top="calc(11px + (100% - 22px) * {marker.ratio.toFixed(4)})"
         aria-hidden="true"
       ></span>
     {/each}
-    <span class="timeline-thumb" style:top="{(clampedRatio * 100).toFixed(2)}%"></span>
+    <span class="timeline-thumb" style:top="calc(11px + (100% - 22px) * {clampedRatio.toFixed(4)})"></span>
     {#if (dragging || hovering) && dateLabel}
       <div
         class="timeline-date-pill glass-surface"
-        style:top="clamp(14px, {(clampedRatio * 100).toFixed(2)}%, calc(100% - 14px))"
+        style:top="clamp(14px, calc(11px + (100% - 22px) * {clampedRatio.toFixed(4)}), calc(100% - 14px))"
         use:liquidGlass={{ radius: 14, tier: "capsule" }}
       >
         {dateLabel}
       </div>
     {/if}
   </div>
-
-  <button
-    type="button"
-    class="timeline-bottom-btn glass-surface"
-    title="К последним сообщениям"
-    aria-label="К последним сообщениям"
-    onclick={onbottom}
-  ><Icon name="arrow-down" size={15} tone="solid" /></button>
 </div>
+{/if}
 
 <style>
   .timeline-scrubber {
@@ -258,43 +263,12 @@
     to { opacity: 1; translate: 0 0; scale: 1; }
   }
 
-  .timeline-bottom-btn {
-    width: 30px;
-    height: 30px;
-    padding: 0;
-    border-radius: 50%;
-    background-color: var(--glass-bg-elevated, var(--bg-raised));
-    color: var(--text);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex: none;
-    transition: background-color calc(140ms * var(--anim-speed-scale, 1)) ease, transform calc(110ms * var(--anim-speed-scale, 1)) ease;
-  }
-
-  .timeline-bottom-btn:hover {
-    background-color: color-mix(in srgb, var(--accent) 16%, var(--glass-bg-elevated, var(--bg-raised)));
-  }
-
-  .timeline-bottom-btn:active {
-    transform: scale(0.93);
-  }
-
-  .timeline-bottom-btn:focus-visible {
-    outline: 2px solid var(--focus-ring, var(--accent));
-    outline-offset: 2px;
-  }
-
   :global(:root[data-theme="light"]) .timeline-rail {
     background: rgb(15 23 42 / 7%);
   }
 
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-scrubber,
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-thumb,
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-bottom-btn {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-thumb {
     transition: none;
   }
 
@@ -306,14 +280,9 @@
     transform: translate(-50%, -50%);
   }
 
-  :global(:root[data-reduced-motion="true"]) .timeline-bottom-btn:active {
-    transform: none;
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .timeline-scrubber,
-    .timeline-thumb,
-    .timeline-bottom-btn {
+    .timeline-thumb {
       transition: none;
     }
 
@@ -323,10 +292,6 @@
 
     .timeline-scrubber.dragging .timeline-thumb {
       transform: translate(-50%, -50%);
-    }
-
-    .timeline-bottom-btn:active {
-      transform: none;
     }
   }
 </style>

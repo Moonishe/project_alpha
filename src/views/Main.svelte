@@ -75,7 +75,7 @@
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
   import { createPillSpring, liquidGlass, squish } from "../lib/liquidGlass";
-  import { chooseTheme, savedTheme, THEME_LABEL, type Theme } from "../lib/theme";
+  import { chooseTheme, currentTheme, THEME_LABEL } from "../lib/theme";
   import ThemeGlyph from "../lib/ThemeGlyph.svelte";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
@@ -632,11 +632,15 @@
     if (ret?.isConnected) void tick().then(() => ret.focus());
   }
 
+  let drawerHoldFired = false;
+
   function startDrawerHold(event: PointerEvent) {
     if (event.button !== 0) return;
     cancelDrawerHold();
+    drawerHoldFired = false;
     drawerHoldTimer = setTimeout(() => {
       drawerHoldTimer = null;
+      drawerHoldFired = true;
       void handleHeaderHoldUnlock();
     }, 3000);
   }
@@ -646,6 +650,20 @@
       clearTimeout(drawerHoldTimer);
       drawerHoldTimer = null;
     }
+  }
+
+  function openChangelogFromDrawer() {
+    drawer = false;
+    whatsNewIsInstalled = true;
+    whatsNewRelease = getBundledChangelog(version);
+  }
+
+  function accountDisplayLabel(account: AccountInfo): string {
+    const label = sanitizeDisplayLabel(account.name).trim();
+    if (!label || /^[?\uFFFD\u25A1\u25A0\s]+$/u.test(label)) {
+      return account.userId ? `Аккаунт ${account.userId}` : `Аккаунт ${account.slot}`;
+    }
+    return label;
   }
 
   async function clearSlotWebViewData(slot: string): Promise<boolean> {
@@ -973,11 +991,10 @@
   });
   let visibleDialogs = $state.raw<Dialog[] | undefined>(undefined);
   let folderId = $state(0);
-  let theme = $state<Theme>(savedTheme());
+  const theme = $derived($currentTheme);
 
   function toggleTheme() {
-    theme = theme === "dark" ? "light" : "dark";
-    chooseTheme(theme);
+    chooseTheme(theme === "dark" ? "light" : "dark");
   }
 
   /** Opens the private chat with a contact, even one with no messages yet. */
@@ -2733,7 +2750,7 @@
     return () => clearInterval(id);
   });
 
-  async function confirmPending() {
+  async function confirmPending(revokeForEveryone = false) {
     const current = pendingDelete;
     pendingDelete = null;
     if (!current) return;
@@ -2746,7 +2763,11 @@
         patch(dialog.id, { lastText: "", unread: 0, unreadReactions: 0 });
         if (dialog.id === activeId) chatEpoch += 1;
       } else {
-        await api.deleteChat(dialog.id, activeSlot);
+        await api.deleteChat(
+          dialog.id,
+          activeSlot,
+          dialog.kind === "user" ? revokeForEveryone : undefined,
+        );
         if (destroyed || !accountJobIsCurrent(job)) return;
         dialogs = dialogs.filter((d) => d.id !== dialog.id);
         if (activeId === dialog.id) activeId = null;
@@ -2823,8 +2844,9 @@
     }
     return {
       title: "Удалить чат",
-      text: `Чат «${name}» и его история будут удалены у вас.`,
-      label: "Удалить",
+      text: `Удалить чат «${name}» только у себя или у обоих собеседников?`,
+      label: "Удалить у всех",
+      secondaryLabel: "Удалить у себя",
     };
   });
 
@@ -3569,22 +3591,42 @@
   }
 
   async function logoutAccount(account: AccountInfo) {
-    if (switchingAccount) return;
+    if (switchingAccount) {
+      showToast("Подождите завершения текущей операции с аккаунтом", "info");
+      return;
+    }
     switchingAccount = true;
     const isActive = account.slot === activeSlot;
     if (isActive) {
       activateAccount("");
     }
+    let backendCommitted = false;
     try {
       const next = await api.accountsLogout(account.slot);
-      // The logged-out account's drafts must not survive logout.
-      await clearSlotWebViewData(account.slot);
+      backendCommitted = true;
+      // The logged-out account's drafts must not survive logout, but a local
+      // WebView cleanup error or stall must never roll back a committed logout
+      // or deadlock `switchingAccount`.
+      try {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          clearSlotWebViewData(account.slot).finally(() => {
+            if (timer !== null) clearTimeout(timer);
+          }),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2500);
+          }),
+        ]);
+      } catch (cleanupErr) {
+        console.warn("clearSlotWebViewData failed after logout:", cleanupErr);
+      }
       if (destroyed) return;
       if (isActive) {
         // The active account is gone: invalidate its jobs before showing
         // whatever the backend picked next (or leaving the ready view).
-        activateAccount(next.stage === "ready" ? String(next.me.id) : "");
-        if (next.stage === "ready") activeSlot = String(next.me.id);
+        const nextSlot = next.stage === "ready" ? String(next.me.id) : "";
+        activateAccount(nextSlot);
+        if (next.stage === "ready") activeSlot = nextSlot;
         resetForAccountChange();
         onstate(next);
         await tick();
@@ -3604,7 +3646,7 @@
       }
       if (!destroyed) loadAccounts();
     } catch (err) {
-      if (isActive && !destroyed) {
+      if (!backendCommitted && isActive && !destroyed) {
         activateAccount(activeSlot);
       }
       showToast(describeError(err), "error");
@@ -3896,7 +3938,9 @@
     title={pendingTexts.title}
     text={pendingTexts.text}
     confirmLabel={pendingTexts.label}
-    onconfirm={confirmPending}
+    secondaryConfirmLabel={pendingTexts.secondaryLabel ?? ""}
+    onconfirm={() => confirmPending(true)}
+    onsecondaryconfirm={pendingTexts.secondaryLabel ? () => confirmPending(false) : undefined}
     oncancel={() => (pendingDelete = null)}
   />
 {/if}
@@ -4028,7 +4072,6 @@
       <button
         type="button"
         class="theme-pill"
-        class:dark={theme === "dark"}
         role="switch"
         aria-checked={theme === "dark"}
         aria-label="Ночной режим"
@@ -4044,6 +4087,7 @@
     <div class="accounts" role="group" aria-label="Аккаунты">
       <div class="accounts-list">
         {#each accounts as account (account.slot)}
+          {@const accLabel = accountDisplayLabel(account)}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
             class="account"
@@ -4051,7 +4095,7 @@
             class:offline={!account.online}
             role="button"
             tabindex="0"
-            title={sanitizeDisplayLabel(account.name)}
+            title={accLabel}
             use:squish={{ dragPull: true, scale: 0.96 }}
             onclick={() => switchAccount(account)}
             onkeydown={(event) => {
@@ -4075,24 +4119,26 @@
                 menuOwner,
               )}
           >
-            <Avatar peerId={account.userId} photoId={account.photoId} title={account.name} size={32} slot={account.slot} />
+            <Avatar peerId={account.userId} photoId={account.photoId} title={accLabel} size={32} slot={account.slot} />
             {#if account.unread > 0}
               <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
             {/if}
             {#if account.slot === activeSlot}
               <span class="account-dot" aria-label="Активный аккаунт"></span>
             {/if}
-            <!-- The same «Выйти» as in the context menu, for discoverability. -->
+            <!-- Always reachable «Выйти» button alongside the context menu. -->
             <button
+              type="button"
               class="account-leave"
               aria-label="Выйти из аккаунта"
-              title="Выйти из аккаунта"
+              title={`Выйти из аккаунта: ${accLabel}`}
+              onpointerdown={(event) => event.stopPropagation()}
               onclick={(event) => {
                 event.stopPropagation();
                 askLogout(account);
               }}><Icon name="close" size={13} tone="solid" /></button
             >
-            <span class="account-name streamer-mask">{sanitizeDisplayLabel(account.name)}</span>
+            <span class="account-name streamer-mask">{accLabel}</span>
           </div>
         {/each}
         <button
@@ -4344,23 +4390,28 @@
           <Icon name="cpu" size={18} strokeWidth={1.8} class="menu-ico" />
         </button>
       </div>
-      <span
+      <button
+        type="button"
         class="version dim"
-        role="button"
-        tabindex="0"
         data-skip-hold-desc="true"
         onpointerdown={startDrawerHold}
         onpointerup={cancelDrawerHold}
         onpointerleave={cancelDrawerHold}
         onpointercancel={cancelDrawerHold}
+        onclick={(event) => {
+          const held = drawerHoldFired;
+          drawerHoldFired = false;
+          if (held && event.detail > 0) return;
+          openChangelogFromDrawer();
+        }}
         onkeydown={(event) => {
           if (event.shiftKey && event.key === "Enter") {
             event.preventDefault();
-            void handleHeaderHoldUnlock();
+            if (!event.repeat) void handleHeaderHoldUnlock();
           }
         }}
-        title="Удерживайте 3 сек или Shift+Enter для скрытых аккаунтов"
-      ><Logo size={18} /> project_alpha α {formatDisplayVersion(version)}</span>
+        title="Что нового · удерживайте 3 сек или Shift+Enter для скрытых аккаунтов"
+      ><Logo size={18} /> project_alpha α {formatDisplayVersion(version)}</button>
     </div>
   </nav>
 {/if}
@@ -5141,20 +5192,11 @@
     white-space: nowrap;
     font-size: var(--fs-xs);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
-    transition: background-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+    transition: transform 160ms ease;
   }
 
   .drawer .theme-pill:hover {
     background: var(--bg-hover);
-  }
-
-  .drawer .theme-pill.dark {
-    background: color-mix(in srgb, var(--text) 12%, var(--glass-panel-solid));
-    border-color: var(--contour-edge);
-    color: var(--text);
-    box-shadow:
-      0 1px 3px rgb(0 0 0 / 24%),
-      inset 0 1px 0 rgb(255 255 255 / 35%);
   }
 
   :global(:root[data-theme="light"]) .drawer .theme-pill {
@@ -5168,15 +5210,6 @@
   :global(:root[data-theme="light"]) .drawer .theme-pill:hover {
     background: rgb(255 255 255 / 94%);
     border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
-  }
-
-  :global(:root[data-theme="light"]) .drawer .theme-pill.dark {
-    background: color-mix(in srgb, var(--accent) 92%, #fff 8%);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    color: var(--accent-text);
-    box-shadow:
-      0 1px 3px rgb(15 23 42 / 14%),
-      inset 0 1px 0 rgb(255 255 255 / 45%);
   }
 
   .drawer-name-row {
@@ -5407,8 +5440,8 @@
     color: inherit;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
-    opacity: 0;
-    pointer-events: none;
+    opacity: 0.72;
+    pointer-events: auto;
     transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
   }
 
@@ -5688,12 +5721,24 @@
     border-color: rgb(15 23 42 / 20%);
   }
 
-  .version {
-    display: flex;
+  .drawer .version {
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 0 8px;
+    padding: 5px 8px;
+    border: none;
+    border-radius: var(--radius-sm, 10px);
+    background: transparent;
+    color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .drawer .version:hover {
+    background: var(--bg-hover);
+    color: var(--text);
   }
 
   :global(:root[data-reduced-motion="true"]) .backdrop,
