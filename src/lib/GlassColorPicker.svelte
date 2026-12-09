@@ -160,22 +160,26 @@
 
   let svRaf: number | null = null;
   let queuedPointer: { x: number; y: number } | null = null;
+  let activeSvPointerId: number | null = null;
 
   function cleanupDrag(pointerId?: number) {
+    const releaseId = pointerId ?? activeSvPointerId ?? undefined;
     draggingSv = false;
+    activeSvPointerId = null;
     if (svRaf !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(svRaf);
       svRaf = null;
     }
     queuedPointer = null;
-    if (pointerId !== undefined && svEl?.hasPointerCapture?.(pointerId)) {
-      svEl.releasePointerCapture(pointerId);
+    if (releaseId !== undefined && svEl?.hasPointerCapture?.(releaseId)) {
+      svEl.releasePointerCapture(releaseId);
     }
   }
 
   function onSvPointerDown(e: PointerEvent) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || activeSvPointerId !== null) return;
     e.preventDefault();
+    activeSvPointerId = e.pointerId;
     draggingSv = true;
     svEl?.focus({ preventScroll: true });
     svEl?.setPointerCapture?.(e.pointerId);
@@ -183,7 +187,7 @@
   }
 
   function onSvPointerMove(e: PointerEvent) {
-    if (!draggingSv) return;
+    if (!draggingSv || (activeSvPointerId !== null && e.pointerId !== activeSvPointerId)) return;
     queuedPointer = { x: e.clientX, y: e.clientY };
     if (svRaf === null && typeof requestAnimationFrame === "function") {
       svRaf = requestAnimationFrame(() => {
@@ -200,7 +204,7 @@
   }
 
   function onSvPointerUp(e: PointerEvent) {
-    if (!draggingSv) return;
+    if (!draggingSv || (activeSvPointerId !== null && e.pointerId !== activeSvPointerId)) return;
     if (queuedPointer) {
       updateSvFromClient(queuedPointer.x, queuedPointer.y);
     }
@@ -448,7 +452,9 @@
         onpointermove={onSvPointerMove}
         onpointerup={onSvPointerUp}
         onpointercancel={onSvPointerUp}
-        onlostpointercapture={() => cleanupDrag()}
+        onlostpointercapture={(e) => {
+          if (activeSvPointerId === null || e.pointerId === activeSvPointerId) cleanupDrag(e.pointerId);
+        }}
         onkeydown={onSvKeyDown}
         onkeyup={flushCommit}
       >

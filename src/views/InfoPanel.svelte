@@ -245,7 +245,16 @@
     clearProgrammaticScrollSync();
     const strip = tabsEl;
     programmaticScrollUntil = performance.now() + 360;
-    button.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    const reduceMotion =
+      document.documentElement.dataset.reducedMotion === "true" ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    button.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+      behavior: reduceMotion ? "instant" : "smooth",
+    });
     if (!strip) return;
 
     const finish = () => {
@@ -904,6 +913,7 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Tab") {
       if (!docked && !viewer && !pendingLinkConfirm && !overlayAboveDrawerOpen()) {
         trapFocusInContainer(event, panelEl);

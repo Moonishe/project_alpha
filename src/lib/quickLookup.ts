@@ -20,7 +20,7 @@ export function parseComposerLookupCommand(raw: string): ComposerLookupCommand |
   if (wikiMatch) {
     const lang = wikiMatch[1]?.toLowerCase();
     const query = wikiMatch[2].trim();
-    if (!query) return null;
+    if (!query || (!lang && /^[a-z]{2,3}:$/i.test(query))) return null;
     return { kind: "wiki", query, lang };
   }
 
@@ -42,7 +42,7 @@ export function extractGithubTargetHint(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const urlMatch = trimmed.match(
-    /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]{1,100})?)/i,
+    /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?![A-Za-z0-9-])(?:\/[A-Za-z0-9._-]{1,100})?)/i,
   );
   if (urlMatch) {
     return urlMatch[1].replace(/\.git$/i, "").replace(/\/+$/, "");

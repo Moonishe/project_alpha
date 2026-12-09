@@ -203,6 +203,7 @@
         throw new Error(`HTTP ${res.status}`);
       }
       const data = (await res.json()) as { plainLyrics?: string; syncedLyrics?: string };
+      if (lyricsAbort !== ac) return;
       const text = (data.plainLyrics || data.syncedLyrics || "").trim();
       if (!text) {
         lyrics = "";
@@ -239,6 +240,7 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();

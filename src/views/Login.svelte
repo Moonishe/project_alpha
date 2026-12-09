@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { tick, type Snippet } from "svelte";
   import { api, describeError, errorCode, type NetStatus, type SecurityStatus, type UiState } from "../lib/ipc";
   import { lazyComponent } from "../lib/lazy.svelte";
   import { clearSlotWebDataAsync } from "../lib/slotWipe";
@@ -8,13 +8,15 @@
   import Icon from "../lib/Icon.svelte";
   import PasswordEyeIcon from "../lib/PasswordEyeIcon.svelte";
   import { createPillSpring, squish } from "../lib/liquidGlass";
-  import { trapFocusInContainer } from "../lib/overlay";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "../lib/overlay";
   import { chooseTheme, savedTheme, THEME_LABEL, type Theme } from "../lib/theme";
   import ThemeGlyph from "../lib/ThemeGlyph.svelte";
 
   let hiddenPinCardEl = $state<HTMLDivElement>();
+  let hiddenPinRestoreFocusEl: HTMLElement | null = null;
   function onHiddenPinWindowKey(event: KeyboardEvent) {
-    if (!hiddenUnlockOpen) return;
+    if (!hiddenUnlockOpen || overlayAboveDrawerOpen(hiddenPinCardEl)) return;
+    if (document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -101,6 +103,15 @@
     hiddenPinDraft = "";
     hiddenPinError = "";
     hiddenPinBusy = false;
+    const prev = hiddenPinRestoreFocusEl;
+    hiddenPinRestoreFocusEl = null;
+    if (prev && prev.isConnected) {
+      void tick().then(() => {
+        if (prev.isConnected && !document.querySelector(".lock-overlay, .security-curtain")) {
+          prev.focus();
+        }
+      });
+    }
   }
 
   async function clearWipedSlotsFromStorage(wipedSlots: string[]): Promise<number> {
@@ -756,6 +767,8 @@
           type="button"
           disabled={busy || suspended || hiddenPinBusy}
           onclick={() => {
+            hiddenPinRestoreFocusEl =
+              document.activeElement instanceof HTMLElement ? document.activeElement : null;
             hiddenPinDraft = "";
             hiddenPinError = "";
             hiddenUnlockOpen = true;

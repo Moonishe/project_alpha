@@ -209,6 +209,7 @@
   }
 
   .net-close {
+    flex: none;
     width: 30px;
     height: 30px;
     padding: 0;

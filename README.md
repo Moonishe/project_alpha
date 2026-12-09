@@ -77,23 +77,22 @@ The executable is about 7 MB. The live figure is always in the window title.
 <tr>
 <td valign="top">
 
-**🖼️ Media**
-- Photos, albums, video, voice and audio
-- GIFs and video stickers loop while on screen
-- Send files by button, Ctrl+V or drag and drop
-- Parallel downloads with a progress ring
-- Downloaded-file cache capped at 500 MB, clearable in Settings
+**🖼️ Media & Privacy**
+- Photos, albums, video, voice, round videos and audio with smooth crossfade
+- Lossless JPEG/PNG/WebP EXIF/GPS/XMP metadata stripper on send + cached header inspector
+- GIFs and video stickers loop while on screen; Stories viewer with safe read-receipt timing
+- Send files by button, Ctrl+V or drag and drop; parallel downloads with unified liquid sheen
+- Ghost Mode (3-column compact controls), Anti-Delete, and DPAPI-hardened passcode lock
 
 </td>
 <td valign="top">
 
-**🖥️ Desktop**
-- Several accounts, all online, unread badges
-- Notifications that respect muted chats
-- Tray mode and start with the system
-- Docked profile column on wide windows
-- Light and dark themes, text size
-- Keyboard first: Ctrl+Tab, ↑ to edit, Esc
+**🖥️ Desktop & Fluid Liquid Glass 2.0**
+- OKLCH Adaptive Gradient 2.0 (WCAG ≥ 4.5:1), Hellas icon pack, Greek-morph welcome & typing
+- Several accounts, all online, unread badges, owed-reply rings, and tray mode (~5 MB RAM)
+- Right-click **Commands (Wiki / GitHub)** & interactive glass `lookup-card` (`.wiki` / `.gh`) over your proxy
+- Signed Tauri v2 updates in the sidebar (`AlphaLiquidEmblem`) + offline «What's New» modal
+- Light and dark themes, Glass Color Picker, and full `reduced-motion` / `eco` / `bg-idle` parity
 
 </td>
 </tr>
@@ -102,17 +101,17 @@ The executable is about 7 MB. The live figure is always in the window title.
 <div align="center">
 <table>
 <tr>
-<td><img src="docs/screenshots/context.webp" alt="Message menu with reactions"></td>
-<td><img src="docs/screenshots/typing.webp" alt="Typing status in the chat and the list"></td>
+<td><img src="docs/screenshots/context.webp" alt="Fluid Liquid Glass message menu with reactions"></td>
+<td><img src="docs/screenshots/lookup.webp" alt="Interactive Liquid Glass Wikipedia / GitHub lookup bar"></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/menu.webp" alt="Main menu"></td>
-<td><img src="docs/screenshots/contacts.webp" alt="Contacts"></td>
+<td><img src="docs/screenshots/settings.webp" alt="Compact Ghost Mode & Privacy settings"></td>
+<td><img src="docs/screenshots/light.webp" alt="Light theme with Fluid Liquid Glass surfaces"></td>
 </tr>
 </table>
 </div>
 
-**Not yet:** animated (Lottie) stickers, calls, stories, secret chats.
+**Not yet:** animated (Lottie) stickers, voice/video calls, secret chats.
 
 ## Getting started
 

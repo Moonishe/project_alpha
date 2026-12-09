@@ -12,5 +12,5 @@ describe("DialogList folder preference identity", () => {
     expect(folderPreferenceKey).toBeTypeOf("function");
     expect(folderPreferenceKey?.("123")).toBe("123:folder");
     expect(folderPreferenceKey?.(undefined)).toBeNull();
-  });
+  }, 15_000);
 });

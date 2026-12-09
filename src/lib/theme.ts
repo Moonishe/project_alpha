@@ -100,11 +100,11 @@ export async function initSystemIconTheme(options?: {
   } catch {
     // Storage unavailable; keep resolved theme in memory when applied.
   }
+  systemThemeStore.set(detected);
   if (options?.shouldApply && !options.shouldApply()) {
     return currentIconTheme();
   }
   activeSystemTheme = detected;
-  systemThemeStore.set(detected);
   const effective = syncIconThemeDom(explicitUserTheme());
   applyVisualSettings();
   return effective;

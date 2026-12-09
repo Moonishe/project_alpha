@@ -35,9 +35,8 @@
     if (!el || !currentItem) return;
 
     const syncSize = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0) measuredW = Math.ceil(r.width);
-      if (r.height > 0) measuredH = Math.ceil(r.height);
+      if (el.offsetWidth > 0) measuredW = Math.ceil(el.offsetWidth);
+      if (el.offsetHeight > 0) measuredH = Math.ceil(el.offsetHeight);
     };
     syncSize();
 
@@ -224,7 +223,7 @@
     }
   }
 
-  :global(:root[data-reduced-motion="true"]) .global-hold-desc {
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) .global-hold-desc {
     animation: none;
   }
 

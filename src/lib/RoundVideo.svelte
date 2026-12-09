@@ -283,7 +283,8 @@
       handoffBusy = false;
     }
 
-    if (destroyed) return;
+    const current = roundPlayback.session;
+    if (destroyed || !matchesSession(current) || current.generation !== sess.generation) return;
     roundPlayback.clearSession(reason);
     registeredInController = false;
     position = pos;

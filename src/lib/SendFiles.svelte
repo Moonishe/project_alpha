@@ -81,6 +81,7 @@
   }
 
   function onpaste(event: ClipboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     // The caption textarea pastes text. When the clipboard also carries an
     // image (copied rich content), let the text reach the field instead of
     // silently attaching the image and swallowing the text.
@@ -131,6 +132,7 @@
 
   $effect(() => {
     void files;
+    void order;
     void asPhoto;
     void rotations;
     void flipped;

@@ -464,12 +464,35 @@ export function squish(
   node.addEventListener("pointercancel", onPointerCancel);
   node.addEventListener("lostpointercapture", onLostPointerCapture);
 
+  const onMotionRestrictionChange = (): void => {
+    if (prefersReducedMotion() || isEcoMode()) snapToRest();
+  };
+  let rootObserver: MutationObserver | null = null;
+  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+    rootObserver = new MutationObserver(onMotionRestrictionChange);
+    rootObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-reduced-motion", "data-motion", "data-eco", "data-bg-idle"],
+    });
+  }
+  let reducedMql: MediaQueryList | null = null;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+      reducedMql.addEventListener?.("change", onMotionRestrictionChange);
+    } catch {
+      reducedMql = null;
+    }
+  }
+
   return {
     update(next: SquishOptions = {}) {
       options = { ...next };
       if (options.disabled) snapToRest();
     },
     destroy() {
+      rootObserver?.disconnect();
+      reducedMql?.removeEventListener?.("change", onMotionRestrictionChange);
       snapToRest();
       if (node.dataset) delete node.dataset.squishHost;
       node.removeEventListener("pointerdown", onPointerDown);
@@ -855,6 +878,7 @@ export function createPillSpring(
     destroy() {
       delete pill.dataset.lifted;
       stopLoop();
+      activePauseCallbacks.delete(pauseSnap);
     },
   };
 }

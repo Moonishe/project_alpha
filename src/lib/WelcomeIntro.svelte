@@ -447,6 +447,12 @@
       finish("skip");
     } else if (event.key === "Tab" && backdropInteractive && controlsEl) {
       trapFocusInContainer(event, controlsEl);
+    } else if (
+      backdropInteractive &&
+      !(event.target instanceof Node && controlsEl?.contains(event.target))
+    ) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
     }
   }
 

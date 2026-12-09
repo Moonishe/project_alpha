@@ -223,7 +223,8 @@
   }
 
   function submitAddProxy() {
-    const parsedPort = Number.parseInt(newPort.trim(), 10);
+    const portStr = newPort.trim();
+    const parsedPort = portStr ? Number(portStr) : Number.NaN;
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       errorMsg = "Укажите корректный порт (1–65535)";
       return;
@@ -930,7 +931,7 @@
             <button type="button" class="net-proxy-main" onclick={() => selectProxy(p.id)} disabled={busy}>
               <span class="net-badge">{kindLabel(p.kind)}</span>
               {#if p.insecure}
-                <span class="net-badge net-badge-warn" title="Проверка TLS-сертификата отключена">без TLS</span>
+                <span class="net-badge net-badge-warn" title="Проверка TLS-сертификата отключена">без проверки TLS</span>
               {/if}
               {#if wsOverridesPool && effective.proxyEnabled && selected}
                 <span class="net-badge net-badge-muted">перекрыт WS</span>

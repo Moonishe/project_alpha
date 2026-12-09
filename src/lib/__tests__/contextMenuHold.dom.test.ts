@@ -162,6 +162,7 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
         "Выделить",
         "Информация о сообщении",
         "Удалить",
+        "Команды (Wiki / GitHub)",
       ]);
       expect(labels).not.toContain("Детали сообщения");
       expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);

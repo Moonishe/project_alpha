@@ -236,7 +236,7 @@ describe("NetworkSettingsSection", () => {
 
     expect(container.querySelector(".net-proxy-item.active")).toBeNull();
     expect(getByText("перекрыт WS")).toBeTruthy();
-    expect(getByText("без TLS")).toBeTruthy();
+    expect(getByText("без проверки TLS")).toBeTruthy();
   });
 
   it("renders a collapsed advanced disclosure by default and switches connection modes via the 3-tile chooser", async () => {

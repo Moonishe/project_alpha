@@ -217,7 +217,7 @@
     headerHoldTimer = setTimeout(() => {
       headerHoldTimer = null;
       headerHolding = false;
-      holdFired = false;
+      holdFired = true;
       onheaderHoldUnlock?.();
     }, 3000);
   }
@@ -1131,7 +1131,8 @@
   $effect(() => {
     const strip = stripEl;
     const pill = pillEl;
-    const axis: "x" | "y" = settings.folderPosition === "side" ? "y" : "x";
+    const axis: "x" | "y" =
+      settings.folderPosition === "side" && !compactSearchOpen ? "y" : "x";
     if (!strip || !pill) {
       pillSpring = null;
       lastPillFolder = null;

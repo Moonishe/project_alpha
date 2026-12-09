@@ -9804,8 +9804,7 @@
               class:active={lookupCard.kind === "wiki"}
               onclick={() => {
                 if (!lookupCard || lookupCard.kind === "wiki") return;
-                lookupCard = { ...lookupCard, kind: "wiki", source: "Wikipedia", error: "", wiki: null, github: null };
-                void tick().then(() => lookupInputEl?.focus());
+                openLookupPrompt("wiki", lookupCard.query);
               }}
             >Wikipedia</button>
             <button
@@ -9816,8 +9815,7 @@
               class:active={lookupCard.kind === "github"}
               onclick={() => {
                 if (!lookupCard || lookupCard.kind === "github") return;
-                lookupCard = { ...lookupCard, kind: "github", source: "GitHub", error: "", wiki: null, github: null };
-                void tick().then(() => lookupInputEl?.focus());
+                openLookupPrompt("github", lookupCard.query);
               }}
             >GitHub</button>
           </div>
@@ -10912,13 +10910,13 @@
   .chat-top-chrome::before {
     content: "";
     position: absolute;
-    inset: 0 0 -32px 0;
+    inset: 0 0 -40px 0;
     z-index: -1;
     pointer-events: none;
     background: linear-gradient(
       to bottom,
-      color-mix(in srgb, var(--bg) 52%, transparent) 0%,
-      color-mix(in srgb, var(--bg) 16%, transparent) 62%,
+      color-mix(in srgb, var(--bg) 90%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 60%, transparent) 60%,
       transparent 100%
     );
   }
@@ -10926,8 +10924,8 @@
   :global(:root[data-theme="light"]) .chat-top-chrome::before {
     background: linear-gradient(
       to bottom,
-      color-mix(in srgb, var(--bg) 62%, transparent) 0%,
-      color-mix(in srgb, var(--bg) 20%, transparent) 62%,
+      color-mix(in srgb, var(--bg) 94%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 66%, transparent) 60%,
       transparent 100%
     );
   }
@@ -11378,18 +11376,26 @@
   }
 
   header:not(.ios-capsule).glass-surface,
-  header.ios-capsule .header-peer-slot.glass-surface {
-    --chat-header-surface-alpha: clamp(0.56, calc(var(--glass-surface-alpha, 0.30) + 0.24), 0.84);
+  header.ios-capsule .header-peer-slot.glass-surface,
+  header.ios-capsule .header-actions-slot.glass-surface,
+  header.ios-capsule .header-unread-pill.glass-surface,
+  .pinned.glass-surface,
+  .composer-pill.glass-surface {
+    --chat-header-surface-alpha: clamp(0.84, calc(var(--glass-surface-alpha, 0.38) + 0.44), 0.94);
     background-color: rgb(
       var(--glass-rgb, 16 22 34) / var(--chat-header-surface-alpha)
     );
-    backdrop-filter: blur(18px) saturate(1.45) brightness(1.02);
-    -webkit-backdrop-filter: blur(18px) saturate(1.45) brightness(1.02);
+    backdrop-filter: blur(22px) saturate(1.48) brightness(1.02);
+    -webkit-backdrop-filter: blur(22px) saturate(1.48) brightness(1.02);
   }
 
   :global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface,
-  :global(:root[data-theme="light"]) header.ios-capsule .header-peer-slot.glass-surface {
-    --chat-header-surface-alpha: clamp(0.72, calc(var(--glass-surface-alpha, 0.56) + 0.16), 0.90);
+  :global(:root[data-theme="light"]) header.ios-capsule .header-peer-slot.glass-surface,
+  :global(:root[data-theme="light"]) header.ios-capsule .header-actions-slot.glass-surface,
+  :global(:root[data-theme="light"]) header.ios-capsule .header-unread-pill.glass-surface,
+  :global(:root[data-theme="light"]) .pinned.glass-surface,
+  :global(:root[data-theme="light"]) .composer-pill.glass-surface {
+    --chat-header-surface-alpha: clamp(0.88, calc(var(--glass-surface-alpha, 0.56) + 0.30), 0.96);
     background-color: rgb(
       var(--glass-rgb, 255 255 255) / var(--chat-header-surface-alpha)
     );
@@ -13733,13 +13739,13 @@
   .chat-bottom-chrome::before {
     content: "";
     position: absolute;
-    inset: -32px 0 0 0;
+    inset: -40px 0 0 0;
     z-index: -1;
     pointer-events: none;
     background: linear-gradient(
       to top,
-      color-mix(in srgb, var(--bg) 52%, transparent) 0%,
-      color-mix(in srgb, var(--bg) 16%, transparent) 62%,
+      color-mix(in srgb, var(--bg) 90%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 60%, transparent) 60%,
       transparent 100%
     );
   }
@@ -13747,8 +13753,8 @@
   :global(:root[data-theme="light"]) .chat-bottom-chrome::before {
     background: linear-gradient(
       to top,
-      color-mix(in srgb, var(--bg) 62%, transparent) 0%,
-      color-mix(in srgb, var(--bg) 20%, transparent) 62%,
+      color-mix(in srgb, var(--bg) 94%, transparent) 0%,
+      color-mix(in srgb, var(--bg) 66%, transparent) 60%,
       transparent 100%
     );
   }

@@ -309,11 +309,13 @@ describe("quickLookup explicit command parser & formatters", () => {
       target: "Moonishe/project_alpha",
     });
     expect(parseComposerLookupCommand("обычное сообщение")).toBeNull();
+    expect(parseComposerLookupCommand(".wiki en:")).toBeNull();
 
     // RMB context menu auto-extraction helpers (no dot-prefix required)
     expect(extractGithubTargetHint("Смотри https://github.com/Moonishe/project_alpha.git")).toBe(
       "Moonishe/project_alpha",
     );
+    expect(extractGithubTargetHint("https://github.com/octocat-")).toBeNull();
     expect(extractGithubTargetHint("репо Moonishe/Ellada огонь")).toBe("Moonishe/Ellada");
     expect(extractGithubTargetHint("@Moonishe")).toBe("Moonishe");
     expect(extractWikiQueryHint("Эллада\nhttps://example.com  Афины")).toBe("Эллада Афины");

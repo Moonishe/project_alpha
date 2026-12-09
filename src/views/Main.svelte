@@ -163,7 +163,7 @@
     try {
       const raw = await api.getSystemAccent();
       const hex = raw ? normalizeHexAccent(raw) : null;
-      if (!hex || destroyed) return;
+      if (!hex || destroyed || !prefs.systemAccentSync) return;
       if (prefs.accentPalette !== "custom" || prefs.customAccentColor.toLowerCase() !== hex.toLowerCase()) {
         prefs.accentPalette = "custom";
         prefs.customAccentColor = hex;
