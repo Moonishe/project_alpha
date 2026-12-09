@@ -889,7 +889,7 @@
   }
 
   .round-frame {
-    border-radius: 50%;
+    border-radius: 18px;
     aspect-ratio: 1;
     width: min(72vmin, 420px, 100cqw, 100cqh);
     height: min(72vmin, 420px, 100cqw, 100cqh);

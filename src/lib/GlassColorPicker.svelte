@@ -119,7 +119,14 @@
   const darkPreview = $derived(resolveTile("dark"));
   const lightPreview = $derived(resolveTile("light"));
 
+  $effect(() => {
+    if (disabled && open) {
+      closePopover(false);
+    }
+  });
+
   function emitLive(nextHex: string, keepDraft = false) {
+    if (disabled) return;
     lastValidHex = nextHex;
     lastEmittedHex = nextHex;
     if (!keepDraft) {
@@ -177,7 +184,7 @@
   }
 
   function onSvPointerDown(e: PointerEvent) {
-    if (e.button !== 0 || activeSvPointerId !== null) return;
+    if (disabled || e.button !== 0 || activeSvPointerId !== null) return;
     e.preventDefault();
     activeSvPointerId = e.pointerId;
     draggingSv = true;
@@ -213,7 +220,7 @@
   }
 
   function onSvKeyDown(e: KeyboardEvent) {
-    if (e.target !== e.currentTarget) return;
+    if (disabled || e.target !== e.currentTarget) return;
     const step = e.shiftKey ? 0.1 : 0.01;
     if (e.key === "ArrowRight") {
       e.preventDefault();
@@ -347,6 +354,7 @@
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         closePopover(true);
       }
     };
@@ -653,7 +661,7 @@
     position: fixed;
     top: 0;
     left: 0;
-    z-index: var(--z-popover, 90);
+    z-index: calc(var(--z-menu, 70) + 5);
     pointer-events: auto;
   }
 

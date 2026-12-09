@@ -2106,8 +2106,8 @@ export const api = {
     invoke<WikiLookupResult>("lookup_wiki_summary", { query, lang: lang ?? null }),
   lookupGithubInfo: (target: string) =>
     invoke<GithubLookupResult>("lookup_github_info", { target }),
-  roundWindowClose: () =>
-    invoke<void>("round_window_close"),
+  roundWindowClose: (sessionId?: string | null) =>
+    invoke<void>("round_window_close", { sessionId: sessionId ?? null }),
   roundWindowCommand: (command: RoundWindowCommand) =>
     invoke<void>("round_window_command", { command }),
   roundWindowSession: () =>

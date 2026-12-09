@@ -1,0 +1,359 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
+import { startAudioFadeIn } from "../audioCrossfade";
+import { playCustomNotifySound } from "../notifySound";
+import AlphaLiquidEmblem from "../AlphaLiquidEmblem.svelte";
+import CustomEmoji from "../CustomEmoji.svelte";
+import NeuralTypingPreview from "../NeuralTypingPreview.svelte";
+import FullAudioPlayerModal from "../FullAudioPlayerModal.svelte";
+import P2pSealedMessage from "../P2pSealedMessage.svelte";
+import RichText from "../RichText.svelte";
+import BlockedUsersModal from "../BlockedUsersModal.svelte";
+import LocalChannelsModal from "../LocalChannelsModal.svelte";
+import GlassColorPicker from "../GlassColorPicker.svelte";
+import { api } from "../ipc";
+import * as ipcModule from "../ipc";
+import * as moderation from "../moderation.svelte";
+import { settings } from "../settings.svelte";
+
+describe("Uncovered runtime audit regressions", () => {
+  const mounted: Array<ReturnType<typeof mount>> = [];
+
+  beforeEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  afterEach(() => {
+    while (mounted.length > 0) {
+      const inst = mounted.pop();
+      if (inst) unmount(inst);
+    }
+    vi.restoreAllMocks();
+  });
+
+  it("audioCrossfade handles non-finite durations and hidden document without staying silent", () => {
+    const audio = document.createElement("audio");
+    audio.volume = 0.2;
+
+    startAudioFadeIn(audio, Number.NaN, 0.8);
+    expect(audio.volume).toBeCloseTo(0.8);
+
+    audio.volume = 0.1;
+    startAudioFadeIn(audio, Number.POSITIVE_INFINITY, 0.65);
+    expect(audio.volume).toBeCloseTo(0.65);
+
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    audio.volume = 0;
+    startAudioFadeIn(audio, 800, 0.75);
+    expect(audio.volume).toBeCloseTo(0.75);
+    hiddenSpy.mockRestore();
+  });
+
+  it("notifySound uses monotonic clock so backward Date.now jumps do not silence notifications", () => {
+    const startMock = vi.fn();
+    const stopMock = vi.fn();
+    const closeMock = vi.fn().mockResolvedValue(undefined);
+    let created = 0;
+
+    class FakeAudioContext {
+      state = "running";
+      currentTime = 0;
+      destination = {};
+      constructor() {
+        created += 1;
+      }
+      resume = vi.fn().mockResolvedValue(undefined);
+      close = closeMock;
+      createGain() {
+        return {
+          connect: vi.fn(),
+          gain: {
+            setValueAtTime: vi.fn(),
+            exponentialRampToValueAtTime: vi.fn(),
+          },
+        };
+      }
+      createOscillator() {
+        return {
+          type: "sine",
+          connect: vi.fn(),
+          frequency: {
+            setValueAtTime: vi.fn(),
+            exponentialRampToValueAtTime: vi.fn(),
+          },
+          start: startMock,
+          stop: stopMock,
+          onended: null as null | (() => void),
+        };
+      }
+    }
+
+    const prevCtx = (window as unknown as { AudioContext?: unknown }).AudioContext;
+    (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+    let fakePerf = 1000;
+    let fakeDate = 1_700_000_000_000;
+    vi.spyOn(performance, "now").mockImplementation(() => fakePerf);
+    vi.spyOn(Date, "now").mockImplementation(() => fakeDate);
+
+    try {
+      playCustomNotifySound("pop");
+      expect(created).toBe(1);
+      expect(startMock).toHaveBeenCalledTimes(1);
+
+      // Simulate Windows NTP moving wall clock backwards by 1 hour while monotonic advances 400ms.
+      fakeDate -= 3_600_000;
+      fakePerf += 400;
+      playCustomNotifySound("bell");
+      expect(created).toBe(2);
+      expect(startMock).toHaveBeenCalledTimes(2);
+    } finally {
+      (window as unknown as { AudioContext?: unknown }).AudioContext = prevCtx;
+    }
+  });
+
+  it("AlphaLiquidEmblem mounts multiple instances with unique SVG defs IDs", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(mount(AlphaLiquidEmblem, { target: host, props: { id: "drawer-emblem", progress: 0.5, phase: "downloading" } }));
+    mounted.push(mount(AlphaLiquidEmblem, { target: host, props: { id: "modal-emblem", progress: 1, phase: "ready" } }));
+    flushSync();
+
+    const ids = [...host.querySelectorAll("[id]")].map((el) => el.id);
+    expect(ids.length).toBeGreaterThan(2);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("CustomEmoji falls back to sparkle glyph when img fails to load", async () => {
+    vi.spyOn(ipcModule, "customEmojiUrl").mockResolvedValue("blob:fake-emoji");
+    vi.spyOn(ipcModule, "acquireSharedSizedImage").mockResolvedValue({
+      url: "blob:fake-emoji",
+      release: vi.fn(),
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(mount(CustomEmoji, { target: host, props: { id: "12345" } }));
+    flushSync();
+    await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+
+    const img = host.querySelector("img");
+    expect(img).not.toBeNull();
+    img!.dispatchEvent(new Event("error"));
+    flushSync();
+
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.textContent).toContain("✨");
+  });
+
+  it("NeuralTypingPreview mounts cleanly with default settings", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(mount(NeuralTypingPreview, { target: host, props: {} }));
+    flushSync();
+
+    expect(host.textContent?.length).toBeGreaterThan(0);
+    settings.neuralTyping = { ...settings.neuralTyping, preset: 11 };
+    flushSync();
+    expect(host.querySelector("button")).not.toBeNull();
+  });
+
+  it("FullAudioPlayerModal commits range seek exactly once on change", () => {
+    const onseek = vi.fn();
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(FullAudioPlayerModal, {
+        target: host,
+        props: {
+          title: "Track",
+          duration: 120,
+          position: 10,
+          ontoggle: vi.fn(),
+          onseek,
+          onrate: vi.fn(),
+          onclose: vi.fn(),
+        },
+      }),
+    );
+    flushSync();
+
+    const range = host.querySelector('input[type="range"]') as HTMLInputElement;
+    expect(range).not.toBeNull();
+    range.value = "42";
+    range.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(onseek).not.toHaveBeenCalled();
+
+    range.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(onseek).toHaveBeenCalledTimes(1);
+    expect(onseek).toHaveBeenCalledWith(42);
+  });
+
+  it("P2pSealedMessage renders time capsule without leaking ciphertext as plaintext", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(P2pSealedMessage, {
+        target: host,
+        props: {
+          slot: "default",
+          peerId: 42,
+          envelope: {
+            kind: "capsule",
+            unlockAt: Math.floor(Date.now() / 1000) + 3600,
+            iv: "AAAA",
+            ct: "SECRET_CIPHERTEXT_BLOB",
+          },
+        },
+      }),
+    );
+    flushSync();
+    expect(host.textContent).not.toContain("SECRET_CIPHERTEXT_BLOB");
+  });
+
+  it("RichText hides unrevealed spoiler content from screen readers until revealed", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(RichText, {
+        target: host,
+        props: {
+          text: "Secret code 9999",
+          entities: [{ kind: "spoiler", offset: 7, length: 9 }],
+          onlink: vi.fn(),
+          onmention: vi.fn(),
+          onmentionid: vi.fn(),
+        },
+      }),
+    );
+    flushSync();
+
+    const spoilerBtn = host.querySelector('[role="button"]') as HTMLElement;
+    expect(spoilerBtn).not.toBeNull();
+    expect(spoilerBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(spoilerBtn.querySelector('[aria-hidden="true"]')?.textContent).toBe("code 9999");
+
+    spoilerBtn.click();
+    flushSync();
+    expect(spoilerBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(spoilerBtn.querySelector('[aria-hidden="true"]')).toBeNull();
+  });
+
+  it("BlockedUsersModal reloads cleanly and ignores stale account responses on slot switch", async () => {
+    let resolveA!: (rows: moderation.BlockedPeerDetail[]) => void;
+    const loadSpy = vi
+      .spyOn(moderation, "loadBlockedPeerDetails")
+      .mockImplementationOnce(() => new Promise((r) => { resolveA = r; }))
+      .mockResolvedValueOnce([
+        { id: 202, name: "Account B Blocked", username: "user_b", isBot: false, blockedDate: 1700000000 },
+      ]);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const state = new SvelteMap<string, string>([["slot", "slotA"]]);
+    const wrapper = mount(BlockedUsersModal, {
+      target: host,
+      props: {
+        get slot() {
+          return state.get("slot")!;
+        },
+        onclose: vi.fn(),
+      },
+    });
+    mounted.push(wrapper);
+    flushSync();
+    expect(loadSpy).toHaveBeenCalledWith("slotA");
+
+    state.set("slot", "slotB");
+    flushSync();
+    await Promise.resolve();
+    await Promise.resolve();
+    flushSync();
+
+    // Late Account A response arrives AFTER Account B loaded: must NOT overwrite B!
+    resolveA([{ id: 101, name: "Account A Stale", username: "user_a", isBot: false, blockedDate: 1700000000 }]);
+    await Promise.resolve();
+    flushSync();
+
+    expect(host.textContent).toContain("Account B Blocked");
+    expect(host.textContent).not.toContain("Account A Stale");
+  });
+
+  it("LocalChannelsModal triggers sequenced reload after removing a channel", async () => {
+    const listSpy = vi
+      .spyOn(api, "listLocalChannels")
+      .mockResolvedValueOnce([
+        {
+          peerId: 500,
+          accessHash: 1,
+          title: "Hellas News",
+          username: "hellasnews",
+          photoId: null,
+          unreadCount: 2,
+          lastMsgId: 10,
+          lastDate: 1700000000,
+          lastText: "Hello",
+          addedAt: 1700000000,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    const removeSpy = vi.spyOn(api, "removeLocalChannel").mockResolvedValue(undefined);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(LocalChannelsModal, {
+        target: host,
+        props: {
+          open: true,
+          accountSlot: "default",
+          onopenchannel: vi.fn(),
+          onclose: vi.fn(),
+        },
+      }),
+    );
+    flushSync();
+    await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+
+    expect(host.textContent).toContain("Hellas News");
+    const removeBtn = host.querySelector('button.del-btn[aria-label="Удалить канал"]') as HTMLButtonElement | null;
+    expect(removeBtn).not.toBeNull();
+    removeBtn!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+    expect(removeSpy).toHaveBeenCalledWith(500, "default");
+    expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("GlassColorPicker closes popover when disabled flips true while open", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const state = new SvelteMap<string, boolean>([["disabled", false]]);
+    mounted.push(
+      mount(GlassColorPicker, {
+        target: host,
+        props: {
+          value: "#3b82f6",
+          label: "Accent",
+          get disabled() {
+            return state.get("disabled")!;
+          },
+          oninput: vi.fn(),
+          oncommit: vi.fn(),
+        },
+      }),
+    );
+    flushSync();
+
+    const trigger = host.querySelector('[data-testid="glass-color-trigger"]') as HTMLButtonElement;
+    trigger.click();
+    flushSync();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+    state.set("disabled", true);
+    flushSync();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+});

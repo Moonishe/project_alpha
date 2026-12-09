@@ -686,9 +686,9 @@ export type RichMessageBlock = { "kind": "text", style: RichBlockStyle, content:
 
 export type RoundVideoReport = { platform: string, confidence: string, majorBrand: string | null, encoder: string | null, fileName: string, fileSize: number, note: string, };
 
-export type RoundWindowCommand = { command: string, value: number | null, };
+export type RoundWindowCommand = { command: string, value: number | null, sessionId?: string | null, slot?: string | null, };
 
-export type RoundWindowSession = { peerId: number, messageId: number, slot: string | null, src: string, title: string, playing: boolean, muted: boolean, positionSec: number, durationSec: number, playbackRate: number, scale: number, };
+export type RoundWindowSession = { sessionId?: string | null, peerId: number, messageId: number, slot: string | null, src: string, title: string, playing: boolean, muted: boolean, positionSec: number, durationSec: number, playbackRate: number, scale: number, };
 
 export type ScamRegistryEntry = { userId: string, sourceId: string, evidenceUrl: string, expiresAt: number, };
 

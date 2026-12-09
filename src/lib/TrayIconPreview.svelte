@@ -85,6 +85,7 @@
   async function pumpQueue() {
     if (!mounted || inFlight || !queued) return;
     const target = queued;
+    const targetVariant = variant;
     queued = null;
     inFlight = true;
     status = hasRendered ? "updating" : "loading";
@@ -96,7 +97,7 @@
         throw new Error("Invalid tray preview payload");
       }
       let lightPixels: Uint8ClampedArray<ArrayBuffer> | undefined;
-      if (variant === "whats-new") {
+      if (targetVariant === "whats-new") {
         if (target.light) {
           lightPixels = nextPixels;
         } else {
@@ -142,6 +143,7 @@
   $effect(() => {
     const snapshot = $desktopAppearance;
     const nonce = retryNonce;
+    void variant;
     const forceImmediate = !hasStarted || nonce !== lastRetryNonce;
     hasStarted = true;
     lastRetryNonce = nonce;

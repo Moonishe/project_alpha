@@ -35,7 +35,7 @@
 </script>
 
 {#if src}
-  <img {src} alt="" width={size} height={size} draggable="false" decoding="async" />
+  <img {src} alt="" width={size} height={size} draggable="false" decoding="async" onerror={() => (src = null)} />
 {:else}
   ✨
 {/if}

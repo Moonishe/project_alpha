@@ -2401,15 +2401,21 @@ pub async fn round_window_update(
 }
 
 #[tauri::command]
-pub async fn round_window_close(window: tauri::Window, app: tauri::AppHandle) -> Done {
+pub async fn round_window_close(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    session_id: Option<String>,
+) -> Done {
     ensure_main_window(&window)?;
-    if let Some(state) = app.try_state::<round_window::RoundWindowState>() {
-        state.bump_close_epoch();
+    if session_id.is_none() {
+        if let Some(state) = app.try_state::<round_window::RoundWindowState>() {
+            state.bump_close_epoch();
+        }
     }
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
     let app_handle = app.clone();
     app.run_on_main_thread(move || {
-        let res = round_window::close_and_clear_session(&app_handle);
+        let res = round_window::close_for_session_and_clear(&app_handle, session_id.as_deref());
         let _ = tx.send(res);
     })
     .map_err(UiError::internal)?;

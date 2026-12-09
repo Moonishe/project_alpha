@@ -3,7 +3,7 @@
   import { onMount } from "svelte";
   import { accountJobIsCurrent, describeError, errorCode, startAccountJob } from "./ipc";
   import { showToast } from "./notify.svelte";
-  import { trapFocusInContainer } from "./overlay";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { sanitizeDisplayLabel } from "./textSanitize";
   import { squish } from "./liquidGlass";
   import Icon from "./Icon.svelte";
@@ -24,9 +24,10 @@
   } = $props();
 
   type Quote = { token: string; slug: string; stars: string; expiresInSeconds: number };
+  type BoundQuote = Quote & { slot: string; recipientId: number };
   let giftLink = $state("");
   let comment = $state("");
-  let quote = $state<Quote | null>(null);
+  let quote = $state<BoundQuote | null>(null);
   let expiresAt = 0;
   let busy = $state(false);
   let uncertain = $state(false);
@@ -34,6 +35,20 @@
   let panel = $state<HTMLElement>();
   let field = $state<HTMLInputElement>();
   let changed = false;
+  let ctxGen = 0;
+
+  // Invalidate any quote or in-flight request whenever slot or recipientId changes
+  // so a quote bound to recipient A can never be confirmed for recipient B.
+  $effect(() => {
+    void slot;
+    void recipientId;
+    ctxGen += 1;
+    quote = null;
+    expiresAt = 0;
+    busy = false;
+    uncertain = false;
+    error = "";
+  });
 
   onMount(() => {
     const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -47,51 +62,77 @@
   async function getQuote(event: SubmitEvent) {
     event.preventDefault();
     if (busy || uncertain || !giftLink.trim()) return;
-    const job = startAccountJob(slot);
+    const reqSlot = slot;
+    const reqRecipientId = recipientId;
+    const reqGen = ctxGen;
+    const job = startAccountJob(reqSlot);
     if (!accountJobIsCurrent(job)) return;
     busy = true;
     error = "";
     try {
-      const current = await invoke<Quote>("quote_signed_gift", { slot, recipientId, giftLink, comment });
-      if (changed || !accountJobIsCurrent(job)) return;
+      const current = await invoke<Quote>("quote_signed_gift", {
+        slot: reqSlot,
+        recipientId: reqRecipientId,
+        giftLink,
+        comment,
+      });
+      if (changed || reqGen !== ctxGen || slot !== reqSlot || recipientId !== reqRecipientId || !accountJobIsCurrent(job)) return;
       expiresAt = Date.now() + current.expiresInSeconds * 1000;
-      quote = current;
+      quote = { ...current, slot: reqSlot, recipientId: reqRecipientId };
     } catch (err) {
-      if (!changed && accountJobIsCurrent(job)) error = describeError(err);
-    } finally { busy = false; }
+      if (!changed && reqGen === ctxGen && slot === reqSlot && recipientId === reqRecipientId && accountJobIsCurrent(job)) {
+        error = describeError(err);
+      }
+    } finally {
+      if (!changed && reqGen === ctxGen) busy = false;
+    }
   }
 
   async function confirm() {
     if (busy || uncertain || !quote) return;
+    if (quote.slot !== slot || quote.recipientId !== recipientId) {
+      quote = null;
+      error = "Получатель изменился. Запросите цену заново.";
+      return;
+    }
     if (Date.now() >= expiresAt) {
       quote = null;
       error = "Цена устарела. Запросите её ещё раз.";
       return;
     }
-    const job = startAccountJob(slot);
+    const reqSlot = slot;
+    const reqRecipientId = recipientId;
+    const reqGen = ctxGen;
+    const reqToken = quote.token;
+    const job = startAccountJob(reqSlot);
     if (!accountJobIsCurrent(job)) return;
     busy = true;
     error = "";
     try {
-      await invoke("confirm_signed_gift", { slot, token: quote.token });
-      if (!changed && accountJobIsCurrent(job)) {
+      await invoke("confirm_signed_gift", { slot: reqSlot, token: reqToken });
+      if (!changed && reqGen === ctxGen && slot === reqSlot && recipientId === reqRecipientId && accountJobIsCurrent(job)) {
         showToast("Подарок отправлен", "ok");
         onclose();
       }
     } catch (err) {
-      quote = null;
-      if (!changed && accountJobIsCurrent(job)) {
-        const code = errorCode(err);
-        uncertain =
-          code === "GIFT_PAYMENT_UNCERTAIN" ||
-          code === "GIFT_PAYMENT_VERIFICATION" ||
-          code === "GIFT_PAYMENT_VERIFICATION_NEEDED";
-        error = describeError(err);
+      if (!changed && reqGen === ctxGen && slot === reqSlot && recipientId === reqRecipientId) {
+        quote = null;
+        if (accountJobIsCurrent(job)) {
+          const code = errorCode(err);
+          uncertain =
+            code === "GIFT_PAYMENT_UNCERTAIN" ||
+            code === "GIFT_PAYMENT_VERIFICATION" ||
+            code === "GIFT_PAYMENT_VERIFICATION_NEEDED";
+          error = describeError(err);
+        }
       }
-    } finally { busy = false; }
+    } finally {
+      if (!changed && reqGen === ctxGen) busy = false;
+    }
   }
 
   function keydown(event: KeyboardEvent) {
+    if (overlayAboveDrawerOpen(panel)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();

@@ -379,93 +379,118 @@ async fn handle_socks5_client(
         &route
     };
 
-    let target_addr = match (domain_route, target) {
-        (ActiveRoute::Socks5 { entry, doh_provider, custom_doh_url, ip_strategy }, SocksTarget::Domain(host, port)) => {
+    let target_addrs: Vec<SocketAddr> = match (domain_route, target) {
+        (ActiveRoute::Socks5 { entry, doh_provider, custom_doh_url, ip_strategy }, SocksTarget::Domain(host, port))
+            if force_media || media_route.is_none() =>
+        {
             let Ok(ips) = doh::resolve_host(&entry.host, *doh_provider, custom_doh_url, *ip_strategy).await else {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS resolve failed");
                 let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             };
-            let Some(&ip) = ips.first() else {
+            if ips.is_empty() {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS returned no IP");
                 let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
-            };
-            let proxy_addr = SocketAddr::new(ip, entry.port);
-            let target_dom = tokio_socks::TargetAddr::Domain(std::borrow::Cow::Owned(host.clone()), port);
-            let connect_fut = async {
-                if entry.username.is_empty() {
-                    tokio_socks::tcp::Socks5Stream::connect(proxy_addr, target_dom).await
-                } else {
-                    tokio_socks::tcp::Socks5Stream::connect_with_password(
-                        proxy_addr,
-                        target_dom,
-                        &entry.username,
-                        &entry.password,
-                    )
-                    .await
+            }
+            let per_ip_timeout = Duration::from_secs(5);
+            let total_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut connected = None;
+            let mut last_err = String::from("SOCKS5 connect failed");
+            let mut last_addr = SocketAddr::new(ips[0], entry.port);
+            let mut timed_out = false;
+            for ip in ips {
+                let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    last_err = "SOCKS5 connect timeout".to_owned();
+                    timed_out = true;
+                    break;
                 }
-            };
-            match tokio::time::timeout(Duration::from_secs(15), connect_fut).await {
-                Ok(Ok(remote)) => {
-                    if client
-                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                let proxy_addr = SocketAddr::new(ip, entry.port);
+                last_addr = proxy_addr;
+                let target_dom = tokio_socks::TargetAddr::Domain(std::borrow::Cow::Owned(host.clone()), port);
+                let connect_fut = async {
+                    if entry.username.is_empty() {
+                        tokio_socks::tcp::Socks5Stream::connect(proxy_addr, target_dom).await
+                    } else {
+                        tokio_socks::tcp::Socks5Stream::connect_with_password(
+                            proxy_addr,
+                            target_dom,
+                            &entry.username,
+                            &entry.password,
+                        )
                         .await
-                        .is_err()
-                    {
-                        return;
                     }
-                    stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {host}:{port}")).await;
+                };
+                match tokio::time::timeout(per_ip_timeout.min(remaining), connect_fut).await {
+                    Ok(Ok(remote)) => {
+                        connected = Some((proxy_addr, remote));
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        last_err = err.to_string();
+                        timed_out = false;
+                    }
+                    Err(_) => {
+                        last_err = "SOCKS5 connect timeout".to_owned();
+                        timed_out = true;
+                    }
                 }
-                Ok(Err(err)) => {
-                    NetLog::global().record(
-                        "proxy",
-                        "SOCKS5",
-                        &format!("{proxy_addr} -> {host}:{port}"),
-                        None,
-                        0,
-                        false,
-                        &err.to_string(),
-                    );
-                    let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            }
+            if let Some((proxy_addr, remote)) = connected {
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
-                Err(_) => {
-                    NetLog::global().record(
-                        "proxy",
-                        "SOCKS5",
-                        &format!("{proxy_addr} -> {host}:{port}"),
-                        None,
-                        0,
-                        false,
-                        "SOCKS5 connect timeout",
-                    );
-                    let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-                }
+                stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {host}:{port}")).await;
+            } else {
+                NetLog::global().record(
+                    "proxy",
+                    "SOCKS5",
+                    &format!("{last_addr} -> {host}:{port}"),
+                    None,
+                    0,
+                    false,
+                    &last_err,
+                );
+                let reply_code = if timed_out { 0x04 } else { 0x05 };
+                let _ = client.write_all(&[0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             }
             return;
         }
-        (_, SocksTarget::Socket(sa)) => sa,
+        (_, SocksTarget::Socket(sa)) => vec![sa],
         (other, SocksTarget::Domain(host, port)) => {
             let (dp, curl, strat) = other.doh_params();
             let Ok(ips) = doh::resolve_host(&host, dp, curl, strat).await else {
                 let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             };
-            let Some(&ip) = ips.first() else {
+            if ips.is_empty() {
                 let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
-            };
-            SocketAddr::new(ip, port)
+            }
+            ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
         }
     };
+    let target_addr = target_addrs[0];
 
-    let effective_route = select_effective_route(route, media_route, target_addr.ip(), force_media);
+    let effective_route = select_effective_route(route.clone(), media_route.clone(), target_addr.ip(), force_media);
 
-    // Reply success immediately so MTProto handshake bytes can flow into the selected transport.
-    if client
-        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await
-        .is_err()
+    // For Direct and upstream SOCKS5 routes, delay the SOCKS5 CONNECT success
+    // reply until the TCP/upstream tunnel is actually established so failures
+    // return an honest SOCKS5 error code instead of success followed by EOF.
+    let immediate_success = !matches!(
+        effective_route,
+        ActiveRoute::Socks5 { .. } | ActiveRoute::Direct { .. }
+    );
+    if immediate_success
+        && client
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .is_err()
     {
         return;
     }
@@ -551,10 +576,12 @@ async fn handle_socks5_client(
         } => {
             let Ok(ips) = doh::resolve_host(&entry.host, doh_provider, &custom_doh_url, ip_strategy).await else {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS resolve failed");
+                let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             };
             if ips.is_empty() {
                 NetLog::global().record("proxy", "SOCKS5", &entry.host, None, 0, false, "DNS returned no IP");
+                let _ = client.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                 return;
             }
             // Try every resolved IP in preference order with a bounded per-address timeout (#087).
@@ -563,55 +590,115 @@ async fn handle_socks5_client(
             let mut connected = None;
             let mut last_err = String::from("SOCKS5 connect failed");
             let mut last_addr = SocketAddr::new(ips[0], entry.port);
-            for ip in ips {
-                let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    last_err = "SOCKS5 connect timeout".to_owned();
-                    break;
+            let mut last_target = target_addr;
+            let mut timed_out = false;
+            'socks_retry: for &dest_addr in &target_addrs {
+                if !matches!(
+                    select_effective_route(route.clone(), media_route.clone(), dest_addr.ip(), force_media),
+                    ActiveRoute::Socks5 { .. }
+                ) {
+                    continue;
                 }
-                let proxy_addr = SocketAddr::new(ip, entry.port);
-                last_addr = proxy_addr;
-                let connect_fut = async {
-                    if entry.username.is_empty() {
-                        tokio_socks::tcp::Socks5Stream::connect(proxy_addr, target_addr).await
-                    } else {
-                        tokio_socks::tcp::Socks5Stream::connect_with_password(
-                            proxy_addr,
-                            target_addr,
-                            &entry.username,
-                            &entry.password,
-                        )
-                        .await
+                for &ip in &ips {
+                    let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        last_err = "SOCKS5 connect timeout".to_owned();
+                        timed_out = true;
+                        break 'socks_retry;
                     }
-                };
-                match tokio::time::timeout(per_ip_timeout.min(remaining), connect_fut).await {
-                    Ok(Ok(remote)) => {
-                        connected = Some((proxy_addr, remote));
-                        break;
+                    let proxy_addr = SocketAddr::new(ip, entry.port);
+                    last_addr = proxy_addr;
+                    last_target = dest_addr;
+                    let connect_fut = async {
+                        if entry.username.is_empty() {
+                            tokio_socks::tcp::Socks5Stream::connect(proxy_addr, dest_addr).await
+                        } else {
+                            tokio_socks::tcp::Socks5Stream::connect_with_password(
+                                proxy_addr,
+                                dest_addr,
+                                &entry.username,
+                                &entry.password,
+                            )
+                            .await
+                        }
+                    };
+                    match tokio::time::timeout(per_ip_timeout.min(remaining), connect_fut).await {
+                        Ok(Ok(remote)) => {
+                            connected = Some((proxy_addr, dest_addr, remote));
+                            break 'socks_retry;
+                        }
+                        Ok(Err(err)) => {
+                            last_err = err.to_string();
+                            timed_out = false;
+                        }
+                        Err(_) => {
+                            last_err = "SOCKS5 connect timeout".to_owned();
+                            timed_out = true;
+                        }
                     }
-                    Ok(Err(err)) => last_err = err.to_string(),
-                    Err(_) => last_err = "SOCKS5 connect timeout".to_owned(),
                 }
             }
-            if let Some((proxy_addr, remote)) = connected {
-                stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {target_addr}")).await;
+            if let Some((proxy_addr, dest_addr, remote)) = connected {
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                stall::relay_with_stall_guard(client, remote, "socks5", &format!("{proxy_addr} -> {dest_addr}")).await;
             } else {
                 NetLog::global().record(
                     "proxy",
                     "SOCKS5",
-                    &format!("{last_addr} -> {target_addr}"),
+                    &format!("{last_addr} -> {last_target}"),
                     None,
                     0,
                     false,
                     &last_err,
                 );
+                let reply_code = if timed_out { 0x04 } else { 0x05 };
+                let _ = client.write_all(&[0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             }
         }
         ActiveRoute::Direct { .. } => {
-            if let Ok(Ok(remote)) =
-                tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(target_addr)).await
-            {
-                stall::relay_with_stall_guard(client, remote, "direct", &target_addr.to_string()).await;
+            let per_ip_timeout = Duration::from_secs(5);
+            let total_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut connected = None;
+            let mut timed_out = false;
+            for addr in target_addrs {
+                if !matches!(
+                    select_effective_route(route.clone(), media_route.clone(), addr.ip(), force_media),
+                    ActiveRoute::Direct { .. }
+                ) {
+                    continue;
+                }
+                let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                match tokio::time::timeout(per_ip_timeout.min(remaining), TcpStream::connect(addr)).await {
+                    Ok(Ok(remote)) => {
+                        connected = Some((addr, remote));
+                        break;
+                    }
+                    Ok(Err(_)) => timed_out = false,
+                    Err(_) => timed_out = true,
+                }
+            }
+            if let Some((addr, remote)) = connected {
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                stall::relay_with_stall_guard(client, remote, "direct", &addr.to_string()).await;
+            } else {
+                let reply_code = if timed_out { 0x04 } else { 0x05 };
+                let _ = client.write_all(&[0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             }
         }
     }

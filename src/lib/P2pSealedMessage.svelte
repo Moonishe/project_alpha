@@ -53,10 +53,10 @@
   let envGen = 0;
   let alive = true;
 
-  $effect(() => {
+  $effect.pre(() => {
     void slot;
     void peerId;
-    void envelope;
+    void JSON.stringify(envelope);
     envGen += 1;
     nowMs = Date.now();
     busy = false;
@@ -72,7 +72,7 @@
       clearInterval(tickTimer);
       tickTimer = null;
     }
-    if (kind === "capsule" && envelope.unlockAt * 1000 > Date.now()) {
+    if (kind === "capsule" && remainingSec > 0) {
       tickTimer = setInterval(() => {
         const now = Date.now();
         nowMs = now;
@@ -123,8 +123,8 @@
       if (replyOffer && onreplykey) {
         pendingReplyRetry = true;
         await onreplykey(replyOffer);
-        if (!alive || gen !== envGen) return;
         markKeyOfferReplySent(reqSlot, reqPeerId, reqPubKey);
+        if (!alive || gen !== envGen) return;
         pendingReplyRetry = false;
       } else if (!replyOffer) {
         pendingReplyRetry = false;

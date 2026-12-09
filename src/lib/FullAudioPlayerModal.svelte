@@ -308,23 +308,13 @@
             seekValue = position;
           }}
           oninput={(e) => {
-            const next = Number(e.currentTarget.value);
-            if (seeking) {
-              seekValue = next;
-            } else {
-              onseek(next);
-            }
+            seeking = true;
+            seekValue = Number(e.currentTarget.value);
           }}
           onchange={(e) => {
             const next = Number(e.currentTarget.value);
             seeking = false;
             onseek(next);
-          }}
-          onpointerup={() => {
-            if (seeking) {
-              seeking = false;
-              onseek(seekValue);
-            }
           }}
           onpointercancel={() => {
             seeking = false;

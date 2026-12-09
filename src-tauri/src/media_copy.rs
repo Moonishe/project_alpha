@@ -33,6 +33,9 @@ const THUMB_EXTS: [&str; 2] = ["jpg", "webp"];
 /// best-effort fallback. `None` (nothing cached, or the copy failed) lets
 /// the caller try the network instead.
 pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Option<PathBuf> {
+    if has_cache_link(cache_dir, &[cache_dir.join("files"), cache_dir.join("messages"), cache_dir.join("deleted_media")]) {
+        return None;
+    }
     let stem = format!("{peer_id}_{id}");
     // A full cached file beats a compressed thumbnail.
     let mut found = None;
@@ -54,11 +57,18 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     }
     let (source, ext) = found?;
     let target = target_path(cache_dir, peer_id, id, ext);
+    let target_parent = target.parent()?;
+    if is_path_link(target_parent) || target_parent.parent().is_some_and(is_path_link) {
+        return None;
+    }
     if preserved_file(&target) {
         // Preserved on an earlier pass: no second copy of the same bytes.
         return Some(target);
     }
-    std::fs::create_dir_all(target.parent()?).ok()?;
+    std::fs::create_dir_all(target_parent).ok()?;
+    if is_path_link(target_parent) {
+        return None;
+    }
     // Cache files are write-once immutable (unique partial + rename), so the
     // preserved copy can share the source's bytes instead of duplicating them:
     // a hard link is O(1), costs no extra disk space, and is atomic per call.
@@ -100,12 +110,21 @@ pub(crate) fn preserve_from_cache(cache_dir: &Path, peer_id: i64, id: i32) -> Op
     Some(target)
 }
 
+fn is_path_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| crate::tg::is_link(&meta))
+}
+
+fn has_cache_link(_cache_dir: &Path, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|d| is_path_link(d))
+}
+
 fn preserved_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .is_ok_and(|meta| meta.is_file() && !crate::tg::is_link(&meta))
 }
 
 fn publish_noclobber(partial: &Path, target: &Path) -> std::io::Result<()> {
+    static FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     match std::fs::hard_link(partial, target) {
         Ok(()) => {
             let _ = std::fs::remove_file(partial);
@@ -115,8 +134,17 @@ fn publish_noclobber(partial: &Path, target: &Path) -> std::io::Result<()> {
             let _ = std::fs::remove_file(partial);
             Ok(())
         }
-        Err(_) if !preserved_file(target) => std::fs::rename(partial, target),
-        Err(err) => Err(err),
+        Err(_) => {
+            // Filesystems without hard links: serialize check-and-rename so the
+            // target is published atomically (never half-written) and concurrent
+            // preservation within the process cannot clobber a winner.
+            let _guard = FALLBACK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if preserved_file(target) {
+                let _ = std::fs::remove_file(partial);
+                return Ok(());
+            }
+            std::fs::rename(partial, target)
+        }
     }
 }
 

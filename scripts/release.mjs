@@ -257,7 +257,7 @@ function cmdPrepare(channel) {
 
 function cmdPublish(channel, releaseId) {
   if (!releaseId) throw new Error("--release-id is required for publish");
-  const release = readJson("release.json");
+  const release = validateVersions(channel);
   const tauriConf = readJson("src-tauri/tauri.conf.json");
   const pubkey = (tauriConf.plugins?.updater?.pubkey ?? "").trim();
   if (!pubkey) {
