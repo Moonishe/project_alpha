@@ -138,14 +138,21 @@
 
 <style>
   .gift-checkout { position: fixed; inset: 0; z-index: calc(var(--z-modal, 50) + 12); display: grid; place-items: center; padding: 14px; }
-  .gift-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: var(--scrim, rgb(0 0 0 / 46%)); }
-  form { position: relative; z-index: 1; display: grid; gap: 12px; width: min(100%, 410px); max-height: 100%; overflow: auto; overscroll-behavior: contain; padding: 16px; border-radius: var(--radius-sheet, 20px); color: var(--text); }
+  .gift-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: var(--scrim, rgb(0 0 0 / 46%)); animation: ui-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) ease both; }
+  form { position: relative; z-index: 1; display: grid; gap: 12px; width: min(100%, 410px); max-height: 100%; overflow: auto; overscroll-behavior: contain; padding: 16px; border-radius: var(--radius-sheet, 20px); color: var(--text); animation: ui-dialog-in calc(210ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both; }
   header, footer, .price { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  footer > button.primary:only-child { margin-inline-start: auto; }
   h2 { margin: 0; font-size: calc(16px * var(--text-scale, var(--scale, 1))); }
   .recipient { color: var(--text-dim); font-size: calc(13px * var(--text-scale, var(--scale, 1))); }
   label { display: grid; gap: 5px; }
-  input, textarea, button:not(.sheet-close-btn):not(.gift-backdrop) { min-width: 0; padding: 6px 9px; color: inherit; background: transparent; border: 1px solid var(--contour-edge); border-radius: var(--radius-control, 10px); }
-  button.primary:not(:disabled) { background: var(--accent); color: var(--accent-text, #111); }
+  input, textarea { min-width: 0; padding: 7px 10px; color: inherit; background: var(--field-bg, var(--bg-input)); border: 1px solid var(--contour-edge); border-radius: var(--radius-control, 10px); box-shadow: var(--field-inset); transition: border-color 140ms ease; }
+  input:focus-visible, textarea:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: 1px; border-color: var(--accent); }
+  button:not(.sheet-close-btn):not(.gift-backdrop) { min-width: 0; padding: 7px 12px; color: inherit; background: var(--field-bg, transparent); border: 1px solid var(--contour-edge); border-radius: var(--radius-control, 10px); cursor: pointer; transition: background-color 140ms ease, filter 140ms ease, opacity 140ms ease, transform 110ms ease; }
+  button:not(.sheet-close-btn):not(.gift-backdrop):hover:not(:disabled) { background: var(--bg-hover); }
+  button:not(.sheet-close-btn):not(.gift-backdrop):active:not(:disabled) { transform: scale(0.97); }
+  button:not(.sheet-close-btn):not(.gift-backdrop):disabled { opacity: 0.5; cursor: default; }
+  button.primary:not(:disabled) { background: var(--accent); border-color: transparent; color: var(--accent-text, #111); font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.06); }
   .comment { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .error { color: var(--danger, #f49898); }
   :global(:root[data-reduced-motion="true"]) .gift-checkout,

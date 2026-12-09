@@ -484,11 +484,12 @@
     activeIndex = 0;
   });
 
-  function moveSelection(delta: -1 | 1) {
+  function moveSelection(delta: -1 | 1, focusItem = false) {
     if (results.length === 0) return;
     activeIndex = (activeIndex + delta + results.length) % results.length;
     const el = itemEls[activeIndex];
     el?.scrollIntoView?.({ block: "nearest" });
+    if (focusItem) el?.focus();
   }
 
   function trapTab(event: KeyboardEvent) {
@@ -517,23 +518,21 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       cancel();
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      moveSelection(1);
+      const fromItem =
+        event.target instanceof HTMLElement && event.target.closest(".qs-item") !== null;
+      moveSelection(event.key === "ArrowDown" ? 1 : -1, fromItem);
       return;
     }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      moveSelection(-1);
-      return;
-    }
-    if (event.key === "Enter" && !event.isComposing) {
+    if (event.key === "Enter" && event.target === inputEl && !event.isComposing) {
       const current = results[activeIndex];
       if (current) {
         event.preventDefault();
@@ -595,6 +594,7 @@
           use:regItem={i}
           use:squish={{ dragPull: true, scale: 0.94 }}
           onpointerenter={() => (activeIndex = i)}
+          onfocus={() => (activeIndex = i)}
           onclick={item.run}
         >
           {#if item.section === "dialogs"}
@@ -940,6 +940,15 @@
     text-align: center;
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+  }
+
+  :global(:root[data-reduced-motion="true"]) .qs-card {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .qs-active-pill,
+  :global(:root[data-reduced-motion="true"]) .qs-icon-wrap {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

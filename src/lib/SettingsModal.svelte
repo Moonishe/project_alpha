@@ -2722,6 +2722,7 @@
                   <summary class="pref-details-summary">
                     <span>Rust Regex-фильтр спама и рекламы</span>
                     <span class="pref-note">{(prefs.adRegexPresets?.length ?? 0) + (prefs.adRegexCustom?.length ?? 0)} акт.</span>
+                    <span class="pref-details-chevron" aria-hidden="true">▾</span>
                   </summary>
                   <div class="regex-filter-body">
                     <p class="pref-note">Линейный движок Rust regex (защита от ReDoS). Скрытые сообщения остаются доступными по кнопке раскрытия.</p>
@@ -2770,7 +2771,7 @@
                         bind:value={regexProbeText}
                         onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runRegexProbe(); } }}
                       />
-                      <button type="button" class="ghost small" disabled={regexProbeBusy} onclick={() => void runRegexProbe()} use:squish>
+                      <button type="button" class="ghost compact-reset" disabled={regexProbeBusy} onclick={() => void runRegexProbe()} use:squish>
                         {regexProbeBusy ? "Проверка…" : "Тест"}
                       </button>
                     </div>
@@ -2954,7 +2955,7 @@
                     <span class="pref-copy"><span class="pref-title">Список заблокированных</span><span class="pref-note">Управление локальным чёрным списком пользователей и ботов</span></span>
                     <button
                       type="button"
-                      class="mini-btn"
+                      class="ghost compact-reset"
                       use:squish={{ scale: 0.95 }}
                       onclick={() => (blockedModalOpen = true)}
                     >
@@ -3427,15 +3428,13 @@
               </div>
               {#if prefs.accentPalette === "custom"}
                 <div class="custom-palette-bar">
-                  <div class="custom-color-pick">
-                    <GlassColorPicker
-                      id="custom-accent-color"
-                      value={prefs.customAccentColor}
-                      label="Выбрать свой цвет акцента"
-                      oninput={(hex) => setCustomAccentColor(hex, false)}
-                      oncommit={(hex) => setCustomAccentColor(hex, true)}
-                    />
-                  </div>
+                  <GlassColorPicker
+                    id="custom-accent-color"
+                    value={prefs.customAccentColor}
+                    label="Выбрать свой цвет акцента"
+                    oninput={(hex) => setCustomAccentColor(hex, false)}
+                    oncommit={(hex) => setCustomAccentColor(hex, true)}
+                  />
                   <input
                     type="text"
                     class="custom-hex-input"
@@ -3462,21 +3461,23 @@
                 </div>
               {/if}
               {#if isWindowsDesktop()}
-                <label class="pref-row compact dwm-accent-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Системный акцент Windows</span>
-                    <span class="pref-note">Подхватывать цвет акцента DWM при запуске и фокусе окна</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    aria-label="Системный акцент Windows"
-                    disabled={syncingDwmAccent}
-                    checked={prefs.systemAccentSync}
-                    onchange={(e) => void toggleSystemAccentSync(e.currentTarget.checked)}
-                  />
-                  <span class="os-switch" class:on={prefs.systemAccentSync} aria-hidden="true"></span>
-                </label>
+                <div class="card-group dwm-accent-row">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Системный акцент Windows</span>
+                      <span class="pref-note">Подхватывать цвет акцента DWM при запуске и фокусе окна</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      aria-label="Системный акцент Windows"
+                      disabled={syncingDwmAccent}
+                      checked={prefs.systemAccentSync}
+                      onchange={(e) => void toggleSystemAccentSync(e.currentTarget.checked)}
+                    />
+                    <span class="os-switch" class:on={prefs.systemAccentSync} aria-hidden="true"></span>
+                  </label>
+                </div>
               {/if}
             </div>
 
@@ -7272,6 +7273,11 @@
     justify-content: flex-end;
   }
 
+  .pref-actions .os-input {
+    flex: 1 1 180px;
+    width: auto;
+  }
+
   .inline-row {
     display: flex;
     flex-wrap: wrap;
@@ -8528,6 +8534,7 @@
   /* Account Badge & Signout */
   .account-badge {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 9px 12px;
@@ -8672,6 +8679,10 @@
     color: var(--text);
     background: rgb(255 255 255 / 6%);
     border-color: var(--contour-edge);
+  }
+
+  :global(:root[data-theme="light"]) .version-pill-btn:hover {
+    background: rgb(15 23 42 / 6%);
   }
 
   .version-pill-btn:focus-visible {
@@ -8919,6 +8930,10 @@
     border-radius: 999px;
     flex: none;
     box-shadow: inset 0 0 0 1px rgb(255 255 255 / 26%);
+  }
+
+  :global(:root[data-theme="light"]) .icon-grad-swatch {
+    box-shadow: inset 0 0 0 1px rgb(15 23 42 / 18%);
   }
 
   .icon-grad-stops {
@@ -9636,14 +9651,14 @@
   }
 
   .regex-filter-box {
-    margin-top: 10px;
+    margin-top: 0;
   }
 
   .regex-filter-body {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding-top: 8px;
+    padding: 8px var(--row-pad-x, 12px) 12px;
   }
 
   .regex-field {

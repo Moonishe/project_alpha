@@ -42,6 +42,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();

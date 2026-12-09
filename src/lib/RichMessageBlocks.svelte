@@ -157,7 +157,15 @@
     border-inline-start: 2px solid var(--accent, currentColor);
     padding-inline-start: 8px;
   }
-  .code-block { font-family: "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; }
+  .code-block {
+    font-family: var(--font-mono, "Cascadia Mono", Consolas, monospace);
+    font-size: 0.92em;
+    white-space: pre-wrap;
+    padding: 8px 10px;
+    border-radius: var(--radius-xs, 8px);
+    background: color-mix(in srgb, currentColor 8%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  }
   hr { border: 0; border-top: 1px solid var(--contour-edge, currentColor); width: 100%; margin: 3px 0; }
   li { padding-inline-start: 2px; }
   .rich-message :is(ul, ol) { margin: 0; padding-inline-start: 22px; }
@@ -167,12 +175,19 @@
     font: inherit;
     max-width: 100%;
     padding: 3px 8px;
-    border: 1px solid var(--contour-edge, currentColor);
+    border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
     border-radius: 8px;
-    background: var(--glass-bg, transparent);
+    background: color-mix(in srgb, currentColor 8%, transparent);
     color: inherit;
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
   }
+  .rich-action:hover:not(:disabled) {
+    background: color-mix(in srgb, currentColor 15%, transparent);
+    border-color: color-mix(in srgb, currentColor 36%, transparent);
+  }
+  .rich-action:active:not(:disabled) { transform: scale(0.97); }
+  .rich-action:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: 2px; }
   .rich-action:disabled { opacity: 0.62; cursor: default; }
   .document-action { display: flex; align-items: center; gap: 6px; text-align: start; min-width: 0; }
   .document-action > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

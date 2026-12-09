@@ -134,9 +134,11 @@
     position: relative;
     z-index: 1;
     isolation: isolate;
+    box-sizing: border-box;
     width: min(440px, 100%);
     max-height: calc(100dvh - 32px);
-    overflow: hidden;
+    overflow: auto;
+    overscroll-behavior: contain;
     padding: 18px 20px;
     border-radius: var(--radius-sheet, 20px);
     display: flex;

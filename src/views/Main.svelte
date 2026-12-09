@@ -74,7 +74,7 @@
   import { saveSettings, settings as prefs, visualTransition } from "../lib/settings.svelte";
   import { patchIn, liftIn } from "../lib/dialogBatch";
   import { forgetMediaUrls } from "../lib/ipc";
-  import { createPillSpring, squish } from "../lib/liquidGlass";
+  import { createPillSpring, liquidGlass, squish } from "../lib/liquidGlass";
   import { chooseTheme, savedTheme, THEME_LABEL, type Theme } from "../lib/theme";
   import ThemeGlyph from "../lib/ThemeGlyph.svelte";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
@@ -3888,9 +3888,10 @@
 {#if isStreamerActive()}
   <button
     type="button"
-    class="streamer-pill"
+    class="streamer-pill glass-surface"
     title="Режим стримера активен — нажмите или Ctrl+Shift+P, чтобы выключить"
     onclick={() => toggleStreamerMode(false)}
+    use:liquidGlass={{ radius: 999, tier: "capsule" }}
     use:squish
   >
     <Icon name="eye-off" size={13} />
@@ -5778,20 +5779,29 @@
 
   .streamer-pill {
     position: fixed;
-    top: 10px;
-    right: 12px;
+    bottom: 14px;
+    right: 14px;
     z-index: var(--z-pill-dock);
     display: inline-flex;
     align-items: center;
     gap: 5px;
     padding: 5px 11px;
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-    background: color-mix(in srgb, var(--glass-panel-solid, #151b26) 86%, var(--accent) 14%);
+    background-color: color-mix(in srgb, var(--glass-bg-elevated, var(--bg-raised)) 86%, var(--accent) 14%);
     color: var(--text);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--glass-shadow);
+    transition: background-color 140ms ease, transform 110ms ease;
+  }
+
+  .streamer-pill:hover {
+    background-color: color-mix(in srgb, var(--glass-bg-elevated, var(--bg-raised)) 76%, var(--accent) 24%);
+  }
+
+  .streamer-pill:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
   }
 </style>

@@ -140,7 +140,7 @@
       <span class="glass-progress-fill" aria-hidden="true"></span>
       <span class="glass-progress-sheen" aria-hidden="true"></span>
     </span>
-    <span class="up-pct">{pct}%</span>
+    <span class="up-pct">{upload.size > 0 ? `${pct}%` : "…"}</span>
   </div>
 {/each}
 
@@ -152,8 +152,8 @@
     gap: 10px;
     padding: var(--space-2, 8px) 10px var(--space-2, 8px) var(--space-3, 12px);
     border-radius: 18px;
-    border: 1px solid var(--hairline);
     animation: bar-slide-up 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation-duration: calc(200ms * var(--anim-speed-scale, 1));
   }
 
   @keyframes bar-slide-up {
@@ -242,10 +242,10 @@
     align-items: center;
     gap: 10px;
     padding: var(--space-2, 8px) var(--space-3, 12px);
-    border-radius: var(--radius-md, 14px);
-    border: 1px solid var(--hairline);
+    border-radius: 18px;
     color: var(--danger);
     font-size: var(--fs-xs);
+    animation: bar-slide-up calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .failed-name {
@@ -279,8 +279,7 @@
     gap: var(--space-2, 8px);
     min-height: 36px;
     padding: 6px var(--space-3, 12px);
-    border: 1px solid var(--hairline);
-    border-radius: var(--radius-md, 14px);
+    border-radius: 18px;
     color: var(--text);
     font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
@@ -386,9 +385,9 @@
     align-items: center;
     gap: 10px;
     padding: var(--space-2, 8px) var(--space-3, 12px);
-    border-radius: var(--radius-md, 14px);
-    border: 1px solid var(--hairline);
+    border-radius: 18px;
     font-size: var(--fs-sm);
+    animation: bar-slide-up calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .up-name {
@@ -414,6 +413,8 @@
   }
 
   :global(:root[data-reduced-motion="true"]) .compose-bar,
+  :global(:root[data-reduced-motion="true"]) .failed-job,
+  :global(:root[data-reduced-motion="true"]) .upload,
   :global(:root[data-reduced-motion="true"]) .cb-x,
   :global(:root[data-reduced-motion="true"]) .up-bar span {
     animation: none !important;
@@ -422,6 +423,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .compose-bar,
+    .failed-job,
+    .upload,
     .cb-x,
     .up-bar span {
       animation: none !important;
@@ -429,7 +432,9 @@
     }
   }
 
-  :global(:root[data-eco="true"]) .compose-bar {
+  :global(:root[data-eco="true"]) .compose-bar,
+  :global(:root[data-eco="true"]) .failed-job,
+  :global(:root[data-eco="true"]) .upload {
     animation: none !important;
   }
 

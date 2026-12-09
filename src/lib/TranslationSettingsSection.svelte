@@ -460,12 +460,12 @@
     flex: none;
   }
   .tr-badge.tone-cyan {
-    color: #38bdf8;
-    background: color-mix(in srgb, #38bdf8 16%, transparent);
+    color: var(--cat-cyan-fg, #38bdf8);
+    background: var(--cat-cyan-bg, color-mix(in srgb, #38bdf8 16%, transparent));
   }
   .tr-badge.tone-emerald {
-    color: #34d399;
-    background: color-mix(in srgb, #34d399 16%, transparent);
+    color: var(--cat-emerald-fg, #34d399);
+    background: var(--cat-emerald-bg, color-mix(in srgb, #34d399 16%, transparent));
   }
   .tr-card {
     gap: 0;

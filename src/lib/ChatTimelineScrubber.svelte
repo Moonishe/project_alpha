@@ -211,7 +211,7 @@
   .timeline-marker.pin {
     width: 7px;
     height: 7px;
-    background: #fbbf24;
+    background: var(--warning-fg, #fbbf24);
     opacity: 0.96;
   }
 
@@ -225,6 +225,18 @@
     background: var(--accent, #5ea5e8);
     box-shadow: 0 2px 8px rgb(0 0 0 / 35%);
     pointer-events: none;
+    transition: transform 140ms ease, box-shadow 140ms ease;
+  }
+
+  .timeline-scrubber.dragging {
+    opacity: 1;
+  }
+
+  .timeline-scrubber.dragging .timeline-thumb {
+    transform: translate(-50%, -50%) scale(1.22);
+    box-shadow:
+      0 0 0 4px color-mix(in srgb, var(--accent) 24%, transparent),
+      0 2px 10px rgb(0 0 0 / 32%);
   }
 
   .timeline-date-pill {
@@ -238,6 +250,12 @@
     font-weight: 600;
     color: var(--text);
     pointer-events: none;
+    animation: timeline-pill-in calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  @keyframes timeline-pill-in {
+    from { opacity: 0; translate: 4px 0; scale: 0.96; }
+    to { opacity: 1; translate: 0 0; scale: 1; }
   }
 
   .timeline-bottom-btn {
@@ -245,8 +263,7 @@
     height: 30px;
     padding: 0;
     border-radius: 50%;
-    border: 1px solid color-mix(in srgb, var(--contour-edge) 65%, transparent);
-    background: var(--glass-bg-elevated, var(--bg-raised));
+    background-color: var(--glass-bg-elevated, var(--bg-raised));
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
@@ -255,16 +272,19 @@
     justify-content: center;
     cursor: pointer;
     flex: none;
-    transition: background-color 140ms ease, border-color 140ms ease;
+    transition: background-color 140ms ease, transform 110ms ease;
   }
 
   .timeline-bottom-btn:hover {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 14%, var(--glass-bg-elevated, var(--bg-raised)));
+    background-color: color-mix(in srgb, var(--accent) 16%, var(--glass-bg-elevated, var(--bg-raised)));
+  }
+
+  .timeline-bottom-btn:active {
+    transform: scale(0.93);
   }
 
   .timeline-bottom-btn:focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--focus-ring, var(--accent));
     outline-offset: 2px;
   }
 

@@ -80,15 +80,16 @@
     margin: 0;
     padding: 8px 12px;
     border-radius: 18px;
-    background: var(--glass-bg-elevated, var(--glass-bg));
+    background-color: var(--glass-bg-elevated, var(--glass-bg));
     box-shadow:
       inset 0 1px 0 color-mix(in srgb, #fff 28%, transparent),
       0 10px 28px rgb(0 0 0 / 22%);
     animation: undo-pop 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    animation-duration: calc(180ms * var(--anim-speed-scale, 1));
   }
 
   :global(:root[data-theme="light"]) .undo-bar {
-    background: var(--glass-bg-elevated, rgb(255 255 255 / 88%));
+    background-color: var(--glass-bg-elevated, rgb(255 255 255 / 88%));
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 90%),
       var(--glass-shadow);
@@ -228,8 +229,20 @@
     outline-offset: 2px;
   }
 
-  :global(:root[data-eco="true"]) .undo-bar {
+  :global(:root[data-eco="true"]) .undo-bar,
+  :global(:root[data-reduced-motion="true"]) .undo-bar {
     animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .ring-fill,
+  :global(:root[data-reduced-motion="true"]) .send-now,
+  :global(:root[data-reduced-motion="true"]) .cancel-btn {
+    transition: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .send-now:active,
+  :global(:root[data-reduced-motion="true"]) .cancel-btn:active {
+    transform: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -240,6 +253,10 @@
     .send-now,
     .cancel-btn {
       transition: none;
+    }
+    .send-now:active,
+    .cancel-btn:active {
+      transform: none;
     }
   }
 </style>

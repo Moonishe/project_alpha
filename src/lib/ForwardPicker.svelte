@@ -233,6 +233,7 @@
   // listens on the window bubble phase, and a plain stopPropagation there
   // would still let its Escape handler cancel the recording.
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -525,6 +526,10 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
+  :global(:root[data-theme="light"]) input[type="search"]:focus {
+    border-color: var(--accent);
+  }
+
   :global(:root[data-theme="light"]) .row:hover {
     background: rgb(15 23 42 / 5.5%);
     border-color: rgb(15 23 42 / 9%);
@@ -604,6 +609,11 @@
     background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 80%));
     border-color: var(--accent);
     color: var(--text);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .row,
+  :global(:root[data-reduced-motion="true"]) .acct-chip {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

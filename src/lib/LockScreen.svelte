@@ -249,13 +249,18 @@
     display: grid;
     place-items: center;
     padding: 20px;
-    background: color-mix(in srgb, var(--bg, #0d1016) 92%, transparent);
-    backdrop-filter: blur(10px) saturate(120%);
-    -webkit-backdrop-filter: blur(10px) saturate(120%);
+    background: color-mix(in srgb, var(--bg, #0d1016) 78%, transparent);
+    backdrop-filter: blur(12px) saturate(125%);
+    -webkit-backdrop-filter: blur(12px) saturate(125%);
   }
 
   .lock-card {
+    box-sizing: border-box;
     width: min(340px, 100%);
+    min-height: 0;
+    max-height: calc(100dvh - 40px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 26px 24px 22px;
     border-radius: var(--radius-sheet, 20px);
     display: flex;
@@ -264,6 +269,7 @@
     gap: 10px;
     text-align: center;
     box-shadow: var(--glass-shadow);
+    animation: ui-dialog-in calc(210ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   :global(:root[data-eco="true"]) .lock-overlay,
@@ -275,6 +281,7 @@
   }
 
   .lock-icon {
+    flex: none;
     width: 54px;
     height: 54px;
     border-radius: 16px;
@@ -333,6 +340,12 @@
       background: var(--bg, #0d1016);
       backdrop-filter: none;
     }
+  }
+
+  :global(:root[data-reduced-motion="true"]) .lock-card,
+  :global(:root[data-reduced-motion="true"]) .lock-overlay * {
+    animation: none !important;
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

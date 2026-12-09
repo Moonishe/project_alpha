@@ -129,7 +129,7 @@
 
     <div class="whats-new__body">
       {#if release.layout === "feature" && release.hero === "adaptive-gradient"}
-        <article class="release-hero glass-surface" data-testid="whats-new-hero">
+        <article class="release-hero" data-testid="whats-new-hero">
           <div class="release-hero__copy">
             <span class="release-hero__badge">Эллада · Adaptive Gradient 2.0</span>
             <h3>Живой градиент в иконках, реакциях и системном трее</h3>
@@ -253,9 +253,7 @@
     align-items: center;
     justify-content: center;
     padding: 16px;
-    background: rgb(6 10 18 / 54%);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: var(--scrim, rgb(6 10 18 / 54%));
     overflow-y: auto;
   }
 
@@ -467,6 +465,23 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
+  }
+
+  :global(:root[data-theme="light"]) .demo-reaction {
+    background: rgb(15 23 42 / 5%);
+  }
+
+  .demo-reaction:hover {
+    background: rgb(255 255 255 / 13%);
+  }
+
+  :global(:root[data-theme="light"]) .demo-reaction:hover {
+    background: rgb(15 23 42 / 10%);
+  }
+
+  .demo-reaction:active {
+    transform: scale(0.96);
   }
 
   .demo-reaction.active {
@@ -558,6 +573,19 @@
     align-items: center;
     gap: 8px;
     cursor: pointer;
+    transition: filter 140ms ease, transform 110ms ease;
+  }
+
+  .release-hero__cta:hover {
+    filter: brightness(1.06);
+  }
+
+  :global(:root[data-theme="light"]) .release-hero__cta:hover {
+    filter: brightness(0.94);
+  }
+
+  .release-hero__cta:active {
+    transform: scale(0.97);
   }
 
   .release-highlights {
@@ -619,10 +647,23 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 110ms ease;
+  }
+
+  .whats-new__done:hover {
+    background: rgb(255 255 255 / 13%);
   }
 
   :global(:root[data-theme="light"]) .whats-new__done {
     background: rgb(15 23 42 / 5%);
+  }
+
+  :global(:root[data-theme="light"]) .whats-new__done:hover {
+    background: rgb(15 23 42 / 10%);
+  }
+
+  .whats-new__done:active {
+    transform: scale(0.97);
   }
 
   .demo-reaction:focus-visible,

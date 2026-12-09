@@ -57,7 +57,10 @@
     const timer = setTimeout(() => {
       sheenActive = false;
     }, 620);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      sheenActive = false;
+    };
   });
 
   // Balanced lowercase Greek alpha silhouette in 100x100 viewBox.
@@ -174,6 +177,10 @@
     fill: none;
     stroke: color-mix(in srgb, var(--liquid-start) 42%, rgb(255 255 255 / 32%));
     stroke-width: 1.6;
+  }
+
+  :global(:root[data-theme="light"]) .alpha-rim {
+    stroke: color-mix(in srgb, var(--liquid-start) 58%, rgb(15 23 42 / 24%));
   }
 
   .alpha-emblem__fill {

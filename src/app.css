@@ -311,7 +311,7 @@
   --ok-bg: #e7f5ed;
   --ok-border: #a6d7ba;
   --link: #244b80;
-  --focus-ring: #244b80;
+  --focus-ring: color-mix(in srgb, var(--accent) 86%, #000000 14%);
   --specular-opacity: 0.14;
   --bubble-in: #ffffff;
   --bubble-out: #d9e7f8;
@@ -1107,6 +1107,11 @@ input[type="radio"] {
     inset 0 -1px 0 rgb(255 255 255 / 72%);
 }
 
+:where(:root[data-theme="light"] input:not([type="range"], [type="checkbox"], [type="radio"], [type="color"])):focus {
+  border-color: var(--accent);
+  box-shadow: inset 0 1px 2px rgb(15 28 46 / 8%);
+}
+
 /* Checkboxes keep their own size; the text-field rules above do not apply. */
 input[type="checkbox"],
 input[type="radio"] {
@@ -1836,7 +1841,7 @@ button.pref-row:active:not(:disabled),
   border-right: 1px solid var(--hairline);
 }
 
-.pref-grid-2 > :where(:nth-child(n + 3)) {
+.pref-grid-2 > :where(:nth-child(n + 3), .pref-span-full + *, * + .pref-span-full) {
   border-top: 1px solid var(--hairline);
 }
 
@@ -2211,6 +2216,14 @@ button.pref-row:active:not(:disabled),
   opacity: 1;
 }
 
+:root[data-theme="light"][data-touch-shine="on"]:not([data-eco="true"]):not([data-bg-idle="true"]) .glass-shine-host::before {
+  background: radial-gradient(
+    110px circle at var(--shine-x, 50%) var(--shine-y, 50%),
+    color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 45%)),
+    transparent 70%
+  );
+}
+
 :root[data-theme-ready="true"][data-hq="true"]:not([data-theme-switch]):not([data-reduced-motion="true"]):not([data-eco="true"]):not([data-bg-idle="true"]) {
   transition:
     --accent calc(360ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
@@ -2297,7 +2310,7 @@ button.pref-row:active:not(:disabled),
   position: relative;
 }
 
-[data-hold-desc-scope="true"] [data-has-hold-desc="true"]:not(.glass-surface):not(.glass-shine-host)::after {
+[data-hold-desc-scope="true"] [data-has-hold-desc="true"]:not(.glass-surface):not(.glass-shine-host):not(.glass-panel):not(.glass-specular)::after {
   content: "";
   position: absolute;
   left: 8px;
@@ -2305,17 +2318,17 @@ button.pref-row:active:not(:disabled),
   bottom: 1px;
   height: 2px;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #a78bfa));
+  background: linear-gradient(90deg, var(--accent), var(--icon-gradient-end, var(--link)));
   transform-origin: left center;
   transform: scaleX(0);
   opacity: 0;
   pointer-events: none;
 }
 
-[data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]:not(.glass-surface):not(.glass-shine-host)::after {
+[data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]:not(.glass-surface):not(.glass-shine-host):not(.glass-panel):not(.glass-specular)::after {
   opacity: 0.92;
   transform: scaleX(1);
-  transition: transform 510ms linear, opacity 100ms ease;
+  transition: transform calc(var(--hold-desc-duration, 510ms) * var(--anim-speed-scale, 1)) linear, opacity 100ms ease;
 }
 
 /* Streamer / Privacy Mode (Ctrl+Shift+P): instant next-frame masking of personal details & previews */
@@ -2365,7 +2378,7 @@ button.pref-row:active:not(:disabled),
 }
 
 
-[data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]:is(.glass-surface, .glass-shine-host) {
+[data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]:is(.glass-surface, .glass-shine-host, .glass-panel, .glass-specular) {
   outline: 1.5px solid color-mix(in srgb, var(--accent) 65%, transparent);
   outline-offset: -1.5px;
 }
@@ -2450,16 +2463,30 @@ button.pref-row:active:not(:disabled),
   transition: none !important;
 }
 
-:root:not([data-icon-tint="mono"]) :is(.accent-bg, button.primary, .primary-btn, .send-btn, .action-btn.primary) {
-  --icon-gradient-start: var(--icon-gradient-start-on-accent);
-  --icon-gradient-end: var(--icon-gradient-end-on-accent);
+:root:not([data-icon-tint="mono"])
+  :is(
+    .accent-bg,
+    button.primary,
+    .primary-btn,
+    .btn-primary,
+    .net-primary-btn,
+    .send-btn,
+    .action-btn.primary,
+    .iv-btn-primary,
+    .qrp-btn-primary,
+    .st-btn-primary,
+    .update-card__primary,
+    .primary-pill-btn
+  ) {
+  --icon-gradient-start: var(--icon-gradient-start-on-accent, var(--accent-text));
+  --icon-gradient-end: var(--icon-gradient-end-on-accent, color-mix(in srgb, var(--accent-text) 88%, var(--accent)));
 }
 
 /* Contrast-bounded local backing for translucent icon controls when user glass transparency
    exceeds single-ink feasibility over arbitrary backdrops. Kept active across eco/hq/motion modes
    and matched to ICON_BACKING_ALPHA (0.84 dark / 0.88 light) in adaptiveGradient.ts. */
 :root[data-icon-gradient-backing="true"] {
-  --icon-backing-bg: rgb(16 22 34 / 84%);
+  --icon-backing-bg: rgb(var(--glass-rgb, 21 28 40) / 84%);
 }
 
 :root[data-theme="light"][data-icon-gradient-backing="true"] {
@@ -2677,10 +2704,19 @@ button.pref-row:active:not(:disabled),
   background: linear-gradient(
     118deg,
     transparent 20%,
-    rgb(255 255 255 / 12%) 50%,
+    rgb(255 255 255 / 90%) 50%,
     transparent 80%
   );
   transition: opacity var(--dur-ui) var(--ease-ui);
+}
+
+:root[data-theme="light"] .glass-specular::after {
+  background: linear-gradient(
+    118deg,
+    transparent 18%,
+    color-mix(in srgb, var(--accent) 26%, #ffffff) 50%,
+    transparent 82%
+  );
 }
 
 @media (hover: hover) {

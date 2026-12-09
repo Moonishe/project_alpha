@@ -132,8 +132,8 @@ export function buildGlassBackdropIntervals(
   opts: EffectiveSurfaceBackgroundOptions,
 ): readonly LuminanceInterval[] {
   const isLight = opts.theme === "light";
-  const glassRgb: Rgb01 = isLight ? [1, 1, 1] : [16 / 255, 22 / 255, 34 / 255];
-  const elevatedRgb: Rgb01 = isLight ? [250 / 255, 252 / 255, 1] : [18 / 255, 24 / 255, 36 / 255];
+  const glassRgb: Rgb01 = isLight ? [1, 1, 1] : [21 / 255, 28 / 255, 40 / 255];
+  const elevatedRgb: Rgb01 = isLight ? [250 / 255, 252 / 255, 1] : [22 / 255, 30 / 255, 43 / 255];
 
   const spanOf = (
     layerRgb: Rgb01,
@@ -179,8 +179,8 @@ export function buildEffectiveSurfaceBackgrounds(
 ): readonly Rgb01[] {
   const base = DEFAULT_SURFACE_BACKGROUNDS[opts.theme];
   const isLight = opts.theme === "light";
-  const glassRgb: Rgb01 = isLight ? [1, 1, 1] : [16 / 255, 22 / 255, 34 / 255];
-  const elevatedRgb: Rgb01 = isLight ? [250 / 255, 252 / 255, 1] : [18 / 255, 24 / 255, 36 / 255];
+  const glassRgb: Rgb01 = isLight ? [1, 1, 1] : [21 / 255, 28 / 255, 40 / 255];
+  const elevatedRgb: Rgb01 = isLight ? [250 / 255, 252 / 255, 1] : [22 / 255, 30 / 255, 43 / 255];
   const samples: Rgb01[] = [...base];
 
   const surfaceBases = [base[0], ...UNBOUNDED_BACKDROPS].map((bd) =>

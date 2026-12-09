@@ -3505,6 +3505,15 @@
     color: var(--text);
   }
 
+  :global(:root[data-theme="light"]) .fold-nav:hover {
+    background: color-mix(in srgb, #ffffff 92%, var(--accent) 12%);
+    color: var(--text);
+  }
+
+  .fold-nav:active {
+    transform: scale(0.94);
+  }
+
   :global(:root[data-eco="true"]) .fold-nav,
   :global(:root[data-eco="true"]) .fold-nav-exit,
   :global(:root[data-hq="false"]) .fold-nav,
