@@ -57,12 +57,17 @@ fn copy_missing_dir_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".migrating-") || name_str.starts_with(".snap-") {
+            continue;
+        }
         let from = entry.path();
-        let to = dst.join(entry.file_name());
+        let to = dst.join(&name);
         if file_type.is_dir() {
             copy_missing_dir_tree(&from, &to)?;
         } else if file_type.is_file() && !to.exists() {
-            fs::copy(&from, &to)?;
+            let _ = copy_if_missing(&from, &to)?;
         }
     }
     Ok(())
@@ -83,7 +88,7 @@ fn copy_missing_non_db_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         if file_type.is_dir() {
             copy_missing_non_db_tree(&from, &to)?;
         } else if file_type.is_file() && !to.exists() {
-            fs::copy(&from, &to)?;
+            let _ = copy_if_missing(&from, &to)?;
         }
     }
     Ok(())
@@ -293,27 +298,76 @@ fn publish_no_clobber_fallback(tmp: &Path, dst: &Path) -> std::io::Result<bool> 
 
 #[cfg(not(windows))]
 fn publish_no_clobber_fallback(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
     use std::io::{self, ErrorKind};
-    let mut input = fs::File::open(tmp)?;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    let src_c = CString::new(tmp.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "interior NUL in source path"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "interior NUL in destination path"))?;
+
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        const RENAME_EXCL: u32 = 0x0000_0004;
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const core::ffi::c_char,
+                to: *const core::ffi::c_char,
+                flags: u32,
+            ) -> core::ffi::c_int;
+        }
+        let rc = unsafe { renamex_np(src_c.as_ptr(), dst_c.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::AlreadyExists {
+            return Ok(false);
+        }
+        return Err(err);
     }
-    let mut out = match opts.open(dst) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let res = io::copy(&mut input, &mut out).and_then(|_| out.sync_all());
-    drop(out);
-    if let Err(e) = res {
-        let _ = fs::remove_file(dst);
-        return Err(e);
+
+    #[cfg(target_os = "linux")]
+    {
+        const AT_FDCWD: core::ffi::c_int = -100;
+        const RENAME_NOREPLACE: core::ffi::c_uint = 1;
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: core::ffi::c_int,
+                oldpath: *const core::ffi::c_char,
+                newdirfd: core::ffi::c_int,
+                newpath: *const core::ffi::c_char,
+                flags: core::ffi::c_uint,
+            ) -> core::ffi::c_int;
+        }
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                src_c.as_ptr(),
+                AT_FDCWD,
+                dst_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::AlreadyExists {
+            return Ok(false);
+        }
+        return Err(err);
     }
-    Ok(true)
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src_c, dst_c);
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "atomic no-clobber publish unsupported on this platform/filesystem",
+        ))
+    }
 }
 
 fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
@@ -1423,5 +1477,38 @@ mod tests {
         assert_eq!(rep.migrated_slots, vec!["1"]);
         assert!(!dst2_data.join("accounts/99").exists(), "deleted slot 99 must not resurrect");
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn copy_missing_dir_tree_publishes_atomically_without_clobber_or_temp_leak() {
+        let root = std::env::temp_dir().join(format!(
+            "project_alpha_copy_tree_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.bin"), b"from-src").unwrap();
+        fs::write(src.join("keep.bin"), b"old-src").unwrap();
+        fs::write(src.join(".migrating-config-1-0"), b"stray-tmp").unwrap();
+        fs::write(dst.join("keep.bin"), b"existing-dst").unwrap();
+
+        copy_missing_dir_tree(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(dst.join("a.bin")).unwrap(), b"from-src");
+        assert_eq!(fs::read(dst.join("keep.bin")).unwrap(), b"existing-dst");
+        assert!(!dst.join(".migrating-config-1-0").exists());
+        let left_temps = fs::read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".migrating-"))
+            .count();
+        assert_eq!(left_temps, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

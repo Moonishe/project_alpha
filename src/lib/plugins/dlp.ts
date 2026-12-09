@@ -47,7 +47,58 @@ function luhnValid(digits: string): boolean {
 }
 
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/;
+
+function isWordCharCode(c: number): boolean {
+  return (
+    (c >= 48 && c <= 57) || // 0-9
+    (c >= 65 && c <= 90) || // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    c === 95 // _
+  );
+}
+
+function isBase64UrlCode(c: number): boolean {
+  return isWordCharCode(c) || c === 45; // -
+}
+
+/** Single-pass O(n) JWT detector matching `\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`
+ * without regex backtracking on long dot-less `eyJ...` runs or chunk-boundary misses. */
+function findJwtLinear(text: string, limit: number): string | null {
+  let pos = 0;
+  while (pos < limit) {
+    const start = text.indexOf("eyJ", pos);
+    if (start === -1 || start >= limit) return null;
+    if (start > 0 && isWordCharCode(text.charCodeAt(start - 1))) {
+      pos = start + 3;
+      continue;
+    }
+    let p1 = start + 3;
+    while (p1 < limit && isBase64UrlCode(text.charCodeAt(p1))) p1++;
+    if (p1 >= limit || text.charCodeAt(p1) !== 46 /* '.' */) {
+      // No '.' exists anywhere in [start..p1], so no later 'eyJ' inside this run can form a JWT.
+      pos = p1 + 1;
+      continue;
+    }
+    if (p1 - start < 13 || !text.startsWith("eyJ", p1 + 1)) {
+      pos = p1 + 1;
+      continue;
+    }
+    let p2 = p1 + 4;
+    while (p2 < limit && isBase64UrlCode(text.charCodeAt(p2))) p2++;
+    if (p2 >= limit || text.charCodeAt(p2) !== 46 || p2 - (p1 + 1) < 13) {
+      pos = p1 + 1;
+      continue;
+    }
+    let p3 = p2 + 1;
+    while (p3 < limit && isBase64UrlCode(text.charCodeAt(p3))) p3++;
+    const sigLen = p3 - (p2 + 1);
+    if (sigLen >= 10 && (p3 === limit || !isWordCharCode(text.charCodeAt(p3)))) {
+      return text.slice(start, p3);
+    }
+    pos = p1 + 1;
+  }
+  return null;
+}
 const API_KEY_RES: RegExp[] = [
   /\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
   /\bsk-[A-Za-z0-9_-]{20,}\b/,
@@ -90,17 +141,19 @@ export function scanPluginDlp(text: string): DlpFinding[] {
     add("telegram_code", "5-значный код входа", bare[1]);
   }
 
+  // Single-pass O(n) JWT detector over the entire bounded prefix so >32 KB JWTs
+  // spanning chunk boundaries are caught and dot-less `eyJ...` floods stay linear.
+  const fullJwt = findJwtLinear(text, limit);
+  if (fullJwt) {
+    add("jwt", "JWT-токен", fullJwt);
+  }
+
   for (let offset = 0; offset < limit; offset += CHUNK_SIZE - CHUNK_OVERLAP) {
     const sample = text.slice(offset, Math.min(limit, offset + CHUNK_SIZE));
 
     if (!seenKinds.has("private_key")) {
       const pk = PRIVATE_KEY_RE.exec(sample);
       if (pk) add("private_key", "Приватный ключ", pk[0]);
-    }
-
-    if (!seenKinds.has("jwt")) {
-      const jwt = JWT_RE.exec(sample);
-      if (jwt) add("jwt", "JWT-токен", jwt[0]);
     }
 
     if (!seenKinds.has("api_key")) {
@@ -179,6 +232,11 @@ export async function checkPluginOutboundDlp(
   action: PluginDlpAction,
   text: string,
 ): Promise<{ decision: PluginDlpDecision; findings: DlpFinding[] }> {
+  // Fail closed on oversized outbound payloads so padding past MAX_SCAN_CHARS
+  // can never sneak an unexamined suffix past DLP without prompting.
+  if (text.length > MAX_SCAN_CHARS) {
+    return { decision: "deny", findings: [] };
+  }
   const findings = scanPluginDlp(text);
   if (findings.length === 0) {
     return { decision: "once", findings: [] };

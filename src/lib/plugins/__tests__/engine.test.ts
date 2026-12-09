@@ -592,4 +592,53 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     expect(res.action).toBe("default");
     expect(res.text).toBeUndefined();
   });
+
+  it("drops in-flight setSetting after reset() and serializes concurrent setSetting calls per plugin", async () => {
+    await pluginEngine.init();
+    const src = `
+      // @id serial-settings-test
+      // @name Serial Settings
+      // @permissions ui
+      return {};
+    `;
+    const installed = await pluginEngine.installFromSource(src, ["ui"], true);
+
+    // 1. Concurrent setSetting calls on same plugin ID serialize so second always runs after first.
+    const callOrder: string[] = [];
+    const { api } = await import("../../ipc");
+    let resolveFirst!: (rec: typeof installed) => void;
+    const setSpy = vi.spyOn(api, "pluginsSetSetting").mockImplementation((_id, key, value) => {
+      callOrder.push(`${key}=${String(value)}`);
+      if (key === "x") {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        ...installed,
+        settings: { x: 1, [key]: value },
+      });
+    });
+    try {
+      const p1 = pluginEngine.setSetting(installed.id, "x", 1);
+      const p2 = pluginEngine.setSetting(installed.id, "y", 2);
+      await vi.waitFor(() => expect(callOrder).toEqual(["x=1"]));
+      resolveFirst({ ...installed, settings: { x: 1 } });
+      await Promise.all([p1, p2]);
+      expect(callOrder).toEqual(["x=1", "y=2"]);
+      const rec = pluginEngine.plugins.find((p) => p.id === installed.id);
+      expect(rec?.settings).toEqual({ x: 1, y: 2 });
+
+      // 2. Pending setSetting resolving after reset() must NOT repopulate cleared registry.
+      const pendingAfterReset = pluginEngine.setSetting(installed.id, "x", 99);
+      await vi.waitFor(() => expect(callOrder).toEqual(["x=1", "y=2", "x=99"]));
+      pluginEngine.reset();
+      resolveFirst({ ...installed, settings: { x: 99 }, enabled: true });
+      await expect(pendingAfterReset).rejects.toThrow();
+      expect(pluginEngine.initialized).toBe(false);
+      expect(pluginEngine.plugins.some((p) => p.id === installed.id)).toBe(false);
+    } finally {
+      setSpy.mockRestore();
+    }
+  });
 });

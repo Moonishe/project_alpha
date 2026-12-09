@@ -11,6 +11,7 @@ import {
   hasP2pEnvelopePrefix,
   hasPeerKey,
   parseP2pEnvelope,
+  verifyPeerKey,
 } from "../p2pCrypto";
 import { clearSlotWebData } from "../slotWipe";
 
@@ -79,6 +80,8 @@ describe("project_alpha soft storage & P2P migration", () => {
 
     await acceptKeyOffer("alice", 200, bEnv.pubKey);
     await acceptKeyOffer("bob", 100, aEnv.pubKey);
+    await verifyPeerKey("alice", 200);
+    await verifyPeerKey("bob", 100);
 
     const ink = await encryptInvisibleInk("alice", 200, "секрет");
     expect(ink.startsWith("project_alpha-ink:v1:")).toBe(true);

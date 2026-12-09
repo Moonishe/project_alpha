@@ -10,6 +10,7 @@ import { fetch as httpFetch } from "@tauri-apps/plugin-http";
 // The binding stays alive for resetTrackingFilter()'s re-parse (take-once
 // null-out is forbidden); parseFilter() keeps no extra copy after it returns.
 import bundledText from "./assets/adguard_url_tracking.txt?raw";
+import { compileLinearRegex, type LinearRegex } from "./linearRegex";
 
 const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
 const OVERRIDE_KEY = "adguard_url_tracking_override";
@@ -32,13 +33,13 @@ const MAX_CLEAN_URL_LENGTH = 4096;
 type ParamMatcher =
   | { kind: "all" }
   | { kind: "literal"; name: string }
-  | { kind: "pattern"; regex: RegExp }
+  | { kind: "pattern"; regex: LinearRegex }
   | { kind: "inverted"; inner: ParamMatcher };
 
 type UrlMatcher =
   | { kind: "any" }
-  | { kind: "host"; host: string; hostRegex: RegExp | null; pathGlob: string | null }
-  | { kind: "fullRegex"; regex: RegExp };
+  | { kind: "host"; host: string; hostGlob: string | null; pathGlob: string | null }
+  | { kind: "fullRegex"; regex: LinearRegex };
 
 interface AdGuardRule {
   exception: boolean;
@@ -90,15 +91,39 @@ function isUnboundedQuantifier(source: string, at: number): boolean {
  * by the bundled list. A bottom stack frame tracks the top level so
  * out-of-group quantifiers are checked too.
  */
+/** Returns true if the quantifier at `at` has variable repetition count
+ * (`*`, `+`, `?`, `{m,}`, or `{m,n}` with `m !== n`) and can therefore branch. */
+function isVariableQuantifier(source: string, at: number): boolean {
+  const char = source[at];
+  if (char === "*" || char === "+" || char === "?") return true;
+  if (char !== "{") return false;
+  if (/^\{\d+,\}/.test(source.slice(at))) return true;
+  const bounded = /^\{(\d+),(\d+)\}/.exec(source.slice(at));
+  if (!bounded) return false;
+  return Number(bounded[1]) !== Number(bounded[2]);
+}
+
+/** At most 2 non-adjacent, non-nested variable-width quantifiers across the
+ * entire regex caps worst-case work to O(n^2) on the 4096-char input budget
+ * (blocks `a{0,63}` x 8, `a?` x 40, and `.*a.*b.*c` while keeping every real
+ * AdGuard tracking regex, which uses <= 2 separated quantifiers). */
+const MAX_VARIABLE_QUANTIFIERS = 2;
+
 function hasUnsafeRegexStructure(source: string): boolean {
   const groups: RegexGroup[] = [
     { hasQuantifier: false, hasAlternation: false, prevUnbounded: false, unboundedCount: 0 },
   ];
   let inClass = false;
+  let totalVariableQuantifiers = 0;
   for (let i = 0; i < source.length; i++) {
     const char = source[i];
     const group = groups[groups.length - 1];
     if (char === "\\") {
+      // Reject backreferences (`\1`..`\9`, `\k<name>`), which can cause exponential matching.
+      const next = source[i + 1];
+      if (!inClass && next !== undefined && ((next >= "1" && next <= "9") || next === "k")) {
+        return true;
+      }
       // An escaped atom is a separator unless it is itself quantified; that
       // quantifier is handled at its own index below.
       if (quantifierLength(source, i + 2) === 0) group.prevUnbounded = false;
@@ -162,15 +187,17 @@ function hasUnsafeRegexStructure(source: string): boolean {
     }
     const length = quantifierLength(source, i);
     if (length > 0) {
-      const unbounded = isUnboundedQuantifier(source, i);
-      if (unbounded) {
+      const variable = isVariableQuantifier(source, i);
+      if (variable) {
+        totalVariableQuantifiers += 1;
+        // Treat EVERY variable-width quantifier (`*`, `+`, `?`, `{m,}`, `{m,n}` with m!=n)
+        // with the same non-adjacency and <= 2 total budget so neither `a{0,63}` x 8
+        // nor `a?` x 40 nor `.*a.*b.*c` can produce combinatorial backtracking.
+        if (totalVariableQuantifiers > MAX_VARIABLE_QUANTIFIERS || group.prevUnbounded) return true;
         group.unboundedCount += 1;
-        // Three unbounded quantifiers in one group (adjacent or separated by
-        // literals) are the `.*a.*b.*c` cubic shape — a real hang at the
-        // 4096-char budget. Two separated by a mandatory literal stay bounded.
-        if (group.unboundedCount >= 3 || group.prevUnbounded) return true;
+        if (group.unboundedCount >= 3) return true;
       }
-      group.prevUnbounded = unbounded;
+      group.prevUnbounded = variable;
       group.hasQuantifier = true;
       i += length - 1;
       continue;
@@ -181,13 +208,9 @@ function hasUnsafeRegexStructure(source: string): boolean {
   return false;
 }
 
-function safeRegExp(source: string, flags = ""): RegExp | null {
+function safeRegExp(source: string, flags = ""): LinearRegex | null {
   if (hasUnsafeRegexStructure(source)) return null;
-  try {
-    return new RegExp(source, flags);
-  } catch {
-    return null;
-  }
+  return compileLinearRegex(source, flags);
 }
 
 function paramMatches(m: ParamMatcher, name: string, value: string | null): boolean {
@@ -287,24 +310,59 @@ function splitModifiers(s: string): string[] {
   return out;
 }
 
-function buildHostRegex(host: string): RegExp {
-  let out = "^(?:.+\\.)?";
+function normalizeHostGlob(host: string): string {
+  // Collapse consecutive `*` so each `*` matches 1+ host characters in linear time.
+  let out = "";
   let prevStar = false;
-  for (const c of host) {
+  for (const c of host.toLowerCase()) {
     if (c === "*") {
-      // Collapse runs of `*` to one [^/]+: `**` is the same glob, but emitting
-      // [^/]+[^/]+ would create adjacent unbounded quantifiers (a polynomial
-      // backtracking shape). The optional `(?:.+\.)?` prefix is bounded, so
-      // this builder cannot go through safeRegExp — normalize the stars instead.
-      if (!prevStar) out += "[^/]+";
+      if (!prevStar) out += "*";
       prevStar = true;
     } else {
-      if (REGEX_META.has(c)) out += "\\" + c;
-      else out += c.toLowerCase();
+      out += c;
       prevStar = false;
     }
   }
-  return new RegExp(out + "$");
+  return out;
+}
+
+/** Linear-time O(pattern + text) glob match where each `*` matches 1+ chars. */
+function matchHostGlobFrom(pattern: string, host: string, start: number): boolean {
+  let pi = 0;
+  let hi = start;
+  let starPi = -1;
+  let starHi = -1;
+  const pLen = pattern.length;
+  const hLen = host.length;
+  while (hi < hLen) {
+    if (pi < pLen && pattern[pi] === "*") {
+      starPi = pi;
+      pi++;
+      hi++;
+      starHi = hi;
+    } else if (pi < pLen && pattern[pi] === host[hi]) {
+      pi++;
+      hi++;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starHi++;
+      hi = starHi;
+    } else {
+      return false;
+    }
+  }
+  return pi === pLen;
+}
+
+function matchWildcardHost(hostGlob: string, host: string): boolean {
+  if (matchHostGlobFrom(hostGlob, host, 0)) return true;
+  // AdGuard `||` matches the full host or any subdomain boundary (`(?:.+\.)?`).
+  for (let i = 1; i < host.length - 1; i++) {
+    if (host[i] === "." && matchHostGlobFrom(hostGlob, host, i + 1)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isAdGuardSeparator(ch: string): boolean {
@@ -428,7 +486,7 @@ function parseUrlPattern(pattern: string): UrlMatcher | null {
   return {
     kind: "host",
     host: host.toLowerCase(),
-    hostRegex: host.includes("*") ? buildHostRegex(host) : null,
+    hostGlob: host.includes("*") ? normalizeHostGlob(host) : null,
     pathGlob: rest === "" ? null : rest,
   };
 }
@@ -487,7 +545,8 @@ function parseRule(rawLine: string): AdGuardRule | null {
     } else if (NON_DOCUMENT_TYPES.has(m)) {
       sawNonDocumentPositiveType = true;
     } else if (m.startsWith("~")) {
-      if (DISQUALIFYING_MODIFIERS.has(m.slice(1))) return null;
+      const excluded = m.slice(1);
+      if (DOCUMENT_TYPES.has(excluded) || DISQUALIFYING_MODIFIERS.has(excluded)) return null;
     } else if (DISQUALIFYING_MODIFIERS.has(m)) {
       return null;
     } else if (DISQUALIFYING_MODIFIER_PREFIXES.some((p) => m.startsWith(p))) {
@@ -630,8 +689,7 @@ function ruleMatchesUrl(rule: AdGuardRule, host: string, pathAndQuery: string, f
     case "fullRegex":
       return m.regex.test(fullUrl);
     case "host": {
-      // Kotlin Regex.matches is a full match; the built host regex is anchored.
-      const hostOk = m.hostRegex ? m.hostRegex.test(host) : hostMatches(host, m.host);
+      const hostOk = m.hostGlob ? matchWildcardHost(m.hostGlob, host) : hostMatches(host, m.host);
       return hostOk && (m.pathGlob === null || matchPathGlob(m.pathGlob, pathAndQuery));
     }
   }
@@ -655,7 +713,7 @@ class UrlCleaner implements UrlCleanerImpl {
     this.totalRules = rules.length;
     for (const rule of rules) {
       const matcher = rule.urlMatcher;
-      if (matcher.kind === "host" && matcher.hostRegex === null) {
+      if (matcher.kind === "host" && matcher.hostGlob === null) {
         // parseUrlPattern already lower-cases the host; normalize again so a
         // hand-built rule cannot create a second bucket for the same host.
         const key = matcher.host.toLowerCase();

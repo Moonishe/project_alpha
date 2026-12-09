@@ -309,43 +309,49 @@ function createPluginEngine() {
     return null;
   }
 
-  async function disablePolicyViolators(): Promise<void> {
+  async function disablePolicyViolators(myResetGen: number): Promise<void> {
     const hasBlocklist = settings.pluginBlockedHashes.length > 0;
     const isMax = settings.pluginProtectionLevel === "maximum";
     if (!hasBlocklist && !isMax) return;
     for (const p of [...plugins]) {
+      if (myResetGen !== resetGen) return;
       if (!p.enabled || (p.builtin && isCanonicalBuiltin(p))) continue;
       const violation = await checkPluginPolicy(p);
-      if (!violation) continue;
-      // Re-check current plugin record so an in-flight edit/reload cannot be disabled by a stale scan.
-      const current = plugins.find((item) => item.id === p.id);
-      if (!current || !current.enabled || current.source !== p.source) continue;
-      pushLog("warn", p.id, `Плагин отключён: ${violation}`);
-      pushActivity(p.id, "sandbox", violation);
-      try {
-        const updated = await api.pluginsToggle(p.id, false);
-        upsertRecord(updated);
-      } catch {
-        plugins = plugins.map((item) => (item.id === p.id ? { ...item, enabled: false } : item));
-      }
+      if (myResetGen !== resetGen || !violation) continue;
+      await runSerializedPluginMutation(p.id, myResetGen, async () => {
+        // Re-check current plugin record so an in-flight edit/reload cannot be disabled by a stale scan.
+        const current = plugins.find((item) => item.id === p.id);
+        if (!current || !current.enabled || current.source !== p.source) return;
+        pushLog("warn", p.id, `Плагин отключён: ${violation}`);
+        pushActivity(p.id, "sandbox", violation);
+        try {
+          const updated = await api.pluginsToggle(p.id, false);
+          if (myResetGen !== resetGen) return;
+          upsertRecord(updated);
+        } catch {
+          if (myResetGen !== resetGen) return;
+          plugins = plugins.map((item) => (item.id === p.id ? { ...item, enabled: false } : item));
+        }
+      });
     }
   }
 
-  async function syncSandbox(): Promise<void> {
+  async function syncSandbox(expectedResetGen = resetGen): Promise<void> {
+    if (expectedResetGen !== resetGen) return;
     const myGen = ++syncGen;
     let loadErrors: { id: string; error: string }[] = [];
 
     const run = syncChain.then(async () => {
-      if (myGen !== syncGen) return;
+      if (myGen !== syncGen || expectedResetGen !== resetGen) return;
       invalidateRenderCache();
       syncAyuFilter();
       if (safeMode) {
         await sandbox.syncPlugins([]);
-        if (myGen === syncGen) registeredMenus = [];
+        if (myGen === syncGen && expectedResetGen === resetGen) registeredMenus = [];
         return;
       }
-      await disablePolicyViolators();
-      if (myGen !== syncGen) return;
+      await disablePolicyViolators(expectedResetGen);
+      if (myGen !== syncGen || expectedResetGen !== resetGen) return;
 
       const active: ActiveSandboxPlugin[] = plugins
         .filter((p) => p.enabled && p.source.trim().length > 0 && !isBuiltinAyuFilter(p))
@@ -357,7 +363,7 @@ function createPluginEngine() {
         }));
 
       const { menus, errors } = await sandbox.syncPlugins(active);
-      if (myGen !== syncGen) return;
+      if (myGen !== syncGen || expectedResetGen !== resetGen) return;
       registeredMenus = menus;
       loadErrors = errors;
     });
@@ -365,21 +371,54 @@ function createPluginEngine() {
     syncChain = run.catch(() => {});
     await run;
 
-    if (myGen !== syncGen || loadErrors.length === 0) return;
+    if (myGen !== syncGen || expectedResetGen !== resetGen || loadErrors.length === 0) return;
     for (const err of loadErrors) {
+      if (myGen !== syncGen || expectedResetGen !== resetGen) return;
       pushLog("error", err.id, `Ошибка загрузки: ${err.error}`);
       pushActivity(err.id, "error", `Ошибка загрузки: ${err.error}`);
       await handleRuntimeStrike(err.id, err.error);
     }
   }
 
-  async function applySnapshot(snap: PluginRegistrySnapshot) {
+  async function applySnapshot(
+    snap: PluginRegistrySnapshot,
+    expectedResetGen = resetGen,
+    expectedMutationRev?: number,
+  ): Promise<boolean> {
+    if (expectedResetGen !== resetGen) return false;
     safeMode = snap.safeMode;
-    plugins = mergeWithBuiltins(snap.plugins);
-    await syncSandbox();
+    let applied = false;
+    try {
+      if (expectedMutationRev === undefined || mutationRev === expectedMutationRev) {
+        plugins = mergeWithBuiltins(snap.plugins);
+        applied = true;
+      } else {
+        // A serialized plugin mutation committed while this snapshot IPC was in flight.
+        // Refetch so we never overwrite newer settings with a stale full-registry snapshot.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const rev = mutationRev;
+          const fresh = await api.pluginsList();
+          if (expectedResetGen !== resetGen) return false;
+          safeMode = fresh.safeMode;
+          if (mutationRev === rev) {
+            plugins = mergeWithBuiltins(fresh.plugins);
+            applied = true;
+            break;
+          }
+        }
+      }
+    } finally {
+      // Always sync the sandbox under the committed `safeMode` even if retries exhausted or
+      // a refetch rejected, while preserving `applied` so `init()` stays retryable.
+      if (expectedResetGen === resetGen) {
+        await syncSandbox(expectedResetGen);
+      }
+    }
+    return applied && expectedResetGen === resetGen;
   }
 
   function upsertRecord(record: PluginRecord) {
+    mutationRev += 1;
     const others = plugins.filter((p) => p.id !== record.id);
     plugins = mergeWithBuiltins([...others, record]);
   }
@@ -389,6 +428,7 @@ function createPluginEngine() {
     reason: string,
     origin: "host" | "plugin" = "plugin",
   ) {
+    const myResetGen = resetGen;
     if (strikingPlugins.has(pluginId)) {
       return;
     }
@@ -398,35 +438,47 @@ function createPluginEngine() {
     pushLog("error", pluginId, safeReason);
     pushActivity(pluginId, "error", safeReason, undefined, { decision: classified.decision });
     if (!classified.countsAsStrike) {
-      strikingPlugins.delete(pluginId);
+      if (myResetGen === resetGen) strikingPlugins.delete(pluginId);
       return;
     }
     try {
-      const updated = await api.pluginsRecordStrike(pluginId, safeReason);
-      upsertRecord(updated);
-      if (!updated.enabled) {
-        pushLog("warn", pluginId, "Плагин автоматически отключён после 2 сбоев (Watchdog)");
+      const committed = await runSerializedPluginMutation(pluginId, myResetGen, async () => {
+        try {
+          const updated = await api.pluginsRecordStrike(pluginId, safeReason);
+          if (myResetGen !== resetGen) return false;
+          upsertRecord(updated);
+          if (!updated.enabled) {
+            pushLog("warn", pluginId, "Плагин автоматически отключён после 2 сбоев (Watchdog)");
+          }
+          return true;
+        } catch {
+          if (myResetGen !== resetGen) return false;
+          // Built-in not persisted yet or backend unavailable in unit tests: disable locally.
+          mutationRev += 1;
+          plugins = plugins.map((p) =>
+            p.id === pluginId
+              ? {
+                  ...p,
+                  crashStrikes: p.crashStrikes + 1,
+                  lastError: safeReason,
+                  enabled: p.crashStrikes + 1 >= 2 ? false : p.enabled,
+                }
+              : p,
+          );
+          return true;
+        }
+      });
+      if (committed && myResetGen === resetGen) {
+        await syncSandbox(myResetGen);
       }
-      await syncSandbox();
-    } catch {
-      // Built-in not persisted yet or backend unavailable in unit tests: disable locally.
-      plugins = plugins.map((p) =>
-        p.id === pluginId
-          ? {
-              ...p,
-              crashStrikes: p.crashStrikes + 1,
-              lastError: safeReason,
-              enabled: p.crashStrikes + 1 >= 2 ? false : p.enabled,
-            }
-          : p,
-      );
-      await syncSandbox();
     } finally {
-      strikingPlugins.delete(pluginId);
+      if (myResetGen === resetGen) {
+        strikingPlugins.delete(pluginId);
+      }
     }
   }
 
-  async function ensurePersisted(id: string): Promise<PluginRecord> {
+  async function ensurePersisted(id: string, myResetGen = resetGen): Promise<PluginRecord> {
     const existing = plugins.find((p) => p.id === id);
     if (!existing) throw new Error("Плагин не найден");
     if (isPersisted(plugins, id)) return existing;
@@ -442,6 +494,9 @@ function createPluginEngine() {
       enabled: existing.enabled,
       builtin: existing.builtin,
     });
+    if (myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
     upsertRecord(installed);
     return installed;
   }
@@ -508,6 +563,57 @@ function createPluginEngine() {
   );
 
   let resetGen = 0;
+  let mutationRev = 0;
+  const pluginMutationQueues = new Map<string, Promise<void>>();
+  let snapshotQueue: Promise<void> = Promise.resolve();
+
+  /** Serializes snapshot-producing operations (`init`, `setSafeMode`) in FIFO order
+   * so out-of-order responses cannot roll back a newer `safeMode` transition. */
+  async function runSerializedSnapshotOp<T>(
+    myResetGen: number,
+    fn: () => Promise<T>,
+  ): Promise<T | undefined> {
+    const prev = snapshotQueue;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = prev.then(() => gate);
+    snapshotQueue = next;
+    try {
+      await prev;
+      if (myResetGen !== resetGen) return undefined;
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /** Serializes record-mutating IPC (`ensurePersisted -> IPC -> upsertRecord`) per plugin ID
+   * while keeping `syncSandbox()` outside the queue to prevent deadlock on recursive strikes. */
+  async function runSerializedPluginMutation<T>(
+    id: string,
+    myResetGen: number,
+    fn: () => Promise<T>,
+  ): Promise<T | undefined> {
+    const prev = pluginMutationQueues.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next = prev.then(() => gate);
+    pluginMutationQueues.set(id, next);
+    try {
+      await prev;
+      if (myResetGen !== resetGen) return undefined;
+      return await fn();
+    } finally {
+      release();
+      if (pluginMutationQueues.get(id) === next) {
+        pluginMutationQueues.delete(id);
+      }
+    }
+  }
 
   async function init(): Promise<void> {
     if (initialized) return;
@@ -516,14 +622,18 @@ function createPluginEngine() {
     initPromise = (async () => {
       busy = true;
       try {
-        const snap = await api.pluginsList();
-        if (myResetGen !== resetGen) return;
-        await applySnapshot(snap);
-        if (myResetGen === resetGen) initialized = true;
+        const applied = await runSerializedSnapshotOp(myResetGen, async () => {
+          const revBefore = mutationRev;
+          const snap = await api.pluginsList();
+          if (myResetGen !== resetGen) return false;
+          return applySnapshot(snap, myResetGen, revBefore);
+        });
+        if (applied && myResetGen === resetGen) initialized = true;
       } catch (err) {
         if (myResetGen !== resetGen) return;
+        // Preserve any concurrent built-in mutations committed while init() was in flight;
+        // default built-ins are already seeded on startup and reset().
         pushLog("warn", "core", `Не удалось загрузить плагины: ${err instanceof Error ? err.message : String(err)}`);
-        plugins = mergeWithBuiltins([]);
       } finally {
         if (myResetGen === resetGen) {
           busy = false;
@@ -552,6 +662,7 @@ function createPluginEngine() {
     stats = {};
     registeredMenus = [];
     strikingPlugins.clear();
+    pluginMutationQueues.clear();
     invalidateRenderCache();
   }
 
@@ -579,7 +690,9 @@ function createPluginEngine() {
     selfId: string,
     enableDependencies: boolean,
     visited: Set<string>,
+    myResetGen: number,
   ): Promise<void> {
+    if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     if (requires.length === 0) return;
     const depStatus = getDependencyStatus(requires, selfId);
     if (depStatus.missing.length > 0) {
@@ -589,8 +702,10 @@ function createPluginEngine() {
       throw new Error(`Требуется включить зависимости: ${depStatus.disabled.join(", ")}`);
     }
     for (const depId of depStatus.disabled) {
+      if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
       if (visited.has(depId)) continue;
-      await toggle(depId, true, { enableDependencies: true }, visited);
+      await toggle(depId, true, { enableDependencies: true }, visited, myResetGen);
+      if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     }
   }
 
@@ -600,8 +715,10 @@ function createPluginEngine() {
     enable = true,
     options?: { enableDependencies?: boolean },
   ): Promise<PluginRecord> {
+    const myResetGen = resetGen;
     const sha256 =
       settings.pluginBlockedHashes.length > 0 ? await computePluginSha256(source) : undefined;
+    if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     const scan = scanPluginSource(source, {
       level: settings.pluginProtectionLevel,
       blockedHashes: settings.pluginBlockedHashes,
@@ -616,26 +733,35 @@ function createPluginEngine() {
         scan.manifest.id,
         Boolean(options?.enableDependencies),
         new Set([scan.manifest.id]),
+        myResetGen,
       );
+      if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     }
     const grants = (grantedPermissions ?? scan.manifest.permissions).filter((g) =>
       g === "ui" || scan.manifest.permissions.includes(g),
     );
-    const saved = await api.pluginsInstall({
-      id: scan.manifest.id,
-      name: scan.manifest.name,
-      version: scan.manifest.version,
-      author: scan.manifest.author,
-      description: scan.manifest.description,
-      permissions: scan.manifest.permissions,
-      grantedPermissions: grants,
-      source,
-      enabled: enable,
-      builtin: false,
+    const saved = await runSerializedPluginMutation(scan.manifest.id, myResetGen, async () => {
+      const rec = await api.pluginsInstall({
+        id: scan.manifest.id,
+        name: scan.manifest.name,
+        version: scan.manifest.version,
+        author: scan.manifest.author,
+        description: scan.manifest.description,
+        permissions: scan.manifest.permissions,
+        grantedPermissions: grants,
+        source,
+        enabled: enable,
+        builtin: false,
+      });
+      if (myResetGen !== resetGen) return undefined;
+      upsertRecord(rec);
+      pushLog("info", rec.id, `Установлен плагин ${rec.name} v${rec.version}`);
+      return rec;
     });
-    upsertRecord(saved);
-    pushLog("info", saved.id, `Установлен плагин ${saved.name} v${saved.version}`);
-    await syncSandbox();
+    if (!saved || myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
+    await syncSandbox(myResetGen);
     return saved;
   }
 
@@ -644,12 +770,15 @@ function createPluginEngine() {
     enabled: boolean,
     options?: { enableDependencies?: boolean },
     visited: Set<string> = new Set(),
+    myResetGen = resetGen,
   ): Promise<PluginRecord> {
+    if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     if (enabled) {
       visited.add(id);
       const existing = plugins.find((p) => p.id === id);
       if (existing) {
         const violation = await checkPluginPolicy(existing);
+        if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
         if (violation) {
           pushActivity(id, "sandbox", `Включение отклонено: ${violation}`);
           throw new Error(violation);
@@ -660,84 +789,148 @@ function createPluginEngine() {
           id,
           Boolean(options?.enableDependencies),
           visited,
+          myResetGen,
         );
+        if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
       }
     }
-    await ensurePersisted(id);
-    const updated = await api.pluginsToggle(id, enabled);
-    upsertRecord(updated);
-    pushLog("info", id, enabled ? "Плагин включён" : "Плагин выключен");
-    await syncSandbox();
+    const updated = await runSerializedPluginMutation(id, myResetGen, async () => {
+      await ensurePersisted(id, myResetGen);
+      if (myResetGen !== resetGen) return undefined;
+      const rec = await api.pluginsToggle(id, enabled);
+      if (myResetGen !== resetGen) return undefined;
+      upsertRecord(rec);
+      pushLog("info", id, enabled ? "Плагин включён" : "Плагин выключен");
+      return rec;
+    });
+    if (!updated || myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
+    await syncSandbox(myResetGen);
+    if (myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
     return updated;
   }
 
   async function setPinned(id: string, pinned: boolean): Promise<PluginRecord> {
-    await ensurePersisted(id);
-    const updated = await api.pluginsSetPinned(id, pinned);
-    upsertRecord(updated);
+    const myResetGen = resetGen;
+    const updated = await runSerializedPluginMutation(id, myResetGen, async () => {
+      await ensurePersisted(id, myResetGen);
+      if (myResetGen !== resetGen) return undefined;
+      const rec = await api.pluginsSetPinned(id, pinned);
+      if (myResetGen !== resetGen) return undefined;
+      upsertRecord(rec);
+      return rec;
+    });
+    if (!updated || myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
     return updated;
   }
 
   async function setGrants(id: string, grants: PluginPermission[]): Promise<PluginRecord> {
-    await ensurePersisted(id);
-    const updated = await api.pluginsSetGrants(id, grants);
-    upsertRecord(updated);
-    pushLog("info", id, `Обновлены разрешения: ${updated.grantedPermissions.join(", ") || "нет"}`);
-    pushActivity(id, "sandbox", `Разрешения: ${updated.grantedPermissions.join(", ") || "нет"}`);
-    await syncSandbox();
+    const myResetGen = resetGen;
+    const updated = await runSerializedPluginMutation(id, myResetGen, async () => {
+      await ensurePersisted(id, myResetGen);
+      if (myResetGen !== resetGen) return undefined;
+      const rec = await api.pluginsSetGrants(id, grants);
+      if (myResetGen !== resetGen) return undefined;
+      upsertRecord(rec);
+      pushLog("info", id, `Обновлены разрешения: ${rec.grantedPermissions.join(", ") || "нет"}`);
+      pushActivity(id, "sandbox", `Разрешения: ${rec.grantedPermissions.join(", ") || "нет"}`);
+      return rec;
+    });
+    if (!updated || myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
+    await syncSandbox(myResetGen);
     return updated;
   }
 
   async function resetAllPermissions(id: string): Promise<PluginRecord> {
+    const myResetGen = resetGen;
     const updated = await setGrants(id, ["ui"]);
-    pushActivity(id, "sandbox", "Сброшены все разрешения (оставлен только UI)");
+    if (myResetGen === resetGen) {
+      pushActivity(id, "sandbox", "Сброшены все разрешения (оставлен только UI)");
+    }
     return updated;
   }
 
   async function setSetting(id: string, key: string, value: unknown): Promise<PluginRecord> {
-    await ensurePersisted(id);
-    const updated = await api.pluginsSetSetting(id, key, value);
-    upsertRecord(updated);
-    await syncSandbox();
-    if (isBuiltinAyuFilter(updated) && (key === "rules" || key === "caseInsensitive")) {
+    const myResetGen = resetGen;
+    const updated = await runSerializedPluginMutation(id, myResetGen, async () => {
+      await ensurePersisted(id, myResetGen);
+      if (myResetGen !== resetGen) return undefined;
+      const rec = await api.pluginsSetSetting(id, key, value);
+      if (myResetGen !== resetGen) return undefined;
+      upsertRecord(rec);
+      return rec;
+    });
+    if (!updated || myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
+    await syncSandbox(myResetGen);
+    if (myResetGen === resetGen && isBuiltinAyuFilter(updated) && (key === "rules" || key === "caseInsensitive")) {
       await validateAyuFilter(id);
     }
     return updated;
   }
 
   async function resetSettings(id: string): Promise<PluginRecord> {
-    await ensurePersisted(id);
-    const updated = await api.pluginsResetSettings(id);
-    upsertRecord(updated);
-    pushLog("info", id, "Настройки сброшены");
-    await syncSandbox();
+    const myResetGen = resetGen;
+    const updated = await runSerializedPluginMutation(id, myResetGen, async () => {
+      await ensurePersisted(id, myResetGen);
+      if (myResetGen !== resetGen) return undefined;
+      const rec = await api.pluginsResetSettings(id);
+      if (myResetGen !== resetGen) return undefined;
+      upsertRecord(rec);
+      pushLog("info", id, "Настройки сброшены");
+      return rec;
+    });
+    if (!updated || myResetGen !== resetGen) {
+      throw new Error("Состояние плагинов было сброшено");
+    }
+    await syncSandbox(myResetGen);
     return updated;
   }
 
   async function remove(id: string): Promise<boolean> {
-    const removed = await api.pluginsRemove(id);
-    if (removed) {
-      plugins = mergeWithBuiltins(plugins.filter((p) => p.id !== id));
-      if (activityByPlugin[id]) {
-        const next = { ...activityByPlugin };
-        delete next[id];
-        activityByPlugin = next;
+    const myResetGen = resetGen;
+    const removed = await runSerializedPluginMutation(id, myResetGen, async () => {
+      const ok = await api.pluginsRemove(id);
+      if (myResetGen !== resetGen) return false;
+      if (ok) {
+        mutationRev += 1;
+        plugins = mergeWithBuiltins(plugins.filter((p) => p.id !== id));
+        if (activityByPlugin[id]) {
+          const next = { ...activityByPlugin };
+          delete next[id];
+          activityByPlugin = next;
+        }
+        if (stats[id]) {
+          const nextStats = { ...stats };
+          delete nextStats[id];
+          stats = nextStats;
+        }
+        pushLog("info", id, "Плагин удалён");
       }
-      if (stats[id]) {
-        const nextStats = { ...stats };
-        delete nextStats[id];
-        stats = nextStats;
-      }
-      pushLog("info", id, "Плагин удалён");
-      await syncSandbox();
-    }
-    return removed;
+      return ok;
+    });
+    if (!removed || myResetGen !== resetGen) return false;
+    await syncSandbox(myResetGen);
+    return true;
   }
 
   async function setSafeMode(nextSafeMode: boolean): Promise<void> {
-    const snap = await api.pluginsSetSafeMode(nextSafeMode);
-    pushLog("warn", "core", nextSafeMode ? "Включён безопасный режим плагинов" : "Безопасный режим отключён");
-    await applySnapshot(snap);
+    const myResetGen = resetGen;
+    await runSerializedSnapshotOp(myResetGen, async () => {
+      const revBefore = mutationRev;
+      const snap = await api.pluginsSetSafeMode(nextSafeMode);
+      if (myResetGen !== resetGen) return;
+      pushLog("warn", "core", nextSafeMode ? "Включён безопасный режим плагинов" : "Безопасный режим отключён");
+      await applySnapshot(snap, myResetGen, revBefore);
+    });
   }
 
   function clearLogs(): void {

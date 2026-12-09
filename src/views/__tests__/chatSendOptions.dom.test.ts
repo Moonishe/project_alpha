@@ -15,7 +15,7 @@ import Chat from "../Chat.svelte";
 import ContextMenu from "../../lib/ContextMenu.svelte";
 import { activateAccount } from "../../lib/ipc";
 import { closeMenu } from "../../lib/menu.svelte";
-import { acceptKeyOffer, clearP2pKeysForSlot, createKeyOffer, decryptInvisibleInk, parseP2pEnvelope } from "../../lib/p2pCrypto";
+import { acceptKeyOffer, clearP2pKeysForSlot, createKeyOffer, decryptInvisibleInk, parseP2pEnvelope, verifyPeerKey } from "../../lib/p2pCrypto";
 import { messageMenuAction, settle } from "../../lib/test-setup/chat";
 import { callsOf, resetTauriMock, stubCommand } from "../../lib/test-setup/tauri";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
@@ -128,10 +128,12 @@ describe("Chat silent and scheduled send options", () => {
     await createKeyOffer("1", 55);
     if (!bobOffer || bobOffer.kind !== "key") throw new Error("expected key offer");
     await acceptKeyOffer("1", 55, bobOffer.pubKey);
+    await verifyPeerKey("1", 55);
 
     const aliceOffer = parseP2pEnvelope(await createKeyOffer("1", 55));
     if (!aliceOffer || aliceOffer.kind !== "key") throw new Error("expected key offer");
     await acceptKeyOffer("peer-bob", 1, aliceOffer.pubKey);
+    await verifyPeerKey("peer-bob", 1);
 
     stubCommand("history", () => [
       makeMessage(10, {

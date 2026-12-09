@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { compileLinearRegex } from "./linearRegex";
 import {
   cleanTextUrls,
   getTrackingCleaner,
@@ -385,5 +386,53 @@ describe("Main tracking filter reset", () => {
     const t1 = performance.now();
     expect(cleanTextUrls(trailingParens, (u) => pathCleaner.clean(u))).toBe(trailingParens);
     expect(performance.now() - t1).toBeLessThan(250);
+  });
+
+  it("rejects exponential optional-quantifier regexes, handles wildcard hosts linearly, and honors ~document", () => {
+    // 40 optional atoms and 8 bounded repetitions would both cause exponential backtracking if accepted.
+    const optionalBomb = parseFilter(`$removeparam=/^x=${"a?".repeat(40)}b$/`);
+    expect(optionalBomb.ruleCount).toBe(0);
+    const boundedBomb = parseFilter(`$removeparam=/^x=${"a{0,63}".repeat(8)}b$/`);
+    expect(boundedBomb.ruleCount).toBe(0);
+
+    // Even accepted 2-quantifier patterns like `/a+aa+$/` execute on the linear-time
+    // Thompson NFA with zero backtracking (no O(L^3) freeze on 3500 `a`s).
+    const twoQuant = parseFilter("$removeparam=/a+aa+$/");
+    const longParamUrl = `https://example.com/?x=${"a".repeat(3500)}!`;
+    const tNfa = performance.now();
+    expect(twoQuant.clean(longParamUrl)).toBe(longParamUrl);
+    expect(performance.now() - tNfa).toBeLessThan(150);
+
+    // Linear NFA compiler safety & ECMAScript semantics edge cases:
+    expect(compileLinearRegex("(".repeat(20_000) + "a" + ")".repeat(20_000))).toBeNull();
+    expect(compileLinearRegex("[" + "a".repeat(100_000) + "]")).toBeNull();
+    expect(compileLinearRegex("^\\x61$")).toBeNull();
+    expect(compileLinearRegex("^\\u0061$")).toBeNull();
+    expect(compileLinearRegex("^[\\b]$")).toBeNull();
+    expect(compileLinearRegex("^[Z-a]$", "i")?.test("z")).toBe(true);
+    expect(compileLinearRegex("^é$", "i")?.test("É")).toBe(true);
+    expect(compileLinearRegex("^[]]$")?.test("]")).toBe(false);
+    expect(compileLinearRegex("^[^]$")?.test("x")).toBe(true);
+    expect(compileLinearRegex("^\\S$")?.test("\u2028")).toBe(false);
+    expect(compileLinearRegex("^\\s$")?.test("\u2028")).toBe(true);
+
+    // Adversarial wildcard host glob must evaluate in linear time without freezing.
+    const wildcardHost = parseFilter("||*a*a*a*a*a*a*a*a*b^$removeparam=x");
+    const evilHostUrl = `https://${"a".repeat(60)}.com/?x=1`;
+    const t0 = performance.now();
+    expect(wildcardHost.clean(evilHostUrl)).toBe(evilHostUrl);
+    expect(performance.now() - t0).toBeLessThan(150);
+    // Legitimate wildcard host still matches and strips on subdomain boundary.
+    const validWild = parseFilter("||sub*.example.com^$removeparam=utm");
+    expect(validWild.clean("https://a.sub42.example.com/?utm=1&keep=2")).toBe(
+      "https://a.sub42.example.com/?keep=2",
+    );
+
+    // Negated document modifier excludes navigation URLs.
+    const negDoc = parseFilter("||example.com^$removeparam=token,~document");
+    expect(negDoc.ruleCount).toBe(0);
+    expect(negDoc.clean("https://example.com/?token=required")).toBe(
+      "https://example.com/?token=required",
+    );
   });
 });

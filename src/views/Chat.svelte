@@ -229,10 +229,13 @@
     createKeyOffer,
     encryptInvisibleInk,
     encryptTimeCapsule,
+    getPeerKeyFingerprint,
     hasP2pEnvelopePrefix,
     hasPeerKey,
+    isPeerKeyVerified,
     markOwnKeyOfferSent,
     parseP2pEnvelope,
+    verifyPeerKey,
   } from "../lib/p2pCrypto";
   import { formatChatDay } from "../lib/chatDay";
   import { mergeMessagePins } from "../lib/messagePins";
@@ -1699,6 +1702,47 @@
   let scheduleOpen = $state(false);
   let richEditorOpen = $state(false);
   let p2pMenuOpen = $state(false);
+  let p2pFingerprint = $state<string | null>(null);
+  let p2pStateTick = $state(0);
+
+  $effect(() => {
+    void p2pStateTick;
+    if (!p2pMenuOpen || dialog.kind !== "user") {
+      p2pFingerprint = null;
+      return;
+    }
+    const slot = accountSlot;
+    const pid = peerId;
+    if (!hasPeerKey(slot, pid)) {
+      p2pFingerprint = null;
+      return;
+    }
+    let cancelled = false;
+    void getPeerKeyFingerprint(slot, pid)
+      .then((fp) => {
+        if (!cancelled) p2pFingerprint = fp;
+      })
+      .catch(() => {
+        if (!cancelled) p2pFingerprint = null;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  async function confirmP2pPeerKey() {
+    if (p2pBusy || dialog.kind !== "user") return;
+    p2pBusy = true;
+    try {
+      await verifyPeerKey(accountSlot, peerId, p2pFingerprint ?? undefined);
+      p2pStateTick += 1;
+      showToast("Отпечаток P2P-ключа подтверждён");
+    } catch (err) {
+      error = describeError(err);
+    } finally {
+      p2pBusy = false;
+    }
+  }
   let p2pBusy = $state(false);
   let scheduleInput = $state("");
 
@@ -9497,37 +9541,51 @@
     {/if}
     <footer class:has-bar={editing || replyTo}>
       {#if p2pMenuOpen && dialog.kind === "user" && !editing}
-        {@const paired = hasPeerKey(accountSlot, peerId)}
+        {@const _p2pTick = p2pStateTick}
+        {@const paired = (_p2pTick >= 0) && hasPeerKey(accountSlot, peerId)}
+        {@const verified = paired && isPeerKeyVerified(accountSlot, peerId)}
         <div class="p2p-popover glass-surface" role="region" aria-label="P2P шифрование">
           <div class="p2p-pop-row">
-            <span class="p2p-pop-status">{paired ? "P2P-ключ активен" : "Ключ не обменян"}</span>
+            <span class="p2p-pop-status">
+              {verified ? "P2P-ключ подтверждён" : paired ? "Сверьте отпечаток ключа" : "Ключ не обменян"}
+            </span>
             <button type="button" class="p2p-pop-btn" disabled={p2pBusy} onclick={() => void sendP2pKeyOffer()}>
               Отправить ключ
             </button>
           </div>
+          {#if paired && p2pFingerprint}
+            <div class="p2p-pop-row">
+              <code class="p2p-pop-fp" title="Сверьте код с собеседником по другому каналу">{p2pFingerprint}</code>
+              {#if !verified}
+                <button type="button" class="p2p-pop-btn" disabled={p2pBusy} onclick={() => void confirmP2pPeerKey()}>
+                  Подтвердить
+                </button>
+              {/if}
+            </div>
+          {/if}
           <div class="p2p-pop-actions">
             <button
               type="button"
               class="p2p-pop-btn"
-              disabled={p2pBusy || !paired || !draft.trim()}
+              disabled={p2pBusy || !verified || !draft.trim()}
               onclick={() => void sendP2pSealed("ink")}
             >Невидимые чернила</button>
             <button
               type="button"
               class="p2p-pop-btn"
-              disabled={p2pBusy || !paired || !draft.trim()}
+              disabled={p2pBusy || !verified || !draft.trim()}
               onclick={() => void sendP2pSealed("capsule", 60)}
             >Капсула 1м</button>
             <button
               type="button"
               class="p2p-pop-btn"
-              disabled={p2pBusy || !paired || !draft.trim()}
+              disabled={p2pBusy || !verified || !draft.trim()}
               onclick={() => void sendP2pSealed("capsule", 3600)}
             >1ч</button>
             <button
               type="button"
               class="p2p-pop-btn"
-              disabled={p2pBusy || !paired || !draft.trim()}
+              disabled={p2pBusy || !verified || !draft.trim()}
               onclick={() => void sendP2pSealed("capsule", 86400)}
             >24ч</button>
           </div>

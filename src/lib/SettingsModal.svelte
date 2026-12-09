@@ -635,31 +635,45 @@
     }
   }
 
-  function removePinSettings() {
+  async function removePinSettings() {
     if (passcodeBusy) return;
-    const next = clearPasscode();
-    passcodeState = next;
-    if (next.enabled) {
-      showToast("Не удалось удалить код-пароль из хранилища", "error");
-      return;
+    passcodeBusy = true;
+    try {
+      const next = await clearPasscode();
+      passcodeState = next;
+      if (next.enabled) {
+        showToast("Не удалось удалить код-пароль из хранилища", "error");
+        return;
+      }
+      pinDraft = "";
+      panicDraft = "";
+      onpasscodeChanged?.(next);
+      showToast("Код-пароль удалён");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      passcodeBusy = false;
     }
-    pinDraft = "";
-    panicDraft = "";
-    onpasscodeChanged?.(next);
-    showToast("Код-пароль удалён");
   }
 
-  function removePanicCodeOnly() {
+  async function removePanicCodeOnly() {
     if (passcodeBusy) return;
-    const next = clearPanicCode();
-    passcodeState = next;
-    if (next.hasPanicCode) {
-      showToast("Не удалось сбросить код паники в хранилище", "error");
-      return;
+    passcodeBusy = true;
+    try {
+      const next = await clearPanicCode();
+      passcodeState = next;
+      if (next.hasPanicCode) {
+        showToast("Не удалось сбросить код паники в хранилище", "error");
+        return;
+      }
+      panicDraft = "";
+      onpasscodeChanged?.(next);
+      showToast("Код паники сброшен");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      passcodeBusy = false;
     }
-    panicDraft = "";
-    onpasscodeChanged?.(next);
-    showToast("Код паники сброшен");
   }
 
   let activeTab = $state<SettingsTab>(untrack(() => (mode === "saver" ? "memory" : (propInitialTab ?? "privacy"))));
@@ -2311,14 +2325,26 @@
                       <div class="inline-row">
                         <select
                           class="os-select"
+                          disabled={passcodeBusy}
                           value={String(passcodeState.autoLockMinutes)}
-                          onchange={(e) => {
+                          onchange={async (e) => {
                             const mins = Number(e.currentTarget.value) as AutoLockMinutes;
-                            const next = passcodeState.enabled
-                              ? setPasscodeAutoLock(mins)
-                              : { ...passcodeState, autoLockMinutes: mins };
-                            passcodeState = next;
-                            if (passcodeState.enabled) onpasscodeChanged?.(next);
+                            if (!passcodeState.enabled) {
+                              passcodeState = { ...passcodeState, autoLockMinutes: mins };
+                              return;
+                            }
+                            if (passcodeBusy) return;
+                            passcodeBusy = true;
+                            try {
+                              const next = await setPasscodeAutoLock(mins);
+                              passcodeState = next;
+                              onpasscodeChanged?.(next);
+                            } catch (err) {
+                              passcodeState = getPasscodeState();
+                              showToast(err instanceof Error ? err.message : String(err), "error");
+                            } finally {
+                              passcodeBusy = false;
+                            }
                           }}
                         >
                           <option value="0">Выкл</option>

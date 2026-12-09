@@ -18,7 +18,351 @@ const STORY_CHUNK_SIZE: i32 = 512 * 1024;
 /// Soft cap on cached story media files per slot so `stories/` cannot grow unbounded.
 const MAX_CACHED_STORIES: usize = 64;
 
+/// RAII handle pinning both the trusted account `cache_dir` and its `stories`
+/// child directory so neither can be swapped for a symlink or Windows directory
+/// junction — nor converted in-place via `FSCTL_SET_REPARSE_POINT` — across
+/// cache lookup, write, rename, and pruning.
+#[derive(Debug)]
+struct PinnedStoriesDir {
+    dir: PathBuf,
+    #[cfg(windows)]
+    _cache_handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    _stories_handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    _sentinel_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for PinnedStoriesDir {}
+#[cfg(windows)]
+unsafe impl Sync for PinnedStoriesDir {}
+
+#[cfg(windows)]
+impl Drop for PinnedStoriesDir {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        unsafe {
+            if self._sentinel_handle != INVALID_HANDLE_VALUE && !self._sentinel_handle.is_null() {
+                CloseHandle(self._sentinel_handle);
+            }
+            if self._stories_handle != INVALID_HANDLE_VALUE && !self._stories_handle.is_null() {
+                CloseHandle(self._stories_handle);
+            }
+            if self._cache_handle != INVALID_HANDLE_VALUE && !self._cache_handle.is_null() {
+                CloseHandle(self._cache_handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn check_handle_is_real_dir(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), std::io::Error> {
+    use std::io::{Error, ErrorKind};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err(Error::last_os_error());
+    }
+    let attrs = info.dwFileAttributes;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "refusing symlink, junction, or non-directory in stories cache path",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn final_path_for_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<PathBuf, std::io::Error> {
+    use std::io::Error;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 512];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if n == 0 {
+            return Err(Error::last_os_error());
+        }
+        let n_usize = n as usize;
+        if n_usize < buf.len() {
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n_usize])));
+        }
+        buf.resize(n_usize + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn open_pinned_real_dir_win(
+    path: &std::path::Path,
+) -> Result<(windows_sys::Win32::Foundation::HANDLE, PathBuf), std::io::Error> {
+    use std::io::Error;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Omit FILE_SHARE_DELETE so no other process can rename or delete this directory
+    // while held. Keep FILE_SHARE_WRITE so NTFS child rename inside `stories/` works;
+    // in-place `FSCTL_SET_REPARSE_POINT` is kernel-blocked by holding an un-deletable
+    // sentinel file inside `stories/` (NTFS requires empty dir for reparse points).
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    if let Err(err) = check_handle_is_real_dir(handle) {
+        unsafe { CloseHandle(handle) };
+        return Err(err);
+    }
+    match final_path_for_handle(handle) {
+        Ok(final_path) => Ok((handle, final_path)),
+        Err(err) => {
+            unsafe { CloseHandle(handle) };
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_pinned_sentinel_win(
+    stories_path: &std::path::Path,
+    stories_final: &std::path::Path,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, std::io::Error> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_ALWAYS,
+    };
+
+    let sentinel = stories_path.join(".stories-pin.lock");
+    let wide: Vec<u16> = sentinel
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Omit FILE_SHARE_DELETE: while held, `stories` is guaranteed non-empty and NTFS
+    // rejects `FSCTL_SET_REPARSE_POINT` on `stories` with ERROR_DIR_NOT_EMPTY.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        let err = Error::last_os_error();
+        unsafe { CloseHandle(handle) };
+        return Err(err);
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        unsafe { CloseHandle(handle) };
+        return Err(Error::new(ErrorKind::InvalidData, "invalid stories sentinel"));
+    }
+    let sentinel_final = match final_path_for_handle(handle) {
+        Ok(p) => p,
+        Err(err) => {
+            unsafe { CloseHandle(handle) };
+            return Err(err);
+        }
+    };
+    if sentinel_final.parent() != Some(stories_final) {
+        unsafe { CloseHandle(handle) };
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "stories sentinel resolved outside pinned stories directory",
+        ));
+    }
+    Ok(handle)
+}
+
+impl PinnedStoriesDir {
+    fn open(cache_dir: &std::path::Path, create: bool) -> Result<Option<Self>, UiError> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            if create {
+                std::fs::create_dir_all(cache_dir)
+                    .map_err(|e| UiError::internal(format!("stories cache parent: {e}")))?;
+            } else if !cache_dir.exists() {
+                return Ok(None);
+            }
+            let (cache_handle, cache_final) = match open_pinned_real_dir_win(cache_dir) {
+                Ok(v) => v,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(UiError::new(
+                        "INVALID_PATH",
+                        format!("untrusted stories cache root: {e}"),
+                    ));
+                }
+            };
+            let stories_path = cache_dir.join("stories");
+            if create {
+                match std::fs::create_dir(&stories_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        unsafe { CloseHandle(cache_handle) };
+                        return Err(UiError::internal(format!("stories dir create: {e}")));
+                    }
+                }
+            }
+            let (stories_handle, stories_final) = match open_pinned_real_dir_win(&stories_path) {
+                Ok(v) => v,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+                    unsafe { CloseHandle(cache_handle) };
+                    return Ok(None);
+                }
+                Err(e) => {
+                    unsafe { CloseHandle(cache_handle) };
+                    return Err(UiError::new(
+                        "INVALID_PATH",
+                        format!("untrusted stories cache dir: {e}"),
+                    ));
+                }
+            };
+            if stories_final.parent() != Some(cache_final.as_path()) {
+                unsafe {
+                    CloseHandle(stories_handle);
+                    CloseHandle(cache_handle);
+                }
+                return Err(UiError::new(
+                    "INVALID_PATH",
+                    "stories cache directory escapes account cache root",
+                ));
+            }
+            // Pin an un-deletable sentinel inside `stories` and re-verify `stories_handle`
+            // AFTER the sentinel is open so an attacker cannot race an in-place
+            // `FSCTL_SET_REPARSE_POINT` on an empty directory between open and sentinel creation.
+            let sentinel_handle = match open_pinned_sentinel_win(&stories_path, &stories_final) {
+                Ok(h) => h,
+                Err(e) => {
+                    unsafe {
+                        CloseHandle(stories_handle);
+                        CloseHandle(cache_handle);
+                    }
+                    return Err(UiError::new(
+                        "INVALID_PATH",
+                        format!("failed to pin stories sentinel: {e}"),
+                    ));
+                }
+            };
+            if let Err(e) = check_handle_is_real_dir(stories_handle)
+                .and_then(|()| check_handle_is_real_dir(cache_handle))
+            {
+                unsafe {
+                    CloseHandle(sentinel_handle);
+                    CloseHandle(stories_handle);
+                    CloseHandle(cache_handle);
+                }
+                return Err(UiError::new(
+                    "INVALID_PATH",
+                    format!("stories cache directory modified into reparse point: {e}"),
+                ));
+            }
+            Ok(Some(Self {
+                dir: stories_path,
+                _cache_handle: cache_handle,
+                _stories_handle: stories_handle,
+                _sentinel_handle: sentinel_handle,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            if create {
+                std::fs::create_dir_all(cache_dir)
+                    .map_err(|e| UiError::internal(format!("stories cache parent: {e}")))?;
+            } else if !cache_dir.exists() {
+                return Ok(None);
+            }
+            let cache_meta = match std::fs::symlink_metadata(cache_dir) {
+                Ok(m) => m,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(UiError::internal(e.to_string())),
+            };
+            if !cache_meta.is_dir() || crate::tg::is_link(&cache_meta) {
+                return Err(UiError::new(
+                    "INVALID_PATH",
+                    "untrusted symlink in stories cache root",
+                ));
+            }
+            let stories_path = cache_dir.join("stories");
+            if create {
+                match std::fs::create_dir(&stories_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(UiError::internal(e.to_string())),
+                }
+            }
+            let stories_meta = match std::fs::symlink_metadata(&stories_path) {
+                Ok(m) => m,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(UiError::internal(e.to_string())),
+            };
+            if !stories_meta.is_dir() || crate::tg::is_link(&stories_meta) {
+                return Err(UiError::new(
+                    "INVALID_PATH",
+                    "untrusted symlink in stories cache dir",
+                ));
+            }
+            let cache_canon = std::fs::canonicalize(cache_dir)
+                .map_err(|e| UiError::internal(e.to_string()))?;
+            let stories_canon = std::fs::canonicalize(&stories_path)
+                .map_err(|e| UiError::internal(e.to_string()))?;
+            if stories_canon.parent() != Some(cache_canon.as_path()) {
+                return Err(UiError::new(
+                    "INVALID_PATH",
+                    "stories cache directory escapes account cache root",
+                ));
+            }
+            Ok(Some(Self { dir: stories_path }))
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.dir
+    }
+}
+
 fn prune_stories_dir(dir: &std::path::Path, max_files: usize) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else { return };
+    if !dir_meta.is_dir() || crate::tg::is_link(&dir_meta) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
         .flatten()
@@ -287,12 +631,14 @@ pub async fn story_media_path(
         return Ok(None);
     }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let dir: PathBuf = tg.cache_dir_for(&handles.slot).join("stories");
-    for ext in ["jpg", "mp4", "webm"] {
-        let candidate = dir.join(format!("{peer_id}_{story_id}.{ext}"));
-        if let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await {
-            if meta.is_file() && !meta.file_type().is_symlink() && !crate::tg::is_link(&meta) && meta.len() > 0 {
-                return Ok(Some(candidate.to_string_lossy().into_owned()));
+    let cache_dir: PathBuf = tg.cache_dir_for(&handles.slot);
+    if let Some(pinned) = PinnedStoriesDir::open(&cache_dir, false)? {
+        for ext in ["jpg", "mp4", "webm"] {
+            let candidate = pinned.path().join(format!("{peer_id}_{story_id}.{ext}"));
+            if let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await {
+                if meta.is_file() && !meta.file_type().is_symlink() && !crate::tg::is_link(&meta) && meta.len() > 0 {
+                    return Ok(Some(candidate.to_string_lossy().into_owned()));
+                }
             }
         }
     }
@@ -380,7 +726,9 @@ pub async fn story_media_path(
         _ => return Ok(None),
     };
 
-    let _ = tokio::fs::create_dir_all(&dir).await;
+    let Some(pinned) = PinnedStoriesDir::open(&cache_dir, true)? else {
+        return Err(UiError::internal("failed to pin stories cache directory"));
+    };
     let mut bytes = Vec::new();
     let mut offset = 0i64;
     loop {
@@ -424,10 +772,10 @@ pub async fn story_media_path(
     if bytes.is_empty() {
         return Ok(None);
     }
-    let final_path = dir.join(format!("{peer_id}_{story_id}.{ext}"));
+    let final_path = pinned.path().join(format!("{peer_id}_{story_id}.{ext}"));
     let mut nonce = [0u8; 8];
     rand::fill(&mut nonce);
-    let tmp_path = dir.join(format!(
+    let tmp_path = pinned.path().join(format!(
         "{peer_id}_{story_id}.{}.{:016x}.{ext}.part",
         std::process::id(),
         u64::from_le_bytes(nonce),
@@ -459,8 +807,10 @@ pub async fn story_media_path(
             return Err(UiError::internal(err.to_string()));
         }
     } else {
-        let dir_owned = dir.clone();
-        tokio::task::spawn_blocking(move || prune_stories_dir(&dir_owned, MAX_CACHED_STORIES));
+        tokio::task::spawn_blocking(move || {
+            prune_stories_dir(pinned.path(), MAX_CACHED_STORIES);
+            drop(pinned);
+        });
     }
     Ok(Some(final_path.to_string_lossy().into_owned()))
 }
@@ -640,5 +990,165 @@ mod tests {
             .count();
         assert_eq!(kept, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_stories_dir_blocks_reparse_point_and_allows_child_io() {
+        let root = std::env::temp_dir().join(format!(
+            "project_alpha_stories_pin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = root.join("cache");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Normal pin creates `stories/`, allows child write/rename/prune, and blocks renaming `stories/` while pinned.
+        {
+            let pinned = PinnedStoriesDir::open(&cache_dir, true).unwrap().unwrap();
+            let tmp = pinned.path().join("1_1.part");
+            let dst = pinned.path().join("1_1.jpg");
+            std::fs::write(&tmp, b"ok").unwrap();
+            std::fs::rename(&tmp, &dst).unwrap();
+            assert!(dst.is_file());
+            #[cfg(windows)]
+            {
+                let renamed = cache_dir.join("stories_moved");
+                assert!(
+                    std::fs::rename(pinned.path(), &renamed).is_err(),
+                    "pinned stories dir must not be renameable/swappable while held"
+                );
+                // Attempt an in-place `FSCTL_SET_REPARSE_POINT` (junction creation) while
+                // `pinned` is held on an otherwise-empty `stories/` dir (after pruning `dst`):
+                // MUST fail because `.stories-pin.lock` keeps `stories/` non-empty and un-deletable!
+                prune_stories_dir(pinned.path(), 0);
+                assert!(!dst.exists());
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+                use windows_sys::Win32::Storage::FileSystem::{
+                    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                    FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+                };
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn DeviceIoControl(
+                        h_device: HANDLE,
+                        dw_io_control_code: u32,
+                        lp_in_buffer: *const core::ffi::c_void,
+                        n_in_buffer_size: u32,
+                        lp_out_buffer: *mut core::ffi::c_void,
+                        n_out_buffer_size: u32,
+                        lp_bytes_returned: *mut u32,
+                        lp_overlapped: *mut core::ffi::c_void,
+                    ) -> i32;
+                }
+                const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+                const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+                let dir_wide: Vec<u16> = pinned
+                    .path()
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let write_handle = unsafe {
+                    CreateFileW(
+                        dir_wide.as_ptr(),
+                        FILE_GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if write_handle != INVALID_HANDLE_VALUE {
+                    // Build a valid mount-point reparse buffer pointing at `\??\<outside>`.
+                    let subst: Vec<u16> = format!("\\??\\{}", outside.display())
+                        .encode_utf16()
+                        .collect();
+                    let print: Vec<u16> = outside.as_os_str().encode_wide().collect();
+                    let subst_bytes = (subst.len() * 2) as u16;
+                    let print_bytes = (print.len() * 2) as u16;
+                    let data_len = 8u16 + subst_bytes + 2 + print_bytes + 2;
+                    let mut buf = Vec::with_capacity(8 + data_len as usize);
+                    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+                    buf.extend_from_slice(&data_len.to_le_bytes());
+                    buf.extend_from_slice(&0u16.to_le_bytes());
+                    buf.extend_from_slice(&0u16.to_le_bytes());
+                    buf.extend_from_slice(&subst_bytes.to_le_bytes());
+                    buf.extend_from_slice(&(subst_bytes + 2).to_le_bytes());
+                    buf.extend_from_slice(&print_bytes.to_le_bytes());
+                    for u in subst {
+                        buf.extend_from_slice(&u.to_le_bytes());
+                    }
+                    buf.extend_from_slice(&0u16.to_le_bytes());
+                    for u in print {
+                        buf.extend_from_slice(&u.to_le_bytes());
+                    }
+                    buf.extend_from_slice(&0u16.to_le_bytes());
+                    let mut returned = 0u32;
+                    let ok = unsafe {
+                        DeviceIoControl(
+                            write_handle,
+                            FSCTL_SET_REPARSE_POINT,
+                            buf.as_ptr().cast(),
+                            buf.len() as u32,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut returned,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    unsafe { CloseHandle(write_handle) };
+                    assert_eq!(
+                        ok, 0,
+                        "in-place FSCTL_SET_REPARSE_POINT must fail while PinnedStoriesDir holds sentinel"
+                    );
+                }
+                // Concurrent read-pin (second story fetch) MUST still succeed cleanly.
+                let pinned2 = PinnedStoriesDir::open(&cache_dir, false).unwrap().unwrap();
+                drop(pinned2);
+            }
+            #[cfg(not(windows))]
+            {
+                prune_stories_dir(pinned.path(), 0);
+                assert!(!dst.exists());
+            }
+        }
+
+        // Replace `stories` with a directory junction on Windows and verify rejection.
+        #[cfg(windows)]
+        {
+            std::fs::remove_dir_all(cache_dir.join("stories")).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &cache_dir.join("stories").to_string_lossy(),
+                    &outside.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J should succeed in temp dir");
+            std::fs::write(outside.join("keep.jpg"), b"precious").unwrap();
+            assert_eq!(
+                PinnedStoriesDir::open(&cache_dir, false).unwrap_err().code,
+                "INVALID_PATH"
+            );
+            assert_eq!(
+                PinnedStoriesDir::open(&cache_dir, true).unwrap_err().code,
+                "INVALID_PATH"
+            );
+            prune_stories_dir(&cache_dir.join("stories"), 0);
+            assert!(outside.join("keep.jpg").exists(), "junction target must never be pruned");
+            let _ = std::fs::remove_dir(cache_dir.join("stories"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
