@@ -542,6 +542,44 @@ mockIPC((cmd, args) => {
       ];
     case "scam_registry_status":
       return { entryCount: 0, updatedAt: null };
+    case "moderation_blocked_peers":
+      return [];
+    case "app_passcode_status":
+      return {
+        enabled: false,
+        hasPanicCode: false,
+        autoLockMinutes: 0,
+        failedAttempts: 0,
+        cooldownRemainingSec: 0,
+        corrupt: false,
+      };
+    case "plugins_list":
+      return { plugins: [], safeMode: false, strikes: 0 };
+    case "stories_list":
+      return [];
+    case "lookup_wiki_summary":
+      return {
+        title: String(a.query ?? "Эллада"),
+        description: "самоназвание Греции и античной греческой культуры",
+        extract: "Эллада — историческое и современное самоназвание Греции, вдохновившее стиль и иконографику project_alpha.",
+        url: "https://ru.wikipedia.org/wiki/%D0%AD%D0%BB%D0%BB%D0%B0%D0%B4%D0%B0",
+        lang: String(a.lang ?? "ru"),
+      };
+    case "lookup_github_info":
+      return {
+        kind: "repo",
+        title: String(a.target ?? "Moonishe/project_alpha"),
+        subtitle: "Rust · Svelte 5 · MIT",
+        bio: "Fluid Liquid Glass 2.0 desktop Telegram client",
+        url: "https://github.com/Moonishe/project_alpha",
+        language: "Rust",
+        primaryMetricLabel: "Звёзды",
+        primaryMetricValue: 128,
+        secondaryMetricLabel: "Форки",
+        secondaryMetricValue: 14,
+        tertiaryMetricLabel: "Issues",
+        tertiaryMetricValue: 2,
+      };
     case "set_typing":
     case "set_active_chat":
     case "set_unread":

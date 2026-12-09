@@ -215,7 +215,7 @@
     {#if backendUnavailable}
       <button
         type="button"
-        class="lock-submit"
+        class="lock-submit secondary"
         use:squish={{ scale: 0.96 }}
         disabled={retryingSync}
         onclick={() => void refreshBackendStatus(true)}
@@ -328,6 +328,22 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
+    transition: filter 140ms ease, background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .lock-submit:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .lock-submit.secondary {
+    background: var(--field-bg);
+    color: var(--text);
+    border: 1px solid var(--contour-edge);
+  }
+
+  .lock-submit.secondary:hover:not(:disabled) {
+    background: var(--bg-hover);
+    filter: none;
   }
 
   .lock-submit:disabled {

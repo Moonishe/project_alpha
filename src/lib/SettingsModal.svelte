@@ -4794,24 +4794,7 @@
 
                   <label class="pref-row compact">
                     <span class="pref-copy">
-                      <span class="pref-title">Дата оригинала при пересылке</span>
-                      <span class="pref-note">Показывает исходную дату в заголовке пересланного сообщения</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.showForwardDate}
-                      onchange={(event) => {
-                        prefs.showForwardDate = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.showForwardDate} aria-hidden="true"></span>
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Аватары рядом с @упоминаниями</span>
+                      <span class="pref-title">Аватары в @упоминаниях</span>
                       <span class="pref-note">Мини-аватар для известных контактов из кэша (без запросов к сети)</span>
                     </span>
                     <input
@@ -7198,6 +7181,13 @@
   .pref-grid-2 .os-select {
     max-width: none;
     width: 100%;
+  }
+
+  .pref-grid-2 .pref-row .os-select {
+    width: auto;
+    min-width: 148px;
+    max-width: 240px;
+    flex-shrink: 0;
   }
 
   .icon-pack-sample {

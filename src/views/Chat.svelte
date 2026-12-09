@@ -7055,6 +7055,10 @@
     if (!editing && !sendOpts?.silent && sendOpts?.scheduleDate == null) {
       const lookupCmd = parseComposerLookupCommand(text);
       if (lookupCmd) {
+        if (draft !== text) {
+          draft = text;
+          draftRevision += 1;
+        }
         void runComposerLookup(lookupCmd);
         return;
       }
@@ -11846,9 +11850,9 @@
     cursor: pointer;
   }
 
-  .message:has(> .spam-badge) {
+  .message:has(.spam-badge) {
     overflow: visible;
-    margin-bottom: 10px;
+    margin-bottom: 16px;
   }
 
   .sticker:has(.spam-badge) {
@@ -11858,7 +11862,7 @@
   .spam-badge {
     position: absolute;
     right: -4px;
-    bottom: -8px;
+    bottom: -11px;
     z-index: 2;
     padding: 2px 7px;
     border: 1px solid rgb(255 255 255 / 22%);
