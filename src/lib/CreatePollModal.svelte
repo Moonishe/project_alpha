@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
-  import { trapFocusInContainer } from "./overlay";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { liquidGlass } from "./liquidGlass";
 
   let {
@@ -41,11 +41,12 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (overlayAboveDrawerOpen(boxEl ?? undefined)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      if (!busy) onclose();
+      if (!isBusy) onclose();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, boxEl ?? undefined);
     }

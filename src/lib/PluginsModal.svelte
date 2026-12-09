@@ -987,6 +987,7 @@
           rows={9}
           placeholder={`// @id my-plugin\n// @name Мой плагин\n// @version 1.0.0\n// @author User\n// @description Заменяет .hi на приветствие\n// @permissions ui, messages.send\nreturn {\n  onSendMessage(ctx) {\n    if (ctx.text === ".hi") return { action: "modify", text: "Привет!" };\n    return { action: "default" };\n  }\n};`}
           bind:value={draftSource}
+          oninput={() => { filePickSeq += 1; }}
         ></textarea>
 
         {#if draftSource.trim()}

@@ -1525,8 +1525,11 @@ async fn bridge_ws(
                         if let Err(err) = ws.send_batch_binary(&tail).await {
                             return BridgeEnd::WsWrite(err);
                         }
+                        progress.notify_one();
                     }
-                    return BridgeEnd::ClientEof;
+                    // Client half-closed its write side; keep downstream open so
+                    // pending Telegram responses finish draining (bounded by idle/stall).
+                    return std::future::pending::<BridgeEnd>().await;
                 }
                 Ok(n) => n,
                 Err(err) => return BridgeEnd::ClientIo(err.to_string()),
@@ -1547,6 +1550,7 @@ async fn bridge_ws(
                 if let Err(err) = ws.send_batch_binary(&parts).await {
                     return BridgeEnd::WsWrite(err);
                 }
+                progress.notify_one();
             }
         }
     };
@@ -1573,7 +1577,7 @@ async fn bridge_ws(
                 .record_down(data.len(), Instant::now());
             tg_dec.apply_keystream(&mut data);
             clt_enc.apply_keystream(&mut data);
-            if let Err(err) = c_write.write_all(&data).await {
+            if let Err(err) = write_all_notifying(&mut c_write, &data, &progress).await {
                 return BridgeEnd::ClientIo(err.to_string());
             }
         }
@@ -1616,6 +1620,25 @@ async fn bridge_ws(
     }
 }
 
+async fn write_all_notifying<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    mut data: &[u8],
+    progress: &tokio::sync::Notify,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let n = writer.write(data).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        progress.notify_one();
+        data = &data[n..];
+    }
+    Ok(())
+}
+
 async fn bridge_idle(progress: &tokio::sync::Notify) {
     while tokio::time::timeout(BRIDGE_IO_TIMEOUT, progress.notified())
         .await
@@ -1640,11 +1663,10 @@ async fn bridge_tcp(
     let up = async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let Ok(n) = c_read.read(&mut buf).await else {
-                break;
-            };
+            let n = c_read.read(&mut buf).await?;
             if n == 0 {
-                break;
+                let _ = r_write.shutdown().await;
+                return Ok::<(), std::io::Error>(());
             }
             progress.notify_one();
             let chunk = &mut buf[..n];
@@ -1655,20 +1677,17 @@ async fn bridge_tcp(
                 .record_up(n, Instant::now());
             clt_dec.apply_keystream(chunk);
             tg_enc.apply_keystream(chunk);
-            if r_write.write_all(chunk).await.is_err() {
-                break;
-            }
+            write_all_notifying(&mut r_write, chunk, &progress).await?;
         }
     };
 
     let down = async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let Ok(n) = r_read.read(&mut buf).await else {
-                break;
-            };
+            let n = r_read.read(&mut buf).await?;
             if n == 0 {
-                break;
+                let _ = c_write.shutdown().await;
+                return Ok::<(), std::io::Error>(());
             }
             progress.notify_one();
             let chunk = &mut buf[..n];
@@ -1679,9 +1698,7 @@ async fn bridge_tcp(
                 .record_down(n, Instant::now());
             tg_dec.apply_keystream(chunk);
             clt_enc.apply_keystream(chunk);
-            if c_write.write_all(chunk).await.is_err() {
-                break;
-            }
+            write_all_notifying(&mut c_write, chunk, &progress).await?;
         }
     };
 
@@ -1705,9 +1722,12 @@ async fn bridge_tcp(
         }
     };
 
+    let relay = async {
+        let _ = tokio::try_join!(up, down);
+    };
+
     tokio::select! {
-        _ = up => {},
-        _ = down => {},
+        _ = relay => {},
         _ = idle => {},
         _ = stall_guard => {},
     }

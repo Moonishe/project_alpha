@@ -474,6 +474,7 @@
         pillSpring?.sync(null);
         return;
       }
+      target.scrollIntoView?.({ block: "nearest" });
       pillSpring?.sync(target, !pillHasSynced);
       pillHasSynced = true;
     });

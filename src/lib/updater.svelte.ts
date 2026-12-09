@@ -350,11 +350,12 @@ class UpdaterController {
         err && typeof err === "object" && "code" in err && typeof err.code === "string"
           ? err.code
           : "download";
+      const needsRecheck = code === "not_ready" || code === "stale_update";
       this.state = {
         kind: "error",
-        release: this.currentRelease() ?? release,
+        release: needsRecheck ? null : this.currentRelease() ?? release,
         attemptId,
-        stage: code === "signature" ? "verify" : "download",
+        stage: needsRecheck ? "check" : code === "signature" ? "verify" : "download",
         message: describeUpdaterError(err),
         retryable: code !== "signature" && code !== "unsupported",
       };
@@ -431,11 +432,16 @@ class UpdaterController {
         if (code === "unsupported") {
           this.selfUpdateSupported = false;
         }
+        const needsRecheck = code === "not_ready" || code === "stale_update";
         this.state = {
           kind: "error",
-          release,
+          release: needsRecheck ? null : release,
           attemptId,
-          stage: this.state.kind === "installing" ? "install" : "prepare",
+          stage: needsRecheck
+            ? "check"
+            : this.state.kind === "installing"
+              ? "install"
+              : "prepare",
           message: describeUpdaterError(err),
           retryable: code !== "unsupported",
         };

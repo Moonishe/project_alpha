@@ -197,15 +197,19 @@ impl UpdaterService {
 }
 
 /// Self-update installs work on Windows (NSIS) and Linux AppImage.
-/// Packaged `.deb`/`.rpm` Linux installs should update through their package manager.
+/// Packaged `.deb`/`.rpm` Linux installs and macOS builds update manually.
 pub fn self_update_supported() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("APPIMAGE").is_some()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        true
+        false
     }
 }
 
@@ -262,9 +266,14 @@ pub fn pick_best_version<'a, T>(
     best
 }
 
-/// Validates that the manifest's initial artifact download URL uses HTTPS and points to a
-/// versioned release asset under `Moonishe/project_alpha`.
-pub fn validate_artifact_url(url: &str) -> Result<(), UpdaterError> {
+/// Validates that the manifest's initial artifact download URL uses HTTPS, points to a
+/// versioned release asset under `Moonishe/project_alpha`, and (when `expected_version` is
+/// supplied) matches the advertised SemVer version so a stable manifest cannot redirect to an
+/// alpha tag.
+pub fn validate_artifact_url(
+    url: &str,
+    expected_version: Option<&str>,
+) -> Result<(), UpdaterError> {
     let parsed = url::Url::parse(url)
         .map_err(|e| UpdaterError::new("invalid_manifest", format!("Некорректный URL пакета: {e}")))?;
     if parsed.scheme() != "https" {
@@ -287,6 +296,26 @@ pub fn validate_artifact_url(url: &str) -> Result<(), UpdaterError> {
             "invalid_manifest",
             "Адрес пакета должен указывать на неизменяемый тег версии.",
         ));
+    }
+    if let Some(expected) = expected_version {
+        let expected_ver = Version::parse(expected).map_err(|_| {
+            UpdaterError::new(
+                "invalid_manifest",
+                "Некорректная версия обновления в манифесте.",
+            )
+        })?;
+        let tag_ver = Version::parse(&tag[1..]).map_err(|_| {
+            UpdaterError::new(
+                "invalid_manifest",
+                "Тег релиза в адресе пакета не является корректной SemVer-версией.",
+            )
+        })?;
+        if tag_ver != expected_ver {
+            return Err(UpdaterError::new(
+                "invalid_manifest",
+                "Тег релиза в адресе пакета не совпадает с заявленной версией обновления.",
+            ));
+        }
     }
     Ok(())
 }
@@ -419,7 +448,7 @@ pub async fn updater_check(
     for ep in endpoints {
         match check_endpoint(&app, ep).await {
             Ok(Some(upd)) => {
-                if validate_artifact_url(upd.download_url.as_str()).is_ok() {
+                if validate_artifact_url(upd.download_url.as_str(), Some(upd.version.as_str())).is_ok() {
                     found.push(upd);
                 } else {
                     hard_error = Some(UpdaterError::new(
@@ -520,7 +549,9 @@ pub async fn updater_download(
             g.candidate = Some(cand);
             return Err(UpdaterError::new("stale_update", "Идентификатор обновления устарел."));
         }
-        if let Err(err) = validate_artifact_url(cand.update.download_url.as_str()) {
+        if let Err(err) =
+            validate_artifact_url(cand.update.download_url.as_str(), Some(cand.update.version.as_str()))
+        {
             g.phase = UpdaterPhase::Idle;
             return Err(err);
         }
@@ -662,8 +693,8 @@ pub async fn install_and_relaunch(
                 g.phase = UpdaterPhase::Idle;
             }
             Err(UpdaterError::new(
-                "install_failed",
-                format!("Ошибка фоновой установки: {join_err}"),
+                "not_ready",
+                format!("Ошибка фоновой установки (требуется повторная проверка): {join_err}"),
             ))
         }
     }
@@ -703,20 +734,30 @@ mod tests {
     #[test]
     fn artifact_url_validation_allows_only_https_versioned_project_alpha_releases() {
         assert!(validate_artifact_url(
-            "https://github.com/Moonishe/project_alpha/releases/download/v0.0.1-alpha.2/project_alpha_0.0.1-alpha.2_x64-setup.exe"
+            "https://github.com/Moonishe/project_alpha/releases/download/v0.0.1-alpha.2/project_alpha_0.0.1-alpha.2_x64-setup.exe",
+            Some("0.0.1-alpha.2"),
         )
         .is_ok());
+        // Reject stable manifest pointing to an alpha release tag.
+        assert!(validate_artifact_url(
+            "https://github.com/Moonishe/project_alpha/releases/download/v0.0.2-alpha.1/app.exe",
+            Some("0.0.2"),
+        )
+        .is_err());
         // Reject HTTP, foreign repo, and mutable alpha-latest tag.
         assert!(validate_artifact_url(
-            "http://github.com/Moonishe/project_alpha/releases/download/v0.0.1-alpha.2/app.exe"
+            "http://github.com/Moonishe/project_alpha/releases/download/v0.0.1-alpha.2/app.exe",
+            Some("0.0.1-alpha.2"),
         )
         .is_err());
         assert!(validate_artifact_url(
-            "https://github.com/evil/project_alpha/releases/download/v0.0.1-alpha.2/app.exe"
+            "https://github.com/evil/project_alpha/releases/download/v0.0.1-alpha.2/app.exe",
+            Some("0.0.1-alpha.2"),
         )
         .is_err());
         assert!(validate_artifact_url(
-            "https://github.com/Moonishe/project_alpha/releases/download/alpha-latest/app.exe"
+            "https://github.com/Moonishe/project_alpha/releases/download/alpha-latest/app.exe",
+            None,
         )
         .is_err());
     }

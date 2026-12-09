@@ -1074,8 +1074,9 @@ impl AppPasscodeStore {
             // and explicitly revoke any prior unlocked state so protected
             // passcode mutations (`set`, `clear`, `clear_panic`) stay locked.
             let effective_ok = pin_ok && !panic_ok;
-            rt.unlocked = effective_ok;
-            rt.clear_failures();
+            if panic_ok {
+                rt.unlocked = false;
+            }
             file.failed_attempts = 0;
             file.cooldown_until_unix = 0;
             // Transparently upgrade legacy unpeppered v1 verifiers to OS-sealed v2 on match.
@@ -1107,9 +1108,39 @@ impl AppPasscodeStore {
                     }
                 }
             }
-            let _ = self.save_locked(&file);
+            let save_res = self.save_locked(&file);
+            if panic_ok {
+                rt.clear_failures();
+                return AppPasscodeVerifyResult {
+                    outcome: "panic".to_owned(),
+                    failed_attempts: 0,
+                    cooldown_remaining_sec: 0,
+                };
+            }
+            if save_res.is_err() {
+                // Apply identical runtime failure accounting and response metadata
+                // as a wrong-PIN persistence failure so read-only storage cannot
+                // act as a PIN oracle.
+                let next_attempts = cur_attempts.saturating_add(1);
+                rt.mem_failed_attempts = next_attempts;
+                let wait = cooldown_for_failures(next_attempts);
+                let until = if wait > 0 { now.saturating_add(wait) } else { 0 };
+                rt.mem_cooldown_until_unix = until;
+                rt.mem_cooldown_deadline = if wait > 0 {
+                    Some(Instant::now() + std::time::Duration::from_secs(wait))
+                } else {
+                    None
+                };
+                return AppPasscodeVerifyResult {
+                    outcome: "io_error".to_owned(),
+                    failed_attempts: next_attempts,
+                    cooldown_remaining_sec: wait,
+                };
+            }
+            rt.unlocked = true;
+            rt.clear_failures();
             return AppPasscodeVerifyResult {
-                outcome: if effective_ok { "ok" } else { "panic" }.to_owned(),
+                outcome: "ok".to_owned(),
                 failed_attempts: 0,
                 cooldown_remaining_sec: 0,
             };
@@ -1127,7 +1158,13 @@ impl AppPasscodeStore {
         } else {
             None
         };
-        let _ = self.save_locked(&file);
+        if self.save_locked(&file).is_err() {
+            return AppPasscodeVerifyResult {
+                outcome: "io_error".to_owned(),
+                failed_attempts: next_attempts,
+                cooldown_remaining_sec: wait,
+            };
+        }
         AppPasscodeVerifyResult {
             outcome: if wait > 0 { "cooldown" } else { "wrong" }.to_owned(),
             failed_attempts: next_attempts,
