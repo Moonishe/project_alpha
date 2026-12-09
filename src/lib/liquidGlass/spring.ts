@@ -203,14 +203,31 @@ export function squish(
     }
     rafId = null;
     lastTime = -1;
-    activePauseCallbacks.delete(snapToRest);
+    // Keep snapToRest registered while pressed so eco/suspension cleanup still resets settled holds.
+    if (!pressed) {
+      activePauseCallbacks.delete(snapToRest);
+    }
+  }
+
+  function releaseSavedCapture(): void {
+    if (pointerId !== null) {
+      try {
+        if (node.hasPointerCapture?.(pointerId)) {
+          node.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // Ignore in synthetic environments.
+      }
+      pointerId = null;
+    }
   }
 
   function snapToRest(): void {
-    stopLoop();
     pressed = false;
+    stopLoop();
+    activePauseCallbacks.delete(snapToRest);
     if (node.dataset) delete node.dataset.pressed;
-    pointerId = null;
+    releaseSavedCapture();
     scaleX = 1;
     velScaleX = 0;
     targetScaleX = 1;
@@ -293,20 +310,26 @@ export function squish(
     scheduleFrame();
   }
 
+  function resolveProfiledPressScale(): number {
+    const profile = currentPressProfile();
+    const baseScale = options.scale ?? resolveAdaptivePressScale(node);
+    return 1 - (1 - baseScale) * profile.scaleMul;
+  }
+
   function scheduleFrame(): void {
     if (rafId !== null) return;
     if (prefersReducedMotion() || isEcoMode() || typeof requestAnimationFrame !== "function") {
-      scaleX = targetScaleX;
+      scaleX = 1;
       velScaleX = 0;
-      scaleY = targetScaleY;
+      scaleY = 1;
       velScaleY = 0;
-      tx = targetTx;
+      tx = 0;
       velTx = 0;
-      ty = targetTy;
+      ty = 0;
       velTy = 0;
-      rx = targetRx;
+      rx = 0;
       velRx = 0;
-      ry = targetRy;
+      ry = 0;
       velRy = 0;
       applyTransform();
       stopLoop();
@@ -333,15 +356,16 @@ export function squish(
   function onPointerDown(e: PointerEvent): void {
     const profile = currentPressProfile();
     if (options.disabled || profile.disabled) return;
+    if (prefersReducedMotion() || isEcoMode()) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (pressed && pointerId !== null && e.pointerId !== pointerId) return;
     pressed = true;
+    activePauseCallbacks.add(snapToRest);
     if (node.dataset) node.dataset.pressed = "true";
     pointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
-    const baseScale = options.scale ?? resolveAdaptivePressScale(node);
-    const pressScale = 1 - (1 - baseScale) * profile.scaleMul;
+    const pressScale = resolveProfiledPressScale();
     targetScaleX = pressScale;
     targetScaleY = pressScale;
     targetTx = 0;
@@ -375,7 +399,7 @@ export function squish(
     const pullDist = Math.hypot(pullX, pullY);
     const pullMag = Math.min(1, pullDist / MAX_DRAG_PULL_PX);
     if (pullMag < 0.02) {
-      const pressScale = options.scale ?? resolveAdaptivePressScale(node);
+      const pressScale = resolveProfiledPressScale();
       targetScaleX = pressScale;
       targetScaleY = pressScale;
     } else {
@@ -595,18 +619,28 @@ export function createPillSpring(
       trail.style.willChange = "auto";
       trail.style.opacity = "0";
     }
-    activePauseCallbacks.delete(pauseSnap);
+    if (targetLift === 0 && dragOffset === 0) {
+      activePauseCallbacks.delete(pauseSnap);
+    }
   }
 
   function pauseSnap(): void {
+    targetLift = 0;
+    lift = 0;
+    velLift = 0;
+    dragOffset = 0;
+    dragStretch = 1;
+    if (pill.dataset) delete pill.dataset.lifted;
     stopLoop();
+    activePauseCallbacks.delete(pauseSnap);
     if (hasSynced) commitRestDimensions();
   }
 
   function tick(now: number): void {
     rafId = null;
     const dt =
-      lastTime < 0 ? 1 / 60 : Math.min(MAX_FRAME_S, Math.max(0.001, (now - lastTime) / 1000));
+      (lastTime < 0 ? 1 / 60 : Math.min(MAX_FRAME_S, Math.max(0.001, (now - lastTime) / 1000))) *
+      currentSpeedMultiplier();
     lastTime = now;
 
     [pos, velPos] = stepScalar(pos, velPos, targetPos, dt, PILL_STIFFNESS, PILL_DAMPING);

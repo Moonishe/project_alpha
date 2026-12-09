@@ -922,6 +922,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       // Capture + stopImmediate: a live VoiceRecorder underneath also listens
       // on the window bubble phase; stopPropagation alone would not stop it,

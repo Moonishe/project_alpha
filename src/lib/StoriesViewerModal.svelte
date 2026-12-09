@@ -77,13 +77,19 @@
   $effect(() => {
     const v = videoEl;
     if (!v) return;
-    if (paused) v.pause();
-    else {
+    let cancelled = false;
+    if (paused) {
+      v.pause();
+    } else {
       void v.play().catch(() => {
+        if (cancelled || videoEl !== v) return;
         // Autoplay policy blocked unmuted playback: reflect paused state so user can tap Play.
         paused = true;
       });
     }
+    return () => {
+      cancelled = true;
+    };
   });
 
   const currentGroup = $derived<PeerStoryGroup | null>(groups[groupIndex] ?? null);
@@ -140,11 +146,36 @@
     }
   }
 
+  const activePeerId = $derived(currentGroup?.peerId ?? null);
+  const activeStoryId = $derived(currentStory?.id ?? null);
+  const sentReadReceipts = new Set<string>();
+
+  function maybeMarkCurrentStoryRead() {
+    if (ghostStories || needsConfirm) return;
+    const grp = untrack(() => currentGroup);
+    const story = untrack(() => currentStory);
+    if (!grp || !story) return;
+    const key = `${slot}:${grp.peerId}:${story.id}`;
+    if (sentReadReceipts.has(key) || story.id <= grp.maxReadId) return;
+    sentReadReceipts.add(key);
+    // Rust hard-blocks `stories.readStories` when `ghost_stories` is true.
+    api
+      .storiesMarkRead(grp.peerId, story.id, slot)
+      .then((sent) => {
+        if (sent) onread?.(grp.peerId, story.id);
+      })
+      .catch(() => {
+        sentReadReceipts.delete(key);
+      });
+  }
+
   $effect(() => {
-    const story = currentStory;
-    const grp = currentGroup;
+    const peerId = activePeerId;
+    const storyId = activeStoryId;
+    const currentSlot = slot;
+    const blocked = needsConfirm;
     photoReady = false;
-    if (!story || !grp || needsConfirm) {
+    if (peerId === null || storyId === null || blocked) {
       mediaSeq += 1;
       mediaSrc = null;
       mediaLoading = false;
@@ -158,7 +189,7 @@
     progress = 0;
 
     api
-      .storyMedia(grp.peerId, story.id, slot)
+      .storyMedia(peerId, storyId, currentSlot)
       .then((path) => {
         if (seq !== mediaSeq) return;
         mediaSrc = path ? convertFileSrc(path) : null;
@@ -170,18 +201,6 @@
       .finally(() => {
         if (seq === mediaSeq) mediaLoading = false;
       });
-
-    // Rust hard-blocks `stories.readStories` when `ghost_stories` is true.
-    if (!ghostStories && story.id > grp.maxReadId) {
-      api
-        .storiesMarkRead(grp.peerId, story.id, slot)
-        .then((sent) => {
-          if (sent) onread?.(grp.peerId, story.id);
-        })
-        .catch(() => {
-          /* best-effort read receipt */
-        });
-    }
   });
 
   // Photo auto-advance timer (videos advance on `onended` / `ontimeupdate`).
@@ -347,6 +366,10 @@
             onplay={() => {
               paused = false;
             }}
+            onplaying={() => {
+              paused = false;
+              maybeMarkCurrentStoryRead();
+            }}
             onpause={(e) => {
               if (!e.currentTarget.ended) paused = true;
             }}
@@ -367,6 +390,7 @@
             draggable="false"
             onload={() => {
               photoReady = true;
+              maybeMarkCurrentStoryRead();
             }}
             onerror={() => {
               photoReady = false;

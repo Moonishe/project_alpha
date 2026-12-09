@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+
   /**
    * Fluid Liquid Glass lowercase `α` emblem with real-progress bottom-to-top liquid fill,
    * theme/Adaptive-Gradient paint, subtle wave during active download, and one-shot completion sheen.
@@ -22,7 +24,28 @@
   } = $props();
 
   let sheenActive = $state(false);
-  let lastPlayedToken = $state<string | undefined>(undefined);
+  let lastPlayedToken: string | undefined = undefined;
+  let sheenTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSheenTimer() {
+    if (sheenTimer !== null) {
+      clearTimeout(sheenTimer);
+      sheenTimer = null;
+    }
+  }
+
+  function readSpeedScale(): number {
+    if (typeof document === "undefined") return 1;
+    const raw = parseFloat(
+      getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"),
+    );
+    return Number.isFinite(raw) && raw > 0 ? Math.min(4, raw) : 1;
+  }
+
+  onDestroy(() => {
+    clearSheenTimer();
+    sheenActive = false;
+  });
 
   const isIndeterminate = $derived(
     phase === "downloading" && (progress === null || !Number.isFinite(progress)),
@@ -45,22 +68,28 @@
   );
 
   $effect(() => {
+    if (!motion && sheenActive) {
+      clearSheenTimer();
+      sheenActive = false;
+    }
+  });
+
+  $effect(() => {
     if (!completionToken || phase !== "ready") return;
     if (lastPlayedToken === completionToken) return;
     lastPlayedToken = completionToken;
     onCompletionConsumed?.(completionToken);
     if (!motion) {
+      clearSheenTimer();
       sheenActive = false;
       return;
     }
+    clearSheenTimer();
     sheenActive = true;
-    const timer = setTimeout(() => {
+    sheenTimer = setTimeout(() => {
+      sheenTimer = null;
       sheenActive = false;
-    }, 620);
-    return () => {
-      clearTimeout(timer);
-      sheenActive = false;
-    };
+    }, Math.round(620 * readSpeedScale()));
   });
 
   // Balanced lowercase Greek alpha silhouette in 100x100 viewBox.
@@ -188,20 +217,20 @@
   }
 
   .alpha-emblem[data-motion="full"] .alpha-emblem__fill {
-    transition: transform 180ms linear;
+    transition: transform calc(180ms * var(--anim-speed-scale, 1)) linear;
   }
 
   .alpha-emblem[data-motion="full"][data-downloading="true"] .alpha-emblem__wave {
-    animation: alpha-liquid-wave 5.2s linear infinite;
+    animation: alpha-liquid-wave calc(5.2s * var(--anim-speed-scale, 1)) linear infinite;
   }
 
   .alpha-emblem[data-motion="full"][data-indeterminate="true"] .alpha-shell {
-    animation: alpha-indeterminate-pulse 1.6s ease-in-out infinite;
+    animation: alpha-indeterminate-pulse calc(1.6s * var(--anim-speed-scale, 1)) ease-in-out infinite;
   }
 
   .alpha-emblem__sheen {
     transform: translateX(-110px);
-    animation: alpha-liquid-sheen 550ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: alpha-liquid-sheen calc(550ms * var(--anim-speed-scale, 1)) cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
   @keyframes alpha-indeterminate-pulse {

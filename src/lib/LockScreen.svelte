@@ -133,6 +133,7 @@
     checking = true;
     error = "";
     const seq = ++submitSeq;
+    let shouldRefocus = false;
     try {
       const detailed = await verifyPasscodeDetailed(pin);
       const result = detailed.outcome;
@@ -156,7 +157,6 @@
         failures = Math.max(failures + 1, detailed.failedAttempts);
         startCooldown(detailed.cooldownRemainingSec);
         error = `Слишком много попыток (${detailed.cooldownRemainingSec} с)`;
-        inputEl?.focus();
         return;
       }
       failures = detailed.failedAttempts > 0 ? detailed.failedAttempts : failures + 1;
@@ -167,15 +167,22 @@
         error = `Слишком много попыток (${sec} с)`;
       } else {
         error = "Неверный код-пароль";
+        shouldRefocus = true;
       }
-      inputEl?.focus();
     } catch (err) {
       if (!alive || seq !== submitSeq) return;
       pin = "";
       error = err instanceof Error ? err.message : "Ошибка проверки код-пароля";
-      inputEl?.focus();
+      shouldRefocus = true;
     } finally {
       checking = false;
+      if (shouldRefocus && alive && seq === submitSeq && cooldownLeft === 0) {
+        void tick().then(() => {
+          if (alive && seq === submitSeq && !checking && cooldownLeft === 0) {
+            inputEl?.focus();
+          }
+        });
+      }
     }
   }
 </script>

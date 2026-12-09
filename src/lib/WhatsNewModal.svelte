@@ -55,6 +55,7 @@
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector(".lock-overlay, .security-curtain")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -71,7 +72,9 @@
       for (const el of inertSiblings) {
         el.inert = false;
       }
-      prevFocus?.focus?.({ preventScroll: true });
+      if (!document.querySelector(".lock-overlay, .security-curtain")) {
+        prevFocus?.focus?.({ preventScroll: true });
+      }
     };
   });
 </script>

@@ -307,9 +307,8 @@ describe("uncommitted audit regression & coverage suite", () => {
       },
     });
     await fireEvent.click(view2.getByRole("button", { name: "Смотреть" }));
-    await waitFor(() => expect(readSpy).toHaveBeenCalledWith(10, 1, "1"));
 
-    // Pause Alice's story, then trigger image load failure.
+    // Pause Alice's story, then trigger image load failure (failed media must not send a public read receipt).
     await fireEvent.click(view2.getByRole("button", { name: "Пауза" }));
     expect(view2.getByRole("button", { name: "Продолжить" })).toBeTruthy();
 
@@ -320,14 +319,21 @@ describe("uncommitted audit regression & coverage suite", () => {
     });
     await fireEvent.error(img);
     expect(await view2.findByText(/Не удалось загрузить изображение Story/i)).toBeTruthy();
+    expect(readSpy).not.toHaveBeenCalled();
 
     // Advance to Bob: must prompt confirmation again and NOT auto-send read receipt for Bob!
     await fireEvent.click(view2.getByRole("button", { name: "Следующая Story" }));
     expect(view2.getByText(/«Bob»/)).toBeTruthy();
-    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect(readSpy).not.toHaveBeenCalled();
 
-    // Confirm Bob: pause must have reset to false ("Пауза" button shown).
+    // Confirm Bob: pause must have reset to false ("Пауза" button shown), and receipt fires after img onload.
     await fireEvent.click(view2.getByRole("button", { name: "Смотреть" }));
+    const bobImg = await waitFor(() => {
+      const node = view2.container.querySelector("img.stories-media");
+      expect(node).not.toBeNull();
+      return node as HTMLImageElement;
+    });
+    await fireEvent.load(bobImg);
     await waitFor(() => expect(readSpy).toHaveBeenCalledWith(20, 2, "1"));
     expect(view2.getByRole("button", { name: "Пауза" })).toBeTruthy();
   });

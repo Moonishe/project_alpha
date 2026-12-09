@@ -71,7 +71,7 @@
     dismiss();
   }
 
-  function onDocScroll(event: Event) {
+  function onDocUserScroll(event: Event) {
     if (!held) return;
     const target = event.target as Node | null;
     if (target && popoverEl?.contains(target)) return;
@@ -86,7 +86,8 @@
 />
 <svelte:document
   onpointerdowncapture={onDocPointerDown}
-  onscrollcapture={onDocScroll}
+  onwheelcapture={onDocUserScroll}
+  ontouchmovecapture={onDocUserScroll}
 />
 
 {#if held && layout}

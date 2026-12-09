@@ -242,7 +242,7 @@
           expandedSubmenuIndex = event.key === "ArrowRight" ? itemIdx : null;
           return;
         }
-        if (focusedItem?.holdVariant && !focusedItem.holdVariant.pressOnly) {
+        if (focusedItem?.holdVariant) {
           event.preventDefault();
           if (holdTimer !== null) {
             clearTimeout(holdTimer);

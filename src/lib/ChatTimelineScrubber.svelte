@@ -225,7 +225,7 @@
     background: var(--accent, #5ea5e8);
     box-shadow: 0 2px 8px rgb(0 0 0 / 35%);
     pointer-events: none;
-    transition: transform 140ms ease, box-shadow 140ms ease;
+    transition: transform calc(140ms * var(--anim-speed-scale, 1)) ease, box-shadow calc(140ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .timeline-scrubber.dragging {
@@ -272,7 +272,7 @@
     justify-content: center;
     cursor: pointer;
     flex: none;
-    transition: background-color 140ms ease, transform 110ms ease;
+    transition: background-color calc(140ms * var(--anim-speed-scale, 1)) ease, transform calc(110ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .timeline-bottom-btn:hover {
@@ -292,13 +292,41 @@
     background: rgb(15 23 42 / 7%);
   }
 
-  :global(:root[data-eco="true"]) .timeline-scrubber {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-scrubber,
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-thumb,
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-bottom-btn {
     transition: none;
   }
 
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-date-pill {
+    animation: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .timeline-scrubber.dragging .timeline-thumb {
+    transform: translate(-50%, -50%);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .timeline-bottom-btn:active {
+    transform: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .timeline-scrubber {
+    .timeline-scrubber,
+    .timeline-thumb,
+    .timeline-bottom-btn {
       transition: none;
+    }
+
+    .timeline-date-pill {
+      animation: none;
+    }
+
+    .timeline-scrubber.dragging .timeline-thumb {
+      transform: translate(-50%, -50%);
+    }
+
+    .timeline-bottom-btn:active {
+      transform: none;
     }
   }
 </style>
