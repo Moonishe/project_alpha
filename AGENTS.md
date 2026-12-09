@@ -8,7 +8,7 @@ Irreducible judgment only. Mechanical invariants (IPC command registration, `ts-
 - **Multi-account slot isolation**: Every cache path, event sink, and privacy override is scoped by validated slot ID (reject `..`, `/`, `\`, empty).
 
 ## Cross-Layer & UI Conventions
-- **IPC source of truth**: Rust (`#[derive(TS)]`) owns IPC types. After changing Rust IPC structs, run `npm run types` (from `oxigram/`; `cargo` must run with `src-tauri` cwd so `TS_RS_LARGE_INT=number` applies) and mirror in `src/lib/ipc.ts` + `src/lib/type-equivalence.ts`.
+- **IPC source of truth**: Rust (`#[derive(TS)]`) owns IPC types. After changing Rust IPC structs, run `npm run types` (from `project_alpha/`; `cargo` must run with `src-tauri` cwd so `TS_RS_LARGE_INT=number` applies) and mirror in `src/lib/ipc.ts` + `src/lib/type-equivalence.ts`.
 - **Overlay keyboard stack**: Any new modal or popover must register its root selector in `src/lib/overlay.ts` (`LAYERS`, `FOREIGN`, `MODALS`, `OVERLAY_ABOVE_DRAWER`, `LAYER_ABOVE_COMPACT_SEARCH`, `LAYER_ABOVE_BIRTHDAYS`) and check `overlayAboveDrawerOpen(self)` on `Escape` so keys peel one layer at a time without leaking into `Chat`.
 - **Theme & motion**: Use existing CSS variables from `src/app.css` (Layer-1 hex tokens are contrast-pinned by `themeSurfaces.test.ts`; `.chat` owns `--chat-bg`). Honor `@media (prefers-reduced-motion: reduce)`.
 - **Windows test runner**: Run `npm test` (Vitest 5) from PowerShell, not Git Bash/MSYS (MSYS drive-letter casing breaks Vitest worker threads on Windows).
