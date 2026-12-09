@@ -12,6 +12,8 @@ import RichText from "../RichText.svelte";
 import BlockedUsersModal from "../BlockedUsersModal.svelte";
 import LocalChannelsModal from "../LocalChannelsModal.svelte";
 import GlassColorPicker from "../GlassColorPicker.svelte";
+import CreatePollModal from "../CreatePollModal.svelte";
+import StoriesViewerModal from "../StoriesViewerModal.svelte";
 import { api } from "../ipc";
 import * as ipcModule from "../ipc";
 import * as moderation from "../moderation.svelte";
@@ -355,5 +357,103 @@ describe("Uncovered runtime audit regressions", () => {
     state.set("disabled", true);
     flushSync();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("CreatePollModal blocks Escape while internal onsubmit promise is still pending", async () => {
+    let resolveSubmit!: () => void;
+    const onclose = vi.fn();
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(CreatePollModal, {
+        target: host,
+        props: {
+          busy: false,
+          onsubmit: () => new Promise<void>((r) => { resolveSubmit = r; }),
+          onclose,
+        },
+      }),
+    );
+    flushSync();
+
+    const inputs = host.querySelectorAll<HTMLInputElement>('input[type="text"]');
+    expect(inputs.length).toBeGreaterThanOrEqual(3);
+    inputs[0].value = "Question?";
+    inputs[0].dispatchEvent(new Event("input", { bubbles: true }));
+    inputs[1].value = "Yes";
+    inputs[1].dispatchEvent(new Event("input", { bubbles: true }));
+    inputs[2].value = "No";
+    inputs[2].dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+
+    const form = host.querySelector("form")!;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flushSync();
+
+    // While internal submitting promise is pending, Escape must NOT close the modal.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(onclose).not.toHaveBeenCalled();
+
+    resolveSubmit();
+    await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+  });
+
+  it("StoriesViewerModal isolates public-view confirmations per account slot", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const state = new SvelteMap<string, string>([["slot", "slotA"]]);
+    const storyGroup = {
+      peerId: 777,
+      title: "Peer 777",
+      username: "peer777",
+      maxReadId: 0,
+      unreadCount: 1,
+      items: [
+        {
+          id: 1,
+          peerId: 777,
+          date: 1700000000,
+          expireDate: 1700086400,
+          caption: "Hi",
+          kind: "photo" as const,
+          duration: 5,
+          pinned: false,
+          closeFriends: false,
+          noforwards: false,
+          out: false,
+          viewsCount: null,
+        },
+      ],
+    };
+    mounted.push(
+      mount(StoriesViewerModal, {
+        target: host,
+        props: {
+          groups: [storyGroup],
+          initialPeerId: 777,
+          get slot() {
+            return state.get("slot")!;
+          },
+          ghostStories: false,
+          warnWithoutGhost: true,
+          onclose: vi.fn(),
+        },
+      }),
+    );
+    flushSync();
+
+    // Confirm public view for peer 777 in slotA.
+    const confirmBtn = host.querySelector<HTMLButtonElement>("button.st-btn-primary");
+    expect(confirmBtn).toBeTruthy();
+    confirmBtn!.click();
+    flushSync();
+    expect(host.querySelector("button.st-btn-primary")).toBeNull();
+
+    // Switch to slotB with the SAME peer 777: confirmation prompt must re-appear!
+    state.set("slot", "slotB");
+    flushSync();
+    const confirmBtnB = host.querySelector<HTMLButtonElement>("button.st-btn-primary");
+    expect(confirmBtnB).toBeTruthy();
   });
 });

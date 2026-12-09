@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { api, type PeerStoryGroup, type StoryRow } from "./ipc";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
@@ -29,30 +29,39 @@
   let groupIndex = $state(0);
   let storyIndex = $state(0);
   let lastInitPeerId = $state<number | null>(null);
+  let lastInitSlot = $state<string | null>(null);
   let paused = $state(false);
   let progress = $state(0);
   let mediaSrc = $state<string | null>(null);
   let mediaLoading = $state(false);
   let photoReady = $state(false);
   let mediaError = $state("");
-  let confirmedPeerIds = $state<Set<number>>(new Set());
+  let confirmedPeerKeys = $state<Set<string>>(new Set());
   let initializedForEmpty = $state(false);
   let mediaSeq = 0;
+  let viewerAlive = true;
+
+  onDestroy(() => {
+    viewerAlive = false;
+  });
 
   $effect(() => {
     const targetPeer = initialPeerId;
+    const targetSlot = slot;
     const len = groups.length;
     if (len === 0) {
       groupIndex = 0;
       storyIndex = 0;
-      if (lastInitPeerId !== targetPeer) {
+      if (lastInitPeerId !== targetPeer || lastInitSlot !== targetSlot) {
         lastInitPeerId = targetPeer;
+        lastInitSlot = targetSlot;
         initializedForEmpty = true;
       }
       return;
     }
-    if (lastInitPeerId !== targetPeer || initializedForEmpty) {
+    if (lastInitPeerId !== targetPeer || lastInitSlot !== targetSlot || initializedForEmpty) {
       lastInitPeerId = targetPeer;
+      lastInitSlot = targetSlot;
       initializedForEmpty = false;
       const idx = groups.findIndex((g) => g.peerId === targetPeer);
       groupIndex = idx >= 0 ? idx : 0;
@@ -99,15 +108,15 @@
       currentGroup &&
         !ghostStories &&
         warnWithoutGhost &&
-        !confirmedPeerIds.has(currentGroup.peerId),
+        !confirmedPeerKeys.has(`${slot}:${currentGroup.peerId}`),
     ),
   );
 
   function confirmCurrentPeer() {
     if (!currentGroup) return;
-    const next = new Set(confirmedPeerIds);
-    next.add(currentGroup.peerId);
-    confirmedPeerIds = next;
+    const next = new Set(confirmedPeerKeys);
+    next.add(`${slot}:${currentGroup.peerId}`);
+    confirmedPeerKeys = next;
   }
 
   function goNext() {
@@ -155,14 +164,17 @@
     const grp = untrack(() => currentGroup);
     const story = untrack(() => currentStory);
     if (!grp || !story) return;
-    const key = `${slot}:${grp.peerId}:${story.id}`;
+    const requestSlot = slot;
+    const key = `${requestSlot}:${grp.peerId}:${story.id}`;
     if (sentReadReceipts.has(key) || story.id <= grp.maxReadId) return;
     sentReadReceipts.add(key);
     // Rust hard-blocks `stories.readStories` when `ghost_stories` is true.
     api
-      .storiesMarkRead(grp.peerId, story.id, slot)
+      .storiesMarkRead(grp.peerId, story.id, requestSlot)
       .then((sent) => {
-        if (sent) onread?.(grp.peerId, story.id);
+        if (sent && viewerAlive && slot === requestSlot) {
+          onread?.(grp.peerId, story.id);
+        }
       })
       .catch(() => {
         sentReadReceipts.delete(key);

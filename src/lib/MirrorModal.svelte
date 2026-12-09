@@ -274,10 +274,14 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (running) stopMirror();
+      if (running) {
+        stopMirror();
+        return;
+      }
       onclose();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, panelEl);
@@ -330,7 +334,8 @@
         type="button"
         class="sheet-close-btn"
         use:squish={{ dragPull: true, scale: 0.94 }}
-        onclick={() => { stopMirror(); onclose(); }}
+        disabled={running}
+        onclick={() => { if (!running) onclose(); }}
         aria-label="Закрыть"
       >
         <Icon name="close" size={16} />

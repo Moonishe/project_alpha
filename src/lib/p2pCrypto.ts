@@ -194,7 +194,26 @@ export async function hydrateP2pKeysFromVault(slot: string): Promise<void> {
         const parsed = parseStoreJson(raw);
         // Prefer fresher in-memory keys over older vaulted entries on same peer key.
         const merged: KeyStore = { ...parsed, ...current };
+        const prefix = `${slot}:`;
+        const mergedSlotEntries: KeyStore = {};
+        let hasNewLocalKeys = false;
+        for (const [k, v] of Object.entries(merged)) {
+          if (k.startsWith(prefix)) {
+            mergedSlotEntries[k] = v;
+            if (JSON.stringify(parsed[k]) !== JSON.stringify(v)) {
+              hasNewLocalKeys = true;
+            }
+          }
+        }
+        if (hasNewLocalKeys && Object.keys(mergedSlotEntries).length > 0) {
+          await api.secretSet(`slot:${slot}:p2p`, JSON.stringify(mergedSlotEntries));
+          if (myEpoch !== storeEpoch || wipedSlotTombstones.has(slot) || pendingVaultDeleteSeq.has(slot)) return;
+        }
         memoryFallback.set(STORAGE_KEY, JSON.stringify(merged));
+        // Scrub any leftover plaintext copies for this slot from both localStorage keys
+        // only after all fresher local entries are safely persisted to the vault.
+        scrubSlotFromLocalStorageKey(STORAGE_KEY, slot);
+        scrubSlotFromLocalStorageKey(LEGACY_STORAGE_KEY, slot);
       } else {
         const prefix = `${slot}:`;
         const legacyEntries: KeyStore = {};
@@ -205,22 +224,10 @@ export async function hydrateP2pKeysFromVault(slot: string): Promise<void> {
           await api.secretSet(`slot:${slot}:p2p`, JSON.stringify(legacyEntries));
           if (myEpoch !== storeEpoch || wipedSlotTombstones.has(slot)) return;
           memoryFallback.set(STORAGE_KEY, JSON.stringify(current));
-          try {
-            if (typeof localStorage !== "undefined") {
-              const remaining: KeyStore = {};
-              for (const [k, v] of Object.entries(current)) {
-                if (!k.startsWith(prefix)) remaining[k] = v;
-              }
-              if (Object.keys(remaining).length === 0) {
-                localStorage.removeItem(STORAGE_KEY);
-                localStorage.removeItem(LEGACY_STORAGE_KEY);
-              } else {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(remaining));
-              }
-            }
-          } catch {
-            // Ignore scrub failure after successful DPAPI persistence.
-          }
+          // Scrub ONLY the migrated slot from both primary and legacy localStorage keys;
+          // never re-serialize other in-memory vaulted slots back to plaintext localStorage.
+          scrubSlotFromLocalStorageKey(STORAGE_KEY, slot);
+          scrubSlotFromLocalStorageKey(LEGACY_STORAGE_KEY, slot);
         }
       }
     })
@@ -321,9 +328,14 @@ export function clearP2pKeysForSlot(slot: string): boolean {
   if (storageReadFailed) {
     // Do not overwrite localStorage with an empty snapshot (which could erase
     // other slots), and do not report success while unreadable keys may remain;
-    // still request DPAPI vault deletion for this slot.
+    // still re-mirror surviving in-memory slots to the vault (replacing any
+    // mirror invalidated by `storeEpoch`) and request DPAPI deletion for `slot`.
     wipedSlotTombstones.add(slot);
     clearMemoryFallbackSlot(slot);
+    const survivingRaw = memoryFallback.get(STORAGE_KEY);
+    if (survivingRaw && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      mirrorStoreToDpapiVault(parseStoreJson(survivingRaw));
+    }
     enqueueSlotVaultDelete(slot);
     return false;
   }
@@ -337,11 +349,10 @@ export function clearP2pKeysForSlot(slot: string): boolean {
   }
   const scrubbedPrimary = scrubSlotFromLocalStorageKey(STORAGE_KEY, slot);
   const scrubbedLegacy = scrubSlotFromLocalStorageKey(LEGACY_STORAGE_KEY, slot);
-  let persisted = scrubbedPrimary && scrubbedLegacy;
-  if (changed || wipedSlotTombstones.has(slot)) {
-    const wrote = writeStore(store);
-    persisted = persisted && wrote;
-  }
+  // Always enqueue a fresh store write after bumping `storeEpoch` so another
+  // slot's pending vault mirror invalidated by this wipe is replaced cleanly.
+  const wrote = writeStore(store);
+  const persisted = scrubbedPrimary && scrubbedLegacy && wrote;
   if (persisted) {
     wipedSlotTombstones.delete(slot);
   } else {
@@ -576,6 +587,9 @@ async function ensureOwnPair(
       ...(latestExisting ?? {}),
       ownPrivJwk,
       ownPubSpki: toB64Url(new Uint8Array(spki)),
+      // New/rotated own pair has not been delivered yet; force reply on incoming offers.
+      ownOfferDelivered: false,
+      replySentToPeerPub: undefined,
       // Rotating own key changes the session fingerprint and requires re-verification.
       verifiedPeerPubSpki: undefined,
       verifiedFingerprint: undefined,

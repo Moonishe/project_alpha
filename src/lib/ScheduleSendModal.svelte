@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
   import { MIN_SCHEDULE_LEAD_SEC, tomorrowMorningUnix, validateScheduleInput } from "./chatSchedule";
-  import { trapFocusInContainer } from "./overlay";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
 
   let {
     initialValue,
@@ -43,6 +43,7 @@
 
   function onkeydown(event: KeyboardEvent) {
     if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (overlayAboveDrawerOpen(modalEl ?? undefined)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();

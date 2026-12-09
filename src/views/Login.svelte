@@ -465,7 +465,7 @@
       // answer, so a poll sent now would only race that answer. `busy` is read
       // inside the timer callback, not in the effect body, so it is not
       // tracked as a dependency.
-      if (qrCheckBusy || busy || suspended) return;
+      if (qrCheckBusy || busy || hiddenUnlockOpen || suspended) return;
       qrCheckBusy = true;
       const checkGen = uiGen;
       api
@@ -474,12 +474,12 @@
           (next) => {
             // A late answer after leaving the QR screen (cancel/phone switch)
             // or after a newer command committed must not drag the UI back.
-            if (!live || suspended || checkGen !== uiGen) return;
+            if (!live || suspended || hiddenUnlockOpen || checkGen !== uiGen) return;
             failures = 0;
             // The connection is back: the poll hint expires on its own.
             pollError = "";
             // The command's answer is authoritative; just drop this poll.
-            if (busy || suspended || checkGen !== uiGen) return;
+            if (busy || suspended || hiddenUnlockOpen || checkGen !== uiGen) return;
             // An unchanged QR must keep its original countdown baseline.
             if (next.stage === "needQr" && next.token === token && next.expires === expires) return;
             applyState(next);

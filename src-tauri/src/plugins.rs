@@ -318,17 +318,51 @@ impl PluginStore {
         Ok(write_private_json(&self.registry_path(), &raw)?)
     }
 
+    fn is_symlink_or_reparse(path: &std::path::Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| crate::tg::is_link(&meta))
+    }
+
+    fn verify_scripts_dir_safe(&self) -> Result<(), UiError> {
+        let dir = self.scripts_dir();
+        if Self::is_symlink_or_reparse(&self.root_dir) || Self::is_symlink_or_reparse(&dir) {
+            return Err(UiError::new(
+                "PLUGIN_PATH_UNSAFE",
+                "refusing to access symlinked plugin scripts directory",
+            ));
+        }
+        Ok(())
+    }
+
     fn write_script_locked(&self, id: &str, rev: u64, source: &str) -> Result<(), UiError> {
+        self.verify_scripts_dir_safe()?;
         fs::create_dir_all(self.scripts_dir())?;
-        Ok(write_private_json(
-            &self.script_path_for(id, rev),
-            source.as_bytes(),
-        )?)
+        self.verify_scripts_dir_safe()?;
+        let path = self.script_path_for(id, rev);
+        if Self::is_symlink_or_reparse(&path) {
+            return Err(UiError::new(
+                "PLUGIN_PATH_UNSAFE",
+                "refusing to overwrite symlinked plugin script",
+            ));
+        }
+        Ok(write_private_json(&path, source.as_bytes())?)
     }
 
     fn read_script_locked(&self, id: &str, rev: u64) -> (String, Option<String>) {
         use std::io::Read;
+        if let Err(err) = self.verify_scripts_dir_safe() {
+            return (String::new(), Some(err.message));
+        }
         let path = self.script_path_for(id, rev);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if crate::tg::is_link(&meta) || !meta.is_file() => {
+                return (
+                    String::new(),
+                    Some("refusing to read symlinked plugin script".to_owned()),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => return (String::new(), Some(format!("missing script: {err}"))),
+        }
         let file = match fs::File::open(&path) {
             Ok(f) => f,
             Err(err) => return (String::new(), Some(format!("missing script: {err}"))),
@@ -564,16 +598,21 @@ impl PluginStore {
         };
         let removed = reg.plugins.remove(idx);
         self.write_registry_locked(&reg)?;
-        match fs::remove_file(self.script_path_for(&id, removed.script_rev)) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::warn!(
-                    plugin_id = %id,
-                    rev = removed.script_rev,
-                    ?err,
-                    "plugin removed from registry, but deleting script file failed"
-                );
+        if self.verify_scripts_dir_safe().is_ok() {
+            let script_path = self.script_path_for(&id, removed.script_rev);
+            if !Self::is_symlink_or_reparse(&script_path) {
+                match fs::remove_file(script_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            plugin_id = %id,
+                            rev = removed.script_rev,
+                            ?err,
+                            "plugin removed from registry, but deleting script file failed"
+                        );
+                    }
+                }
             }
         }
         Ok(true)

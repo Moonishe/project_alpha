@@ -46,15 +46,20 @@
 
   // svelte-ignore state_referenced_locally
   let loadedSlot = slot;
+  let slotGen = 0;
+  let dragSlot = "";
   // svelte-ignore state_referenced_locally
   let orderIds = $state<number[]>(loadFolderOrder(slot));
 
   $effect(() => {
     if (slot !== loadedSlot) {
+      stopDrag(false);
+      slotGen += 1;
       loadedSlot = slot;
       orderIds = loadFolderOrder(slot);
       if (view === "edit") cancelEdit();
       confirmDeleteId = null;
+      busy = false;
       errorText = "";
     }
   });
@@ -392,6 +397,7 @@
     const shouldCommit =
       commit &&
       dragActive &&
+      dragSlot === slot &&
       dragFolderId !== null &&
       dragStartIndex >= 0 &&
       dragTargetIndex >= 0 &&
@@ -401,6 +407,7 @@
     const targetIdx = dragTargetIndex;
 
     dragFolderId = null;
+    dragSlot = "";
     dragActive = false;
     dragStartIndex = -1;
     dragTargetIndex = -1;
@@ -441,6 +448,7 @@
     }
 
     dragFolderId = folderId;
+    dragSlot = slot;
     dragStartIndex = index;
     dragTargetIndex = index;
     dragOffsetY = 0;
@@ -470,19 +478,24 @@
 
   async function confirmDelete(folderId: number) {
     if (busy) return;
+    const reqSlot = slot;
+    const reqGen = slotGen;
     busy = true;
     errorText = "";
     try {
-      const next = await api.deleteFolder(selfId, folderId, slot);
+      const next = await api.deleteFolder(selfId, folderId, reqSlot);
+      if (modalDestroyed || slot !== reqSlot || slotGen !== reqGen) return;
       const nextOrder = orderIds.filter((id) => id !== folderId);
       orderIds = nextOrder;
-      saveFolderOrder(slot, nextOrder);
+      saveFolderOrder(reqSlot, nextOrder);
       confirmDeleteId = null;
       onupdated(next);
     } catch (err) {
-      errorText = describeError(err);
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) {
+        errorText = describeError(err);
+      }
     } finally {
-      busy = false;
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) busy = false;
     }
   }
 
@@ -495,7 +508,6 @@
       return;
     }
 
-    const includeSet = new Set(draftInclude);
     const input: SaveFolderInput = {
       id: editingFolderId,
       title: trimmed,
@@ -509,25 +521,29 @@
       excludeRead: draftExcludeRead,
       excludeArchived: draftExcludeArchived,
       include: [...draftInclude],
-      pinnedPeers: draftPinnedPeers.filter((id) => includeSet.has(id)),
+      pinnedPeers: [...draftPinnedPeers],
       exclude: [...draftExclude],
     };
 
+    const reqSlot = slot;
+    const reqGen = slotGen;
     busy = true;
     errorText = "";
     try {
-      const next = await api.saveFolder(selfId, input, slot);
-      if (modalDestroyed) return;
+      const next = await api.saveFolder(selfId, input, reqSlot);
+      if (modalDestroyed || slot !== reqSlot || slotGen !== reqGen) return;
       const nextOrder = applyFolderOrder(next, orderIds).map((f) => f.id);
       orderIds = nextOrder;
-      saveFolderOrder(slot, nextOrder);
+      saveFolderOrder(reqSlot, nextOrder);
       onupdated(next);
       view = "list";
       editingFolderId = null;
     } catch (err) {
-      if (!modalDestroyed) errorText = describeError(err);
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) {
+        errorText = describeError(err);
+      }
     } finally {
-      if (!modalDestroyed) busy = false;
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) busy = false;
     }
   }
 </script>

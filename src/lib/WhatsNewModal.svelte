@@ -55,10 +55,11 @@
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector(".lock-overlay, .security-curtain")) return;
+      if (document.querySelector('.lock-overlay, .security-curtain, [role="alertdialog"]')) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         onClose();
         return;
       }
