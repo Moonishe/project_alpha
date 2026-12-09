@@ -131,7 +131,7 @@
     overflow: hidden;
     outline: none;
     color: var(--text);
-    animation: net-modal-in var(--dur-modal, 220ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: net-modal-in calc(var(--dur-modal, 220ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   @keyframes net-backdrop-in {

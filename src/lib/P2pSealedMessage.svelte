@@ -300,17 +300,33 @@
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
   }
 
   .p2p-btn.primary {
-    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  .p2p-card.outgoing .p2p-btn.primary {
+    background: color-mix(in srgb, currentColor 16%, transparent);
+    border-color: color-mix(in srgb, currentColor 46%, transparent);
   }
 
   .p2p-btn:hover:not(:disabled) {
     background: rgb(255 255 255 / 16%);
   }
 
-  :global(:root[data-theme="light"]) .p2p-btn {
+  .p2p-btn:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  .p2p-btn:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
+  }
+
+  :global(:root[data-theme="light"]) .p2p-btn:not(.primary) {
     background: rgb(15 23 42 / 5%);
   }
 
@@ -318,9 +334,28 @@
     background: rgb(15 23 42 / 10%);
   }
 
+  :global(:root[data-reduced-motion="true"]) .p2p-btn,
+  :global(:root[data-reduced-motion="true"]) .p2p-btn:active:not(:disabled) {
+    transition: none;
+    transform: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .p2p-btn,
+    .p2p-btn:active:not(:disabled) {
+      transition: none;
+      transform: none;
+    }
+  }
+
   .p2p-err {
     margin: 0;
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    color: var(--danger, #ff7b7b);
+    padding: 6px 8px;
+    border: 1px solid var(--danger-border);
+    border-radius: var(--radius-xs, 6px);
+    background: var(--bg-raised);
+    color: var(--danger);
+    font-size: var(--fs-xs, calc(11.5px * var(--text-scale, var(--scale, 1))));
+    overflow-wrap: anywhere;
   }
 </style>

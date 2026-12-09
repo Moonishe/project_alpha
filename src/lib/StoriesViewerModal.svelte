@@ -33,6 +33,7 @@
   let progress = $state(0);
   let mediaSrc = $state<string | null>(null);
   let mediaLoading = $state(false);
+  let photoReady = $state(false);
   let mediaError = $state("");
   let confirmedPeerIds = $state<Set<number>>(new Set());
   let initializedForEmpty = $state(false);
@@ -142,6 +143,7 @@
   $effect(() => {
     const story = currentStory;
     const grp = currentGroup;
+    photoReady = false;
     if (!story || !grp || needsConfirm) {
       mediaSeq += 1;
       mediaSrc = null;
@@ -185,7 +187,18 @@
   // Photo auto-advance timer (videos advance on `onended` / `ontimeupdate`).
   $effect(() => {
     const story = currentStory;
-    if (!story || story.kind === "video" || paused || needsConfirm || mediaLoading) return;
+    if (
+      !story ||
+      story.kind !== "photo" ||
+      paused ||
+      needsConfirm ||
+      mediaLoading ||
+      !mediaSrc ||
+      !photoReady ||
+      mediaError
+    ) {
+      return;
+    }
     const durationMs = 5500;
     const started = performance.now() - untrack(() => progress) * durationMs;
     const timer = window.setInterval(() => {
@@ -331,6 +344,12 @@
             autoplay
             playsinline
             controls
+            onplay={() => {
+              paused = false;
+            }}
+            onpause={(e) => {
+              if (!e.currentTarget.ended) paused = true;
+            }}
             ontimeupdate={(e) => {
               const v = e.currentTarget;
               if (v.duration > 0) progress = Math.min(1, v.currentTime / v.duration);
@@ -346,7 +365,11 @@
             src={mediaSrc}
             alt={currentStory.caption || currentGroup.title}
             draggable="false"
+            onload={() => {
+              photoReady = true;
+            }}
             onerror={() => {
+              photoReady = false;
               mediaError = "Не удалось загрузить изображение Story";
             }}
           />
@@ -394,6 +417,7 @@
     padding: 16px;
     background: rgba(5, 8, 15, 0.82);
     backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
     overscroll-behavior: contain;
     animation: st-fade-in calc(180ms * var(--anim-speed-scale, 1)) ease-out;
   }
@@ -477,9 +501,9 @@
     border-radius: 999px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-    color: #93c5fd;
-    background: rgba(59, 130, 246, 0.22);
-    border: 1px solid rgba(147, 197, 253, 0.3);
+    color: color-mix(in srgb, var(--accent) 72%, #ffffff);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
     flex: none;
   }
 
@@ -673,11 +697,13 @@
   :global(:root[data-hq="false"]) .stories-backdrop,
   :global(:root[data-bg-idle="true"]) .stories-backdrop {
     backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .stories-backdrop {
       backdrop-filter: none;
+      -webkit-backdrop-filter: none;
       background: #05080f;
     }
   }

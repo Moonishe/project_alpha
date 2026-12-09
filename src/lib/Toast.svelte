@@ -108,7 +108,7 @@
     );
     backdrop-filter: var(--glass-panel-blur);
     -webkit-backdrop-filter: var(--glass-panel-blur);
-    animation: toast-island-in 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: toast-island-in calc(240ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   :global(:root[data-theme="light"]) .toast.glass-surface {
@@ -122,15 +122,15 @@
   }
 
   .toast.anchored.glass-surface {
-    animation: toast-anchored-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: toast-anchored-in calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .toast.glass-surface.leaving {
-    animation: toast-island-out 180ms ease forwards;
+    animation: toast-island-out calc(180ms * var(--anim-speed-scale, 1)) ease forwards;
   }
 
   .toast.anchored.glass-surface.leaving {
-    animation: toast-anchored-out 160ms ease forwards;
+    animation: toast-anchored-out calc(160ms * var(--anim-speed-scale, 1)) ease forwards;
   }
 
   .toast-icon {
@@ -139,7 +139,7 @@
     justify-content: center;
     flex: none;
     color: var(--accent);
-    animation: toast-icon-pop 150ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: toast-icon-pop calc(150ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .toast-text {
@@ -220,7 +220,8 @@
   }
 
   @media (prefers-reduced-transparency: reduce) {
-    .toast.glass-surface {
+    .toast.glass-surface,
+    :global(:root[data-theme="light"]) .toast.glass-surface {
       background: var(--bg-raised);
       backdrop-filter: none;
       -webkit-backdrop-filter: none;

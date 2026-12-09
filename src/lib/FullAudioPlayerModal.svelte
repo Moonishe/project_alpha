@@ -58,8 +58,8 @@
   }
 
   function contrastPlayIconColor(avgR: number, avgG: number, avgB: number): string {
-    // .fap-play mixes 78% --fap-accent with 22% #000; pick whichever ink yields higher WCAG contrast.
-    const bgLum = srgbLuminance(avgR * 0.78, avgG * 0.78, avgB * 0.78);
+    // Match .fap-play: 84% sampled accent mixed with black; pick whichever ink yields higher WCAG contrast.
+    const bgLum = srgbLuminance(avgR * 0.84, avgG * 0.84, avgB * 0.84);
     const darkInkLum = srgbLuminance(6, 18, 31); // #06121f
     const contrastWhite = (1.0 + 0.05) / (bgLum + 0.05);
     const contrastDark = (Math.max(bgLum, darkInkLum) + 0.05) / (Math.min(bgLum, darkInkLum) + 0.05);
@@ -255,7 +255,7 @@
 <div class="fap-wrap">
   <div class="fap-backdrop" role="presentation" onclick={onclose}></div>
   <div
-    class="fap-modal glass-panel"
+    class="fap-modal glass-panel-static"
     role="dialog"
     aria-modal="true"
     aria-label="Аудиоплеер"
@@ -414,6 +414,7 @@
     flex-direction: column;
     gap: 14px;
     outline: none;
+    animation: ui-dialog-in calc(210ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
     background:
       radial-gradient(280px 180px at 50% 0%, color-mix(in srgb, var(--fap-accent, var(--accent)) 26%, transparent), transparent 72%),
       var(--glass-panel-solid, var(--glass-bg-elevated, var(--bg-raised, #151c26)));

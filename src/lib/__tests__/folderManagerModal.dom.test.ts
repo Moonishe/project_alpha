@@ -99,7 +99,10 @@ describe("FolderManagerModal", () => {
     await settle();
 
     const titleInput = getByPlaceholderText("Название папки") as HTMLInputElement;
-    expect(titleInput.maxLength).toBe(12);
+    // Enforces 12 Unicode code points (not UTF-16 code units, so surrogate-pair emoji aren't halved)
+    await fireEvent.input(titleInput, { target: { value: "🔥".repeat(14) } });
+    await settle();
+    expect(Array.from(titleInput.value)).toHaveLength(12);
     await fireEvent.input(titleInput, { target: { value: "Проект" } });
 
     await fireEvent.click(getByRole("button", { name: "🔥" }));

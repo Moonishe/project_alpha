@@ -511,12 +511,20 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
   .msg-info-item-main {
+    flex: 1 1 auto;
     display: inline-flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
   }
+  .msg-info-item-main > span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .msg-info-item-time {
+    flex: 0 0 auto;
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     white-space: nowrap;

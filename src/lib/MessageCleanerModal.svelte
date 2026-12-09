@@ -385,7 +385,7 @@
     <button
       type="button"
       class="ghost small-btn"
-      disabled={running || scanning || selectedDialogs.length === 0}
+      disabled={busy || selectedDialogs.length === 0}
       use:squish={{ dragPull: true, scale: 0.94 }}
       onclick={scanSelected}
     >
@@ -448,11 +448,11 @@
         {cancelling ? "Остановка…" : "Остановить"}
       </button>
     {:else}
-      <button type="button" class="ghost" use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose}>Закрыть</button>
+      <button type="button" class="ghost" disabled={busy} use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose}>Закрыть</button>
       <button
         type="button"
         class="danger"
-        disabled={selectedDialogs.length === 0 || scanning}
+        disabled={busy || selectedDialogs.length === 0}
         use:squish={{ dragPull: true, scale: 0.94 }}
         onclick={() => (confirmPurge = true)}
       >

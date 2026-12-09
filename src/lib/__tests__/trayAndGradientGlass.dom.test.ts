@@ -196,7 +196,7 @@ describe("Icon & Fluid Liquid Glass tint contracts", () => {
     // Backing & accent-nesting contract: accent controls get on-accent icon stops,
     // while backed glass hosts exclude accent controls and explicitly reset to -default stops.
     expect(appCssSource).toMatch(
-      /:root:not\(\[data-icon-tint="mono"\]\)\s*:is\(\.accent-bg,\s*button\.primary[^)]*\)\s*\{[^}]*--icon-gradient-start:\s*var\(--icon-gradient-start-on-accent\)/,
+      /:root:not\(\[data-icon-tint="mono"\]\)\s*:is\(\s*\.accent-bg,\s*button\.primary[^)]*\)\s*\{[^}]*--icon-gradient-start:\s*var\(--icon-gradient-start-on-accent(?:,\s*[^)]+)?\)/,
     );
     expect(appCssSource).toMatch(
       /:root\[data-icon-gradient-backing="true"\]\s*:is\(\.glass-surface,\s*\.glass-panel:where\(:not\(\.glass-panel-static\)\)\):not\([^)]*\.accent-bg[^)]*button\.primary[^)]*\):has\(\.ox-icon:not\(\.ox-tone-solid,\s*\.ox-tone-muted,\s*\.ox-tone-danger\)\)\s*\{[^}]*background-color:\s*var\(--icon-backing-bg\);[^}]*--icon-gradient-start:\s*var\(--icon-gradient-start-default\);[^}]*--icon-gradient-end:\s*var\(--icon-gradient-end-default\);/,

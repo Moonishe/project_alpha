@@ -342,11 +342,17 @@
     :root:is(
       [data-eco="true"],
       [data-bg-idle="true"],
+      [data-reduced-motion="true"]
+    )
+  ) .ox-icon.loading,
+  :global(
+    :root:is(
+      [data-eco="true"],
+      [data-bg-idle="true"],
       [data-hq="false"],
       [data-reduced-motion="true"]
     )
   ) :is(
-    .ox-icon.loading,
     .hellas-interactive,
     .hellas-motion,
     .hellas-part-interactive,

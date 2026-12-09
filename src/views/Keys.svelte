@@ -291,6 +291,12 @@
     filter: brightness(0.94);
   }
 
+  :global(:root[data-reduced-motion="true"]) form input,
+  :global(:root[data-reduced-motion="true"]) .primary-btn,
+  :global(:root[data-reduced-motion="true"]) .toggle-vis {
+    transition: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     form input,
     .primary-btn,

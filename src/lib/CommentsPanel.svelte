@@ -564,6 +564,7 @@
     border-radius: 0;
     background: color-mix(in srgb, var(--scrim) 72%, transparent);
     padding: 0;
+    animation: ui-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) ease both;
   }
 
   .comments-box {
@@ -575,7 +576,7 @@
     flex-direction: column;
     overflow: hidden;
     color: var(--text);
-    animation: comments-in 210ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: comments-in calc(210ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   @keyframes comments-in {
@@ -589,6 +590,7 @@
     }
   }
 
+  :global(:root[data-reduced-motion="true"]) .comments-backdrop,
   :global(:root[data-reduced-motion="true"]) .comments-box {
     animation: none;
   }

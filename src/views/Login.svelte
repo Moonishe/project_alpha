@@ -919,6 +919,11 @@
     color: var(--text);
   }
 
+  .segmented button:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: -2px;
+  }
+
   .segmented button.on {
     color: var(--text);
     font-weight: 600;
@@ -939,15 +944,15 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
-    animation: stage-in 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: stage-in calc(340ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .stage-body.dir-left {
-    animation: stage-in-left 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: stage-in-left calc(360ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .stage-body.dir-right {
-    animation: stage-in-right 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: stage-in-right calc(360ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .form-stage {
@@ -1234,8 +1239,12 @@
   .stage-body input:focus {
     border-color: color-mix(in srgb, var(--accent) 68%, rgb(255 255 255 / 24%));
     box-shadow:
-      0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent),
+      0 0 0 2.5px color-mix(in srgb, var(--focus-ring, var(--accent)) 38%, transparent),
       inset 0 1px 0 rgb(255 255 255 / 8%);
+  }
+
+  .stage-body input:focus-visible {
+    outline: none;
   }
 
   .pw-wrap {
@@ -1320,6 +1329,10 @@
       0 6px 18px color-mix(in srgb, var(--accent) 32%, transparent);
   }
 
+  :global(:root[data-theme="light"]) .primary-btn:hover:not(:disabled) {
+    filter: brightness(0.94);
+  }
+
   .alert-banner {
     display: flex;
     align-items: flex-start;
@@ -1327,13 +1340,15 @@
     min-height: 0;
     padding: 12px;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
-    border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent);
+    background: var(--danger-bg, color-mix(in srgb, var(--danger) 14%, transparent));
+    border: 1px solid var(--danger-border, color-mix(in srgb, var(--danger) 38%, transparent));
+    color: var(--danger);
     line-height: 1.4;
+    animation: stage-in calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .alert-banner :global(.ox-icon) {
-    margin-top: 2px;
+    margin-top: 0.12em;
   }
 
   .keys-hint {
@@ -1492,7 +1507,8 @@
     .stage-body.dir-right,
     .qr-svg,
     .qr-card.pulse,
-    .qr-hint {
+    .qr-hint,
+    .alert-banner {
       animation: none;
     }
 
@@ -1653,6 +1669,9 @@
     }
   }
 
+  :global(:root[data-reduced-motion="true"]) .stage-body,
+  :global(:root[data-reduced-motion="true"]) .qr-svg,
+  :global(:root[data-reduced-motion="true"]) .alert-banner,
   :global(:root[data-reduced-motion="true"]) .qr-card,
   :global(:root[data-reduced-motion="true"]) .qr-card::after,
   :global(:root[data-reduced-motion="true"]) .qr-title,

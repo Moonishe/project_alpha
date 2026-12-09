@@ -132,6 +132,7 @@
   </header>
 
   <form class="poll-form" onsubmit={submitForm}>
+    <fieldset class="poll-controls" disabled={busy}>
     <label class="poll-field">
       <span>Вопрос</span>
       <input
@@ -213,6 +214,7 @@
         {busy ? "Отправка…" : "Создать"}
       </button>
     </div>
+    </fieldset>
   </form>
 </div>
 
@@ -257,6 +259,16 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .poll-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
   }
 
   .poll-field,

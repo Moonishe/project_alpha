@@ -320,7 +320,7 @@
 
   .bu-list {
     flex: 1 1 auto;
-    min-height: 160px;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;

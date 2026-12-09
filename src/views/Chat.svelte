@@ -9374,7 +9374,7 @@
     {/if}
 
     {#if dialog.kind === "channel" && channelStatus && !channelStatus.joined && channelStatus.isPublic && prefs.localChannelsJoinButton}
-      <div class="local-channel-bar glass-surface">
+      <div class="local-channel-bar glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
         <button
           type="button"
           class="lc-join"
@@ -9544,7 +9544,7 @@
         {@const _p2pTick = p2pStateTick}
         {@const paired = (_p2pTick >= 0) && hasPeerKey(accountSlot, peerId)}
         {@const verified = paired && isPeerKeyVerified(accountSlot, peerId)}
-        <div class="p2p-popover glass-surface" role="region" aria-label="P2P шифрование">
+        <div class="p2p-popover glass-surface" use:liquidGlass={{ radius: 16, tier: "panel" }} role="region" aria-label="P2P шифрование">
           <div class="p2p-pop-row">
             <span class="p2p-pop-status">
               {verified ? "P2P-ключ подтверждён" : paired ? "Сверьте отпечаток ключа" : "Ключ не обменян"}
@@ -13351,15 +13351,26 @@
     gap: 8px;
     padding: 7px 12px;
     border-radius: 14px;
-    border: 1px solid var(--contour-edge);
     color: var(--text);
     text-align: left;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 110ms ease;
     animation: chat-surface-in calc(var(--dur-reveal, 160ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .mention-suggest:hover {
-    background: var(--bg-hover);
+    background-color: color-mix(in srgb, var(--glass-bg) 82%, var(--accent) 18%);
+  }
+
+  .mention-suggest:active {
+    transform: scale(0.99);
+  }
+
+  .chat-bottom-chrome > .mention-suggest.inline-math-pill {
+    width: fit-content;
+    max-width: min(820px, calc(100% - 8px));
+    align-self: flex-start;
+    border-radius: 999px;
   }
 
   .ms-tag {
@@ -13603,7 +13614,7 @@
 
   @keyframes cs-pop-in {
     from {
-      opacity: 1;
+      opacity: 0;
       transform: translateY(-4px) scale(0.97);
     }
     to {
@@ -13634,6 +13645,24 @@
   .cs-hit:hover,
   .cs-hit.active {
     background: var(--bg-hover);
+  }
+
+  .cs-hit.cs-load-more {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 10px 14px;
+    border-top: 1px solid var(--hairline);
+    color: var(--accent);
+    font-weight: 600;
+    text-align: center;
+    cursor: pointer;
+    transition: background-color 140ms ease, opacity 140ms ease;
+  }
+
+  .cs-hit.cs-load-more:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 
   .cs-who {
@@ -14105,6 +14134,9 @@
 
   .revisions-head {
     flex: none;
+    min-height: 0;
+    padding: 0;
+    border-radius: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -14554,7 +14586,7 @@
 
   .local-channel-bar .lc-join:hover:not(:disabled),
   .local-channel-bar .lc-local:hover:not(:disabled) {
-    background: var(--bg-hover);
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
   }
 
   .local-channel-bar .lc-local.active {
@@ -14576,6 +14608,7 @@
     justify-content: center;
     padding: 20px;
     background: var(--scrim);
+    animation: modal-backdrop-in calc(200ms * var(--anim-speed-scale, 1)) ease both;
   }
 
   .round-report-modal {
@@ -14585,6 +14618,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    animation: modal-sheet-in calc(240ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .round-report-modal h3 {
@@ -14622,6 +14656,16 @@
     font-weight: 600;
     background: color-mix(in srgb, var(--accent) 18%, transparent);
     color: var(--accent);
+  }
+
+  .message.out .radar-badge {
+    background: rgb(255 255 255 / 16%);
+    color: var(--bubble-out-text, #fff);
+  }
+
+  :global(:root[data-theme="light"]) .message.out .radar-badge {
+    background: rgb(7 28 48 / 12%);
+    color: #071c30;
   }
 
   .composer-counter {
@@ -14769,8 +14813,7 @@
     gap: 8px;
     padding: 10px 12px;
     border-radius: 16px;
-    border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
-    max-width: min(360px, calc(100% - 24px));
+    max-width: min(380px, calc(100% - 24px));
   }
 
   .p2p-pop-row,
@@ -14787,6 +14830,22 @@
     color: var(--text-dim);
   }
 
+  .p2p-pop-fp {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 8px;
+    border-radius: var(--radius-xs, 8px);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
+    color: var(--text);
+    font-family: var(--font-mono, "Cascadia Mono", Consolas, monospace);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    letter-spacing: 0.04em;
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
   .p2p-pop-btn {
     padding: 5px 10px;
     border-radius: 999px;
@@ -14795,10 +14854,20 @@
     color: var(--text);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
   }
 
   .p2p-pop-btn:hover:not(:disabled) {
     background: rgb(255 255 255 / 14%);
+  }
+
+  .p2p-pop-btn:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  .p2p-pop-btn:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
   }
 
   :global(:root[data-theme="light"]) .p2p-pop-btn {

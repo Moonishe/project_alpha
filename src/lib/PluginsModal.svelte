@@ -1174,13 +1174,6 @@
     inset: 0;
     z-index: var(--z-modal, 50);
     background: var(--scrim, rgba(5, 10, 18, 0.5));
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
-  }
-  :global(:root[data-eco="true"]) .backdrop,
-  :global(:root[data-hq="false"]) .backdrop {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
   }
   .plugins-modal {
     position: fixed;

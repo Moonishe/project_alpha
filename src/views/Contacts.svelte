@@ -307,6 +307,10 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%);
   }
 
+  :global(:root[data-theme="light"]) .search:focus {
+    border-color: var(--accent);
+  }
+
   :global(:root[data-reduced-motion="true"]) .contact {
     transition: none;
   }

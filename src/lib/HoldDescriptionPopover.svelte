@@ -129,12 +129,12 @@
     padding: 11px 13px;
     border-radius: var(--radius-md, 14px);
     color: var(--text);
-    background: var(--glass-bg-elevated, var(--bg-raised));
-    border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
+    background-color: var(--glass-bg-elevated, var(--bg-raised));
     box-shadow:
       var(--glass-shadow),
       inset 0 1px 0 rgb(255 255 255 / 14%);
     animation: global-hold-in-below 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation-duration: calc(160ms * var(--anim-speed-scale, 1));
   }
 
   .global-hold-desc[data-placement="above"] {

@@ -83,23 +83,30 @@
 
 <style>
   .rich-editor { position: fixed; inset: 0; z-index: calc(var(--z-modal, 50) + 1); display: grid; place-items: center; padding: 14px; }
-  .editor-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: var(--scrim, rgb(0 0 0 / 45%)); }
+  .editor-backdrop { position: absolute; inset: 0; border: 0; border-radius: 0; background: var(--scrim, rgb(0 0 0 / 45%)); animation: ui-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) ease both; }
   form {
     position: relative; z-index: 1; display: grid; gap: 12px; width: min(100%, 560px);
     max-height: 100%; overflow: auto; overscroll-behavior: contain; padding: 16px; border-radius: var(--radius-sheet, 20px);
     color: var(--text);
+    animation: ui-dialog-in calc(210ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
   header, footer { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
   h2 { margin: 0; font-size: calc(16px * var(--text-scale, var(--scale, 1))); }
   .tools { display: flex; flex-wrap: wrap; gap: 5px; }
-  button:not(.sheet-close-btn) { padding: 5px 9px; color: inherit; background: transparent; border: 1px solid var(--contour-edge); border-radius: var(--radius-control, 10px); }
+  button:not(.sheet-close-btn):not(.editor-backdrop) { padding: 5px 10px; color: inherit; background: var(--field-bg, transparent); border: 1px solid var(--contour-edge); border-radius: var(--radius-control, 10px); cursor: pointer; transition: background-color 140ms ease, filter 140ms ease, opacity 140ms ease, transform 110ms ease; }
+  button:not(.sheet-close-btn):not(.editor-backdrop):hover:not(:disabled) { background: var(--bg-hover); }
+  button:not(.sheet-close-btn):not(.editor-backdrop):active:not(:disabled) { transform: scale(0.97); }
+  button:not(.sheet-close-btn):not(.editor-backdrop):disabled { opacity: 0.5; cursor: default; }
   textarea {
     box-sizing: border-box; min-width: 0; width: 100%; min-height: 90px; max-height: 40dvh; resize: vertical;
-    padding: 9px; color: inherit; background: var(--bubble-in); border: 1px solid var(--contour-edge);
-    border-radius: var(--radius-control, 10px); font-family: "Cascadia Mono", Consolas, monospace; font-size: calc(13px * var(--text-scale, var(--scale, 1))); line-height: 1.5;
+    padding: 9px 10px; color: inherit; background: var(--field-bg, var(--bg-input)); border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 10px); box-shadow: var(--field-inset); font-family: var(--font-mono, "Cascadia Mono", Consolas, monospace); font-size: calc(13px * var(--text-scale, var(--scale, 1))); line-height: 1.5;
+    transition: border-color 140ms ease;
   }
+  textarea:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: 1px; border-color: var(--accent); }
   footer span { color: var(--text-dim); font-size: calc(12px * var(--text-scale, var(--scale, 1))); }
-  footer button:not(:disabled) { background: var(--accent); color: var(--accent-text, #111); }
+  footer button:not(:disabled) { background: var(--accent); border-color: transparent; color: var(--accent-text, #111); font-weight: 600; }
+  footer button:hover:not(:disabled) { background: var(--accent); filter: brightness(1.06); }
   .editor-error { color: var(--danger, #f49898); }
   :global(:root[data-reduced-motion="true"]) .rich-editor,
   :global(:root[data-reduced-motion="true"]) .editor-backdrop,

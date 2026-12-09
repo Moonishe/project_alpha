@@ -776,7 +776,11 @@
     min-width: 0;
   }
   .sec-danger-bar,
-  .sec-footer {
+  .sec-footer,
+  .sec-card > .sec-inline,
+  .sec-embedded > .sec-inline,
+  .sec-card > .sec-note,
+  .sec-embedded > .sec-note {
     padding: 8px var(--row-pad-x, 12px);
   }
   .sec-inline .os-input {

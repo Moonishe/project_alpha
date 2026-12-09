@@ -126,6 +126,7 @@
     border-radius: var(--radius-md, 14px);
     border: 1px solid var(--hairline);
     animation: pins-drawer-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation-duration: calc(200ms * var(--anim-speed-scale, 1));
   }
 
   @keyframes pins-drawer-in {
@@ -169,6 +170,16 @@
     font-size: var(--fs-xs);
     font-weight: 500;
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
+  }
+
+  .pins-clear-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger, #e5484d) 22%, transparent);
+    border-color: color-mix(in srgb, var(--danger, #e5484d) 44%, transparent);
+  }
+
+  .pins-clear-btn:active:not(:disabled) {
+    transform: scale(0.96);
   }
 
   .pins-drawer-empty {
@@ -194,6 +205,12 @@
     border-radius: var(--radius-control, 10px);
     background: var(--field-bg);
     box-shadow: var(--field-inset);
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .pins-drawer-row:has(.pins-drawer-jump:hover) {
+    background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
   }
 
   .pins-drawer-jump {
@@ -286,18 +303,30 @@
   }
 
   :global(:root[data-reduced-motion="true"]) .pins-drawer,
+  :global(:root[data-reduced-motion="true"]) .pins-clear-btn,
+  :global(:root[data-reduced-motion="true"]) .pins-drawer-row,
   :global(:root[data-reduced-motion="true"]) .pins-row-btn,
   :global(:root[data-reduced-motion="true"]) .pins-more-btn {
     animation: none !important;
     transition: none !important;
   }
 
+  :global(:root[data-reduced-motion="true"]) .pins-clear-btn:active {
+    transform: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pins-drawer,
+    .pins-clear-btn,
+    .pins-drawer-row,
     .pins-row-btn,
     .pins-more-btn {
       animation: none !important;
       transition: none !important;
+    }
+
+    .pins-clear-btn:active {
+      transform: none;
     }
   }
 

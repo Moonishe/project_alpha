@@ -93,6 +93,14 @@
   const excludedSet = $derived(new Set(draftExclude));
   const titleCharCount = $derived(Array.from(draftTitle.trim()).length);
 
+  function updateDraftTitle(event: Event) {
+    if ((event as InputEvent).isComposing) return;
+    const input = event.currentTarget as HTMLInputElement;
+    draftTitle = Array.from(input.value).slice(0, 12).join("");
+    input.value = draftTitle;
+    if (errorText) errorText = "";
+  }
+
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
@@ -741,13 +749,11 @@
               id="folder-title-input"
               type="text"
               class="glass-input"
-              maxlength="12"
               placeholder="Название папки"
               bind:this={titleInputEl}
               bind:value={draftTitle}
-              oninput={() => {
-                if (errorText) errorText = "";
-              }}
+              oninput={updateDraftTitle}
+              oncompositionend={updateDraftTitle}
               autocomplete="off"
             />
 
@@ -992,6 +998,7 @@
     inset: 0;
     background: var(--scrim);
     animation: fm-backdrop-in 170ms ease both;
+    animation-duration: calc(170ms * var(--anim-speed-scale, 1));
   }
 
   .fm-modal {
@@ -1008,6 +1015,7 @@
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
     animation: fm-modal-in 220ms var(--ease-out-expo) both;
+    animation-duration: calc(220ms * var(--anim-speed-scale, 1));
   }
 
   @keyframes fm-backdrop-in {
@@ -1588,6 +1596,13 @@
   :global(:root[data-theme="light"]) .picker-row:hover {
     background: rgb(15 23 42 / 5%);
     border-color: rgb(15 23 42 / 9%);
+  }
+
+  :global(:root[data-reduced-motion="true"]) .backdrop,
+  :global(:root[data-reduced-motion="true"]) .fm-modal,
+  :global(:root[data-reduced-motion="true"]) .fm-modal * {
+    animation: none !important;
+    transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

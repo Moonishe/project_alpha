@@ -696,10 +696,10 @@
     margin-bottom: 0;
     border: none;
     border-radius: 22px;
-    background: var(--glass-bg-elevated);
+    background-color: var(--glass-bg-elevated);
     overflow: visible;
     transform-origin: var(--menu-origin, top left);
-    animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: menu-pop calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .strip.glass-surface:not(.scrollable) > .emoji {
@@ -726,7 +726,7 @@
   }
 
   .strip.glass-surface > .emoji {
-    animation: menu-content-fade 130ms ease-out both;
+    animation: menu-content-fade calc(130ms * var(--anim-speed-scale, 1)) ease-out both;
   }
 
   .quick-bar.glass-surface {
@@ -741,9 +741,9 @@
     gap: 2px;
     padding: 4px 6px;
     border-radius: 18px;
-    background: var(--glass-bg-elevated);
+    background-color: var(--glass-bg-elevated);
     transform-origin: var(--menu-origin, top left);
-    animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: menu-pop calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .quick-btn {
@@ -786,9 +786,9 @@
     flex-direction: column;
     padding: 0;
     border-radius: 18px;
-    background: var(--glass-bg-elevated);
+    background-color: var(--glass-bg-elevated);
     transform-origin: var(--menu-origin, top left);
-    animation: menu-pop 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: menu-pop calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .menu-items-scroll {
@@ -802,7 +802,7 @@
     display: flex;
     flex-direction: column;
     padding: 4px;
-    animation: menu-content-fade 130ms ease-out both;
+    animation: menu-content-fade calc(130ms * var(--anim-speed-scale, 1)) ease-out both;
   }
 
   .menu-hover-pill {

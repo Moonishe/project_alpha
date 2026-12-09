@@ -73,12 +73,14 @@
     </mask>
   </defs>
 
-  <g class="pw-eye-body" mask="url(#{maskId})">
-    <path
-      class="pw-eye-contour"
-      d="M2.5 12s3.5-6.25 9.5-6.25S21.5 12 21.5 12s-3.5 6.25-9.5 6.25S2.5 12 2.5 12Z"
-    />
-    <circle class="pw-eye-iris" cx="12" cy="12" r="3" />
+  <g mask="url(#{maskId})">
+    <g class="pw-eye-body">
+      <path
+        class="pw-eye-contour"
+        d="M2.5 12s3.5-6.25 9.5-6.25S21.5 12 21.5 12s-3.5 6.25-9.5 6.25S2.5 12 2.5 12Z"
+      />
+      <circle class="pw-eye-iris" cx="12" cy="12" r="3" />
+    </g>
   </g>
 
   <line
@@ -131,13 +133,16 @@
     opacity: 0;
     transition:
       stroke-dashoffset calc(230ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
-      opacity calc(110ms * var(--anim-speed-scale, 1)) ease;
+      opacity calc(110ms * var(--anim-speed-scale, 1)) ease calc(100ms * var(--anim-speed-scale, 1));
   }
 
   .pw-eye.is-revealed .pw-eye-slash,
   .pw-eye.is-revealed .pw-eye-slash-cut {
     stroke-dashoffset: 0;
     opacity: 1;
+    transition:
+      stroke-dashoffset calc(230ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
+      opacity calc(110ms * var(--anim-speed-scale, 1)) ease 0ms;
   }
 
   .pw-eye.blink-a .pw-eye-body {
@@ -178,10 +183,14 @@
     }
   }
 
-  :global(:root[data-reduced-motion="true"]) .pw-eye-body,
-  :global(:root[data-reduced-motion="true"]) .pw-eye-iris,
-  :global(:root[data-reduced-motion="true"]) .pw-eye-slash,
-  :global(:root[data-reduced-motion="true"]) .pw-eye-slash-cut {
+  :global(
+    :root:is(
+      [data-reduced-motion="true"],
+      [data-eco="true"],
+      [data-bg-idle="true"],
+      [data-hq="false"]
+    )
+  ) :is(.pw-eye-body, .pw-eye-iris, .pw-eye-slash, .pw-eye-slash-cut) {
     animation: none !important;
     transition: none !important;
   }
