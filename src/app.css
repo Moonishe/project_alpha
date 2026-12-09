@@ -1937,6 +1937,14 @@ button.pref-row:active:not(:disabled),
   width: 100%;
 }
 
+.pref-grid-2 .pref-row .os-select,
+.pref-grid-3 .pref-row .os-select {
+  width: auto;
+  min-width: 148px;
+  max-width: 240px;
+  flex-shrink: 0;
+}
+
 .os-input {
   width: 100%;
   padding: 6px 9px;
