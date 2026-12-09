@@ -9,15 +9,14 @@ use crate::config::{self, ApiKeys, LoadedKeys};
 use crate::error::UiError;
 
 pub const LEGACY_APP_ID: &str = "app.kyus.desktop";
-pub const LEGACY_APP_IDS: [(&str, &str); 2] = [
+pub const LEGACY_APP_IDS: [(&str, &str); 1] = [
     (LEGACY_APP_ID, ".legacy_profile_migrated_kyus"),
-    ("app.oxigram.desktop", ".legacy_profile_migrated"),
 ];
 #[cfg(test)]
 const MARKER_FILE: &str = ".legacy_profile_migrated";
 const MARKER_VERSION: &str = "4";
 const TARGET_DB: &str = "project_alpha.db";
-const ALL_DB_NAMES: [&str; 4] = ["project_alpha.db", "kyus.db", "oxigram.db", "session.sqlite3"];
+const ALL_DB_NAMES: [&str; 3] = ["project_alpha.db", "kyus.db", "session.sqlite3"];
 const CONFIG_FILES: [&str; 4] = ["config.json", "keys.json", "settings.json", "security.json"];
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -507,7 +506,7 @@ fn migration_db(dirs: &[&Path]) -> Result<Option<std::path::PathBuf>, UiError> {
         if target.is_file() {
             return Ok(Some(target));
         }
-        let legacy_found: Vec<PathBuf> = ["kyus.db", "oxigram.db", "session.sqlite3"]
+        let legacy_found: Vec<PathBuf> = ["kyus.db", "session.sqlite3"]
             .into_iter()
             .map(|name| dir.join(name))
             .filter(|p| p.is_file())
@@ -922,11 +921,11 @@ mod tests {
     }
 
     #[test]
-    fn imports_oxigram_slots_with_uncheckpointed_wal_and_rewrites_media_paths() {
+    fn imports_legacy_slots_with_uncheckpointed_wal_and_rewrites_media_paths() {
         let root = tmp_dir("disjoint-wal");
         let src_cfg = root.join("src_cfg");
         let src_data = root.join("src_data");
-        let src_cache = root.join("app.oxigram.desktop");
+        let src_cache = root.join("app.kyus.desktop");
         let dst_cfg = root.join("dst_cfg");
         let dst_data = root.join("dst_data");
         let dst_cache = root.join("app.project-alpha.desktop");
@@ -949,10 +948,10 @@ mod tests {
             .join("media/slot1/deleted_media/1/11.jpg")
             .to_string_lossy()
             .into_owned();
-        let db_path = src_data.join("accounts/slot1/oxigram.db");
+        let db_path = src_data.join("accounts/slot1/kyus.db");
         create_messages_db(&db_path, &legacy_media);
 
-        // Hold a reader open and disable autocheckpoint so row id=11 lives ONLY inside oxigram.db-wal.
+        // Hold a reader open and disable autocheckpoint so row id=11 lives ONLY inside kyus.db-wal.
         let writer = rusqlite::Connection::open(&db_path).unwrap();
         let reader = rusqlite::Connection::open(&db_path).unwrap();
         let _: i64 = reader.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
@@ -963,14 +962,14 @@ mod tests {
                 [wal_media],
             )
             .unwrap();
-        assert!(src_data.join("accounts/slot1/oxigram.db-wal").is_file());
+        assert!(src_data.join("accounts/slot1/kyus.db-wal").is_file());
 
         fs::create_dir_all(src_data.join("accounts/slot_raw")).unwrap();
-        fs::write(src_data.join("accounts/slot_raw/oxigram.db"), b"raw-db").unwrap();
-        fs::write(src_data.join("accounts/slot_raw/oxigram.db-wal"), b"wal-bytes").unwrap();
+        fs::write(src_data.join("accounts/slot_raw/kyus.db"), b"raw-db").unwrap();
+        fs::write(src_data.join("accounts/slot_raw/kyus.db-wal"), b"wal-bytes").unwrap();
 
         fs::create_dir_all(src_data.join("accounts/slot2")).unwrap();
-        fs::write(src_data.join("accounts/slot2/oxigram.db"), b"stale-slot2").unwrap();
+        fs::write(src_data.join("accounts/slot2/kyus.db"), b"stale-slot2").unwrap();
 
         fs::create_dir_all(dst_data.join("accounts/slot2")).unwrap();
         fs::write(dst_data.join("accounts/slot2/project_alpha.db"), b"existing-slot2").unwrap();
@@ -993,7 +992,7 @@ mod tests {
         assert_eq!(report.copied_configs, vec!["keys.json".to_string()]);
 
         assert!(dst_data.join("accounts/slot1/project_alpha.db").is_file());
-        assert!(!dst_data.join("accounts/slot1/oxigram.db").exists());
+        assert!(!dst_data.join("accounts/slot1/kyus.db").exists());
         assert_eq!(
             fs::read(dst_data.join("accounts/slot_raw/project_alpha.db-wal")).unwrap(),
             b"wal-bytes"
@@ -1039,7 +1038,7 @@ mod tests {
 
         fs::create_dir_all(&src_cfg).unwrap();
         fs::create_dir_all(src_data.join("accounts/slot1")).unwrap();
-        fs::write(src_data.join("accounts/slot1/oxigram.db"), b"slot1-db").unwrap();
+        fs::write(src_data.join("accounts/slot1/kyus.db"), b"slot1-db").unwrap();
         fs::create_dir_all(src_cache.join("media/slot1")).unwrap();
         fs::write(src_cache.join("media/slot1/pic.jpg"), b"img1").unwrap();
 
@@ -1086,7 +1085,7 @@ mod tests {
         )
         .unwrap();
         fs::create_dir_all(src_data.join("accounts/101")).unwrap();
-        fs::write(src_data.join("accounts/101/oxigram.db"), b"old").unwrap();
+        fs::write(src_data.join("accounts/101/kyus.db"), b"old").unwrap();
 
         let err = migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
             .unwrap_err();
@@ -1098,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_flat_oxigram_db_and_upgrades_broken_v1_marker_slots() {
+    fn imports_flat_legacy_db_and_upgrades_broken_v1_marker_slots() {
         let root = tmp_dir("flat-and-v1");
         let src_cfg = root.join("src_cfg");
         let src_data = root.join("src_data");
@@ -1113,7 +1112,7 @@ mod tests {
         fs::write(dst_data.join(MARKER_FILE), b"1").unwrap();
 
         let flat_media = src_cache.join("media/deleted_media/2/9.jpg").to_string_lossy().into_owned();
-        create_messages_db(&src_data.join("oxigram.db"), &flat_media);
+        create_messages_db(&src_data.join("kyus.db"), &flat_media);
         fs::create_dir_all(src_cache.join("media/files")).unwrap();
         fs::write(src_cache.join("media/files/a.bin"), b"payload").unwrap();
 
@@ -1148,8 +1147,8 @@ mod tests {
         fs::create_dir_all(&src2_cfg).unwrap();
         fs::create_dir_all(&src2_cache).unwrap();
         fs::create_dir_all(dst2_data.join("accounts/777")).unwrap();
-        fs::write(src2_data.join("accounts/777/oxigram.db"), b"slot777").unwrap();
-        fs::write(dst2_data.join("accounts/777/oxigram.db"), b"slot777").unwrap();
+        fs::write(src2_data.join("accounts/777/kyus.db"), b"slot777").unwrap();
+        fs::write(dst2_data.join("accounts/777/kyus.db"), b"slot777").unwrap();
         fs::write(dst2_data.join(MARKER_FILE), b"1").unwrap();
 
         let rep2 = migrate_from_roots(
@@ -1163,7 +1162,7 @@ mod tests {
         .unwrap();
         assert_eq!(rep2.migrated_slots, vec!["777".to_string()]);
         assert!(dst2_data.join("accounts/777/project_alpha.db").is_file());
-        assert!(!dst2_data.join("accounts/777/oxigram.db").exists());
+        assert!(!dst2_data.join("accounts/777/kyus.db").exists());
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
@@ -1183,7 +1182,7 @@ mod tests {
         fs::create_dir_all(src_data.join("accounts/live1")).unwrap();
         fs::create_dir_all(&src_cache).unwrap();
 
-        let src_db = src_data.join("accounts/live1/oxigram.db");
+        let src_db = src_data.join("accounts/live1/kyus.db");
         let live_conn = rusqlite::Connection::open(&src_db).unwrap();
         live_conn
             .execute_batch(
@@ -1203,7 +1202,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            src_data.join("accounts/live1/oxigram.db-wal").is_file(),
+            src_data.join("accounts/live1/kyus.db-wal").is_file(),
             "committed row should live in WAL before snapshot"
         );
 
@@ -1260,7 +1259,7 @@ mod tests {
     #[test]
     fn config_publication_never_replaces_an_existing_file() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-config-{}-{}",
+            "project-alpha-config-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1282,7 +1281,7 @@ mod tests {
     #[test]
     fn publish_no_clobber_fallback_never_overwrites_existing_dst() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!(
-            "oxigram-fallback-{}-{}",
+            "project-alpha-fallback-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1320,7 +1319,7 @@ mod tests {
             br#"{"api_id":123456,"api_hash":"0123456789abcdef0123456789abcdef"}"#,
         )
         .unwrap();
-        create_messages_db(&src_data.join("oxigram.db"), "/old/m.jpg");
+        create_messages_db(&src_data.join("kyus.db"), "/old/m.jpg");
 
         let report =
             migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
@@ -1337,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_accounts_zero_dir_does_not_block_flat_oxigram_db_migration() {
+    fn empty_accounts_zero_dir_does_not_block_flat_legacy_db_migration() {
         let root = tmp_dir("empty-accounts-0");
         let src_cfg = root.join("src_cfg");
         let src_data = root.join("src_data");
@@ -1349,7 +1348,7 @@ mod tests {
         fs::create_dir_all(&src_cfg).unwrap();
         fs::create_dir_all(src_data.join("accounts/0")).unwrap();
         fs::create_dir_all(dst_data.join("accounts/0")).unwrap();
-        create_messages_db(&src_data.join("oxigram.db"), "/old/m.jpg");
+        create_messages_db(&src_data.join("kyus.db"), "/old/m.jpg");
 
         let report =
             migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
@@ -1381,7 +1380,7 @@ mod tests {
         fs::write(dst_data.join("accounts/0/.local-only"), b"keep-me").unwrap();
         // #008: Stray appearance.json in slot 1 must not block flat DB import.
         fs::write(dst_data.join("accounts/1/appearance.json"), b"{}").unwrap();
-        create_messages_db(&src_data.join("oxigram.db"), "/old/m.jpg");
+        create_messages_db(&src_data.join("kyus.db"), "/old/m.jpg");
 
         let report =
             migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
@@ -1434,19 +1433,16 @@ mod tests {
     }
 
     #[test]
-    fn kyus_conflict_never_falls_through_or_resurrects_oxigram() {
-        // (a) Conflict in newer `app.kyus.desktop` must propagate error, never fall through.
+    fn kyus_db_conflict_rejects_migration_cleanly() {
+        // Multiple legacy DBs in the same slot must propagate MIGRATION_DB_CONFLICT.
         let root = tmp_dir("kyus-conflict-no-fallthrough");
         let cfg_root = root.join("cfg");
         let data_root = root.join("data");
         let cache_root = root.join("cache");
         let kyus_data = data_root.join("app.kyus.desktop");
-        let oxi_data = data_root.join("app.oxigram.desktop");
         fs::create_dir_all(kyus_data.join("accounts/1")).unwrap();
-        fs::create_dir_all(oxi_data.join("accounts/1")).unwrap();
         create_messages_db(&kyus_data.join("accounts/1/kyus.db"), "/k.jpg");
-        create_messages_db(&kyus_data.join("accounts/1/oxigram.db"), "/o.jpg");
-        create_messages_db(&oxi_data.join("accounts/1/oxigram.db"), "/stale.jpg");
+        create_messages_db(&kyus_data.join("accounts/1/session.sqlite3"), "/s.jpg");
 
         let dst_cfg = cfg_root.join("app.project-alpha.desktop");
         let dst_data = data_root.join("app.project-alpha.desktop");
@@ -1455,28 +1451,6 @@ mod tests {
         assert_eq!(err.code, "MIGRATION_DB_CONFLICT");
         assert!(!dst_data.join("accounts/1/project_alpha.db").exists());
         let _ = fs::remove_dir_all(&root);
-
-        // (b) When `app.kyus.desktop` succeeds, deleted slot from older `oxigram` is NOT resurrected.
-        let root2 = tmp_dir("kyus-no-resurrect");
-        let cfg2 = root2.join("cfg");
-        let data2 = root2.join("data");
-        let cache2 = root2.join("cache");
-        fs::create_dir_all(data2.join("app.kyus.desktop/accounts/1")).unwrap();
-        fs::create_dir_all(data2.join("app.oxigram.desktop/accounts/1")).unwrap();
-        fs::create_dir_all(data2.join("app.oxigram.desktop/accounts/99")).unwrap();
-        create_messages_db(&data2.join("app.kyus.desktop/accounts/1/kyus.db"), "/k.jpg");
-        create_messages_db(&data2.join("app.oxigram.desktop/accounts/99/oxigram.db"), "/del.jpg");
-
-        let dst2_data = data2.join("app.project-alpha.desktop");
-        let rep = migrate_legacy_profile(
-            &cfg2.join("app.project-alpha.desktop"),
-            &dst2_data,
-            &cache2.join("app.project-alpha.desktop"),
-        )
-        .unwrap();
-        assert_eq!(rep.migrated_slots, vec!["1"]);
-        assert!(!dst2_data.join("accounts/99").exists(), "deleted slot 99 must not resurrect");
-        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]
