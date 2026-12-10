@@ -19,8 +19,6 @@ const STORAGE_PREFIX = "project_alpha.win.";
 const RESIZE_DIRS: readonly ResizeDir[] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 const DEFAULT_MIN_WIDTH = 280;
 const DEFAULT_MIN_HEIGHT = 180;
-const MIN_HEADER_VISIBLE_X = 8;
-const MIN_HEADER_VISIBLE_Y = 8;
 const INTERACTIVE_SELECTOR =
   "button, input, textarea, select, a, label, [role='button'], .ox-fw-handle";
 
@@ -95,6 +93,7 @@ export function floatingWindow(
   };
 
   let rect: Rect | null = null;
+  let preferredRect: Rect | null = null;
 
   let activeMode: "drag" | "resize" | null = null;
   let activeDir: ResizeDir | null = null;
@@ -125,13 +124,10 @@ export function floatingWindow(
     const { minW, minH, maxW, maxH } = sizeBounds();
     const w = clamp(candidate.w, minW, maxW);
     const h = clamp(candidate.h, minH, maxH);
-    const keepX = Math.min(48, Math.max(MIN_HEADER_VISIBLE_X, w));
-    const minX = keepX - w;
-    const maxX = Math.max(minX, vw - keepX);
-    const headHeight = dragHead?.getBoundingClientRect().height ?? 0;
-    const keepY = Math.max(MIN_HEADER_VISIBLE_Y, Math.min(36, headHeight || 36));
+    const minX = 0;
+    const maxX = Math.max(minX, vw - w);
     const minY = 0;
-    const maxY = Math.max(minY, vh - keepY);
+    const maxY = Math.max(minY, vh - h);
     return {
       x: clamp(candidate.x, minX, maxX),
       y: clamp(candidate.y, minY, maxY),
@@ -189,11 +185,12 @@ export function floatingWindow(
   }
 
   function persist(): void {
-    writeStoredState(options.key, rect);
+    writeStoredState(options.key, preferredRect ?? rect);
   }
 
   function resetAll(): void {
     rect = null;
+    preferredRect = null;
     clearRectStyles();
     removeStoredState(options.key);
   }
@@ -202,6 +199,7 @@ export function floatingWindow(
     const stored = readStoredState(key);
     if (!stored) {
       rect = null;
+      preferredRect = null;
       clearRectStyles();
       return;
     }
@@ -215,10 +213,12 @@ export function floatingWindow(
       typeof stored.h === "number" &&
       Number.isFinite(stored.h)
     ) {
-      rect = clampRectToViewport({ x: stored.x, y: stored.y, w: stored.w, h: stored.h });
+      preferredRect = { x: stored.x, y: stored.y, w: stored.w, h: stored.h };
+      rect = clampRectToViewport(preferredRect);
       applyRect();
     } else {
       rect = null;
+      preferredRect = null;
       clearRectStyles();
     }
   }
@@ -320,6 +320,7 @@ export function floatingWindow(
     }
 
     if (activeMode === "resize" && activeDir) {
+      const { vw, vh } = viewportSize();
       const { minW, minH, maxW, maxH } = sizeBounds();
       let nextX = startRect.x;
       let nextY = startRect.y;
@@ -327,14 +328,19 @@ export function floatingWindow(
       let nextH = startRect.h;
 
       if (activeDir.includes("e")) {
-        nextW = clamp(startRect.w + dx, minW, maxW);
+        nextW = clamp(startRect.w + dx, minW, Math.min(maxW, Math.max(minW, vw - startRect.x)));
       }
       if (activeDir.includes("s")) {
-        nextH = clamp(startRect.h + dy, minH, maxH);
+        nextH = clamp(startRect.h + dy, minH, Math.min(maxH, Math.max(minH, vh - startRect.y)));
       }
       if (activeDir.includes("w")) {
+        const rightEdgeX = startRect.x + startRect.w;
         nextW = clamp(startRect.w - dx, minW, maxW);
-        nextX = startRect.x + (startRect.w - nextW);
+        nextX = rightEdgeX - nextW;
+        if (nextX < 0) {
+          nextX = 0;
+          nextW = clamp(rightEdgeX, minW, maxW);
+        }
       }
       if (activeDir.includes("n")) {
         const rightBottomY = startRect.y + startRect.h;
@@ -367,14 +373,14 @@ export function floatingWindow(
     activeDir = null;
     activePointerId = null;
     node.classList.remove("ox-fw-dragging");
+    if (rect) preferredRect = { ...rect };
     persist();
   }
 
   function onWindowResize(): void {
     if (!rect) return;
-    rect = clampRectToViewport(rect);
+    rect = clampRectToViewport(preferredRect ?? rect);
     applyRect();
-    persist();
   }
 
   function syncHandlesScroll(): void {
@@ -434,7 +440,7 @@ export function floatingWindow(
       if (options.key !== prevKey) {
         loadFromStorage(options.key);
       } else if (rect) {
-        rect = clampRectToViewport(rect);
+        rect = clampRectToViewport(preferredRect ?? rect);
         applyRect();
       }
       syncHandlesScroll();
