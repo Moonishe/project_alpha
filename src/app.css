@@ -926,14 +926,15 @@
   --irid-violet: rgb(148 108 255 / 8%);
 }
 
-/* Eco / Blur-idle / Low-quality / Reduced-transparency solid fallbacks (override [data-theme][data-glass]) */
-:root:is([data-eco="true"], [data-bg-idle="true"]),
+/* Eco (minimized/hidden) / Low-quality / Reduced-transparency solid fallbacks (override [data-theme][data-glass]).
+ * Intentionally does NOT match [data-bg-idle="true"] so unfocused visible windows never flash on Alt+Tab. */
+:root[data-eco="true"],
 :root[data-hq="false"],
-:root:is([data-eco="true"], [data-bg-idle="true"])[data-glass],
+:root[data-eco="true"][data-glass],
 :root[data-hq="false"][data-glass],
-:root[data-theme]:is([data-eco="true"], [data-bg-idle="true"]),
+:root[data-theme][data-eco="true"],
 :root[data-theme][data-hq="false"],
-:root[data-theme]:is([data-eco="true"], [data-bg-idle="true"])[data-glass],
+:root[data-theme][data-eco="true"][data-glass],
 :root[data-theme][data-hq="false"][data-glass] {
   --glass-bg: var(--glass-panel-solid);
   --glass-bg-elevated: var(--glass-panel-solid);
@@ -944,16 +945,16 @@
   --icon-pixel-shadow: none;
 }
 
-:root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]),
+:root[data-theme="light"][data-eco="true"],
 :root[data-theme="light"][data-hq="false"],
-:root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"])[data-glass],
+:root[data-theme="light"][data-eco="true"][data-glass],
 :root[data-theme="light"][data-hq="false"][data-glass] {
   --contour-edge: var(--border);
 }
 
-:is([data-eco="true"], [data-bg-idle="true"]) .glass-surface,
+[data-eco="true"] .glass-surface,
 [data-hq="false"] .glass-surface,
-:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel,
+[data-eco="true"] .glass-panel,
 [data-hq="false"] .glass-panel {
   background: var(--glass-panel-solid) !important;
   background-image: none !important;
@@ -965,7 +966,7 @@
   -webkit-backdrop-filter: none !important;
 }
 
-:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel-static,
+[data-eco="true"] .glass-panel-static,
 [data-hq="false"] .glass-panel-static {
   background: var(--glass-panel-solid) !important;
   background-image: none !important;
@@ -975,25 +976,25 @@
   -webkit-backdrop-filter: none !important;
 }
 
-:is([data-eco="true"], [data-bg-idle="true"]) .glass-surface::after,
-:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel::before,
-:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel::after,
+[data-eco="true"] .glass-surface::after,
+[data-eco="true"] .glass-panel::before,
+[data-eco="true"] .glass-panel::after,
 [data-hq="false"] .glass-surface::after,
 [data-hq="false"] .glass-panel::before,
 [data-hq="false"] .glass-panel::after {
   display: none;
 }
 
-:root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]) .glass-surface,
+:root[data-theme="light"][data-eco="true"] .glass-surface,
 :root[data-theme="light"][data-hq="false"] .glass-surface,
-:root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel,
+:root[data-theme="light"][data-eco="true"] .glass-panel,
 :root[data-theme="light"][data-hq="false"] .glass-panel {
   box-shadow:
     var(--glass-shadow),
     inset 0 0 0 1px var(--border);
 }
 
-:root[data-theme="light"]:is([data-eco="true"], [data-bg-idle="true"]) .glass-panel-static,
+:root[data-theme="light"][data-eco="true"] .glass-panel-static,
 :root[data-theme="light"][data-hq="false"] .glass-panel-static {
   border-color: var(--border);
 }

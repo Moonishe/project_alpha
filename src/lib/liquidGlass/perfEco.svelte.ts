@@ -7,7 +7,7 @@
 
 import { pageVisible } from "../viewport.svelte";
 import { evictUnreferencedAvatars } from "../ipc";
-import { evictAllGlass, refreshAllGlass, trimGlassCaches } from "./optics";
+import { evictAllGlass, refreshAllGlass } from "./optics";
 import { pauseAllSprings } from "./spring";
 import { pauseAllOverscrolls } from "./overscroll";
 
@@ -22,6 +22,7 @@ function applyEcoState(): void {
   const nextEco = !pageVisible() || rustMinimized;
   const nextBgIdle = rustBgIdle;
   const nextSuspended = nextEco || nextBgIdle;
+  const wasEco = currentEco;
   const wasSuspended = currentSuspended;
 
   currentEco = nextEco;
@@ -35,11 +36,16 @@ function applyEcoState(): void {
   if (dataset.bgIdle !== nextBgStr) dataset.bgIdle = nextBgStr;
 
   if (nextSuspended && !wasSuspended) {
-    evictAllGlass();
     pauseAllSprings();
     pauseAllOverscrolls();
+  }
+  // Only evict glass SVG filters and avatars when the window is actually hidden
+  // or minimized (`eco`). Doing this on mere Alt+Tab (`bg-idle`) causes visible
+  // icon/glass flickering and full-UI re-rasterization when focus returns.
+  if (nextEco && !wasEco) {
+    evictAllGlass();
     evictUnreferencedAvatars();
-  } else if (!nextSuspended && wasSuspended) {
+  } else if (!nextEco && wasEco) {
     refreshAllGlass();
   }
 }
@@ -48,12 +54,6 @@ function applyEcoState(): void {
 export function initPerfEco(): () => void {
   let disposed = false;
   const unlisteners: Array<() => void> = [];
-
-  if (typeof window !== "undefined") {
-    const onBlur = () => trimGlassCaches();
-    window.addEventListener("blur", onBlur);
-    unlisteners.push(() => window.removeEventListener("blur", onBlur));
-  }
 
   applyEcoState();
 
@@ -100,7 +100,7 @@ export function initPerfEco(): () => void {
   return () => {
     if (disposed) return;
     disposed = true;
-    const wasSuspended = currentSuspended;
+    const wasEco = currentEco;
     stopEffect();
     rustMinimized = false;
     rustBgIdle = false;
@@ -111,7 +111,7 @@ export function initPerfEco(): () => void {
       document.documentElement.dataset.eco = "false";
       document.documentElement.dataset.bgIdle = "false";
     }
-    if (wasSuspended) {
+    if (wasEco) {
       refreshAllGlass();
     }
     for (const unlisten of unlisteners.splice(0)) {

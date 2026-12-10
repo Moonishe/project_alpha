@@ -7170,10 +7170,10 @@ fn account_slots(data_dir: &Path) -> Vec<String> {
                 .is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
         })
         .filter(|entry| {
-            !entry
+            entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.starts_with(PENDING_PREFIX))
+                .is_some_and(|name| !name.starts_with(PENDING_PREFIX) && validate_slot(name).is_ok())
         })
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect()
@@ -12202,6 +12202,21 @@ mod tests {
         std::fs::write(media.join("files").join("1_2.mp4"), b"123456").unwrap();
         std::fs::write(media.join("deleted_media").join("7").join("9.jpg"), b"0123456789").unwrap();
         assert_eq!(dir_size(&media), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_slots_ignores_migrating_and_invalid_directories() {
+        let dir = tree("slots-filter");
+        let data = dir.join("data");
+        let accounts = data.join(ACCOUNTS_DIR);
+        std::fs::create_dir_all(accounts.join("1930060042")).unwrap();
+        std::fs::create_dir_all(accounts.join(".migrating-1930060042")).unwrap();
+        std::fs::create_dir_all(accounts.join(".migrating-5692915363")).unwrap();
+        std::fs::create_dir_all(accounts.join("pending-1")).unwrap();
+        let mut slots = account_slots(&data);
+        slots.sort();
+        assert_eq!(slots, vec!["1930060042".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

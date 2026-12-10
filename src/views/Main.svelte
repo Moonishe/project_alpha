@@ -218,7 +218,11 @@
   }
 
   onMount(() => {
+    let lastFocusRefreshAt = 0;
     const refresh = () => {
+      const now = Date.now();
+      if (lastFocusRefreshAt > 0 && now - lastFocusRefreshAt < 30_000) return;
+      lastFocusRefreshAt = now;
       void refreshExteraBadges();
       void syncSystemAccentIfEnabled();
     };
