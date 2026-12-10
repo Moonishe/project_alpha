@@ -1,7 +1,12 @@
 import { fireEvent, render } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import SidebarUpdateCard from "../SidebarUpdateCard.svelte";
-import { markVersionSeen, readLastSeenVersion, shouldShowWhatsNew } from "../changelog";
+import {
+  compareDisplayVersions,
+  markVersionSeen,
+  readLastSeenVersion,
+  shouldShowWhatsNew,
+} from "../changelog";
 import { formatBytesRu, updater, type UpdateRelease } from "../updater.svelte";
 
 const SAMPLE_RELEASE: UpdateRelease = {
@@ -122,5 +127,23 @@ describe("SidebarUpdateCard", () => {
     markVersionSeen("0.0.0.1");
     expect(readLastSeenVersion()).toBe("0.0.0.2");
     expect(shouldShowWhatsNew("0.0.0.2")).toBe(false);
+  });
+
+  it("switches strictly between stable and unstable channels, clearing stale offers, and orders unstable versions", async () => {
+    expect(compareDisplayVersions("0.0.1-unstable.2", "0.0.1-unstable.1")).toBeGreaterThan(0);
+    expect(compareDisplayVersions("0.0.1-unstable.10", "0.0.1-unstable.2")).toBeGreaterThan(0);
+    expect(compareDisplayVersions("0.0.1", "0.0.1-unstable.9")).toBeGreaterThan(0);
+
+    await updater.setChannel("unstable");
+    updater.setStateForTest({
+      kind: "ready_to_install",
+      release: SAMPLE_RELEASE,
+      attemptId: "att-ch",
+    });
+    const switched = await updater.setChannel("stable");
+    expect(switched).toBe(true);
+    expect(updater.channel).toBe("stable");
+    expect(updater.state.kind).toBe("idle");
+    await updater.setChannel("unstable");
   });
 });

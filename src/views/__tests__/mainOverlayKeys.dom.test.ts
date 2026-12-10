@@ -208,6 +208,41 @@ describe("modal overlays own the keyboard", () => {
     expect(document.querySelector(".chat")).not.toBeNull();
     expect(dialogRow("Alice").classList.contains("active")).toBe(true);
   });
+
+  it("allows dragging and restoring the chat list sidebar well beyond 460px and preserves preference on no-movement click", async () => {
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true, writable: true });
+    localStorage.setItem("project_alpha.infoDocked", "0");
+    localStorage.setItem("project_alpha.sidebarWidth", "820");
+    try {
+      mountMain();
+      await settle();
+      const grip = document.querySelector<HTMLElement>(".grip");
+      expect(grip).not.toBeNull();
+      expect(Number(grip!.getAttribute("aria-valuenow"))).toBe(820);
+      expect(Number(grip!.getAttribute("aria-valuemax"))).toBeGreaterThan(820);
+
+      // Drag grip further right to 900px (floating inset = 8px -> clientX = 908).
+      await fireEvent.pointerDown(grip!, { button: 0, pointerId: 1, clientX: 828 });
+      await fireEvent.pointerMove(grip!, { pointerId: 1, clientX: 908 });
+      await fireEvent.pointerUp(grip!, { pointerId: 1, clientX: 908 });
+      await settle();
+      expect(Number(grip!.getAttribute("aria-valuenow"))).toBe(900);
+      expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("900");
+
+      // Shrink window so 900px is clamped, then click grip without moving — saved 900px must survive.
+      Object.defineProperty(window, "innerWidth", { value: 1000, configurable: true, writable: true });
+      window.dispatchEvent(new Event("resize"));
+      await settle();
+      expect(Number(grip!.getAttribute("aria-valuenow"))).toBeLessThan(900);
+      await fireEvent.pointerDown(grip!, { button: 0, pointerId: 2, clientX: 600 });
+      await fireEvent.pointerUp(grip!, { pointerId: 2, clientX: 600 });
+      await settle();
+      expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("900");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: prevWidth, configurable: true, writable: true });
+    }
+  });
 });
 
 describe("Chat layers under an emoji picker", () => {

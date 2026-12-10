@@ -133,6 +133,7 @@
   const isTauriRuntime = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   let storiesGroups = $state.raw<PeerStoryGroup[]>([]);
   let activeStoryPeerId = $state<number | null>(null);
+  let activeStoryScope = $state<"main" | "archive">("main");
   let ownQrOpen = $state(false);
   const cloudDraftTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; flush: () => void }>();
   const localTouchedDraftKeys = new Set<string>();
@@ -1855,12 +1856,13 @@
   const COMPACT_W = 76;
   const MIN_W = 280;
   const SIDE_RAIL_MIN_W = 340;
-  const MAX_W = 460;
+  const MAX_W = 1200;
   const DEFAULT_W = 360;
   const SNAP_W = 200;
   const SNAP_COLLAPSE_W = 190;
   const SNAP_EXPAND_W = 216;
-  const MIN_CHAT_W = 360;
+  const MIN_CHAT_W = 320;
+  const MAX_SIDEBAR_SHARE = 0.75;
   const KEY_STEP = 16;
 
   let folders = $state.raw<Folder[]>([]);
@@ -1927,10 +1929,26 @@
   let morphTimer: ReturnType<typeof setTimeout> | null = null;
   let lastCompact = loadWidth() < SNAP_W;
 
+  function sidebarBudget(room: number, dockOpen: boolean): number {
+    const floatingGeometry = room >= 680;
+    const padding = floatingGeometry ? 16 : 0;
+    const gaps = floatingGeometry ? (dockOpen ? 16 : 8) : 0;
+    return room - padding - gaps - (dockOpen ? DOCK_W : 0);
+  }
+
+  function expandedSidebarCap(room: number, dockOpen: boolean): number {
+    const pairRoom = sidebarBudget(room, dockOpen);
+    return Math.min(
+      MAX_W,
+      pairRoom - MIN_CHAT_W,
+      Math.max(460, Math.floor(pairRoom * MAX_SIDEBAR_SHARE)),
+    );
+  }
+
   /** Maps a requested width to a legal one: compact below the snap point or on narrow windows. */
-  function fit(raw: number, room: number): number {
+  function fit(raw: number, room: number, dockOpen: boolean): number {
     const minW = minSidebarW;
-    const cap = Math.min(MAX_W, room - MIN_CHAT_W);
+    const cap = expandedSidebarCap(room, dockOpen);
     const snap = resizing ? (lastCompact ? SNAP_EXPAND_W : SNAP_COLLAPSE_W) : SNAP_W;
     if (raw < snap || cap < minW) return COMPACT_W;
     return Math.max(COMPACT_W, Math.min(cap, Math.max(minW, raw)));
@@ -1991,9 +2009,42 @@
     else setDock(false);
   }
 
-  const sidebarW = $derived(fit(want, winW));
+  const sidebarCap = $derived(expandedSidebarCap(winW, dockId !== null));
+  const effectiveMaxSidebarW = $derived(sidebarCap < minSidebarW ? COMPACT_W : sidebarCap);
+  const sidebarW = $derived(fit(want, winW, dockId !== null));
+  const forumSidebarW = $derived(
+    Math.min(
+      Math.max(sidebarW, Math.min(230, Math.round(winW * 0.34))),
+      Math.max(COMPACT_W, sidebarBudget(winW, dockId !== null) - MIN_CHAT_W),
+    ),
+  );
   const compact = $derived(sidebarW <= COMPACT_W);
   const floating = $derived(!compact && winW >= 680);
+
+  const normalizedStories = $derived.by(() => {
+    if (storiesGroups.length === 0) return storiesGroups;
+    const byId = new Map<number, Dialog>();
+    for (const d of dialogs) byId.set(d.id, d);
+    return storiesGroups.map((grp) => {
+      const live = byId.get(grp.peerId);
+      if (!live) return grp;
+      const storiesHidden = Boolean(grp.storiesHidden);
+      return {
+        ...grp,
+        photoId: live.photoId ?? grp.photoId ?? null,
+        archived: live.archived,
+        muted: live.muted || storiesHidden,
+      };
+    });
+  });
+
+  const viewerStoryGroups = $derived.by(() =>
+    normalizedStories.filter((grp) => {
+      if (!grp.items || grp.items.length === 0) return false;
+      if (activeStoryScope === "archive") return grp.archived === true;
+      return grp.archived === false && !grp.storiesHidden;
+    }),
+  );
 
   $effect(() => {
     const currentCompact = compact;
@@ -2016,24 +2067,40 @@
     }
   }
 
+  let dragMoved = false;
+  let dragStartX = 0;
+
   function dragStart(event: PointerEvent) {
     if (event.button !== 0) return;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    try {
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic PointerEvents in unit tests may not have an active pointerId.
+    }
+    dragMoved = false;
+    dragStartX = event.clientX;
     resizing = true;
   }
 
   function dragMove(event: PointerEvent) {
     if (!resizing) return;
+    if (!dragMoved && Math.abs(event.clientX - dragStartX) < 1) return;
+    dragMoved = true;
     const inset = floating ? 8 : 0;
     want = event.clientX - inset;
   }
 
   function dragEnd(event?: PointerEvent) {
     if (!resizing) return;
+    const didMove = dragMoved;
     const width = sidebarW;
     resizing = false;
-    want = width;
-    saveWidth();
+    dragMoved = false;
+    // Preserve clamped user preference if the grip was clicked without moving.
+    if (didMove) {
+      want = width;
+      saveWidth();
+    }
     const target = event?.currentTarget;
     if (target instanceof HTMLElement && document.activeElement === target) {
       target.blur();
@@ -2050,11 +2117,18 @@
     event.preventDefault();
     const delta = event.key === "ArrowRight" ? KEY_STEP : -KEY_STEP;
     if (compact) {
-      if (delta > 0) want = minSidebarW;
-    } else if (sidebarW + delta < minSidebarW) {
+      if (delta > 0 && sidebarCap >= minSidebarW) {
+        want = minSidebarW;
+        saveWidth();
+      }
+      return;
+    }
+    if (sidebarW + delta < minSidebarW) {
       want = COMPACT_W;
     } else {
-      want = Math.min(MAX_W, sidebarW + delta);
+      const next = Math.min(effectiveMaxSidebarW, sidebarW + delta);
+      if (next === sidebarW) return;
+      want = next;
     }
     saveWidth();
   }
@@ -3776,7 +3850,7 @@
   inert={appLocked || securityCurtain}
   aria-hidden={appLocked || securityCurtain ? "true" : undefined}
   style:--pill-dock-h={prefs.showPillStack && pillDockH > 0 ? `${pillDockH + 20}px` : "0px"}
-  style:grid-template-columns="{forumSidebarOpen && activeForum?.mode === 'ready' ? Math.max(sidebarW, Math.min(230, Math.round(winW * 0.34))) : sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
+  style:grid-template-columns="{forumSidebarOpen && activeForum?.mode === 'ready' ? forumSidebarW : sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
 >
   <aside class="glass-panel-static">
     {#if active && activeForum?.mode === "ready" && forumSidebarOpen && ForumSidebarLazy.current}
@@ -3849,8 +3923,9 @@
       onquickToggleGhost={() => void quickToggleGhostForActive()}
       ontoggleSpoilerChat={(pid, en) => void handleToggleSpoilerChat(pid, en)}
       onheaderHoldUnlock={() => void handleHeaderHoldUnlock()}
-      stories={storiesGroups}
-      onopenstory={(pid) => {
+      stories={normalizedStories}
+      onopenstory={(pid, scope = "main") => {
+        activeStoryScope = scope;
         activeStoryPeerId = pid;
         void StoriesViewerModalLazy.load().then((mod) => {
           if (!mod && activeStoryPeerId === pid) {
@@ -3871,7 +3946,7 @@
       title="Двойной клик — сбросить ширину"
       aria-valuenow={sidebarW}
       aria-valuemin={COMPACT_W}
-      aria-valuemax={MAX_W}
+      aria-valuemax={effectiveMaxSidebarW}
       tabindex="0"
       onpointerdown={dragStart}
       onpointermove={dragMove}
@@ -4088,22 +4163,22 @@
 {#if activeStoryPeerId !== null && StoriesViewerModalLazy.current}
   {@const StoriesViewerModal = StoriesViewerModalLazy.current}
   <StoriesViewerModal
-    groups={storiesGroups}
+    groups={viewerStoryGroups}
     initialPeerId={activeStoryPeerId}
     slot={activeSlot}
     ghostStories={privacy?.ghostStories ?? false}
     warnWithoutGhost={prefs.warnStoryWithoutGhost}
     onclose={() => (activeStoryPeerId = null)}
     onread={(pid, maxId) => {
-      storiesGroups = storiesGroups.map((g) =>
-        g.peerId === pid
-          ? {
-              ...g,
-              maxReadId: Math.max(g.maxReadId, maxId),
-              unreadCount: g.items.filter((s) => s.id > Math.max(g.maxReadId, maxId)).length,
-            }
-          : g,
-      );
+      storiesGroups = storiesGroups.map((g) => {
+        if (g.peerId !== pid) return g;
+        const nextMaxRead = Math.max(g.maxReadId, maxId);
+        return {
+          ...g,
+          maxReadId: nextMaxRead,
+          unreadCount: g.items.filter((s) => s.id > nextMaxRead && !s.out).length,
+        };
+      });
     }}
   />
 {/if}

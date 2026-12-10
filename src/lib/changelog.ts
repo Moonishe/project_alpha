@@ -72,20 +72,45 @@ export function formatDisplayVersion(raw: string | null | undefined): string {
  * Compares 3- or 4-segment numeric display versions safely (`0.0.0.10 > 0.0.0.2`).
  */
 export function compareDisplayVersions(a: string, b: string): number {
-  const parse = (v: string) =>
-    formatDisplayVersion(v)
-      .split("-")[0]
+  const split = (v: string) => {
+    const clean = formatDisplayVersion(v).split("+")[0] ?? "";
+    const dash = clean.indexOf("-");
+    const core = (dash >= 0 ? clean.slice(0, dash) : clean)
       .split(".")
       .map((seg) => {
         const n = Number.parseInt(seg, 10);
         return Number.isFinite(n) ? n : 0;
       });
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length, 4);
+    const pre = dash >= 0 ? clean.slice(dash + 1).split(".") : [];
+    return { core, pre };
+  };
+  const pa = split(a);
+  const pb = split(b);
+  const len = Math.max(pa.core.length, pb.core.length, 4);
   for (let i = 0; i < len; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
     if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i++) {
+    const sa = pa.pre[i];
+    const sb = pb.pre[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null;
+    const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (sa !== sb) {
+      return sa > sb ? 1 : -1;
+    }
   }
   return 0;
 }

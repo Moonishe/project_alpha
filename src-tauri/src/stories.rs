@@ -414,6 +414,13 @@ pub struct PeerStoryGroup {
     pub peer_id: i64,
     pub title: String,
     pub username: Option<String>,
+    pub photo_id: Option<String>,
+    /// `Some(true)` = archived folder, `Some(false)` = main list, `None` = unknown (fail-closed: hidden from main strip).
+    pub archived: Option<bool>,
+    /// Effective mute for Archive outline: chat notifications muted OR stories explicitly hidden.
+    pub muted: bool,
+    /// Telegram `stories_hidden` / hidden-feed membership (hides peer's stories from main strip).
+    pub stories_hidden: bool,
     pub max_read_id: i32,
     pub unread_count: usize,
     pub items: Vec<StoryRow>,
@@ -470,10 +477,32 @@ fn map_story_item(peer_id: i64, raw: &tl::enums::StoryItem) -> Option<StoryRow> 
     })
 }
 
-fn collect_peer_labels(
+#[derive(Debug, Clone)]
+struct StoryPeerMeta {
+    title: String,
+    username: Option<String>,
+    photo_id: Option<String>,
+    stories_hidden: bool,
+}
+
+fn user_photo_id(user: &tl::types::User) -> Option<String> {
+    match &user.photo {
+        Some(tl::enums::UserProfilePhoto::Photo(photo)) => Some(photo.photo_id.to_string()),
+        _ => None,
+    }
+}
+
+fn chat_photo_id(photo: &tl::enums::ChatPhoto) -> Option<String> {
+    match photo {
+        tl::enums::ChatPhoto::Photo(p) => Some(p.photo_id.to_string()),
+        tl::enums::ChatPhoto::Empty => None,
+    }
+}
+
+fn collect_peer_meta(
     users: &[tl::enums::User],
     chats: &[tl::enums::Chat],
-) -> HashMap<i64, (String, Option<String>)> {
+) -> HashMap<i64, StoryPeerMeta> {
     let mut map = HashMap::new();
     for u in users {
         if let tl::enums::User::User(user) = u {
@@ -492,19 +521,43 @@ fn collect_peer_labels(
                     .clone()
                     .unwrap_or_else(|| format!("User {}", user.id)),
             };
-            map.insert(id, (full, user.username.clone()));
+            map.insert(
+                id,
+                StoryPeerMeta {
+                    title: full,
+                    username: user.username.clone(),
+                    photo_id: user_photo_id(user),
+                    stories_hidden: user.stories_hidden,
+                },
+            );
         }
     }
     for c in chats {
         match c {
             tl::enums::Chat::Channel(ch) => {
                 if let Some(pid) = PeerId::channel(ch.id) {
-                    map.insert(crate::chats::dialog_id(pid), (ch.title.clone(), ch.username.clone()));
+                    map.insert(
+                        crate::chats::dialog_id(pid),
+                        StoryPeerMeta {
+                            title: ch.title.clone(),
+                            username: ch.username.clone(),
+                            photo_id: chat_photo_id(&ch.photo),
+                            stories_hidden: ch.stories_hidden,
+                        },
+                    );
                 }
             }
             tl::enums::Chat::Chat(chat) => {
                 if let Some(pid) = PeerId::chat(chat.id) {
-                    map.insert(crate::chats::dialog_id(pid), (chat.title.clone(), None));
+                    map.insert(
+                        crate::chats::dialog_id(pid),
+                        StoryPeerMeta {
+                            title: chat.title.clone(),
+                            username: None,
+                            photo_id: chat_photo_id(&chat.photo),
+                            stories_hidden: false,
+                        },
+                    );
                 }
             }
             _ => {}
@@ -513,70 +566,239 @@ fn collect_peer_labels(
     map
 }
 
+fn merge_peer_story_batch(
+    by_peer: &mut HashMap<i64, PeerStoryGroup>,
+    peer_stories: &[tl::enums::PeerStories],
+    meta_map: &HashMap<i64, StoryPeerMeta>,
+    from_hidden: bool,
+) {
+    for ps_enum in peer_stories {
+        let tl::enums::PeerStories::Stories(ps) = ps_enum;
+        let peer_id = peer_bot_api_id(&ps.peer);
+        let max_read_id = ps.max_read_id.unwrap_or(0);
+        let mapped: Vec<StoryRow> = ps
+            .stories
+            .iter()
+            .filter_map(|s| map_story_item(peer_id, s))
+            .collect();
+        if mapped.is_empty() {
+            continue;
+        }
+        let meta = meta_map.get(&peer_id);
+        let stories_hidden = from_hidden || meta.is_some_and(|m| m.stories_hidden);
+
+        let entry = by_peer.entry(peer_id).or_insert_with(|| PeerStoryGroup {
+            peer_id,
+            title: meta
+                .map(|m| m.title.clone())
+                .unwrap_or_else(|| format!("Peer {peer_id}")),
+            username: meta.and_then(|m| m.username.clone()),
+            photo_id: meta.and_then(|m| m.photo_id.clone()),
+            archived: None,
+            muted: stories_hidden,
+            stories_hidden,
+            max_read_id,
+            unread_count: 0,
+            items: Vec::new(),
+        });
+
+        entry.max_read_id = entry.max_read_id.max(max_read_id);
+        entry.stories_hidden |= stories_hidden;
+        entry.muted |= stories_hidden;
+        if entry.photo_id.is_none() {
+            entry.photo_id = meta.and_then(|m| m.photo_id.clone());
+        }
+        if entry.username.is_none() {
+            entry.username = meta.and_then(|m| m.username.clone());
+        }
+        for row in mapped {
+            if let Some(existing) = entry.items.iter_mut().find(|s| s.id == row.id) {
+                *existing = row;
+            } else {
+                entry.items.push(row);
+            }
+        }
+    }
+}
+
+async fn fetch_stories_feed(
+    client: &grammers_client::Client,
+    hidden: bool,
+) -> Result<Vec<tl::types::stories::AllStories>, UiError> {
+    const MAX_PAGES: usize = 200;
+    let mut pages = Vec::new();
+    let mut next = false;
+    let mut state: Option<String> = None;
+    let mut seen_states = std::collections::HashSet::new();
+
+    for page_idx in 0..MAX_PAGES {
+        let req = tl::functions::stories::GetAllStories {
+            next,
+            hidden,
+            state: state.clone(),
+        };
+        let resp = crate::download::timed(
+            if hidden { "stories list (hidden)" } else { "stories list" },
+            crate::download::METADATA_TIMEOUT,
+            async { client.invoke(&req).await.map_err(UiError::from) },
+        )
+        .await;
+        match resp {
+            Ok(tl::enums::stories::AllStories::Stories(all)) => {
+                let has_more = all.has_more;
+                let next_state = all.state.clone();
+                pages.push(all);
+                if !has_more {
+                    return Ok(pages);
+                }
+                if next_state.is_empty() || !seen_states.insert(next_state.clone()) {
+                    tracing::warn!(
+                        hidden,
+                        pages = page_idx + 1,
+                        "stories feed returned repeated or empty pagination state while has_more=true"
+                    );
+                    return Err(UiError::internal("Неполный ответ пагинации Stories от сервера."));
+                }
+                if page_idx + 1 == MAX_PAGES {
+                    tracing::warn!(
+                        hidden,
+                        pages = MAX_PAGES,
+                        "stories feed exceeded pagination safety cap while has_more=true"
+                    );
+                    return Err(UiError::internal("Превышен лимит страниц пагинации Stories."));
+                }
+                next = true;
+                state = Some(next_state);
+            }
+            Ok(tl::enums::stories::AllStories::NotModified(_)) => {
+                if pages.is_empty() {
+                    return Ok(pages);
+                }
+                tracing::warn!(
+                    hidden,
+                    pages = pages.len(),
+                    "stories feed returned NotModified on continuation page while has_more=true"
+                );
+                return Err(UiError::internal("Неполный ответ пагинации Stories от сервера."));
+            }
+            Err(err) => {
+                if pages.is_empty() {
+                    return Err(err);
+                }
+                tracing::warn!(hidden, pages = pages.len(), "stories feed pagination interrupted: {err:?}");
+                return Err(err);
+            }
+        }
+    }
+    Ok(pages)
+}
+
+/// Resolves authoritative `(archived, muted)` flags from Telegram for any story peers
+/// missing from the local SQLite dialog cache (e.g. archived channels not yet paged locally).
+async fn fetch_remote_dialog_meta(
+    handles: &crate::tg::Handles,
+    missing_ids: &[i64],
+) -> HashMap<i64, (bool, bool)> {
+    let mut resolved = HashMap::new();
+    if missing_ids.is_empty() {
+        return resolved;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut input_peers = Vec::with_capacity(missing_ids.len());
+    for &pid in missing_ids {
+        if let Ok(peer_ref) = crate::chats::resolve_peer(handles, pid).await {
+            input_peers.push(crate::actions::dialog_peer(&peer_ref));
+        }
+    }
+    for chunk in input_peers.chunks(50) {
+        let req = tl::functions::messages::GetPeerDialogs {
+            peers: chunk.to_vec(),
+        };
+        let Ok(tl::enums::messages::PeerDialogs::Dialogs(found)) = crate::download::timed(
+            "stories peer dialogs",
+            crate::download::METADATA_TIMEOUT,
+            async { handles.client.invoke(&req).await.map_err(UiError::from) },
+        )
+        .await
+        else {
+            continue;
+        };
+        for dialog_enum in found.dialogs {
+            if let tl::enums::Dialog::Dialog(d) = dialog_enum {
+                let pid = peer_bot_api_id(&d.peer);
+                let archived = d.folder_id == Some(1);
+                let tl::enums::PeerNotifySettings::Settings(ns) = d.notify_settings;
+                let muted = ns.mute_until.is_some_and(|until| i64::from(until) > now);
+                resolved.insert(pid, (archived, muted));
+            }
+        }
+    }
+    resolved
+}
+
 pub async fn list_stories(
     tg: &Telegram,
     slot: Option<&str>,
 ) -> Result<Vec<PeerStoryGroup>, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let resp = crate::download::timed(
-        "stories list",
-        crate::download::METADATA_TIMEOUT,
-        async {
-            handles
-                .client
-                .invoke(&tl::functions::stories::GetAllStories {
-                    next: false,
-                    hidden: false,
-                    state: None,
-                })
-                .await
-                .map_err(UiError::from)
-        },
-    )
-    .await?;
+    let main_pages = fetch_stories_feed(&handles.client, false).await?;
+    // Hidden/muted stories are best-effort so failures never break the primary feed.
+    let hidden_pages = fetch_stories_feed(&handles.client, true).await.unwrap_or_default();
 
-    let tl::enums::stories::AllStories::Stories(all) = resp else {
-        return Ok(Vec::new());
-    };
-    let peer_infos: Vec<PeerInfo> = all
-        .users
-        .iter()
-        .cloned()
-        .map(PeerInfo::from)
-        .chain(all.chats.iter().cloned().map(PeerInfo::from))
-        .collect();
+    let mut peer_infos: Vec<PeerInfo> = Vec::new();
+    let mut by_peer: HashMap<i64, PeerStoryGroup> = HashMap::new();
+
+    for (from_hidden, pages) in [(false, &main_pages), (true, &hidden_pages)] {
+        for all in pages {
+            peer_infos.extend(all.users.iter().cloned().map(PeerInfo::from));
+            peer_infos.extend(all.chats.iter().cloned().map(PeerInfo::from));
+            let meta = collect_peer_meta(&all.users, &all.chats);
+            merge_peer_story_batch(&mut by_peer, &all.peer_stories, &meta, from_hidden);
+        }
+    }
+
     if !peer_infos.is_empty() {
         let _ = handles.session.cache_peers(peer_infos).await;
     }
-    let labels = collect_peer_labels(&all.users, &all.chats);
-    let mut groups = Vec::new();
-    for ps_enum in &all.peer_stories {
-        let tl::enums::PeerStories::Stories(ps) = ps_enum;
-        let peer_id = peer_bot_api_id(&ps.peer);
-        let max_read_id = ps.max_read_id.unwrap_or(0);
-        let mut items: Vec<StoryRow> = ps
-            .stories
-            .iter()
-            .filter_map(|s| map_story_item(peer_id, s))
-            .collect();
-        items.sort_by_key(|s| s.id);
-        if items.is_empty() {
-            continue;
-        }
-        let unread_count = items.iter().filter(|s| s.id > max_read_id && !s.out).count();
-        let (title, username) = labels
-            .get(&peer_id)
-            .cloned()
-            .unwrap_or_else(|| (format!("Peer {peer_id}"), None));
-        groups.push(PeerStoryGroup {
-            peer_id,
-            title,
-            username,
-            max_read_id,
-            unread_count,
-            items,
-        });
+
+    let peer_ids: Vec<i64> = by_peer.keys().copied().collect();
+    let mut dialog_meta = crate::chats::with_db(&handles.db, |conn| {
+        crate::store::chats::dialog_story_meta(conn, &peer_ids)
+    })
+    .unwrap_or_default();
+
+    let missing_ids: Vec<i64> = peer_ids
+        .iter()
+        .copied()
+        .filter(|pid| !dialog_meta.contains_key(pid))
+        .collect();
+    if !missing_ids.is_empty() {
+        dialog_meta.extend(fetch_remote_dialog_meta(&handles, &missing_ids).await);
     }
+
+    let mut groups: Vec<PeerStoryGroup> = by_peer
+        .into_values()
+        .filter_map(|mut group| {
+            group.items.sort_by_key(|s| s.id);
+            if group.items.is_empty() {
+                return None;
+            }
+            if let Some(&(archived, dialog_muted)) = dialog_meta.get(&group.peer_id) {
+                group.archived = Some(archived);
+                group.muted |= dialog_muted;
+            }
+            group.unread_count = group
+                .items
+                .iter()
+                .filter(|s| s.id > group.max_read_id && !s.out)
+                .count();
+            Some(group)
+        })
+        .collect();
+
     groups.sort_by(|a, b| {
         (b.unread_count > 0)
             .cmp(&(a.unread_count > 0))
@@ -1155,5 +1377,114 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_peer_meta_extracts_photo_id_and_stories_hidden_and_merges_batches() {
+        let channel = tl::enums::Chat::Channel(tl::types::Channel {
+            creator: false,
+            left: false,
+            broadcast: true,
+            verified: false,
+            megagroup: false,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: true,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            in_news: false,
+            forum_sidebar: false,
+            id: 4242,
+            access_hash: Some(99),
+            title: "HiddenChan".to_owned(),
+            username: Some("hiddenchan".to_owned()),
+            photo: tl::enums::ChatPhoto::Photo(tl::types::ChatPhoto {
+                has_video: false,
+                photo_id: 777_888,
+                stripped_thumb: None,
+                dc_id: 2,
+            }),
+            date: 100,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+            pinned_msg_id: None,
+        });
+        let meta = collect_peer_meta(&[], &[channel]);
+        let ch_id = crate::chats::dialog_id(PeerId::channel(4242).unwrap());
+        let entry = meta.get(&ch_id).expect("channel meta present");
+        assert_eq!(entry.title, "HiddenChan");
+        assert_eq!(entry.photo_id.as_deref(), Some("777888"));
+        assert!(entry.stories_hidden);
+
+        let story = tl::enums::StoryItem::Item(Box::new(tl::types::StoryItem {
+            pinned: false,
+            public: true,
+            close_friends: false,
+            min: false,
+            noforwards: false,
+            edited: false,
+            contacts: false,
+            selected_contacts: false,
+            out: false,
+            id: 10,
+            date: 500,
+            from_id: None,
+            fwd_from: None,
+            expire_date: 9999,
+            caption: None,
+            entities: None,
+            media: tl::enums::MessageMedia::Empty,
+            media_areas: None,
+            privacy: None,
+            views: None,
+            sent_reaction: None,
+            albums: None,
+            music: None,
+        }));
+        let ps = tl::enums::PeerStories::Stories(tl::types::PeerStories {
+            peer: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 4242 }),
+            max_read_id: Some(5),
+            stories: vec![story],
+        });
+        let mut by_peer = HashMap::new();
+        merge_peer_story_batch(&mut by_peer, std::slice::from_ref(&ps), &meta, false);
+        merge_peer_story_batch(&mut by_peer, &[ps], &meta, true);
+        let merged = by_peer.get(&ch_id).expect("merged peer group");
+        assert_eq!(merged.items.len(), 1);
+        assert_eq!(merged.photo_id.as_deref(), Some("777888"));
+        assert!(merged.stories_hidden);
+        assert!(merged.muted);
     }
 }

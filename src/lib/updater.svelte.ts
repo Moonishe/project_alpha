@@ -8,7 +8,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { CURRENT_RELEASE_META, formatDisplayVersion } from "./changelog";
 
-export type ReleaseChannel = "stable" | "alpha";
+export type ReleaseChannel = "stable" | "unstable";
 
 export interface UpdateRelease {
   id: string;
@@ -57,6 +57,12 @@ type BackendCheckReply =
       version: string;
       notes: string | null;
       size_bytes: number | null;
+    }
+  | {
+      status: "ready";
+      id: string;
+      version: string;
+      notes: string | null;
     };
 
 type BackendUpdateEvent =
@@ -97,14 +103,27 @@ function describeUpdaterError(err: unknown): string {
   return String(err || "Не удалось выполнить обновление.");
 }
 
+function inferChannelFromVersion(semver: string): ReleaseChannel {
+  const withoutBuild = semver.split("+")[0] ?? "";
+  return withoutBuild.includes("-") ? "unstable" : "stable";
+}
+
 function readInitialChannel(): ReleaseChannel {
   try {
     const saved = typeof localStorage !== "undefined" ? localStorage.getItem(CHANNEL_STORAGE_KEY) : null;
-    if (saved === "stable" || saved === "alpha") return saved;
+    if (saved === "stable" || saved === "unstable") return saved;
+    if (saved === "alpha") {
+      try {
+        localStorage.setItem(CHANNEL_STORAGE_KEY, "unstable");
+      } catch {
+        // ignore persistence failures; still migrate in-memory value
+      }
+      return "unstable";
+    }
   } catch {
     // ignore
   }
-  return /-alpha\.\d+$/.test(CURRENT_RELEASE_META.semver) ? "alpha" : "stable";
+  return inferChannelFromVersion(CURRENT_RELEASE_META.semver);
 }
 
 function hasTauriRuntime(): boolean {
@@ -112,6 +131,13 @@ function hasTauriRuntime(): boolean {
 }
 
 type BackendUpdaterSnapshot = {
+  phase?: string;
+  enabled?: boolean;
+  disabled_reason?: string | null;
+  active_channel?: ReleaseChannel | null;
+  update_id?: string | null;
+  version?: string | null;
+  notes?: string | null;
   self_update_supported?: boolean;
 };
 
@@ -122,6 +148,7 @@ class UpdaterController {
   recordingBlockedForInstall = $state(false);
   editingPausedForInstall = $state(false);
   selfUpdateSupported = $state(true);
+  private switchingChannel = $state(false);
 
   private attemptCounter = 0;
   private opGeneration = 0;
@@ -137,6 +164,7 @@ class UpdaterController {
 
   get isBusy(): boolean {
     return (
+      this.switchingChannel ||
       this.state.kind === "checking" ||
       this.state.kind === "downloading" ||
       this.state.kind === "verifying" ||
@@ -145,27 +173,39 @@ class UpdaterController {
     );
   }
 
-  setChannel(next: ReleaseChannel): boolean {
+  async setChannel(next: ReleaseChannel): Promise<boolean> {
     if (this.channel === next) return true;
     // Refuse channel switches while a check, download, verification, or install is active.
     if (this.isBusy) return false;
-    this.channel = next;
-    this.opGeneration += 1;
+    this.switchingChannel = true;
     try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(CHANNEL_STORAGE_KEY, next);
+      if (hasTauriRuntime()) {
+        try {
+          await invoke("updater_set_channel", { channel: next });
+        } catch {
+          return false;
+        }
       }
-    } catch {
-      // ignore
+      this.channel = next;
+      this.opGeneration += 1;
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(CHANNEL_STORAGE_KEY, next);
+        }
+      } catch {
+        // ignore
+      }
+      if (
+        this.state.kind === "available" ||
+        this.state.kind === "ready_to_install" ||
+        this.state.kind === "error"
+      ) {
+        this.state = { kind: "idle" };
+      }
+      return true;
+    } finally {
+      this.switchingChannel = false;
     }
-    if (
-      this.state.kind === "available" ||
-      this.state.kind === "ready_to_install" ||
-      this.state.kind === "error"
-    ) {
-      this.state = { kind: "idle" };
-    }
-    return true;
   }
 
   registerDraftFlusher(flusher: () => Promise<void> | void): () => void {
@@ -218,6 +258,58 @@ class UpdaterController {
     });
   }
 
+  private async recoverInFlightFromBackend(
+    myGen: number,
+    requestedChannel: ReleaseChannel,
+    initialSnap: BackendUpdaterSnapshot,
+  ): Promise<boolean> {
+    const attemptId = this.nextAttemptId();
+    const toRelease = (s: BackendUpdaterSnapshot): UpdateRelease | null => {
+      if (!s.update_id || !s.version) return null;
+      return {
+        id: s.update_id,
+        version: s.version,
+        displayVersion: formatDisplayVersion(s.version),
+        sizeBytes: null,
+        notes: parseNotes(s.notes),
+      };
+    };
+
+    let current: BackendUpdaterSnapshot | null = initialSnap;
+    const deadline = Date.now() + 310_000;
+    while (Date.now() < deadline) {
+      if (myGen !== this.opGeneration || this.channel !== requestedChannel) return true;
+      if (!current || current.active_channel !== requestedChannel) return false;
+      const rel = toRelease(current);
+      if (current.phase === "ready" && rel) {
+        this.state = { kind: "ready_to_install", release: rel, attemptId };
+        return true;
+      }
+      if (current.phase === "available" && rel) {
+        this.state = { kind: "available", release: rel, attemptId };
+        return true;
+      }
+      if (current.phase === "installing" && rel) {
+        this.state = { kind: "installing", release: rel, attemptId };
+        return true;
+      }
+      if (current.phase === "downloading") {
+        if (rel) {
+          this.state = { kind: "downloading", release: rel, attemptId, receivedBytes: 0, totalBytes: null };
+        }
+      } else if (current.phase === "verifying") {
+        if (rel) {
+          this.state = { kind: "verifying", release: rel, attemptId, step: "signature" };
+        }
+      } else if (current.phase !== "checking") {
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      current = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
+    }
+    return false;
+  }
+
   async check(silent = false): Promise<void> {
     if (
       this.isBusy ||
@@ -245,8 +337,37 @@ class UpdaterController {
     this.state = { kind: "checking" };
     try {
       const snap = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
+      if (myGen !== this.opGeneration || this.channel !== requestedChannel) return;
       if (snap && typeof snap.self_update_supported === "boolean") {
         this.selfUpdateSupported = snap.self_update_supported;
+      }
+      // Recover an already downloaded & verified package or active backend operation
+      // (e.g. after tray window recreation) instead of clobbering it with a redundant check.
+      if (snap && snap.active_channel === requestedChannel) {
+        if (snap.phase === "ready" && snap.update_id && snap.version) {
+          this.state = {
+            kind: "ready_to_install",
+            release: {
+              id: snap.update_id,
+              version: snap.version,
+              displayVersion: formatDisplayVersion(snap.version),
+              sizeBytes: null,
+              notes: parseNotes(snap.notes),
+            },
+            attemptId: this.nextAttemptId(),
+          };
+          return;
+        }
+        if (
+          snap.phase === "checking" ||
+          snap.phase === "downloading" ||
+          snap.phase === "verifying"
+        ) {
+          const recovered = await this.recoverInFlightFromBackend(myGen, requestedChannel, snap);
+          if (recovered || myGen !== this.opGeneration || this.channel !== requestedChannel) {
+            return;
+          }
+        }
       }
       const reply = await invoke<BackendCheckReply>("updater_check", {
         channel: requestedChannel,
@@ -260,6 +381,20 @@ class UpdaterController {
       }
       if (reply.status === "up_to_date") {
         this.state = { kind: "idle" };
+        return;
+      }
+      if (reply.status === "ready") {
+        this.state = {
+          kind: "ready_to_install",
+          release: {
+            id: reply.id,
+            version: reply.version,
+            displayVersion: formatDisplayVersion(reply.version),
+            sizeBytes: null,
+            notes: parseNotes(reply.notes),
+          },
+          attemptId: this.nextAttemptId(),
+        };
         return;
       }
       this.state = {
@@ -374,6 +509,7 @@ class UpdaterController {
 
   async installNow(): Promise<void> {
     if (this.activeInstallPromise) return this.activeInstallPromise;
+    if (this.isBusy) return;
     const st = this.state;
     if (
       st.kind !== "ready_to_install" &&
