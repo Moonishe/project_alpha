@@ -14,7 +14,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 /// serializes writers anyway, and one connection keeps one page cache.
 pub type Db = Arc<Mutex<Connection>>;
 
-const SCHEMA_VERSION: i64 = 41;
+const SCHEMA_VERSION: i64 = 42;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -1045,6 +1045,14 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 )?;
             }
         }
+    }
+    if version < 42 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS peer_purge_holds (
+                 peer_id INTEGER PRIMARY KEY,
+                 state TEXT NOT NULL
+             ) WITHOUT ROWID;",
+        )?;
     }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

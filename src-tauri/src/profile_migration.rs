@@ -15,6 +15,8 @@ pub const LEGACY_APP_IDS: [(&str, &str); 1] = [
 #[cfg(test)]
 const MARKER_FILE: &str = ".legacy_profile_migrated";
 const MARKER_VERSION: &str = "4";
+const EXCLUDED_SLOTS_FILE: &str = ".migration_excluded_slots.json";
+const FLAT_MIGRATED_MARKER: &str = ".legacy_flat_migrated";
 const TARGET_DB: &str = "project_alpha.db";
 const ALL_DB_NAMES: [&str; 3] = ["project_alpha.db", "kyus.db", "session.sqlite3"];
 const CONFIG_FILES: [&str; 4] = ["config.json", "keys.json", "settings.json", "security.json"];
@@ -31,6 +33,54 @@ pub struct MigrationReport {
 #[serde(rename_all = "camelCase", default)]
 struct SecurityHiddenOnly {
     hidden_slots: Vec<String>,
+}
+
+static EXCLUDED_SLOTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_excluded_slots(config_dir: &Path) -> Result<HashSet<String>, UiError> {
+    let path = config_dir.join(EXCLUDED_SLOTS_FILE);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) => {
+            return Err(UiError::new(
+                "MIGRATION_EXCLUDED_UNREADABLE",
+                format!("failed reading migration exclusions: {err}"),
+            ));
+        }
+    };
+    let slots: Vec<String> = serde_json::from_slice(&raw).map_err(|err| {
+        UiError::new(
+            "MIGRATION_EXCLUDED_CORRUPT",
+            format!("corrupt migration exclusions file: {err}"),
+        )
+    })?;
+    Ok(slots
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+/// Persists a slot name so legacy profile migration never re-imports a panic-wiped account.
+pub fn exclude_slot_from_migration(config_dir: &Path, slot: &str) -> Result<(), UiError> {
+    let clean = slot.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let _guard = EXCLUDED_SLOTS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fs::create_dir_all(config_dir)?;
+    let mut set = read_excluded_slots(config_dir)?;
+    if !set.insert(clean.to_owned()) {
+        return Ok(());
+    }
+    let mut sorted: Vec<String> = set.into_iter().collect();
+    sorted.sort();
+    let payload = serde_json::to_vec_pretty(&sorted).map_err(UiError::internal)?;
+    crate::config::write_private_json(&config_dir.join(EXCLUDED_SLOTS_FILE), &payload)?;
+    Ok(())
 }
 
 fn sibling_dir(current: &Path, legacy_id: &str) -> Option<PathBuf> {
@@ -586,6 +636,7 @@ fn destination_has_expected_sessions(
     dst_data: &Path,
     src_hidden: &HashSet<String>,
     dst_hidden: &HashSet<String>,
+    excluded_slots: &HashSet<String>,
 ) -> Result<bool, UiError> {
     let src_accounts = src_data.join("accounts");
     let dst_accounts = dst_data.join("accounts");
@@ -604,7 +655,9 @@ fn destination_has_expected_sessions(
                 continue;
             }
             found_src_db_slot = true;
-            if src_hidden.contains(&name) && !dst_hidden.contains(&name) {
+            if excluded_slots.contains(&name)
+                || (src_hidden.contains(&name) && !dst_hidden.contains(&name))
+            {
                 continue;
             }
             any_visible_src_db_slot = true;
@@ -617,7 +670,10 @@ fn destination_has_expected_sessions(
         return Ok(any_visible_src_db_slot || true);
     }
     if migration_db(&[src_data])?.is_some() {
-        return Ok(dst_data.join(TARGET_DB).is_file() || dir_has_session_slots(&dst_accounts)?);
+        let flat_previously_migrated = dst_data.join(FLAT_MIGRATED_MARKER).is_file();
+        return Ok((flat_previously_migrated && !excluded_slots.is_empty())
+            || dst_data.join(TARGET_DB).is_file()
+            || dir_has_session_slots(&dst_accounts)?);
     }
     // No source DB existed: never treat a marker as proof that future legacy DBs were migrated.
     Ok(false)
@@ -693,12 +749,19 @@ fn migrate_from_roots_with_marker(
     if src_data == dst_data || !src_data.is_dir() {
         return Ok(MigrationReport::default());
     }
+    let excluded_slots = read_excluded_slots(dst_config)?;
     let marker = dst_data.join(marker_name);
     if fs::read_to_string(&marker).ok().as_deref() == Some(MARKER_VERSION) {
         // #006: Never blindly trust the marker when expected destination DBs are missing.
         let src_hidden = read_hidden_slots(src_config).unwrap_or_default();
         let dst_hidden = read_hidden_slots(dst_config).unwrap_or_default();
-        if destination_has_expected_sessions(src_data, dst_data, &src_hidden, &dst_hidden)? {
+        if destination_has_expected_sessions(
+            src_data,
+            dst_data,
+            &src_hidden,
+            &dst_hidden,
+            &excluded_slots,
+        )? {
             return Ok(MigrationReport::default());
         }
     }
@@ -793,7 +856,9 @@ fn migrate_from_roots_with_marker(
     if !slot_names.is_empty() {
         fs::create_dir_all(&dst_accounts)?;
         for slot in slot_names {
-            if src_hidden.contains(&slot) && !dst_hidden.contains(&slot) {
+            if excluded_slots.contains(&slot)
+                || (src_hidden.contains(&slot) && !dst_hidden.contains(&slot))
+            {
                 report.skipped_existing_slots.push(slot);
                 continue;
             }
@@ -860,7 +925,9 @@ fn migrate_from_roots_with_marker(
     if !src_has_session_slots {
         let dst_flat_db = dst_data.join(TARGET_DB);
         let dst_has_flat_db = dst_flat_db.exists() || migration_db(&[dst_data])?.is_some();
-        if !dst_has_flat_db && !has_dst_accounts {
+        let flat_marker = dst_data.join(FLAT_MIGRATED_MARKER);
+        let flat_excluded = flat_marker.is_file() && !excluded_slots.is_empty();
+        if !dst_has_flat_db && !has_dst_accounts && !flat_excluded {
             if let Some(flat_src) = migration_db(&[src_data])? {
                 if let Ok(entries) = fs::read_dir(&dst_accounts) {
                     for entry in entries.flatten() {
@@ -882,6 +949,7 @@ fn migrate_from_roots_with_marker(
                 let staged_flat = dst_data.join(".migrating-flat-project_alpha.db");
                 let _ = fs::remove_file(&staged_flat);
                 snapshot_sqlite_db(&flat_src, &staged_flat, src_cache, dst_cache)?;
+                crate::config::write_private_json(&flat_marker, b"1")?;
                 fs::rename(&staged_flat, &dst_flat_db)?;
                 report.copied_flat_session = true;
             }
@@ -889,7 +957,13 @@ fn migrate_from_roots_with_marker(
     }
 
     // #006: Write completion marker atomically ONLY when expected session DBs are actually present.
-    if destination_has_expected_sessions(src_data, dst_data, &src_hidden, &dst_hidden)? {
+    if destination_has_expected_sessions(
+        src_data,
+        dst_data,
+        &src_hidden,
+        &dst_hidden,
+        &excluded_slots,
+    )? {
         crate::config::write_private_json(&marker, MARKER_VERSION.as_bytes())?;
     }
     Ok(report)
@@ -1485,6 +1559,51 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".migrating-"))
             .count();
         assert_eq!(left_temps, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excluded_slot_is_not_resurrected_after_panic_wipe() {
+        let root = tmp_dir("panic-wipe-exclusion");
+        let src_cfg = root.join("src_cfg");
+        let src_data = root.join("src_data");
+        let src_cache = root.join("src_cache");
+        let dst_cfg = root.join("dst_cfg");
+        let dst_data = root.join("dst_data");
+        let dst_cache = root.join("dst_cache");
+
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("accounts/victim")).unwrap();
+        fs::create_dir_all(&src_cache).unwrap();
+        create_messages_db(&src_data.join("accounts/victim/kyus.db"), "/old/p.jpg");
+
+        let first =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert_eq!(first.migrated_slots, vec!["victim".to_string()]);
+        assert!(dst_data.join("accounts/victim/project_alpha.db").is_file());
+
+        // Simulate panic wipe: record exclusion, remove destination DB, and re-run migration.
+        exclude_slot_from_migration(&dst_cfg, "victim").unwrap();
+        fs::remove_dir_all(dst_data.join("accounts/victim")).unwrap();
+
+        let second =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert!(second.migrated_slots.is_empty());
+        assert!(
+            !dst_data.join("accounts/victim/project_alpha.db").exists(),
+            "panic-wiped slot must never be resurrected from legacy profile"
+        );
+
+        // Even if the completion marker is removed, exclusion must still block re-import.
+        let _ = fs::remove_file(dst_data.join(MARKER_FILE));
+        let third =
+            migrate_from_roots(&src_cfg, &src_data, &src_cache, &dst_cfg, &dst_data, &dst_cache)
+                .unwrap();
+        assert!(third.migrated_slots.is_empty());
+        assert!(!dst_data.join("accounts/victim/project_alpha.db").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -148,6 +148,7 @@
       currentPinInput = "";
       newPinInput = "";
       panicPinInput = "";
+      unlockPinInput = "";
     }
     if (forceDrafts || prevWasNull || !secDraftDirty || revokedAccess) {
       hiddenDraft = [...next.hiddenSlots];
@@ -169,10 +170,10 @@
     secLoading = secStatus === null;
     try {
       const next = await api.securityStatus();
-      if (myVersion !== secVersion) return;
+      if (myVersion !== secVersion || secBusy) return;
       applySecurityDrafts(next, false);
     } catch (err) {
-      if (myVersion !== secVersion) return;
+      if (myVersion !== secVersion || secBusy) return;
       secError = describeError(err);
     } finally {
       if (myVersion === secVersion) secLoading = false;
@@ -234,6 +235,7 @@
 
   async function handleSetPin() {
     if (secBusy || !secStatus || newPinInput.trim().length < 4) return;
+    const myVersion = secVersion;
     secBusy = true;
     secError = "";
     secNotice = "";
@@ -242,12 +244,13 @@
         secStatus.hasPin ? currentPinInput.trim() : null,
         newPinInput.trim(),
       );
+      if (myVersion !== secVersion) return;
       commitSecurityStatus(next);
       currentPinInput = "";
       newPinInput = "";
       secNotice = "Rust PIN сохранён (PBKDF2-SHA256)";
     } catch (err) {
-      secError = describeError(err);
+      if (myVersion === secVersion) secError = describeError(err);
     } finally {
       secBusy = false;
     }
@@ -259,6 +262,7 @@
       secError = "Введите текущий PIN для изменения Panic PIN";
       return;
     }
+    const myVersion = secVersion;
     secBusy = true;
     secError = "";
     secNotice = "";
@@ -267,12 +271,13 @@
         secStatus?.hasPin ? currentPinInput.trim() : null,
         clear ? null : panicPinInput.trim(),
       );
+      if (myVersion !== secVersion) return;
       commitSecurityStatus(next);
       panicPinInput = "";
       currentPinInput = "";
       secNotice = clear ? "Panic PIN удалён" : "Panic PIN сохранён";
     } catch (err) {
-      secError = describeError(err);
+      if (myVersion === secVersion) secError = describeError(err);
     } finally {
       secBusy = false;
     }
@@ -280,16 +285,18 @@
 
   async function handleClearPin() {
     if (secBusy || !currentPinInput.trim()) return;
+    const myVersion = secVersion;
     secBusy = true;
     secError = "";
     secNotice = "";
     try {
       const next = await api.securityClearPin(currentPinInput.trim());
+      if (myVersion !== secVersion) return;
       commitSecurityStatus(next);
       currentPinInput = "";
       secNotice = "Rust PIN отключён";
     } catch (err) {
-      secError = describeError(err);
+      if (myVersion === secVersion) secError = describeError(err);
     } finally {
       secBusy = false;
     }
@@ -297,12 +304,15 @@
 
   async function handleVerifyUnlock() {
     if (secBusy || !unlockPinInput.trim()) return;
+    const pin = unlockPinInput.trim();
+    unlockPinInput = "";
+    const myVersion = secVersion;
     secBusy = true;
     secError = "";
     secNotice = "";
     try {
-      const res = await api.securityVerifyPin(unlockPinInput.trim());
-      unlockPinInput = "";
+      const res = await api.securityVerifyPin(pin);
+      if (myVersion !== secVersion) return;
       commitSecurityStatus(
         res.status,
         res.outcome === "panic" ? { wipedSlots: res.wipedSlots ?? [] } : undefined,
@@ -320,7 +330,7 @@
         secNotice = "Скрытые аккаунты разблокированы";
       }
     } catch (err) {
-      secError = describeError(err);
+      if (myVersion === secVersion) secError = describeError(err);
     } finally {
       secBusy = false;
     }
@@ -328,15 +338,17 @@
 
   async function handleLockHidden() {
     if (secBusy) return;
+    const myVersion = secVersion;
     secBusy = true;
     secError = "";
     secNotice = "";
     try {
       const next = await api.securityLockHidden();
+      if (myVersion !== secVersion) return;
       commitSecurityStatus(next);
       secNotice = "Скрытые аккаунты снова замаскированы";
     } catch (err) {
-      secError = describeError(err);
+      if (myVersion === secVersion) secError = describeError(err);
     } finally {
       secBusy = false;
     }

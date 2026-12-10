@@ -2607,27 +2607,33 @@ fn utf16_units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-/// Caps a single path component to `max` UTF-16 units (the NTFS limit) while
-/// keeping the extension.
+/// Caps a single path component to `max` UTF-16 units (NTFS) AND `max` UTF-8
+/// bytes (Unix/ext4/APFS) while keeping the extension.
 fn cap_file_name(name: &str, max: usize) -> String {
-    if utf16_units(name) <= max {
+    if utf16_units(name) <= max && name.len() <= max {
         return name.to_owned();
     }
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && utf16_units(ext) < max => {
+        Some((stem, ext))
+            if !stem.is_empty() && utf16_units(ext) < max && ext.len() < max =>
+        {
             (stem, format!(".{ext}"))
         }
         _ => (name, String::new()),
     };
-    let room = max.saturating_sub(utf16_units(&ext));
+    let room_utf16 = max.saturating_sub(utf16_units(&ext));
+    let room_bytes = max.saturating_sub(ext.len());
     let mut truncated = String::new();
-    let mut used = 0;
+    let mut used_utf16 = 0;
+    let mut used_bytes = 0;
     for c in stem.chars() {
-        let width = c.len_utf16();
-        if used + width > room {
+        let w16 = c.len_utf16();
+        let w8 = c.len_utf8();
+        if used_utf16 + w16 > room_utf16 || used_bytes + w8 > room_bytes {
             break;
         }
-        used += width;
+        used_utf16 += w16;
+        used_bytes += w8;
         truncated.push(c);
     }
     let capped = format!("{truncated}{ext}");
@@ -8413,5 +8419,18 @@ mod dialog_cursor_tests {
         assert_eq!(super::preview_extension_allowed("config.toml").as_deref(), Some("toml"));
         assert_eq!(super::preview_extension_allowed("image.png"), None);
         assert_eq!(super::preview_extension_allowed("archive.bin"), None);
+    }
+
+    #[test]
+    fn cap_file_name_enforces_utf8_byte_and_utf16_limits_for_cyrillic() {
+        let long_cyrillic = format!("{}.pdf", "Ж".repeat(140));
+        let capped = super::cap_file_name(&long_cyrillic, 255 - ".oxipart".len());
+        assert!(capped.ends_with(".pdf"));
+        assert!(
+            capped.len() + ".oxipart".len() <= 255,
+            "UTF-8 byte length with .oxipart must stay <= 255, got {}",
+            capped.len() + ".oxipart".len()
+        );
+        assert!(super::utf16_units(&capped) + ".oxipart".len() <= 255);
     }
 }

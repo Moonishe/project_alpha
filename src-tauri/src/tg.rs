@@ -3197,12 +3197,6 @@ impl Accounts {
         if phone.trim_start_matches('+').len() < 5 {
             return Err(UiError::new("PHONE_NUMBER_INVALID", "phone number too short"));
         }
-        // Defensive: entering the phone flow retires any live QR poller, so
-        // a late scan cannot authorize a session behind the phone form even
-        // if a future caller skips back_to_phone.
-        self.qr_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         let mut inner = self.inner.lock().await;
         let api_hash = match &inner.keys {
             Some(keys) => keys.api_hash.clone(),
@@ -3215,6 +3209,14 @@ impl Accounts {
         // reset an already-authorized account to a fresh code request.
         if Self::slot_login_settled(&inner, &slot) {
             return self.state_locked(&mut inner).await;
+        }
+        // Defensive: retire any live QR poller under the lock after confirming
+        // login is not settled, so a concurrent login_qr() cannot leave a newer
+        // poller running behind the phone code form.
+        self.qr_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task) = inner.qr_task.take() {
+            task.stop().await;
         }
         let client = self.connect(&mut inner, &slot)?.client.clone();
         let token = with_login_timeout(client.request_login_code(&phone, &api_hash)).await?;
@@ -3887,9 +3889,19 @@ impl Accounts {
                 if !inner.accounts.contains_key(slot)
                     && !self.known_slots().iter().any(|k| k == slot)
                 {
-                    let _ = self.settings.clear_account_privacy(slot);
-                    let _ = self.security.remove_wiped_hidden_slots(&[slot.clone()]);
-                    true
+                    if let Err(err) =
+                        crate::profile_migration::exclude_slot_from_migration(&self.config_dir, slot)
+                    {
+                        tracing::error!(
+                            "failed recording migration exclusion for absent panic-wiped slot {slot}: {}",
+                            err.message
+                        );
+                        false
+                    } else {
+                        let _ = self.settings.clear_account_privacy(slot);
+                        let _ = self.security.remove_wiped_hidden_slots(&[slot.clone()]);
+                        true
+                    }
                 } else {
                     false
                 }
@@ -3946,6 +3958,12 @@ impl Accounts {
         loop {
             let (expected_gen, role) = {
                 let _inner = self.inner.lock().await;
+                if clear_hidden_on_erase {
+                    // Persist migration exclusion BEFORE acquiring/joining logout so even if
+                    // a panic wipe joins an ordinary logout leader and crashes mid-erase,
+                    // legacy migration can never resurrect the wiped account.
+                    crate::profile_migration::exclude_slot_from_migration(&self.config_dir, slot)?;
+                }
                 let expected_gen = self.lifecycle_gen(slot);
                 (expected_gen, self.acquire_logout(slot, expected_gen))
             };
