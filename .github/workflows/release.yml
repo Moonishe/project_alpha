@@ -52,7 +52,7 @@ jobs:
             bundles: nsis
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
+            bundles: ${{ inputs.channel == 'alpha' && 'appimage,deb' || 'appimage,deb,rpm' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -87,8 +87,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
-          tagName: v__VERSION__
-          releaseName: project_alpha v__VERSION__ (Ellada α ${{ needs.prepare.outputs.display_version }})
+          tagName: v${{ needs.prepare.outputs.version }}
+          releaseName: project_alpha v${{ needs.prepare.outputs.version }} (Ellada α ${{ needs.prepare.outputs.display_version }})
           releaseDraft: true
           prerelease: ${{ inputs.channel == 'alpha' }}
           includeUpdaterJson: true

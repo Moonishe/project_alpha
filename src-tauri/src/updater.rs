@@ -373,6 +373,7 @@ async fn check_endpoint(
         .map_err(|e| UpdaterError::new("invalid_manifest", format!("Bad endpoint: {e}")))?;
     let updater = app
         .updater_builder()
+        .timeout(Duration::from_secs(300))
         .endpoints(vec![parsed_url])
         .map_err(|e| classify_updater_error(&e))?
         .build()

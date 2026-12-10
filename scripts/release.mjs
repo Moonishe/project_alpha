@@ -67,9 +67,6 @@ function validateVersions(channel) {
   if (!pubkey || pubkey.includes("PLACEHOLDER") || pubkey.includes("TODO")) {
     throw new Error("Refusing release build: plugins.updater.pubkey in src-tauri/tauri.conf.json is empty.");
   }
-  if (process.env.GITHUB_ACTIONS === "true" && !process.env.TAURI_SIGNING_PRIVATE_KEY) {
-    throw new Error("Refusing release build: TAURI_SIGNING_PRIVATE_KEY secret is not configured.");
-  }
 
   return release;
 }
@@ -189,6 +186,9 @@ function resolveTagCommit(repo, tag) {
 
 function cmdPrepare(channel) {
   const release = validateVersions(channel);
+  if (process.env.GITHUB_ACTIONS === "true" && !process.env.TAURI_SIGNING_PRIVATE_KEY) {
+    throw new Error("Refusing release build: TAURI_SIGNING_PRIVATE_KEY secret is not configured.");
+  }
   const repo = release.repository;
   const tag = `v${release.semver}`;
   const expectedSha = process.env.GITHUB_SHA || "";

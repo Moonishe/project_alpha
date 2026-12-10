@@ -19,6 +19,13 @@
   import Progress from "./Progress.svelte";
   import { formatFileSize } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
+  import { overlayAboveDrawerOpen } from "./overlay";
+  import {
+    portalToOverlays,
+    viewerBackdropTransition,
+    viewerChromeTransition,
+    viewerMediaTransition,
+  } from "./portal";
 
   let {
     viewer,
@@ -77,13 +84,19 @@
   let playbackError = $state("");
   let invoker: HTMLElement | null = null;
   let viewerEl = $state<HTMLDivElement>();
+  let closing = $state(false);
+  let outroing = $state(false);
 
   onMount(() => {
     openedAt = performance.now();
+    lastMessageId = viewer.message.id;
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     viewerEl?.focus();
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      const shouldRestore =
+        !active || active === document.body || (viewerEl ? viewerEl.contains(active) : false);
+      if (shouldRestore && invoker?.isConnected) invoker.focus();
     };
   });
   let justDragged = false;
@@ -104,10 +117,24 @@
   let pendingDragY = 0;
   let dragMoved = false;
 
-  onMount(() => {
-    openedAt = performance.now();
-    lastMessageId = viewer.message.id;
-  });
+  function setClosingDom(active: boolean) {
+    if (!viewerEl) return;
+    viewerEl.classList.toggle("closing", active);
+    if (active) {
+      viewerEl.setAttribute("inert", "");
+    } else {
+      viewerEl.removeAttribute("inert");
+    }
+  }
+
+  function requestClose() {
+    if (closing) return;
+    closing = true;
+    setClosingDom(true);
+    cancelPendingFrames();
+    videoEl?.pause();
+    onclose();
+  }
 
   function clampScale(next: number): number {
     return Math.min(MAX_SCALE, Math.max(MIN_SCALE, next));
@@ -150,6 +177,8 @@
     const peerId = viewer.message.peerId;
     const id = viewer.message.id;
     const src = viewer.src ?? "";
+    closing = false;
+    outroing = false;
     playbackError = "";
     const srcChanged = src !== lastSrc;
     if (srcChanged) {
@@ -172,6 +201,7 @@
   const resumeAt = $derived(Number.isFinite(viewer.resumeAt) ? Math.max(0, viewer.resumeAt ?? 0) : 0);
 
   function handleVideoError(event: Event) {
+    if (closing || outroing || !viewer) return;
     if (event.currentTarget !== videoEl) return;
     if (viewer.loading) return;
     if (
@@ -198,7 +228,7 @@
     // frame. Some sources can be sought only once data becomes playable.
     let pending = startAt > 0;
     const seek = (event?: Event) => {
-      if (!pending || node.readyState < 1) return;
+      if (!pending || closing || outroing || node.readyState < 1) return;
       const duration = node.duration;
       const time = Number.isFinite(duration) ? Math.min(startAt, Math.max(0, duration - 0.001)) : startAt;
       try {
@@ -266,6 +296,12 @@
     }
     scale = nextScale;
     oneToOneActive = false;
+    if (dragging) {
+      dragOriginTx = tx;
+      dragOriginTy = ty;
+      dragStartX = pendingDragX;
+      dragStartY = pendingDragY;
+    }
   }
 
   function toggleOneToOne() {
@@ -391,9 +427,9 @@
   }
 
   function handleBackdropClick(event: MouseEvent) {
-    if (viewer.loading || event.detail > 1 || justDragged) return;
+    if (closing || outroing || viewer.loading || event.detail > 1 || justDragged) return;
     if (performance.now() - openedAt < 300) return;
-    onclose();
+    requestClose();
   }
 
   function isEditableTarget(target: EventTarget | null): boolean {
@@ -428,7 +464,8 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain, .menu[role=menu]") !== null) return;
+    if (closing || outroing) return;
+    if (overlayAboveDrawerOpen(viewerEl)) return;
     if (event.key === "Tab") {
       trapTab(event);
       return;
@@ -437,7 +474,7 @@
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      onclose();
+      requestClose();
       return;
     }
     if (event.ctrlKey || event.altKey || event.metaKey) return;
@@ -501,13 +538,17 @@
 
 <svelte:window onkeydowncapture={handleKeydown} onpointermove={handlePointerMove} onpointerup={finishDrag} onpointercancel={finishDrag} />
 
+<div class="viewer-portal-anchor">
 <div
   class="viewer"
+  class:closing={closing || outroing}
+  inert={closing || outroing || undefined}
   role="dialog"
   aria-modal="true"
   aria-label="Просмотр"
   tabindex="-1"
   bind:this={viewerEl}
+  use:portalToOverlays
   style:--viewer-toolbar-h={`${toolbarHeight}px`}
   {oncontextmenu}
 >
@@ -515,6 +556,8 @@
     class="viewer-toolbar glass-surface"
     bind:offsetHeight={toolbarHeight}
     use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
+    in:viewerChromeTransition|global={{ y: -8 }}
+    out:viewerChromeTransition|global={{ y: -6, exit: true }}
   >
     {#if index !== undefined && index >= 0 && total !== undefined && total > 0}
       <span class="viewer-counter">{index + 1} / {total}</span>
@@ -557,23 +600,47 @@
               : "Сохранить"}
       </button>
     {/if}
-    <button type="button" class="viewer-close" onclick={onclose} aria-label="Закрыть" use:squish={{ dragPull: true, scale: 0.92 }}>
+    <button type="button" class="viewer-close" onclick={requestClose} aria-label="Закрыть" use:squish={{ dragPull: true, scale: 0.92 }}>
       <Icon name="close" size={18} tone="solid" />
     </button>
   </div>
 
   {#if hasPrev}
-    <button type="button" class="viewer-nav viewer-prev glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onprev?.()} aria-label="Предыдущее">
+    <button
+      type="button"
+      class="viewer-nav viewer-prev glass-surface"
+      use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }}
+      use:squish={{ dragPull: true, scale: 0.94 }}
+      in:viewerChromeTransition|global={{ y: 0 }}
+      out:viewerChromeTransition|global={{ y: 0, exit: true }}
+      onclick={() => onprev?.()}
+      aria-label="Предыдущее"
+    >
       <Icon name="chevron-left" size={20} tone="solid" />
     </button>
   {/if}
   {#if hasNext}
-    <button type="button" class="viewer-nav viewer-next glass-surface" use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }} use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => onnext?.()} aria-label="Следующее">
+    <button
+      type="button"
+      class="viewer-nav viewer-next glass-surface"
+      use:liquidGlass={{ radius: 22, tier: "orb", chromatic: true }}
+      use:squish={{ dragPull: true, scale: 0.94 }}
+      in:viewerChromeTransition|global={{ y: 0 }}
+      out:viewerChromeTransition|global={{ y: 0, exit: true }}
+      onclick={() => onnext?.()}
+      aria-label="Следующее"
+    >
       <Icon name="chevron-right" size={20} tone="solid" />
     </button>
   {/if}
 
-  <div class="viewer-viewport" bind:this={viewportEl} onwheel={handleWheel}>
+  <div
+    class="viewer-viewport"
+    bind:this={viewportEl}
+    onwheel={handleWheel}
+    in:viewerMediaTransition|global
+    out:viewerMediaTransition|global={{ exit: true }}
+  >
     {#if viewer.loading && !displayError}
       <div class="viewer-loading">
         <Progress done={bytes} total={viewer.size} size={84} />
@@ -626,10 +693,12 @@
             draggable="false"
             decoding="async"
             onload={() => {
+              if (closing || outroing) return;
               naturalW = imgEl?.naturalWidth ?? 0;
               naturalH = imgEl?.naturalHeight ?? 0;
             }}
             onerror={(event) => {
+              if (closing || outroing) return;
               if (event.currentTarget === imgEl) {
                 playbackError = "Не удалось загрузить изображение";
               }
@@ -645,13 +714,41 @@
   </div>
 
   {#if viewer.message.text}
-    <div class="viewer-caption glass-surface">{viewer.message.text}</div>
+    <div
+      class="viewer-caption glass-surface"
+      in:viewerChromeTransition|global={{ y: 8 }}
+      out:viewerChromeTransition|global={{ y: 6, exit: true }}
+    >{viewer.message.text}</div>
   {/if}
 
-  <button type="button" class="viewer-backdrop" onclick={handleBackdropClick} tabindex="-1" aria-hidden="true"></button>
+  <button
+    type="button"
+    class="viewer-backdrop"
+    onclick={handleBackdropClick}
+    tabindex="-1"
+    aria-hidden="true"
+    in:viewerBackdropTransition|global
+    out:viewerBackdropTransition|global={{ exit: true }}
+    onintrostart={() => {
+      closing = false;
+      outroing = false;
+      setClosingDom(false);
+    }}
+    onoutrostart={() => {
+      outroing = true;
+      setClosingDom(true);
+      cancelPendingFrames();
+      videoEl?.pause();
+    }}
+  ></button>
+</div>
 </div>
 
 <style>
+  .viewer-portal-anchor {
+    display: contents;
+  }
+
   .viewer {
     position: fixed;
     inset: 0;
@@ -662,6 +759,10 @@
     justify-content: center;
     padding: calc(var(--viewer-toolbar-h, 48px) + 20px) 28px 28px;
     box-sizing: border-box;
+  }
+
+  .viewer.closing {
+    pointer-events: none;
   }
 
   @media (max-width: 520px) {
@@ -676,8 +777,29 @@
     z-index: -1;
     border: none;
     border-radius: 0;
-    background: rgb(0 0 0 / 88%);
+    background: rgb(6 10 18 / 68%);
+    backdrop-filter: blur(22px) saturate(1.26);
+    -webkit-backdrop-filter: blur(22px) saturate(1.26);
     cursor: zoom-out;
+  }
+
+  :global(:root[data-theme="light"]) .viewer-backdrop {
+    background: rgb(10 14 24 / 56%);
+  }
+
+  :global(:root[data-hq="false"]) .viewer-backdrop,
+  :global(:root[data-eco="true"]) .viewer-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: rgb(6 10 18 / 88%);
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .viewer-backdrop {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      background: rgb(6 10 18 / 88%);
+    }
   }
 
   .viewer-toolbar.glass-surface,

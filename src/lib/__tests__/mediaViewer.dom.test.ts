@@ -151,4 +151,71 @@ describe("MediaViewer error and loading exclusivity", () => {
     await fireEvent.keyDown(window, { key: "Tab" });
     expect(document.activeElement).toBe(firstBtn);
   });
+
+  it("portals into .app-overlays-root with frosted backdrop blur, guards double close, and yields Escape to higher Confirm overlays", async () => {
+    const css = componentCss(mediaViewerSource);
+    const backdropCss = ruleBody(css, ".viewer-backdrop");
+    expect(declaration(backdropCss, "backdrop-filter")).toMatch(/blur\(/);
+
+    const host = document.createElement("div");
+    host.className = "app-overlays-root";
+    document.body.appendChild(host);
+    // Disable transition delay in test so unmount/close assertions stay synchronous.
+    document.documentElement.dataset.reducedMotion = "true";
+
+    const onclose = vi.fn();
+    const confirmEl = document.createElement("div");
+    confirmEl.className = "confirm";
+    confirmEl.style.zIndex = "79";
+
+    try {
+      const { container, unmount } = render(MediaViewer, {
+        props: {
+          viewer: {
+            video: false,
+            src: "blob:mock-portal",
+            loading: false,
+            error: "",
+            size: 1024,
+            message: makeMessage(5, { kind: "photo" }),
+          },
+          onclose,
+        },
+      });
+
+      const viewerEl = host.querySelector<HTMLElement>(".viewer");
+      expect(viewerEl).not.toBeNull();
+      expect(container.querySelector(".viewer")).toBeNull();
+
+      // Higher Confirm dialog owns Escape before MediaViewer.
+      host.appendChild(confirmEl);
+      await fireEvent.keyDown(window, { key: "Escape" });
+      expect(onclose).not.toHaveBeenCalled();
+      confirmEl.remove();
+
+      // Closing via close button synchronously marks the root closing + inert BEFORE onclose()
+      // runs (so parent {#if} branch teardown never leaves an active .viewer blocking overlays),
+      // and is idempotent on double-click.
+      let sawClosingDuringOnclose = false;
+      let sawInertDuringOnclose = false;
+      onclose.mockImplementation(() => {
+        sawClosingDuringOnclose = viewerEl!.classList.contains("closing");
+        sawInertDuringOnclose = viewerEl!.hasAttribute("inert");
+      });
+      const closeBtn = viewerEl!.querySelector<HTMLButtonElement>(".viewer-close");
+      expect(closeBtn).not.toBeNull();
+      await fireEvent.click(closeBtn!);
+      await fireEvent.click(closeBtn!);
+      expect(onclose).toHaveBeenCalledTimes(1);
+      expect(sawClosingDuringOnclose).toBe(true);
+      expect(sawInertDuringOnclose).toBe(true);
+
+      unmount();
+      expect(host.querySelector(".viewer")).toBeNull();
+    } finally {
+      confirmEl.remove();
+      host.remove();
+      delete document.documentElement.dataset.reducedMotion;
+    }
+  });
 });
