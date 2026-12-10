@@ -168,16 +168,51 @@ describe("floatingWindow action", () => {
 
     expect(node.style.position).toBe("fixed");
     expect(node.querySelector(".ox-fw-zoom")).toBeNull();
-    // Viewport is 1280x800, so restored rect is clamped back into view
+    // Viewport is 1280x800, so restored rect is clamped completely inside the viewport
     const visualLeft = parseFloat(node.style.left);
     const visualTop = parseFloat(node.style.top);
-    expect(visualLeft).toBeLessThanOrEqual(1280 - 8);
-    expect(visualTop).toBeLessThanOrEqual(800 - 8);
+    const visualWidth = parseFloat(node.style.width);
+    const visualHeight = parseFloat(node.style.height);
+    expect(visualLeft).toBeGreaterThanOrEqual(0);
+    expect(visualTop).toBeGreaterThanOrEqual(0);
+    expect(visualLeft + visualWidth).toBeLessThanOrEqual(1280);
+    expect(visualTop + visualHeight).toBeLessThanOrEqual(800);
 
     // Double-clicking header resets position/size
     header.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     expect(node.style.left).toBe("");
     expect(localStorage.getItem("project_alpha.win.restore-test")).toBeNull();
+
+    action.destroy();
+  });
+
+  it("keeps Settings-sized modal fully inside a smaller window and restores preferred position when expanded again", () => {
+    Object.defineProperty(window, "innerWidth", { value: 950, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 700, configurable: true });
+    localStorage.setItem(
+      "project_alpha.win.settings-clamp",
+      JSON.stringify({ x: 575, y: 300, w: 904, h: 684 }),
+    );
+    const { node } = buildModal(true);
+    const action = floatingWindow(node, {
+      key: "settings-clamp",
+      minWidth: 520,
+      minHeight: 420,
+    });
+
+    expect(parseFloat(node.style.left) + parseFloat(node.style.width)).toBeLessThanOrEqual(950);
+    expect(parseFloat(node.style.top) + parseFloat(node.style.height)).toBeLessThanOrEqual(700);
+    expect(parseFloat(node.style.left)).toBeGreaterThanOrEqual(0);
+    expect(parseFloat(node.style.top)).toBeGreaterThanOrEqual(0);
+
+    // Expanding back to 1920x1080 restores preferred saved placement without having overwritten storage.
+    Object.defineProperty(window, "innerWidth", { value: 1920, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 1080, configurable: true });
+    window.dispatchEvent(new Event("resize"));
+    expect(parseFloat(node.style.left)).toBe(575);
+    expect(parseFloat(node.style.top)).toBe(300);
+    expect(parseFloat(node.style.width)).toBe(904);
+    expect(parseFloat(node.style.height)).toBe(684);
 
     action.destroy();
   });
