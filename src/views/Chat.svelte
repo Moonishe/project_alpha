@@ -2429,15 +2429,20 @@
         if (!scroller) return;
         const prevHeight = lastScrollHeight || scroller.scrollHeight;
         lastScrollHeight = scroller.scrollHeight;
-        if (scrollIdleTimer !== null) return;
         if (!atBottom || scroller.scrollHeight <= scroller.clientHeight) return;
         // A window shift / row measurement also resizes the content. Only re-pin
         // when the previous geometry said we were at the end; otherwise this is
         // not "stuck to the bottom" and pinning would trap the user there.
         if (prevHeight - scroller.scrollTop - scroller.clientHeight > BOTTOM_MARGIN) {
           atBottom = false;
+          pendingBottomPin = false;
           return;
         }
+        if (scrollIdleTimer !== null) {
+          pendingBottomPin = true;
+          return;
+        }
+        pendingBottomPin = false;
         setScrollTop(scroller, scroller.scrollHeight);
         winTop = scroller.scrollTop;
       }
@@ -6201,16 +6206,23 @@
   }
 
   let lastGapScrollTop = 0;
+  let pendingBottomPin = false;
   function onscroll() {
     if (!scroller) return;
     if (scrollIdleTimer !== null) clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => {
       scrollIdleTimer = null;
+      if (pendingBottomPin && atBottom && scroller && scroller.scrollHeight > scroller.clientHeight) {
+        pendingBottomPin = false;
+        setScrollTop(scroller, scroller.scrollHeight);
+        winTop = scroller.scrollTop;
+      }
     }, 140);
     const curScrollTop = scroller.scrollTop;
     const prevGapScrollTop = lastGapScrollTop;
     const scrolledDown = curScrollTop > prevGapScrollTop && curScrollTop > 0;
     const scrolledUp = prevGapScrollTop > 0 && curScrollTop < prevGapScrollTop;
+    if (scrolledUp) pendingBottomPin = false;
     lastGapScrollTop = curScrollTop;
     const distFromBottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
     headerScrolled =
@@ -8690,13 +8702,9 @@
         <div
           class="amp-wave-bg"
           class:playing={player.playing}
-          style:width="{pct}%"
+          style:transform="scaleX({pct / 100})"
           aria-hidden="true"
-        >
-          <svg class="amp-wave-edge" viewBox="0 0 12 40" preserveAspectRatio="none">
-            <path d="M0 0 H6 C10 10 2 20 6 30 C9 36 4 40 0 40 Z" fill="currentColor" />
-          </svg>
-        </div>
+        ></div>
         {#if player.src && !activeAudioInWindow}
           <!-- svelte-ignore a11y_media_has_caption -->
           <audio
@@ -11037,44 +11045,27 @@
 
   .amp-wave-bg {
     position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
+    inset: 0;
     pointer-events: none;
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: color-mix(in srgb, var(--accent) 22%, transparent);
-    transition: width 120ms linear;
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--accent) 22%, transparent) 0%,
+      color-mix(in srgb, var(--accent) 26%, transparent) 96%,
+      transparent 100%
+    );
+    transform-origin: left center;
+    transition: transform 120ms linear;
   }
 
-  .amp-wave-edge {
-    position: absolute;
-    right: -11px;
-    top: 0;
-    width: 12px;
-    height: 100%;
-    display: block;
-  }
-
-  .amp-wave-bg.playing .amp-wave-edge {
-    animation: amp-wave-flow 1.4s ease-in-out infinite alternate;
-  }
-
-  @keyframes amp-wave-flow {
-    from {
-      transform: translateX(-1px) scaleY(1);
-    }
-    to {
-      transform: translateX(1px) scaleY(1.06);
-    }
-  }
-
-  :global(:root[data-eco="true"]) .amp-wave-bg.playing .amp-wave-edge {
-    animation: none;
+  :global(:root[data-eco="true"]) .amp-wave-bg,
+  :global(:root[data-reduced-motion="true"]) .amp-wave-bg,
+  :global(:root[data-bg-idle="true"]) .amp-wave-bg {
+    transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .amp-wave-bg.playing .amp-wave-edge {
-      animation: none;
+    .amp-wave-bg {
+      transition: none;
     }
   }
 
@@ -12910,7 +12901,9 @@
   }
 
   :global(:root[data-eco="true"]) .voice-wave[data-playing="true"] > span,
-  :global(:root[data-hq="false"]) .voice-wave[data-playing="true"] > span {
+  :global(:root[data-hq="false"]) .voice-wave[data-playing="true"] > span,
+  :global(:root[data-reduced-motion="true"]) .voice-wave[data-playing="true"] > span,
+  :global(:root[data-bg-idle="true"]) .voice-wave[data-playing="true"] > span {
     animation: none;
   }
 

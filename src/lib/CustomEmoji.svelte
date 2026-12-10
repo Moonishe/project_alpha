@@ -34,15 +34,37 @@
   });
 </script>
 
-{#if src}
-  <img {src} alt="" width={size} height={size} draggable="false" decoding="async" onerror={() => (src = null)} />
-{:else}
-  ✨
-{/if}
+<span class="ce-wrap" style:width="{size}px" style:height="{size}px"
+  >{#if src}<img
+      {src}
+      alt=""
+      width={size}
+      height={size}
+      draggable="false"
+      decoding="async"
+      onerror={() => (src = null)}
+    />{:else}<span class="ce-fallback" aria-hidden="true">✨</span>{/if}</span
+>
 
 <style>
+  .ce-wrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: -0.2em;
+    flex-shrink: 0;
+    line-height: 1;
+  }
+
   img {
     display: block;
+    width: 100%;
+    height: 100%;
     object-fit: contain;
+  }
+
+  .ce-fallback {
+    font-size: 0.85em;
+    line-height: 1;
   }
 </style>

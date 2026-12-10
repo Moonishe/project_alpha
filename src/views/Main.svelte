@@ -1587,14 +1587,45 @@
     };
   });
 
+  /** Runs a repeating timer ONLY while the window is visible (zero idle/tray CPU wakeups). */
+  function startVisibleInterval(fn: () => void, ms: number, runOnVisible = false): () => void {
+    let id: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (id === null) id = setInterval(fn, ms);
+    };
+    const stop = () => {
+      if (id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        if (runOnVisible) fn();
+        start();
+      } else {
+        stop();
+      }
+    };
+    if (document.visibilityState === "visible") start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }
+
   /** Unix seconds, ticking so "в сети" expires and "N минут назад" moves on. */
   let now = $state(Math.floor(Date.now() / 1000));
-  $effect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") now = Math.floor(Date.now() / 1000);
-    }, 30_000);
-    return () => clearInterval(timer);
-  });
+  $effect(() =>
+    startVisibleInterval(
+      () => {
+        now = Math.floor(Date.now() / 1000);
+      },
+      30_000,
+      true,
+    ),
+  );
 
   const active = $derived(dialogs.find((dialog) => dialog.id === activeId) ?? null);
   const possibleForum = $derived(active && isPossibleForum(active) ? active.id : null);
@@ -2749,10 +2780,9 @@
 
   $effect(() => {
     if (!prefs.autoArchiveEnabled) return;
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") void runAutoArchiveNow(false);
+    return startVisibleInterval(() => {
+      void runAutoArchiveNow(false);
     }, 60_000);
-    return () => clearInterval(id);
   });
 
   const syncLocalChannelsInFlight = new Map<string, { refresh: boolean; job: ReturnType<typeof startAccountJob>; promise: Promise<void> }>();
@@ -2766,11 +2796,11 @@
     let entry!: { refresh: boolean; job: ReturnType<typeof startAccountJob>; promise: Promise<void> };
     const job = startAccountJob(slot);
     const promise = (async () => {
-      if (existing) {
-        await existing.promise.catch(() => {});
-        if (destroyed || activeSlot !== slot || !accountJobIsCurrent(job)) return;
-      }
       try {
+        if (existing) {
+          await existing.promise.catch(() => {});
+          if (destroyed || activeSlot !== slot || !accountJobIsCurrent(job)) return;
+        }
         if (refresh) {
           const res = await api.refreshLocalChannels(slot);
           if (destroyed || !accountJobIsCurrent(job)) return;
@@ -2805,10 +2835,9 @@
   $effect(() => {
     if (!prefs.localChannelsAutoCheck) return;
     const mins = Math.max(2, Math.round(prefs.localChannelsIntervalMin || 15));
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") void syncLocalChannels(true);
+    return startVisibleInterval(() => {
+      void syncLocalChannels(true);
     }, mins * 60_000);
-    return () => clearInterval(id);
   });
 
   async function confirmPending(revokeForEveryone = false) {

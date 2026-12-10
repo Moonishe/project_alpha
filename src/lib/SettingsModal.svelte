@@ -9689,8 +9689,8 @@
     color: var(--text);
   }
 
-  :global(:root[data-theme="light"]) .tier-row:hover,
-  :global(:root[data-theme="light"]) .action-card:hover {
+  :global(:root[data-theme="light"]) .tier-row:hover:not(:disabled),
+  :global(:root[data-theme="light"]) .action-card:hover:not(:disabled) {
     background:
       linear-gradient(180deg, rgb(255 255 255 / 94%) 0%, rgb(244 247 252 / 84%) 100%);
     border-color: rgb(15 23 42 / 20%);

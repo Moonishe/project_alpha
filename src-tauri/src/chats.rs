@@ -968,7 +968,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
     // The format is only known once the message is fetched, so look for both.
     for ext in ["jpg", "webp"] {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-        if cache_hit(&path) {
+        if cache_hit(&path).await {
             return Ok(path_string(path));
         }
     }
@@ -986,7 +986,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         // lookup already produced the file; do not fetch it again.
         for ext in ["jpg", "webp"] {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-            if cache_hit(&path) {
+            if cache_hit(&path).await {
                 return Ok(path_string(path));
             }
         }
@@ -1007,7 +1007,7 @@ pub async fn message_image(tg: &Telegram, slot: Option<&str>, peer_id: i64, mess
         let path = dir.join(format!("{peer_id}_{message_id}.{}", source.ext));
         media::fetch_guarded(handles.media_client(), &source, &path, Some(lease)).await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
-            let _ = std::fs::remove_file(&path);
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
         maybe_trim_thumbnails(cache_root, path.clone());
@@ -1026,7 +1026,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
                 .cache_dir_for(req_slot)
                 .join("avatars")
                 .join(format!("{peer_id}_{photo}.jpg"));
-            if cache_hit(&path) {
+            if cache_hit(&path).await {
                 return Ok(path_string(path));
             }
         }
@@ -1036,7 +1036,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
     let path = cache_root
         .join("avatars")
         .join(format!("{peer_id}_{photo}.jpg"));
-    if cache_hit(&path) {
+    if cache_hit(&path).await {
         return Ok(path_string(path));
     }
 
@@ -1048,7 +1048,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
     };
     tg.media_flight(key, || async move {
         // A flight that finished since the cache check already wrote the file.
-        if cache_hit(&path) {
+        if cache_hit(&path).await {
             return Ok(path_string(path));
         }
         let peer = resolve_peer(&handles, peer_id).await?;
@@ -1063,7 +1063,7 @@ pub async fn avatar(tg: &Telegram, slot: Option<&str>, peer_id: i64, photo_id: &
         )
         .await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
-            let _ = std::fs::remove_file(&path);
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
         maybe_trim_thumbnails(cache_root, path.clone());
@@ -1080,7 +1080,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
     let path = cache_root
         .join("emoji")
         .join(format!("{document_id}.webp"));
-    if cache_hit(&path) {
+    if cache_hit(&path).await {
         return Ok(path_string(path));
     }
 
@@ -1091,7 +1091,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
     };
     tg.media_flight(key, || async move {
         // A flight that finished since the cache check already wrote the file.
-        if cache_hit(&path) {
+        if cache_hit(&path).await {
             return Ok(path_string(path));
         }
         // Batched (50 ms window, up to 200 ids per call) and OUTSIDE the
@@ -1109,7 +1109,7 @@ pub async fn custom_emoji(tg: &Telegram, slot: Option<&str>, id: &str) -> Result
         )
         .await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) {
-            let _ = std::fs::remove_file(&path);
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
         maybe_trim_thumbnails(cache_root, path.clone());
@@ -1145,7 +1145,7 @@ pub async fn message_file_with_mode(
     let dir = tg.cache_dir_for(&handles.slot).join("files");
     for ext in crate::media_cache::FILE_EXTENSIONS {
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-        if cache_hit(&path) {
+        if cache_hit(&path).await {
             return Ok(path_string(path));
         }
     }
@@ -1202,7 +1202,7 @@ pub async fn message_file_with_mode(
         // lookup already produced the file; do not fetch it again.
         for ext in crate::media_cache::FILE_EXTENSIONS {
             let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
-            if cache_hit(&path) {
+            if cache_hit(&path).await {
                 return Ok(path_string(path));
             }
         }
@@ -1247,7 +1247,7 @@ pub async fn message_file_with_mode(
         }
         // Cancelled while queued for a permit: bail before touching the disk.
         shared_cancel.check()?;
-        std::fs::create_dir_all(&dir)?;
+        tokio::fs::create_dir_all(&dir).await?;
         let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
         let download_client = handles.media_client().clone();
         let refresh_client = handles.client.clone();
@@ -1308,10 +1308,10 @@ pub async fn message_file_with_mode(
         // A logout during the download must not publish the file into a tree the
         // erase already removed (or is about to).
         if !tg.slot_is_current(&handles.slot, handles.generation) {
-            let _ = std::fs::remove_file(&partial);
+            let _ = tokio::fs::remove_file(&partial).await;
             return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
         }
-        std::fs::rename(&partial, &path)?;
+        tokio::fs::rename(&partial, &path).await?;
         // The eviction walk stats every file in `files/`; that must not run on
         // the async worker right after each download, so it goes to the
         // blocking pool (fire and forget: a missed trim is caught by the next).
@@ -1395,7 +1395,7 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                 .unwrap_or_else(|| media::media_preservation_ext(&media));
             let target = media_copy::target_path(&dir, peer_id, message_id, &ext);
             if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = tokio::fs::create_dir_all(parent).await;
             }
             let _permit = tg.file_downloads.acquire().await.map_err(UiError::internal)?;
             let download_client = handles.media_client().clone();
@@ -1437,7 +1437,7 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
             .await
             {
                 if tg.slot_is_current(&handles.slot, handles.generation)
-                    && std::fs::rename(&partial, &target).is_ok()
+                    && tokio::fs::rename(&partial, &target).await.is_ok()
                 {
                     let path = target.to_string_lossy().into_owned();
                     preserved =
@@ -1447,7 +1447,7 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                         preserved_path = Some(path);
                     }
                 } else {
-                    let _ = std::fs::remove_file(&partial);
+                    let _ = tokio::fs::remove_file(&partial).await;
                 }
             }
         }
@@ -1555,8 +1555,8 @@ fn spawn_touch(path: std::path::PathBuf) {
 /// Returns true when `path` is a cached regular file, scheduling `spawn_touch`
 /// ONLY when its mtime is older than 24 hours (zero `spawn_blocking` tasks on
 /// fresh hits).
-fn cache_hit(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+async fn cache_hit(path: &Path) -> bool {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
         return false;
     };
     if !meta.is_file() {

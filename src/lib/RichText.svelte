@@ -513,7 +513,9 @@
   }
 
   :global(:root[data-eco="true"]) .spoiler:not(.shown),
-  :global(:root[data-hq="false"]) .spoiler:not(.shown) {
+  :global(:root[data-hq="false"]) .spoiler:not(.shown),
+  :global(:root[data-reduced-motion="true"]) .spoiler:not(.shown),
+  :global(:root[data-bg-idle="true"]) .spoiler:not(.shown) {
     animation: none;
   }
 

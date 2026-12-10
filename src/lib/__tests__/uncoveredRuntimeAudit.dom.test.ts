@@ -22,6 +22,8 @@ import { assessWebLink, parseDomainListSnapshot } from "../linkGuard";
 import { compileLinearRegex } from "../linearRegex";
 import { stripImageMetadataBytes } from "../metadataStrip";
 import { getPasscodeState } from "../passcode";
+import { tokenizeCodeBlock } from "../codeHighlight";
+import { createPillSpring } from "../liquidGlass/spring";
 
 describe("Uncovered runtime audit regressions", () => {
   const mounted: Array<ReturnType<typeof mount>> = [];
@@ -569,5 +571,42 @@ describe("Uncovered runtime audit regressions", () => {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     flushSync();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("codeHighlight tokenizes unterminated block comments in linear time without UI freeze", () => {
+    const t0 = performance.now();
+    const tokens = tokenizeCodeBlock("/* ".repeat(5461), "js");
+    const elapsed = performance.now() - t0;
+    expect(tokens.length).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(200);
+  });
+
+  it("CustomEmoji keeps fixed inline-flex wrapper dimensions before and after load", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(CustomEmoji, {
+        target: host,
+        props: { id: "123456", size: 22 },
+      }),
+    );
+    flushSync();
+    const wrap = host.querySelector(".ce-wrap") as HTMLElement | null;
+    expect(wrap).not.toBeNull();
+    expect(wrap!.style.width).toBe("22px");
+    expect(wrap!.style.height).toBe("22px");
+  });
+
+  it("createPillSpring clears will-change after setDragOffset(0) + clearDragOffset()", () => {
+    const container = document.createElement("div");
+    const pill = document.createElement("div");
+    container.appendChild(pill);
+    document.body.appendChild(container);
+    const ctrl = createPillSpring(container, pill, "x");
+    ctrl.setDragOffset(0);
+    expect(pill.style.willChange).toBe("transform");
+    ctrl.clearDragOffset();
+    expect(pill.style.willChange).toBe("auto");
+    ctrl.destroy();
   });
 });
