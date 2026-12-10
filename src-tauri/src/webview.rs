@@ -67,7 +67,9 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             }
             BLUR_LOW.store(true, Ordering::SeqCst);
             let _ = webview.emit("project_alpha:bg-idle", true);
-            set_low_memory(&webview, true);
+            // Keep WebView2 GPU textures and glyph caches warm while the window is
+            // merely unfocused (Alt+Tab while still visible); only trim backend SQLite
+            // caches so returning focus never flickers or re-rasterizes the whole UI.
             shrink_sqlite_caches(&main_app);
         });
     });
@@ -132,11 +134,6 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     if focused {
         if BLUR_LOW.swap(false, Ordering::SeqCst) {
             let _ = window.emit("project_alpha:bg-idle", false);
-            if !LOW.load(Ordering::SeqCst) {
-                if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                    set_low_memory(&webview, false);
-                }
-            }
         }
         return;
     }

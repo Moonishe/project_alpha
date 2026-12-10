@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use windows::{
     Win32::{
-        Foundation::{HWND, PROPERTYKEY},
+        Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM},
         Media::Audio::{
             Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia,
             eRender,
@@ -17,7 +17,8 @@ use windows::{
             SHStrDupW,
         },
         UI::WindowsAndMessaging::{
-            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE,
+            CreateIcon, DestroyIcon, HICON, ICON_BIG, SendMessageW,
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_SETICON,
         },
     },
     core::{GUID, HSTRING, Result},
@@ -85,9 +86,70 @@ fn clear_properties(store: &IPropertyStore) {
     }
 }
 
+static MAIN_WINDOW_HICON: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Sets `ICON_BIG` (Windows 11 taskbar + Alt+Tab) on `hwnd` from an RGBA square buffer.
+/// `tauri-runtime-wry`'s `window.set_icon()` only sets `ICON_SMALL`, leaving the taskbar
+/// icon blank on lazily-created windows (`create: false`).
+pub fn set_taskbar_icon_rgba(hwnd: HWND, rgba: &[u8], side: u32) -> Result<()> {
+    let expected = (side as usize)
+        .saturating_mul(side as usize)
+        .saturating_mul(4);
+    if side == 0 || rgba.len() != expected {
+        return Ok(());
+    }
+    let pixel_count = (side as usize) * (side as usize);
+    let mut bgra = rgba.to_vec();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    // For 32bpp ARGB/BGRA Win32 icons, an all-zero AND mask delegates transparency
+    // cleanly to the per-pixel alpha channel without jagged 1-bit halos.
+    let and_mask = vec![0u8; pixel_count];
+    let hicon = unsafe {
+        CreateIcon(
+            None,
+            side as i32,
+            side as i32,
+            1,
+            32,
+            and_mask.as_ptr(),
+            bgra.as_ptr(),
+        )?
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(hicon.0 as isize)),
+        );
+    }
+    let prev = MAIN_WINDOW_HICON
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace(hicon.0 as usize);
+    if let Some(old_raw) = prev {
+        unsafe {
+            let _ = DestroyIcon(HICON(old_raw as *mut std::ffi::c_void));
+        }
+    }
+    Ok(())
+}
+
 pub fn clear(hwnd: HWND) {
     if let Ok(store) = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) } {
         clear_properties(&store);
+    }
+    let prev = MAIN_WINDOW_HICON
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(old_raw) = prev {
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(0)));
+            let _ = DestroyIcon(HICON(old_raw as *mut std::ffi::c_void));
+        }
     }
 }
 

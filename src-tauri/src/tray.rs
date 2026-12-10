@@ -299,15 +299,21 @@ fn apply_taskbar_badge<R: Runtime>(window: &tauri::WebviewWindow<R>, status: Tra
 
 #[cfg(windows)]
 fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayStatus) -> bool {
-    let applied = match window
-        .set_icon(native_image(tray_badge::window_pixels(status.appearance)))
-    {
+    let pixels = tray_badge::window_pixels(status.appearance);
+    let native_ok = window
+        .hwnd()
+        .ok()
+        .is_some_and(|hwnd| {
+            crate::windows_shell::set_taskbar_icon_rgba(hwnd, &pixels, SIDE as u32).is_ok()
+        });
+    let tauri_ok = match window.set_icon(native_image(pixels)) {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(%error, "could not update the Windows window icon");
             false
         }
     };
+    let applied = native_ok || tauri_ok;
     WINDOW_ICON_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
     applied
 }
@@ -498,15 +504,21 @@ fn show_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     let _ = window.set_focus();
     crate::mem::wake();
     #[cfg(windows)]
-    if unread_total() != 0 || TASKBAR_BADGE_DIRTY.load(std::sync::atomic::Ordering::Relaxed) {
-        // The taskbar button is registered asynchronously when a new window is shown.
+    {
+        // The taskbar button is registered asynchronously when a new window is shown:
+        // re-apply both ICON_BIG and any unread badge overlay after registration settles.
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let badge_window = window.clone();
             let _ = window.run_on_main_thread(move || {
                 if let Some(status) = change_status(badge_window.app_handle(), |_| true) {
-                    apply_taskbar_badge(&badge_window, status);
+                    set_window_pixels(&badge_window, status);
+                    if unread_total() != 0
+                        || TASKBAR_BADGE_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        apply_taskbar_badge(&badge_window, status);
+                    }
                 }
             });
         });
@@ -610,13 +622,19 @@ fn show_main_on_ui_thread<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     // The config window starts with `create: false` and `visible: false`, so build and show it.
-    let builder = match tauri::WebviewWindowBuilder::from_config(app, config) {
+    let mut builder = match tauri::WebviewWindowBuilder::from_config(app, config) {
         Ok(b) => b,
         Err(error) => {
             tracing::warn!(%error, "could not prepare main window builder from config");
             return;
         }
     };
+    if let Some(default_icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(default_icon).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not attach default window icon to main window");
+            tauri::WebviewWindowBuilder::from_config(app, config).expect("config already validated")
+        });
+    }
     match builder.build() {
         Ok(window) => {
             crate::webview::attach_permission_guard(&window);

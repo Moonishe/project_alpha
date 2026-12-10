@@ -74,14 +74,15 @@ describe("perfEco coordinator", () => {
     tauriListeners.get("project_alpha:eco")?.({ payload: false });
     expect(document.documentElement.dataset.eco).toBe("false");
 
+    // Plain window blur (quick Alt+Tab) must NOT thrash visible glass caches.
     window.dispatchEvent(new Event("blur"));
-    expect(optics.trimGlassCaches).toHaveBeenCalled();
+    expect(optics.trimGlassCaches).not.toHaveBeenCalled();
 
     stop();
     expect(unlistenSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("toggles project_alpha:bg-idle independently and gates eviction/refresh on aggregate suspension edges", async () => {
+  it("toggles project_alpha:bg-idle independently, pausing springs without evicting visible glass", async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     const optics = await import("../optics");
     const spring = await import("../spring");
@@ -101,21 +102,22 @@ describe("perfEco coordinator", () => {
       expect(tauriListeners.has("project_alpha:bg-idle")).toBe(true);
     });
 
+    // Unfocused visible window (bg-idle) pauses springs but keeps glass optics warm so Alt+Tab never flickers.
     tauriListeners.get("project_alpha:bg-idle")?.({ payload: true });
     expect(document.documentElement.dataset.eco).toBe("false");
     expect(document.documentElement.dataset.bgIdle).toBe("true");
-    expect(optics.evictAllGlass).toHaveBeenCalledTimes(1);
+    expect(optics.evictAllGlass).not.toHaveBeenCalled();
     expect(spring.pauseAllSprings).toHaveBeenCalledTimes(1);
     expect(optics.refreshAllGlass).not.toHaveBeenCalled();
 
-    // Entering eco while already bg-idle must NOT double-evict or refresh.
+    // Actually minimizing (eco) evicts glass once.
     tauriListeners.get("project_alpha:eco")?.({ payload: true });
     expect(document.documentElement.dataset.eco).toBe("true");
     expect(document.documentElement.dataset.bgIdle).toBe("true");
     expect(optics.evictAllGlass).toHaveBeenCalledTimes(1);
     expect(optics.refreshAllGlass).not.toHaveBeenCalled();
 
-    // Clearing bg-idle while still in eco must NOT refresh yet.
+    // Clearing bg-idle while still minimized (eco) must NOT refresh yet.
     tauriListeners.get("project_alpha:bg-idle")?.({ payload: false });
     expect(document.documentElement.dataset.eco).toBe("true");
     expect(document.documentElement.dataset.bgIdle).toBe("false");

@@ -1660,11 +1660,13 @@
   });
 
   const viewerMedia = $derived(
-    grouped
-      .flatMap((item) => item.parts)
-      .filter(
-        (m) => m.kind === "photo" || m.kind === "video" || m.kind === "gif" || m.kind === "round",
-      ),
+    viewer
+      ? grouped
+          .flatMap((item) => item.parts)
+          .filter(
+            (m) => m.kind === "photo" || m.kind === "video" || m.kind === "gif" || m.kind === "round",
+          )
+      : [],
   );
   const viewerIndex = $derived(
     viewer?.message ? viewerMedia.findIndex((m) => m.id === viewer!.message.id) : -1,
@@ -1909,6 +1911,7 @@
   let scheduleInput = $state("");
 
   const loadedDayChips = $derived.by(() => {
+    if (!dateJumpOpen) return [];
     const seen = new Set<string>();
     const out: { key: string; label: string; iso: string; date: number }[] = [];
     for (let i = items.length - 1; i >= 0; i--) {
@@ -2084,15 +2087,24 @@
   function flushRowMeasurements() {
     rowFlushRaf = 0;
     if (destroyed || pendingRowSizes.size === 0) return;
-    let changed = false;
+    const changedEls: HTMLElement[] = [];
     for (const [el, size] of pendingRowSizes) {
-      if (el.isConnected && recordRowHeight(el, size)) changed = true;
+      if (el.isConnected && recordRowHeight(el, size)) changedEls.push(el);
     }
     pendingRowSizes.clear();
-    if (!changed) return;
+    if (changedEls.length === 0) return;
     const wasAtBottom = atBottom;
     const anchor = firstVisibleRow();
     const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+    let changedAboveAnchor = false;
+    if (!wasAtBottom && anchor) {
+      for (const el of changedEls) {
+        if (el !== anchor && el.getBoundingClientRect().top < anchorTop) {
+          changedAboveAnchor = true;
+          break;
+        }
+      }
+    }
     if (rowHeights.size > items.length + 200) {
       const liveKeys = new Set(items.map((it) => it.key));
       for (const key of rowHeights.keys()) {
@@ -2100,6 +2112,10 @@
       }
     }
     rowHeightsRevision += 1;
+    // Only force synchronous layout + scrollTop compensation when pinned to bottom
+    // or a row strictly above the visible anchor changed height; rows mounting inside
+    // or below the viewport during active scroll update asynchronously without jank.
+    if (!wasAtBottom && !changedAboveAnchor) return;
     flushSync();
     const liveAtBottom = scroller
       ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN
@@ -6256,16 +6272,19 @@
         headerCollapsed = false;
       }
     }
-    const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    timelineRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, curScrollTop / maxScrollTop)) : 1;
     if (prefs.chatTimelineScrubber && items.length >= 25) {
-      timelineVisible = true;
+      const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const nextRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, curScrollTop / maxScrollTop)) : 1;
+      if (Math.abs(nextRatio - timelineRatio) >= 0.004) {
+        timelineRatio = nextRatio;
+      }
+      if (!timelineVisible) timelineVisible = true;
       if (timelineHideTimer !== null) clearTimeout(timelineHideTimer);
       timelineHideTimer = setTimeout(() => {
         timelineHideTimer = null;
         timelineVisible = false;
       }, 1400);
-    } else {
+    } else if (timelineVisible) {
       timelineVisible = false;
     }
     syncScrollWindow(scroller);
@@ -11799,9 +11818,7 @@
     position: relative;
     display: flex;
     flex-direction: column;
-  }
-
-  .row {
+    contain: style;
     transition: background-color 200ms ease;
   }
 
