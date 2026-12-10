@@ -304,7 +304,8 @@
   }
 
   .acc-pill {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
     max-width: 240px;
     overflow: hidden;
     text-overflow: ellipsis;

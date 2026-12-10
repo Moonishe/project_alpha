@@ -64,7 +64,9 @@ export function parseFloodWaitSec(err: unknown): number | null {
       code === "FLOOD_WAIT" ||
       code === "FLOOD_PREMIUM_WAIT" ||
       code === "SLOWMODE_WAIT" ||
-      code.startsWith("FLOOD_WAIT")
+      code.startsWith("FLOOD_WAIT") ||
+      code.startsWith("FLOOD_PREMIUM_WAIT") ||
+      code.startsWith("SLOWMODE_WAIT")
     ) {
       if (wait !== null) return wait > 0 ? Math.ceil(wait) : 1;
       const fromCode = parseFloodWaitFromText(code);

@@ -34,7 +34,8 @@
     if (
       trimmed.startsWith("asset:") ||
       trimmed.startsWith("blob:") ||
-      trimmed.startsWith("tauri:")
+      trimmed.startsWith("tauri:") ||
+      trimmed.startsWith("oximedia:")
     ) {
       return true;
     }
@@ -43,6 +44,7 @@
       return (
         (parsed.protocol === "https:" || parsed.protocol === "http:") &&
         (parsed.hostname === "asset.localhost" ||
+          parsed.hostname === "oximedia.localhost" ||
           parsed.hostname === "localhost" ||
           parsed.hostname === "127.0.0.1")
       );

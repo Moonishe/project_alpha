@@ -84,6 +84,7 @@
     position: relative;
     width: min(420px, 100%);
     margin: auto 0;
+    flex-shrink: 0;
     border-radius: var(--radius-sheet, 20px);
     border: 1px solid var(--contour-edge);
     overflow: hidden;

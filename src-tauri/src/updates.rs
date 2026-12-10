@@ -1800,15 +1800,21 @@ fn raw_event(
             // updateChannel carries only an id in this TL layer, so THIS is
             // the kick signal — archiving on every channel event would be
             // wrong.
+            let removed = match &upd.new_participant {
+                None | Some(tl::enums::ChannelParticipant::Left(_)) => true,
+                Some(tl::enums::ChannelParticipant::Banned(row)) => {
+                    row.left
+                        || matches!(
+                            row.banned_rights,
+                            tl::enums::ChatBannedRights::Rights(ref r) if r.view_messages
+                        )
+                }
+                _ => false,
+            };
             if settings.privacy_for(account).cache_removed_chats
                 && upd.user_id == self_id
                 && upd.prev_participant.is_some()
-                && matches!(
-                    upd.new_participant,
-                    None
-                        | Some(tl::enums::ChannelParticipant::Banned(_))
-                        | Some(tl::enums::ChannelParticipant::Left(_))
-                )
+                && removed
             {
                 if let Some(peer_id) = PeerId::channel(upd.channel_id).map(chats::dialog_id) {
                     ops.push(CacheOp::Archive { peer_id });

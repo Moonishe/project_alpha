@@ -81,7 +81,7 @@
   }
 
   function onpaste(event: ClipboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (encoding || document.querySelector(".lock-overlay, .security-curtain")) return;
     // The caption textarea pastes text. When the clipboard also carries an
     // image (copied rich content), let the text reach the field instead of
     // silently attaching the image and swallowing the text.
@@ -1286,8 +1286,13 @@
     gap: 10px;
     padding: 16px;
     border-radius: var(--radius-sheet);
-    overflow: clip;
+    overflow-y: auto;
+    overflow-x: hidden;
     animation: send-box-in 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .sendbox > :not(.items) {
+    flex-shrink: 0;
   }
 
   @keyframes send-backdrop-in {

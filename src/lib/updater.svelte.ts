@@ -306,7 +306,8 @@ class UpdaterController {
       channel.onmessage = (event) => {
         if (settled || myGen !== this.opGeneration || event.id !== release.id) return;
         if (event.type === "downloading") {
-          const total = event.total && event.total > 0 ? event.total : release.sizeBytes;
+          const fallbackSize = this.currentRelease()?.sizeBytes ?? release.sizeBytes;
+          const total = event.total && event.total > 0 ? event.total : fallbackSize;
           this.state = {
             kind: "downloading",
             release: total !== release.sizeBytes ? { ...release, sizeBytes: total } : release,

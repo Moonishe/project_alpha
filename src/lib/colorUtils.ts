@@ -48,9 +48,12 @@ export function hexToHsv(hex: string, fallbackHue = 210): HsvColor {
 }
 
 export function hsvToHex({ h, s, v }: HsvColor): string {
-  const H = ((h % 360) + 360) % 360;
-  const S = Math.min(1, Math.max(0, s));
-  const V = Math.min(1, Math.max(0, v));
+  const safeH = Number.isFinite(h) ? h : 0;
+  const safeS = Number.isFinite(s) ? s : 0;
+  const safeV = Number.isFinite(v) ? v : 0;
+  const H = ((safeH % 360) + 360) % 360;
+  const S = Math.min(1, Math.max(0, safeS));
+  const V = Math.min(1, Math.max(0, safeV));
   const C = V * S;
   const X = C * (1 - Math.abs(((H / 60) % 2) - 1));
   const m = V - C;

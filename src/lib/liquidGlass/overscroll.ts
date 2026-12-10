@@ -427,6 +427,8 @@ export function overscroll(
 
   function bindScroller(target: HTMLElement | null) {
     if (!target) return;
+    cachedMaxScroll = -1;
+    cachedMaxScrollAt = 0;
     prevOverscrollY = target.style.overscrollBehaviorY;
     if (!target.style.overscrollBehaviorY) {
       target.style.overscrollBehaviorY = "contain";

@@ -556,6 +556,12 @@ pub fn parse_doh_json_with_ttl(bytes: &[u8]) -> (Vec<IpAddr>, Option<u32>) {
     let mut ips = Vec::new();
     let mut min_ttl: Option<u32> = None;
     for a in resp.answer {
+        if a.rr_type == 5 {
+            if let Some(t) = a.ttl {
+                min_ttl = Some(min_ttl.map_or(t, |prev| prev.min(t)));
+            }
+            continue;
+        }
         if !(a.rr_type == 1 || a.rr_type == 28 || a.rr_type == 0) {
             continue;
         }
@@ -566,7 +572,8 @@ pub fn parse_doh_json_with_ttl(bytes: &[u8]) -> (Vec<IpAddr>, Option<u32>) {
             }
         }
     }
-    (ips, min_ttl)
+    let ttl = if ips.is_empty() { None } else { min_ttl };
+    (ips, ttl)
 }
 
 pub fn parse_doh_json(bytes: &[u8]) -> Vec<IpAddr> {

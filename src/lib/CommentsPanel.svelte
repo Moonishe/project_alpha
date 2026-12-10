@@ -528,7 +528,8 @@
             placeholder="Написать комментарий…"
             aria-label="Написать комментарий"
             rows="1"
-            disabled={sending || !loaded}
+            disabled={!loaded}
+            readonly={sending}
             onkeydown={onComposerKeydown}
           ></textarea>
         </div>

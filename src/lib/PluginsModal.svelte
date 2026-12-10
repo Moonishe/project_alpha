@@ -199,11 +199,13 @@
   }
 
   onMount(() => {
+    const blockedBySecurity = () =>
+      Boolean(document.querySelector(".lock-overlay, .security-curtain, .hidden-pin-backdrop"));
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    box?.focus();
+    if (!blockedBySecurity()) box?.focus();
     void pluginEngine.init();
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      if (invoker?.isConnected && !blockedBySecurity()) invoker.focus();
     };
   });
 

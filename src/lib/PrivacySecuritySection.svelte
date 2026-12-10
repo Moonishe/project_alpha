@@ -144,6 +144,11 @@
     secStatus = next;
     lastSyncedSecKey = securityStatusKey(next);
     const revokedAccess = next.hasPin && !next.revealed && next.hideSettingsWhenMasked;
+    if (next.hasPin && !next.revealed) {
+      currentPinInput = "";
+      newPinInput = "";
+      panicPinInput = "";
+    }
     if (forceDrafts || prevWasNull || !secDraftDirty || revokedAccess) {
       hiddenDraft = [...next.hiddenSlots];
       safeSlotDraft = next.safeSlot ?? "";

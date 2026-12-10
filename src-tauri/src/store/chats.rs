@@ -1045,7 +1045,7 @@ const FORGET_CHAT_TABLES: &[&str] = &[
 
 fn archive_chat_ops(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(
-        "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_reactions = 0, ghost_read = 0, pinned = 0, local_pin_order = 0, live_rev = live_rev + 1 WHERE peer_id = ?1",
+        "UPDATE dialogs SET removed = 1, archived = 1, unread = 0, unread_mark = 0, unread_reactions = 0, ghost_read = 0, pinned = 0, local_pin_order = 0, live_rev = live_rev + 1 WHERE peer_id = ?1",
     )?
     .execute([peer_id])?;
     conn.prepare_cached("DELETE FROM local_pins WHERE peer_id = ?1")?
@@ -1345,9 +1345,7 @@ pub fn sync_server_pinned_order_with_mode(
             }
         }
         project_dialog_pins(conn, unlimited_pins)?;
-        if deduped.is_empty() {
-            recompact_unarchived_positions(conn)?;
-        }
+        recompact_unarchived_positions(conn)?;
         Ok(())
     })
 }
@@ -1830,6 +1828,12 @@ pub fn reconcile_local_channel_deleted_in_tx(
             del.execute(params![peer_id, id])?;
             keep_media.execute(params![peer_id, id, now_unix])?;
         }
+    }
+    let mut unpin = conn.prepare_cached(
+        "DELETE FROM local_message_pins WHERE peer_id = ?1 AND message_id = ?2",
+    )?;
+    for id in &missing {
+        unpin.execute(params![peer_id, id])?;
     }
     let latest_live: Option<(String, String, i64)> = conn
         .prepare_cached(
@@ -2383,7 +2387,7 @@ pub fn set_archived(conn: &Connection, peer_id: i64, archived: bool) -> rusqlite
 pub fn unread_unmuted(conn: &Connection) -> rusqlite::Result<u32> {
     let now = unix_now();
     conn.prepare_cached(
-        "SELECT COALESCE(SUM(unread), 0) FROM dialogs
+        "SELECT COALESCE(SUM(CASE WHEN unread_mark != 0 THEN MAX(unread, 1) ELSE unread END), 0) FROM dialogs
          WHERE archived = 0
            AND ((mute_until > 0 AND mute_until <= ?1) OR (mute_until = 0 AND muted = 0))",
     )?
@@ -3320,7 +3324,8 @@ pub fn delete_messages_inner(
              FROM (SELECT 1) LEFT JOIN messages AS m
                ON m.peer_id = dialogs.peer_id AND m.deleted = 0
              ORDER BY m.id DESC LIMIT 1
-         )
+         ),
+         live_rev = live_rev + 1
          WHERE last_id = ?1 AND
                (peer_id = ?2 OR (?2 IS NULL AND peer_id > ?3))",
     )?;
@@ -3961,7 +3966,7 @@ pub(crate) fn apply_own_edit(
         // changes neither the send date (reused from the snapshot) nor the
         // outgoing flag (an own edit is always outgoing).
         conn.prepare_cached(
-            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, last_id = ?4
+            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, last_id = ?4, live_rev = live_rev + 1
              WHERE peer_id = ?1 AND last_id <= ?4",
         )?
         .execute(params![peer_id, new_text, old_date, message_id])?;

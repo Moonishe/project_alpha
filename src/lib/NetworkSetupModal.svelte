@@ -26,7 +26,7 @@
     void api
       .getSettings()
       .then((res) => {
-        if (alive && res) loaded = res;
+        if (alive && res && loaded === null) loaded = res;
       })
       .catch((err) => {
         if (alive) loadErr = describeError(err);

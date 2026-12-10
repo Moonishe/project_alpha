@@ -271,7 +271,7 @@ export type InlineMathMatch = {
   value: string;
 };
 
-const TRAILING_MATH_RE = /(?:^|[\s:;,.=])([0-9a-zA-Z.+\-*/%^()×÷− ]{2,80})=$/;
+const TRAILING_MATH_RE = /(?:^|[\s:;,.=])([0-9a-zA-Z.+\-*/%^()×✕÷−– ]{2,80})=$/;
 
 /**
  * Extracts a trailing `expr=` arithmetic expression from the composer draft.
@@ -294,6 +294,14 @@ export function extractTrailingInlineMath(draft: string): InlineMathMatch | null
     if (!expr) break;
     const outcome = evaluateArithmeticDetailed(expr);
     if (outcome.status === "ok") {
+      const before = draft.slice(0, rawStart + i).trimEnd();
+      if (
+        before.length > 0 &&
+        (/[+\-*/%^×✕÷−–(]$/.test(before) ||
+          (/[0-9)]$/.test(before) && /^[+\-*/%^×✕÷−–]/.test(expr)))
+      ) {
+        return null;
+      }
       return {
         start: rawStart + i,
         end: draft.length,

@@ -228,7 +228,8 @@
   }
 
   :global(:root[data-theme="light"]) .nt-bubble.out {
-    background: var(--bubble-out, #3d8ee6);
+    background: var(--bubble-out, #d9e7f8);
+    color: var(--bubble-out-text, var(--text));
   }
 
   .nt-meta {
@@ -244,7 +245,7 @@
   }
 
   :global(:root[data-theme="light"]) .nt-bubble.out .nt-meta {
-    color: #092540;
+    color: inherit;
   }
 
   :global(:root[data-reduced-motion="true"]) .nt-side-pill,

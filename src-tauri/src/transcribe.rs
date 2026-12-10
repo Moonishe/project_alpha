@@ -300,6 +300,9 @@ pub async fn transcribe_media(
         return Err(UiError::new("FILE_TOO_BIG", "media exceeds the 24 MiB transcription limit"));
     }
     let path_str = crate::chats::message_file(tg, Some(&handles.slot), peer_id, message_id, |_| {}).await?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     let path = Path::new(&path_str);
     let filename = path
         .file_name()
@@ -316,6 +319,9 @@ pub async fn transcribe_media(
         language.as_deref(),
     )
     .await?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
 
     post_groq_multipart(tg, key, &boundary, payload).await
 }

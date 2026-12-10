@@ -239,6 +239,7 @@
             if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
             progress = p;
             deletedByChat.set(p.peerId, Math.max(deletedByChat.get(p.peerId) ?? 0, p.deleted));
+            if (p.deleted > 0) delete counts[p.peerId];
             if (p.cancelled) wasCancelled = true;
             if (p.error) errorText = p.error;
             if (outcome !== "running") updateOutcomeStatus();

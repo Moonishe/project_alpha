@@ -934,6 +934,13 @@ mod local_thumb_cache {
         roots: &[PathBuf],
         start_epoch: u64,
     ) -> Result<Option<PathBuf>, UiError> {
+        let raw_path = path.to_string_lossy();
+        if raw_path.starts_with("\\\\") || raw_path.starts_with("//") {
+            return Err(UiError::new(
+                "PATH_NOT_ALLOWED",
+                "network and device paths are not allowed",
+            ));
+        }
         if super::has_linked_ancestor(path) {
             return Err(UiError::new(
                 "INVALID_MEDIA",

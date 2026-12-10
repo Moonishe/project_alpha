@@ -205,23 +205,30 @@
     }, 300);
   }
 
+  let regexProbeGen = 0;
+
   async function runRegexProbe() {
     commitRegexCustom();
+    const gen = ++regexProbeGen;
     if (!regexProbeText.trim()) {
       regexProbeResult = null;
+      regexProbeBusy = false;
       return;
     }
     regexProbeBusy = true;
     try {
-      regexProbeResult = await api.filterMatchBatch(
+      const next = await api.filterMatchBatch(
         prefs.adRegexPresets ?? [],
         prefs.adRegexCustom ?? [],
         [regexProbeText],
       );
+      if (gen === regexProbeGen) regexProbeResult = next;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
+      if (gen === regexProbeGen) {
+        showToast(err instanceof Error ? err.message : String(err), "error");
+      }
     } finally {
-      regexProbeBusy = false;
+      if (gen === regexProbeGen) regexProbeBusy = false;
     }
   }
 
@@ -833,7 +840,13 @@
     `${iconPackQuickLabel} · ${bubblePctToPx(prefs.bubbleRadiusPct).outer}px`,
   );
   const pressStyleLabel = $derived(
-    prefs.pressStyle === "jelly" ? "Желе" : prefs.pressStyle === "spring" ? "Пружина" : "Мягко",
+    prefs.pressStyle === "jelly"
+      ? "Желе"
+      : prefs.pressStyle === "spring"
+        ? "Пружина"
+        : prefs.pressStyle === "off"
+          ? "Выкл"
+          : "Мягко",
   );
   const appearanceMotionPill = $derived(`${pressStyleLabel} · ${prefs.textScalePct}%`);
   const appearanceTypingPill = $derived(
@@ -1149,6 +1162,7 @@
     const candidate = rawValue.startsWith("#") ? rawValue : `#${rawValue}`;
     if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(candidate.trim())) {
       const clean = normalizeHexColor(candidate, prefs.customAccentColor);
+      prefs.systemAccentSync = false;
       prefs.accentPalette = "custom";
       prefs.customAccentColor = clean;
       applyVisualSettings();
@@ -1336,6 +1350,7 @@
   let modalAlive = true;
   onDestroy(() => {
     modalAlive = false;
+    regexProbeGen += 1;
     heldDesc = null;
     if (regexCustomTimer !== null) {
       commitRegexCustom();

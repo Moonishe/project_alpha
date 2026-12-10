@@ -189,7 +189,10 @@
       void (async () => {
         try {
           const url = await api.localMediaThumb(next.path);
-          if (unmounted || gen !== thumbGen) return;
+          if (unmounted || gen !== thumbGen) {
+            revokeIfBlob(url ?? undefined);
+            return;
+          }
           if (!url) {
             failedThumbs.add(next.path);
             requestedThumbs.delete(next.path);

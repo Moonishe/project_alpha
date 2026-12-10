@@ -124,11 +124,11 @@ pub async fn relay_with_stall_guard<A, B>(
             if n == 0 {
                 return rw.shutdown().await;
             }
-            forward_chunk(&mut rw, &buf[..n], &progress).await?;
             watchdog
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .record_up(n, Instant::now());
+            forward_chunk(&mut rw, &buf[..n], &progress).await?;
         }
     };
 

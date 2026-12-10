@@ -1489,7 +1489,7 @@ pub async fn save_ttl_to_downloads(
             "сохранение исчезающих медиа отключено в настройках приватности",
         ));
     }
-    chats::save_file(&tg, slot.as_deref(), peer_id, message_id, media_export_folders(&app, true)).await
+    chats::save_file(&tg, Some(&handles.slot), peer_id, message_id, media_export_folders(&app, true)).await
 }
 
 #[tauri::command]

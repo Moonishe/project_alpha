@@ -714,16 +714,17 @@
     if (translatingPollIds[msg.id]) return;
     const reqPeer = peerId;
     const reqSlot = accountSlot;
+    const job = startAccountJob(reqSlot);
     const ver = (pollTranslateReqVersions.get(msg.id) ?? 0) + 1;
     pollTranslateReqVersions.set(msg.id, ver);
     translatingPollIds = { ...translatingPollIds, [msg.id]: true };
     try {
       const res = await api.translatePoll(reqPeer, msg.id, reqSlot);
-      if (peerId === reqPeer && accountSlot === reqSlot && pollTranslateReqVersions.get(msg.id) === ver) {
+      if (!destroyed && jobLive(job) && peerId === reqPeer && accountSlot === reqSlot && pollTranslateReqVersions.get(msg.id) === ver) {
         pollTranslations = { ...pollTranslations, [msg.id]: res };
       }
     } catch (err) {
-      if (peerId === reqPeer && accountSlot === reqSlot) showToast(describeError(err));
+      if (!destroyed && jobLive(job) && peerId === reqPeer && accountSlot === reqSlot) showToast(describeError(err));
     } finally {
       if (pollTranslateReqVersions.get(msg.id) === ver) {
         const next = { ...translatingPollIds };
@@ -1891,15 +1892,17 @@
 
   async function confirmP2pPeerKey() {
     if (p2pBusy || dialog.kind !== "user") return;
+    const job = startAccountJob(accountSlot);
     p2pBusy = true;
     try {
       await verifyPeerKey(accountSlot, peerId, p2pFingerprint ?? undefined);
+      if (destroyed || !jobLive(job)) return;
       p2pStateTick += 1;
       showToast("Отпечаток P2P-ключа подтверждён");
     } catch (err) {
-      error = describeError(err);
+      if (!destroyed && jobLive(job)) error = describeError(err);
     } finally {
-      p2pBusy = false;
+      if (!destroyed && jobLive(job)) p2pBusy = false;
     }
   }
   let p2pBusy = $state(false);
@@ -3329,8 +3332,8 @@
     const reqToken = ++quoteRequestSeq;
     for (const id of batchIds) quoteInFlight.set(id, reqToken);
 
-    api.quotePreviews(capturedPeerId, batchIds, capturedSlot).then(
-      revocable((rows) => {
+    revocablePromise(api.quotePreviews(capturedPeerId, batchIds, capturedSlot)).then(
+      (rows) => {
         if (
           destroyed ||
           !jobLive(job) ||
@@ -3376,7 +3379,7 @@
           }
           quoteAuthors = nextAuthors;
         }
-      }),
+      },
       () => {
         // Transient RPC failure: leave quoteMisses untouched so the next pass retries.
         for (const id of batchIds) {
@@ -3580,8 +3583,12 @@
       onscroll();
       if (found) {
         revealState = null;
+        bottomPinToken += 1;
+        if (bottomPinRaf) {
+          cancelAnimationFrame(bottomPinRaf);
+          bottomPinRaf = 0;
+        }
         if (fromPin) {
-          bottomPinToken += 1;
           pinReturn = origin ? { anchor: origin, job } : null;
         }
       } else {
@@ -4242,6 +4249,18 @@
     // "#" is RichText's fallback href for action links (mention/phone): there
     // is no address to copy, so leave the click to RichText's own handler.
     if (href === null || href === "#" || allowedLinkHref(href) === null) return;
+    const msgEl = anchor?.closest<HTMLElement>("[data-key], [data-mid]");
+    if (msgEl) {
+      const key = msgEl.dataset.key;
+      const mid = msgEl.dataset.mid ? Number(msgEl.dataset.mid) : NaN;
+      const owningItem = key ? windowed.list.find((it) => String(it.key) === key) : undefined;
+      const owningMsg = Number.isFinite(mid) ? messages.find((m) => m.id === mid) : undefined;
+      if (owningItem?.parts.some((p) => p.exportProtected) || owningMsg?.exportProtected) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+    }
     event.preventDefault();
     // Capture on the ancestor does not stop RichText's own click handler on
     // the <a> itself; kill it so the link is copied but never opened.
@@ -5148,20 +5167,22 @@
           }));
         },
       });
-      toolsGroup.push({
-        label: "Копировать очищенные ссылки",
-        icon: "copy",
-        action: () => {
-          const cleaner = getTrackingCleaner();
-          const cleaned = messageLinks.map((req) =>
-            cleaner ? cleaner.clean(req.href) : cleanUrlForOpen(req.href),
-          );
-          void copyToClipboard(
-            cleaned.join("\n"),
-            cleaned.length === 1 ? "Ссылка скопирована" : "Очищенные ссылки скопированы",
-          );
-        },
-      });
+      if (!item.parts.some((p) => p.exportProtected)) {
+        toolsGroup.push({
+          label: "Копировать очищенные ссылки",
+          icon: "copy",
+          action: () => {
+            const cleaner = getTrackingCleaner();
+            const cleaned = messageLinks.map((req) =>
+              cleaner ? cleaner.clean(req.href) : cleanUrlForOpen(req.href),
+            );
+            void copyToClipboard(
+              cleaned.join("\n"),
+              cleaned.length === 1 ? "Ссылка скопирована" : "Очищенные ссылки скопированы",
+            );
+          },
+        });
+      }
     }
     pushGroup(toolsGroup);
 
@@ -5298,7 +5319,7 @@
     }
 
     if (item.text && !item.parts.some((p) => p.exportProtected)) {
-      const selectedStr = (window.getSelection?.()?.toString() ?? "").trim();
+      const selectedStr = selectionInsideRow ? (window.getSelection?.()?.toString() ?? "").trim() : "";
       const candidateText = selectedStr || maskItemSpoilers(item);
       const wikiHint = extractWikiQueryHint(candidateText);
       const ghHint = extractGithubTargetHint(candidateText);
@@ -7402,7 +7423,8 @@
     const e = end ?? input?.selectionEnd ?? draft.length;
     const prevNl = draft.lastIndexOf("\n", Math.max(0, s - 1));
     const lineStart = s === 0 ? 0 : prevNl === -1 ? 0 : prevNl + 1;
-    const nextNl = draft.indexOf("\n", e);
+    const endProbe = e > s && draft[e - 1] === "\n" ? e - 1 : e;
+    const nextNl = draft.indexOf("\n", endProbe);
     const lineEnd = nextNl === -1 ? draft.length : nextNl;
     const block = draft.slice(lineStart, lineEnd);
     const lines = block.split("\n");
@@ -9158,7 +9180,7 @@
             oncontextmenu={(event) => handleMessageContextMenu(event, item)}
             class:out={item.out}
             class:media={pictures.length > 0}
-            class:media-only={pictures.length > 0 && !item.text && files.length === 0}
+            class:media-only={pictures.length > 0 && !item.text && files.length === 0 && !renderParts.some((part) => transcripts.get(part.id)?.open)}
             class:round-bubble={pictures.length === 1 && pictures[0].kind === "round" && !item.text && files.length === 0 && message.replyToId == null && !message.fwdName}
             class:head={item.head}
             class:joined={item.joined}
@@ -11671,7 +11693,7 @@
   }
 
   .day span,
-  .service span {
+  .service > span {
     display: inline-block;
     max-width: 80%;
     padding: 3px 12px;
@@ -11684,7 +11706,7 @@
   }
 
   :global(:root[data-theme="light"]) .day span,
-  :global(:root[data-theme="light"]) .service span {
+  :global(:root[data-theme="light"]) .service > span {
     color: var(--text);
     background: rgb(255 255 255 / 64%);
   }
@@ -15676,7 +15698,7 @@
   :global(:root[data-reduced-motion="true"]) footer,
   :global(:root[data-reduced-motion="true"]) .send,
   :global(:root[data-reduced-motion="true"]) header,
-  :global(:root[data-reduced-motion="true"]) .amp-wave-bg.playing .amp-wave-edge,
+  :global(:root[data-reduced-motion="true"]) .amp-wave-bg,
   :global(:root[data-reduced-motion="true"]) .audio-mini-player,
   :global(:root[data-reduced-motion="true"]) .mention-suggest,
   :global(:root[data-reduced-motion="true"]) .lookup-card,

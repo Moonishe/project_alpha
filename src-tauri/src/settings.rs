@@ -1330,7 +1330,13 @@ fn raw_mentions_proxy(raw: &[u8]) -> bool {
         lossy
     };
     let text = text.as_ref();
-    for key in ["\"proxyUrl\"", "\"proxies\"", "\"proxyEnabled\"", "\"tgWsProxyEnabled\""] {
+    for key in [
+        "\"proxyUrl\"",
+        "\"proxies\"",
+        "\"proxyEnabled\"",
+        "\"tgWsProxyEnabled\"",
+        "\"proxyUnresolved\"",
+    ] {
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(key) {
             let at = cursor + rel;
@@ -1363,7 +1369,11 @@ fn raw_mentions_proxy(raw: &[u8]) -> bool {
                     }
                 }
                 _ => {
-                    if tail.starts_with("true") {
+                    let is_complete_false = tail.strip_prefix("false").is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with(|c: char| matches!(c, ',' | '}' | ' ' | '\t' | '\r' | '\n'))
+                    });
+                    if !is_complete_false {
                         return true;
                     }
                 }
@@ -1373,9 +1383,12 @@ fn raw_mentions_proxy(raw: &[u8]) -> bool {
     false
 }
 
+const MAX_SETTINGS_BYTES: usize = 2 * 1024 * 1024;
+
 fn load_with_status(path: &Path) -> (SettingsFile, bool, bool) {
-    let raw = match fs::read(path) {
-        Ok(raw) => raw,
+    use std::io::Read as _;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (SettingsFile::default(), false, false);
         }
@@ -1384,6 +1397,21 @@ fn load_with_status(path: &Path) -> (SettingsFile, bool, bool) {
             return (fail_closed_file(), true, true);
         }
     };
+    let mut raw = Vec::new();
+    if let Err(err) = file
+        .take((MAX_SETTINGS_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+    {
+        tracing::warn!("settings.json cannot be read ({err}); failing closed");
+        return (fail_closed_file(), true, true);
+    }
+    if raw.len() > MAX_SETTINGS_BYTES {
+        tracing::warn!(
+            "settings.json exceeds {} bytes; failing closed",
+            MAX_SETTINGS_BYTES
+        );
+        return (fail_closed_file(), true, true);
+    }
     match serde_json::from_slice::<SettingsFile>(&raw) {
         Ok(file) => {
             // Syntactically valid JSON can still carry a semantically invalid
@@ -1438,6 +1466,12 @@ fn save_with_unresolved(
         proxy_unresolved,
     };
     let raw = serde_json::to_vec_pretty(&file).map_err(UiError::internal)?;
+    if raw.len() > MAX_SETTINGS_BYTES {
+        return Err(UiError::new(
+            "SETTINGS_TOO_LARGE",
+            "настройки превышают допустимый размер 2 МБ",
+        ));
+    }
     // Atomic replace keeps a crash from truncating the last good settings;
     // the helper also makes the file owner-only on Unix.
     crate::config::write_private_json(path, &raw)?;
