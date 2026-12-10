@@ -6563,10 +6563,11 @@
                       aria-label="Канал обновлений"
                       value={updater.channel}
                       disabled={updater.isBusy}
-                      onchange={(e) => updater.setChannel(e.currentTarget.value === "stable" ? "stable" : "alpha")}
+                      onchange={(e) =>
+                        void updater.setChannel(e.currentTarget.value === "stable" ? "stable" : "unstable")}
                     >
-                      <option value="alpha">Эллада Alpha</option>
-                      <option value="stable">Стабильный</option>
+                      <option value="stable">Stable</option>
+                      <option value="unstable">Unstable</option>
                     </select>
                     <button
                       type="button"

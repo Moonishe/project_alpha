@@ -642,6 +642,36 @@ pub fn set_dialog_mute_until(conn: &Connection, peer_id: i64, mute_until: i64) -
     Ok(())
 }
 
+/// Bulk lookup of `(archived, muted)` dialog flags for Story peer filtering.
+/// Missing peers are omitted so callers can fall back to server metadata cleanly.
+pub fn dialog_story_meta(
+    conn: &Connection,
+    peer_ids: &[i64],
+) -> rusqlite::Result<std::collections::HashMap<i64, (bool, bool)>> {
+    let mut out = std::collections::HashMap::with_capacity(peer_ids.len());
+    if peer_ids.is_empty() {
+        return Ok(out);
+    }
+    let now = unix_now();
+    let mut stmt = conn.prepare_cached(
+        "SELECT archived, muted, mute_until FROM dialogs WHERE removed = 0 AND peer_id = ?1",
+    )?;
+    for &peer_id in peer_ids {
+        if out.contains_key(&peer_id) {
+            continue;
+        }
+        let mut rows = stmt.query(params![peer_id])?;
+        if let Some(row) = rows.next()? {
+            let archived: bool = row.get(0)?;
+            let muted_flag: bool = row.get(1)?;
+            let mute_until: i64 = row.get(2)?;
+            let muted = muted_flag && (mute_until == 0 || mute_until > now);
+            out.insert(peer_id, (archived, muted));
+        }
+    }
+    Ok(out)
+}
+
 /// Writes one server row without REPLACE's double-UNIQUE delete semantics.
 /// Existing peers and position owners are moved in two phases, so moving p1
 /// onto p3's occupied position cannot silently delete p3.

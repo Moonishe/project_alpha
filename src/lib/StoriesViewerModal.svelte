@@ -5,6 +5,7 @@
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { squish } from "./liquidGlass/spring";
   import Icon from "./Icon.svelte";
+  import Avatar from "./Avatar.svelte";
 
   let {
     groups,
@@ -327,6 +328,13 @@
 
       <header class="stories-head">
         <div class="stories-author">
+          <Avatar
+            peerId={currentGroup.peerId}
+            photoId={currentGroup.photoId ?? null}
+            title={currentGroup.title}
+            size={28}
+            {slot}
+          />
           <span class="stories-title">{currentGroup.title}</span>
           <span class="stories-time">{formatTime(currentStory.date)}</span>
           {#if ghostStories}

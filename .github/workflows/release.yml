@@ -1,17 +1,17 @@
 name: Release
 
 # Manual release pipeline for Moonishe/project_alpha (Ellada ecosystem):
-# prepare -> build (serialized single writer for latest.json) -> publish & alpha-latest promotion.
+# prepare -> build (serialized single writer for latest.json) -> publish & unstable-latest promotion.
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel (alpha prerelease or stable)
+        description: Release channel (unstable prerelease or stable)
         type: choice
         required: true
-        default: alpha
+        default: unstable
         options:
-          - alpha
+          - unstable
           - stable
 
 permissions:
@@ -52,7 +52,7 @@ jobs:
             bundles: nsis
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            bundles: ${{ inputs.channel == 'alpha' && 'appimage,deb' || 'appimage,deb,rpm' }}
+            bundles: ${{ inputs.channel == 'unstable' && 'appimage,deb' || 'appimage,deb,rpm' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -88,9 +88,9 @@ jobs:
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: v${{ needs.prepare.outputs.version }}
-          releaseName: project_alpha v${{ needs.prepare.outputs.version }} (Ellada α ${{ needs.prepare.outputs.display_version }})
+          releaseName: project_alpha v${{ needs.prepare.outputs.version }} (${{ inputs.channel == 'unstable' && format('Unstable α {0}', needs.prepare.outputs.display_version) || format('Stable {0}', needs.prepare.outputs.version) }})
           releaseDraft: true
-          prerelease: ${{ inputs.channel == 'alpha' }}
+          prerelease: ${{ inputs.channel == 'unstable' }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}

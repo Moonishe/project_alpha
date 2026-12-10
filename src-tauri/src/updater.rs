@@ -16,8 +16,8 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 pub const STABLE_ENDPOINT: &str =
     "https://github.com/Moonishe/project_alpha/releases/latest/download/latest.json";
-pub const ALPHA_ENDPOINT: &str =
-    "https://github.com/Moonishe/project_alpha/releases/download/alpha-latest/latest.json";
+pub const UNSTABLE_ENDPOINT: &str =
+    "https://github.com/Moonishe/project_alpha/releases/download/unstable-latest/latest.json";
 const ALLOWED_REPO_PREFIX: &str = "https://github.com/Moonishe/project_alpha/releases/download/";
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
@@ -50,7 +50,8 @@ pub fn configured_pubkey(config: &tauri::Config) -> Option<String> {
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseChannel {
     Stable,
-    Alpha,
+    #[serde(alias = "alpha")]
+    Unstable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -65,6 +66,11 @@ pub enum CheckReply {
         version: String,
         notes: Option<String>,
         size_bytes: Option<u64>,
+    },
+    Ready {
+        id: String,
+        version: String,
+        notes: Option<String>,
     },
 }
 
@@ -102,6 +108,7 @@ pub struct UpdaterSnapshot {
     pub phase: UpdaterPhase,
     pub enabled: bool,
     pub disabled_reason: Option<String>,
+    pub active_channel: Option<ReleaseChannel>,
     pub update_id: Option<String>,
     pub version: Option<String>,
     pub notes: Option<String>,
@@ -125,12 +132,14 @@ impl UpdaterError {
 
 struct VerifiedUpdate {
     id: String,
+    channel: ReleaseChannel,
     update: Update,
     bytes: Vec<u8>,
 }
 
 struct CandidateUpdate {
     id: String,
+    channel: ReleaseChannel,
     update: Update,
 }
 
@@ -188,6 +197,7 @@ impl UpdaterService {
             phase: g.phase.clone(),
             enabled: g.enabled,
             disabled_reason: g.disabled_reason.clone(),
+            active_channel: g.active_channel,
             update_id,
             version,
             notes,
@@ -213,35 +223,34 @@ pub fn self_update_supported() -> bool {
     }
 }
 
-/// Validates that a version string is eligible for the requested channel and strictly newer
-/// than `current`. Stable accepts only non-prerelease versions; Alpha accepts stable versions
-/// or `alpha.<N>` prereleases (allowing alpha installs to graduate cleanly to stable).
+/// Validates that a version string is strictly newer than `current` (by SemVer precedence)
+/// and strictly belongs to the requested channel:
+/// - `Stable`: non-prerelease versions only (`X.Y.Z`).
+/// - `Unstable`: unstable prerelease versions only (`X.Y.Z-unstable.<N>` or `X.Y.Z-alpha.<N>`).
+/// Neither channel ever crosses into the other channel's releases.
 pub fn is_version_eligible(current: &str, candidate: &str, channel: ReleaseChannel) -> Option<Version> {
     let cur = Version::parse(current).ok()?;
     let cand = Version::parse(candidate).ok()?;
-    if cand <= cur {
+    if !cand.cmp_precedence(&cur).is_gt() {
         return None;
     }
+    let allowed = match channel {
+        ReleaseChannel::Stable => cand.pre.is_empty(),
+        ReleaseChannel::Unstable => ["unstable.", "alpha."].into_iter().any(|prefix| {
+            cand.pre
+                .as_str()
+                .strip_prefix(prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }),
+    };
+    allowed.then_some(cand)
+}
+
+/// Returns the single authoritative manifest feed URL for a release channel.
+pub fn endpoint_for_channel(channel: ReleaseChannel) -> &'static str {
     match channel {
-        ReleaseChannel::Stable => {
-            if cand.pre.is_empty() {
-                Some(cand)
-            } else {
-                None
-            }
-        }
-        ReleaseChannel::Alpha => {
-            if cand.pre.is_empty() {
-                return Some(cand);
-            }
-            let pre = cand.pre.as_str();
-            let suffix = pre.strip_prefix("alpha.")?;
-            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-                Some(cand)
-            } else {
-                None
-            }
-        }
+        ReleaseChannel::Stable => STABLE_ENDPOINT,
+        ReleaseChannel::Unstable => UNSTABLE_ENDPOINT,
     }
 }
 
@@ -367,6 +376,7 @@ async fn confirm_endpoint_404(endpoint: &str) -> bool {
 async fn check_endpoint(
     app: &AppHandle,
     endpoint: &str,
+    channel: ReleaseChannel,
 ) -> Result<Option<Update>, UpdaterError> {
     let parsed_url = endpoint
         .parse()
@@ -374,6 +384,10 @@ async fn check_endpoint(
     let updater = app
         .updater_builder()
         .timeout(Duration::from_secs(300))
+        .version_comparator(move |current, remote| {
+            is_version_eligible(&current.to_string(), &remote.version.to_string(), channel)
+                .is_some()
+        })
         .endpoints(vec![parsed_url])
         .map_err(|e| classify_updater_error(&e))?
         .build()
@@ -399,6 +413,39 @@ async fn check_endpoint(
 
 #[tauri::command]
 pub async fn updater_status(service: State<'_, UpdaterService>) -> Result<UpdaterSnapshot, UpdaterError> {
+    Ok(service.snapshot())
+}
+
+#[tauri::command]
+pub async fn updater_set_channel(
+    service: State<'_, UpdaterService>,
+    channel: ReleaseChannel,
+) -> Result<UpdaterSnapshot, UpdaterError> {
+    let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(
+        g.phase,
+        UpdaterPhase::Checking
+            | UpdaterPhase::Downloading
+            | UpdaterPhase::Verifying
+            | UpdaterPhase::Installing
+    ) {
+        return Err(UpdaterError::new(
+            "busy",
+            "Нельзя сменить канал во время проверки, загрузки или установки обновления.",
+        ));
+    }
+    if g.active_channel != Some(channel) {
+        g.generation = g.generation.wrapping_add(1);
+        g.active_channel = Some(channel);
+        g.candidate = None;
+        g.verified = None;
+        g.phase = if g.enabled {
+            UpdaterPhase::Idle
+        } else {
+            UpdaterPhase::Disabled
+        };
+    }
+    drop(g);
     Ok(service.snapshot())
 }
 
@@ -431,6 +478,16 @@ pub async fn updater_check(
             g.candidate = None;
             g.verified = None;
             g.active_channel = Some(channel);
+        } else if g.phase == UpdaterPhase::Ready {
+            if let Some(ref v) = g.verified {
+                if v.channel == channel {
+                    return Ok(CheckReply::Ready {
+                        id: v.id.clone(),
+                        version: v.update.version.clone(),
+                        notes: v.update.body.clone(),
+                    });
+                }
+            }
         }
         g.generation = g.generation.wrapping_add(1);
         g.phase = UpdaterPhase::Checking;
@@ -438,51 +495,32 @@ pub async fn updater_check(
     };
 
     let current_ver = app.package_info().version.to_string();
-    let endpoints: Vec<&str> = match channel {
-        ReleaseChannel::Stable => vec![STABLE_ENDPOINT],
-        ReleaseChannel::Alpha => vec![ALPHA_ENDPOINT, STABLE_ENDPOINT],
-    };
+    let endpoint = endpoint_for_channel(channel);
 
-    let mut found: Vec<Update> = Vec::new();
+    let mut found: Option<Update> = None;
     let mut hard_error: Option<UpdaterError> = None;
 
-    for ep in endpoints {
-        match check_endpoint(&app, ep).await {
-            Ok(Some(upd)) => {
-                if validate_artifact_url(upd.download_url.as_str(), Some(upd.version.as_str())).is_ok() {
-                    found.push(upd);
-                } else {
-                    hard_error = Some(UpdaterError::new(
-                        "invalid_manifest",
-                        "Обнаружен пакет с неподтверждённым адресом загрузки.",
-                    ));
+    match check_endpoint(&app, endpoint, channel).await {
+        Ok(Some(upd)) => {
+            if validate_artifact_url(upd.download_url.as_str(), Some(upd.version.as_str())).is_ok() {
+                if is_version_eligible(&current_ver, &upd.version, channel).is_some() {
+                    found = Some(upd);
                 }
+            } else {
+                hard_error = Some(UpdaterError::new(
+                    "invalid_manifest",
+                    "Обнаружен пакет с неподтверждённым адресом загрузки.",
+                ));
             }
-            Ok(None) => {}
-            Err(err) if err.code == "not_found" => {
-                // Unpublished channel feed (e.g., before the first release) is treated as empty.
-            }
-            Err(err) => {
-                hard_error = Some(err);
-            }
+        }
+        Ok(None) => {}
+        Err(err) if err.code == "not_found" => {
+            // Unpublished channel feed (e.g., before the first release on this channel) is treated as up-to-date.
+        }
+        Err(err) => {
+            hard_error = Some(err);
         }
     }
-
-    let best = {
-        let keyed: Vec<(String, Update)> = found
-            .into_iter()
-            .map(|u| (u.version.clone(), u))
-            .collect();
-        let mut winner: Option<(Version, Update)> = None;
-        for (v_str, upd) in keyed {
-            if let Some(parsed) = is_version_eligible(&current_ver, &v_str, channel) {
-                if winner.as_ref().is_none_or(|(b, _)| parsed > *b) {
-                    winner = Some((parsed, upd));
-                }
-            }
-        }
-        winner.map(|(_, u)| u)
-    };
 
     let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
     if g.generation != op_gen {
@@ -492,7 +530,7 @@ pub async fn updater_check(
         ));
     }
 
-    if let Some(upd) = best {
+    if let Some(upd) = found {
         let offer_id = format!("upd-{}", NEXT_OFFER_ID.fetch_add(1, Ordering::Relaxed));
         let reply = CheckReply::Available {
             id: offer_id.clone(),
@@ -502,6 +540,7 @@ pub async fn updater_check(
         };
         g.candidate = Some(CandidateUpdate {
             id: offer_id,
+            channel,
             update: upd,
         });
         g.verified = None;
@@ -524,29 +563,37 @@ pub async fn updater_download(
     update_id: String,
     progress: Channel<UpdateEvent>,
 ) -> Result<(), UpdaterError> {
-    let (op_gen, update) = {
+    let (op_gen, offer_channel, update) = {
         let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.enabled {
             return Err(UpdaterError::new("disabled", "Автообновление отключено."));
         }
-        if let Some(ref v) = g.verified {
-            if v.id == update_id {
-                let _ = progress.send(UpdateEvent::Ready {
-                    id: update_id,
-                });
-                return Ok(());
+        if g.phase == UpdaterPhase::Ready {
+            if let Some(ref v) = g.verified {
+                if v.id == update_id && g.active_channel == Some(v.channel) {
+                    let _ = progress.send(UpdateEvent::Ready {
+                        id: update_id,
+                    });
+                    return Ok(());
+                }
             }
         }
         if matches!(
             g.phase,
-            UpdaterPhase::Downloading | UpdaterPhase::Verifying | UpdaterPhase::Installing
+            UpdaterPhase::Checking
+                | UpdaterPhase::Downloading
+                | UpdaterPhase::Verifying
+                | UpdaterPhase::Installing
         ) {
             return Err(UpdaterError::new("busy", "Загрузка или установка уже выполняется."));
+        }
+        if g.phase != UpdaterPhase::Available {
+            return Err(UpdaterError::new("stale_update", "Нет доступного обновления для загрузки."));
         }
         let cand = g.candidate.take().ok_or_else(|| {
             UpdaterError::new("stale_update", "Нет доступного обновления для загрузки.")
         })?;
-        if cand.id != update_id {
+        if cand.id != update_id || g.active_channel != Some(cand.channel) {
             g.candidate = Some(cand);
             return Err(UpdaterError::new("stale_update", "Идентификатор обновления устарел."));
         }
@@ -558,7 +605,7 @@ pub async fn updater_download(
         }
         g.generation = g.generation.wrapping_add(1);
         g.phase = UpdaterPhase::Downloading;
-        (g.generation, cand.update)
+        (g.generation, cand.channel, cand.update)
     };
 
     let dl_id = update_id.clone();
@@ -607,7 +654,12 @@ pub async fn updater_download(
     match result {
         Ok(bytes) => {
             let id = dl_id;
-            g.verified = Some(VerifiedUpdate { id: id.clone(), update, bytes });
+            g.verified = Some(VerifiedUpdate {
+                id: id.clone(),
+                channel: offer_channel,
+                update,
+                bytes,
+            });
             g.phase = UpdaterPhase::Ready;
             let _ = progress.send(UpdateEvent::Ready { id });
             Ok(())
@@ -616,6 +668,7 @@ pub async fn updater_download(
             // Preserve the candidate so the user can tap «Повторить» cleanly.
             g.candidate = Some(CandidateUpdate {
                 id: dl_id,
+                channel: offer_channel,
                 update,
             });
             g.phase = UpdaterPhase::Available;
@@ -642,13 +695,25 @@ pub async fn install_and_relaunch(
         if !g.enabled {
             return Err(UpdaterError::new("disabled", "Автообновление отключено."));
         }
-        if g.phase == UpdaterPhase::Installing {
-            return Err(UpdaterError::new("busy", "Установка уже запущена."));
+        if matches!(
+            g.phase,
+            UpdaterPhase::Checking
+                | UpdaterPhase::Downloading
+                | UpdaterPhase::Verifying
+                | UpdaterPhase::Installing
+        ) {
+            return Err(UpdaterError::new("busy", "Операция обновления уже выполняется."));
+        }
+        if g.phase != UpdaterPhase::Ready {
+            return Err(UpdaterError::new(
+                "not_ready",
+                "Пакет обновления ещё не загружен или не проверен.",
+            ));
         }
         let v = g.verified.take().ok_or_else(|| {
             UpdaterError::new("not_ready", "Пакет обновления ещё не загружен или не проверен.")
         })?;
-        if v.id != update_id {
+        if v.id != update_id || g.active_channel != Some(v.channel) {
             g.verified = Some(v);
             return Err(UpdaterError::new("stale_update", "Идентификатор обновления устарел."));
         }
@@ -659,7 +724,7 @@ pub async fn install_and_relaunch(
 
     INSTALLING.store(true, Ordering::SeqCst);
 
-    let VerifiedUpdate { id, update, bytes } = verified;
+    let VerifiedUpdate { id, channel, update, bytes } = verified;
     let install_res = tauri::async_runtime::spawn_blocking(move || {
         let r = update.install(&bytes);
         (r, update, bytes)
@@ -679,7 +744,7 @@ pub async fn install_and_relaunch(
             INSTALLING.store(false, Ordering::SeqCst);
             let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.generation == op_gen {
-                g.verified = Some(VerifiedUpdate { id, update, bytes });
+                g.verified = Some(VerifiedUpdate { id, channel, update, bytes });
                 g.phase = UpdaterPhase::Ready;
             }
             Err(UpdaterError::new(
@@ -706,30 +771,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_ordering_matches_ellada_alpha_to_stable_graduation() {
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-alpha.2", ReleaseChannel::Alpha).is_some());
-        assert!(is_version_eligible("0.0.1-alpha.2", "0.0.1-alpha.10", ReleaseChannel::Alpha).is_some());
-        assert!(is_version_eligible("0.0.1-alpha.10", "0.0.1", ReleaseChannel::Alpha).is_some());
-        // Downgrades and equal versions are always rejected.
-        assert!(is_version_eligible("0.0.1-alpha.2", "0.0.1-alpha.2", ReleaseChannel::Alpha).is_none());
-        assert!(is_version_eligible("0.0.1-alpha.2", "0.0.1-alpha.1", ReleaseChannel::Alpha).is_none());
-        // Stable channel rejects prereleases.
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-alpha.2", ReleaseChannel::Stable).is_none());
+    fn semver_eligibility_strictly_isolates_stable_and_unstable_channels() {
+        // Unstable updates ONLY from unstable/alpha prereleases, NEVER from stable releases.
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-alpha.2", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.1-alpha.2", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.1-unstable.1", "0.0.1-unstable.2", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.1", "0.0.2-unstable.1", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.1-unstable.1", "0.0.1", ReleaseChannel::Unstable).is_none());
+        // Downgrades, equal versions, and build-metadata-only bumps are rejected.
+        assert!(is_version_eligible("0.0.1-unstable.2", "0.0.1-unstable.2", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.1-unstable.2", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.1-unstable.1", "0.0.1-unstable.1+build2", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.1", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_none());
+        // Unexpected prerelease tags are rejected on unstable channel.
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-beta.1", ReleaseChannel::Unstable).is_none());
+
+        // Stable updates ONLY from non-prerelease stable versions, NEVER from unstable/alpha.
         assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1", ReleaseChannel::Stable).is_some());
-        // Unexpected prerelease tags are rejected on alpha channel too.
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-beta.1", ReleaseChannel::Alpha).is_none());
+        assert!(is_version_eligible("0.0.1", "0.0.2", ReleaseChannel::Stable).is_some());
+        assert!(is_version_eligible("0.0.1", "0.0.2-unstable.1", ReleaseChannel::Stable).is_none());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-alpha.2", ReleaseChannel::Stable).is_none());
+        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.1", ReleaseChannel::Stable).is_none());
     }
 
     #[test]
-    fn alpha_channel_picks_highest_version_across_alpha_and_stable_feeds() {
-        let best = pick_best_version(
-            "0.0.1-alpha.1",
-            ReleaseChannel::Alpha,
-            [("0.0.1-alpha.3", "alpha"), ("0.0.1", "stable")],
-        );
-        let (ver, source) = best.expect("must select stable graduation over alpha.3");
-        assert_eq!(ver.to_string(), "0.0.1");
-        assert_eq!(source, "stable");
+    fn channel_endpoints_and_serde_alias_stay_strictly_separated() {
+        assert_eq!(endpoint_for_channel(ReleaseChannel::Stable), STABLE_ENDPOINT);
+        assert_eq!(endpoint_for_channel(ReleaseChannel::Unstable), UNSTABLE_ENDPOINT);
+        let legacy: ReleaseChannel = serde_json::from_str("\"alpha\"").expect("alpha alias");
+        assert_eq!(legacy, ReleaseChannel::Unstable);
+        assert_eq!(serde_json::to_string(&ReleaseChannel::Unstable).unwrap(), "\"unstable\"");
+        assert_eq!(serde_json::to_string(&ReleaseChannel::Stable).unwrap(), "\"stable\"");
     }
 
     #[test]

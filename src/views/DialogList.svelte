@@ -143,7 +143,7 @@
     ontoggleSpoilerChat?: (peerId: number, enabled: boolean) => void;
     onheaderHoldUnlock?: () => void;
     stories?: PeerStoryGroup[];
-    onopenstory?: (peerId: number) => void;
+    onopenstory?: (peerId: number, scope?: "main" | "archive") => void;
     dialogs: Dialog[];
     activeId: number | null;
     /** Unix seconds, for expiring online dots. */
@@ -382,6 +382,58 @@
     return { archivedCount, unreadDialogs };
   });
   const archivedCount = $derived(dialogSummary.archivedCount);
+  const dialogLookup = $derived.by(() => {
+    const map = new Map<number, Dialog>();
+    for (const d of dialogs) map.set(d.id, d);
+    return map;
+  });
+
+  function hasActiveStory(grp: PeerStoryGroup, nowSec: number): boolean {
+    if (!grp.items || grp.items.length === 0) return false;
+    return grp.items.some((item) => !item.expireDate || item.expireDate > nowSec);
+  }
+
+  const resolvedStories = $derived.by(() =>
+    stories.map((grp) => {
+      const live = dialogLookup.get(grp.peerId);
+      const storiesHidden = Boolean(grp.storiesHidden);
+      const archived = live ? live.archived : (grp.archived ?? null);
+      const muted = live ? live.muted || storiesHidden : Boolean(grp.muted) || storiesHidden;
+      const photoId = live ? (live.photoId ?? grp.photoId ?? null) : (grp.photoId ?? null);
+      return {
+        ...grp,
+        photoId,
+        archived,
+        muted,
+        storiesHidden,
+      };
+    }),
+  );
+
+  const visibleStories = $derived.by(() =>
+    resolvedStories.filter((grp) => {
+      if (!hasActiveStory(grp, now)) return false;
+      if (showArchive) return grp.archived === true;
+      // Fail closed: exclude archived AND unknown archive status from main strip.
+      return grp.archived === false && !grp.storiesHidden;
+    }),
+  );
+
+  const archiveHasUnmutedStories = $derived(
+    resolvedStories.some(
+      (grp) => grp.archived === true && !grp.muted && !grp.storiesHidden && hasActiveStory(grp, now),
+    ),
+  );
+  const archiveHasUnreadUnmutedStories = $derived(
+    resolvedStories.some(
+      (grp) =>
+        grp.archived === true &&
+        !grp.muted &&
+        !grp.storiesHidden &&
+        grp.unreadCount > 0 &&
+        hasActiveStory(grp, now),
+    ),
+  );
   // Local titles match immediately. Remote message search has an explicit
   // lifecycle so a transport failure can never masquerade as zero results.
   type SearchState = "idle" | "loading" | "results" | "empty" | "error";
@@ -2281,6 +2333,8 @@
           type="button"
           class="archive quick-chip"
           class:icon-only={compact && !compactSearchOpen}
+          class:has-stories={archiveHasUnmutedStories}
+          class:has-unread-stories={archiveHasUnreadUnmutedStories}
           title={compact ? "Архив" : `Архив · ${formatCount(archivedCount)} ${chatsWord(archivedCount)}`}
           aria-label={`Архив (${formatCount(archivedCount)})`}
           onclick={() => (showArchive = true)}
@@ -2507,18 +2561,24 @@
 
     <div class="pane-main">
       <div class="list">
-        {#if !query.trim() && !compact && stories.length > 0 && onopenstory}
+        {#if !query.trim() && !compact && visibleStories.length > 0 && onopenstory}
           <div class="stories-strip" role="region" aria-label="Stories" {@attach sideways}>
-            {#each stories as grp (grp.peerId)}
+            {#each visibleStories as grp (grp.peerId)}
               <button
                 type="button"
                 class="story-pill"
                 class:unread={grp.unreadCount > 0}
                 title={grp.title}
-                onclick={() => onopenstory(grp.peerId)}
+                onclick={() => onopenstory(grp.peerId, showArchive ? "archive" : "main")}
               >
                 <span class="story-ring">
-                  <span class="story-initials">{sanitizeDisplayLabel(grp.title).slice(0, 1).toUpperCase() || "?"}</span>
+                  <Avatar
+                    peerId={grp.peerId}
+                    photoId={grp.photoId ?? null}
+                    title={grp.title}
+                    size={34}
+                    {slot}
+                  />
                 </span>
                 <span class="story-name">{sanitizeDisplayLabel(grp.title)}</span>
               </button>
@@ -2865,7 +2925,25 @@
     color: var(--text);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
-    transition: background-color 150ms ease, border-color 150ms ease;
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .quick-chips .archive.has-stories {
+    border-color: color-mix(in srgb, var(--accent) 78%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 52%, transparent),
+      0 0 10px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .quick-chips .archive.has-unread-stories {
+    border-color: var(--accent);
+    box-shadow:
+      0 0 0 1.5px color-mix(in srgb, var(--accent) 68%, transparent),
+      0 0 14px color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+
+  .quick-chips .archive.has-stories .archive-icon {
+    color: var(--accent);
   }
 
   .quick-chips .archive:hover {
@@ -2903,6 +2981,9 @@
   }
 
   .quick-chips .archive .preview {
+    flex: none;
+    overflow: visible;
+    text-overflow: clip;
     min-height: 18px;
     padding: 2px 6px;
     border-radius: 999px;
@@ -4477,13 +4558,15 @@
   }
 
   .story-ring {
-    width: 38px;
-    height: 38px;
+    width: 42px;
+    height: 42px;
+    box-sizing: border-box;
     border-radius: 999px;
     padding: 2px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    overflow: hidden;
     border: 2px solid color-mix(in srgb, var(--text-dim) 40%, transparent);
     background: color-mix(in srgb, var(--bg-input) 85%, transparent);
     transition: transform 150ms ease, border-color 150ms ease;
@@ -4495,11 +4578,6 @@
 
   .story-pill:hover .story-ring {
     transform: scale(1.06);
-  }
-
-  .story-initials {
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
   }
 
   .story-name {

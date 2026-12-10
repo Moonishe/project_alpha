@@ -653,6 +653,7 @@ pub fn run() {
             commands::render_username_qr,
             commands::channel_recommendations,
             updater::updater_status,
+            updater::updater_set_channel,
             updater::updater_check,
             updater::updater_download,
             updater::install_and_relaunch,

@@ -1203,6 +1203,12 @@ export type PeerStoryGroup = {
   peerId: number;
   title: string;
   username: string | null;
+  photoId?: string | null;
+  /** `true` = archived, `false` = main chat list, `null`/`undefined` = unknown (fail-closed). */
+  archived?: boolean | null;
+  /** Effective mute for Archive outline (chat muted or stories hidden). */
+  muted?: boolean;
+  storiesHidden?: boolean;
   maxReadId: number;
   unreadCount: number;
   items: StoryRow[];

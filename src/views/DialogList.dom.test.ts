@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import type { Dialog, Folder, FoundMessage } from "../lib/ipc";
+import type { Dialog, Folder, FoundMessage, PeerStoryGroup } from "../lib/ipc";
 import { chatOrderKey } from "../lib/chatOrder";
 import { folderOrderKey } from "../lib/folderOrder";
 import { settings } from "../lib/settings.svelte";
@@ -43,6 +43,10 @@ function mountList(
     onreorderfolders?: (order: number[]) => void;
     onvisiblechange?: (rows: Dialog[]) => void;
     unlimitedPins?: boolean;
+    now?: number;
+    showArchive?: boolean;
+    stories?: PeerStoryGroup[];
+    onopenstory?: (peerId: number, scope?: "main" | "archive") => void;
   } = {},
 ) {
   const target = document.createElement("div");
@@ -52,10 +56,13 @@ function mountList(
     props: {
       dialogs: options.dialogs ?? [],
       activeId: null,
-      now: 1_700_000_000,
+      now: options.now ?? 1_700_000_000,
       loading: false,
       error: "",
       online: true,
+      showArchive: options.showArchive ?? false,
+      stories: options.stories ?? [],
+      onopenstory: options.onopenstory,
       onopen: vi.fn(),
       onend: vi.fn(),
       onmenu: vi.fn(),
@@ -1169,5 +1176,99 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     // and manualOrder applies only to the non-folder-pinned remainder [4, 1] (global pin 1 does NOT outrank!).
     expect(visible.map((d) => d.id)).toEqual([3, 2, 4, 1]);
     view.unmount();
+  });
+
+  it("hides archived stories from main strip, renders real Avatar in story rings, and outlines Archive only for unmuted archived stories", () => {
+    const nowSec = 10_000;
+    const dialogs: Dialog[] = [
+      makeDialog({ id: 101, title: "MainUser", photoId: "p101", archived: false, muted: false }),
+      makeDialog({ id: 102, title: "ArchivedUnmuted", photoId: "p102", archived: true, muted: false }),
+      makeDialog({ id: 103, title: "ArchivedMuted", photoId: "p103", archived: true, muted: true }),
+    ];
+    const mkStory = (peerId: number, title: string, unreadCount: number, photoId: string | null) => ({
+      peerId,
+      title,
+      username: null,
+      photoId,
+      archived: peerId !== 101,
+      muted: peerId === 103,
+      storiesHidden: false,
+      maxReadId: unreadCount > 0 ? 0 : 1,
+      unreadCount,
+      items: [
+        {
+          id: 1,
+          peerId,
+          date: nowSec - 60,
+          expireDate: nowSec + 3600,
+          caption: "",
+          kind: "photo" as const,
+          duration: 0,
+          pinned: false,
+          closeFriends: false,
+          noforwards: false,
+          out: false,
+          viewsCount: null,
+        },
+      ],
+    });
+
+    const onopenstory = vi.fn();
+    const view = mountList({
+      slot: "acc1",
+      dialogs,
+      now: nowSec,
+      stories: [
+        mkStory(101, "MainUser", 1, "p101"),
+        mkStory(102, "ArchivedUnmuted", 1, "p102"),
+        mkStory(103, "ArchivedMuted", 1, "p103"),
+        { ...mkStory(104, "UnknownArchivePeer", 1, "p104"), archived: null },
+      ],
+      onopenstory,
+    });
+
+    // Main strip must show ONLY known non-archived story (MainUser) with an Avatar inside .story-ring.
+    const mainPills = [...view.target.querySelectorAll<HTMLButtonElement>(".stories-strip .story-pill")];
+    expect(mainPills.map((b) => b.title)).toEqual(["MainUser"]);
+    expect(mainPills[0].querySelector(".story-ring .avatar")).not.toBeNull();
+
+    // Archive chip must be outlined because ArchivedUnmuted has active unmuted story.
+    const archiveBtn = view.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    expect(archiveBtn).not.toBeNull();
+    expect(archiveBtn!.classList.contains("has-stories")).toBe(true);
+    expect(archiveBtn!.classList.contains("has-unread-stories")).toBe(true);
+
+    // Clicking the main story passes scope "main".
+    mainPills[0].click();
+    expect(onopenstory).toHaveBeenCalledWith(101, "main");
+    view.unmount();
+
+    // When all archived stories are muted, Archive chip must NOT have .has-stories.
+    const mutedOnlyView = mountList({
+      slot: "acc1",
+      dialogs,
+      now: nowSec,
+      stories: [mkStory(101, "MainUser", 0, "p101"), mkStory(103, "ArchivedMuted", 1, "p103")],
+      onopenstory,
+    });
+    const mutedArchiveBtn = mutedOnlyView.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    expect(mutedArchiveBtn).not.toBeNull();
+    expect(mutedArchiveBtn!.classList.contains("has-stories")).toBe(false);
+    mutedOnlyView.unmount();
+
+    // Inside Archive view, archived stories appear and pass scope "archive".
+    const archiveView = mountList({
+      slot: "acc1",
+      dialogs,
+      now: nowSec,
+      showArchive: true,
+      stories: [mkStory(101, "MainUser", 1, "p101"), mkStory(102, "ArchivedUnmuted", 1, "p102")],
+      onopenstory,
+    });
+    const archPills = [...archiveView.target.querySelectorAll<HTMLButtonElement>(".stories-strip .story-pill")];
+    expect(archPills.map((b) => b.title)).toEqual(["ArchivedUnmuted"]);
+    archPills[0].click();
+    expect(onopenstory).toHaveBeenCalledWith(102, "archive");
+    archiveView.unmount();
   });
 });

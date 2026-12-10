@@ -3,8 +3,8 @@
  * Release orchestration for Moonishe/project_alpha (Ellada ecosystem).
  *
  * Commands:
- *   node scripts/release.mjs prepare --channel <alpha|stable>
- *   node scripts/release.mjs publish --channel <alpha|stable> --release-id <id>
+ *   node scripts/release.mjs prepare --channel <unstable|stable>
+ *   node scripts/release.mjs publish --channel <unstable|stable> --release-id <id>
  */
 import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
@@ -38,7 +38,52 @@ function readCargoVersion() {
   return match[1];
 }
 
+function normalizeChannel(raw) {
+  if (raw === "alpha" || raw === "unstable") return "unstable";
+  if (raw === "stable") return "stable";
+  throw new Error(`Unsupported channel '${raw}' (expected 'unstable' or 'stable')`);
+}
+
+function compareSemver(a, b) {
+  const parse = (v) => {
+    const clean = String(v).trim().replace(/^v/i, "").split("+")[0];
+    const dash = clean.indexOf("-");
+    const core = (dash >= 0 ? clean.slice(0, dash) : clean).split(".").map((s) => Number.parseInt(s, 10));
+    const pre = dash >= 0 ? clean.slice(dash + 1).split(".") : [];
+    return { core, pre };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa.core[i] || 0) - (pb.core[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa.pre[i];
+    const sb = pb.pre[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null;
+    const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (sa !== sb) {
+      return sa > sb ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
 function validateVersions(channel) {
+  const normalizedChannel = normalizeChannel(channel);
   const release = readJson("release.json");
   const pkg = readJson("package.json");
   const tauriConf = readJson("src-tauri/tauri.conf.json");
@@ -51,16 +96,19 @@ function validateVersions(channel) {
     );
   }
 
-  if (channel === "alpha") {
-    if (!/-alpha\.\d+$/.test(semver)) {
-      throw new Error(`Alpha channel requires a '-alpha.<N>' SemVer suffix, got '${semver}'`);
-    }
-  } else if (channel === "stable") {
-    if (semver.includes("-")) {
-      throw new Error(`Stable channel forbids prerelease suffixes, got '${semver}'`);
+  const coreRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+  const unstableRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(unstable|alpha)\.(0|[1-9]\d*)$/;
+
+  if (normalizedChannel === "unstable") {
+    if (!unstableRe.test(semver)) {
+      throw new Error(
+        `Unstable channel requires a canonical 'X.Y.Z-unstable.<N>' or 'X.Y.Z-alpha.<N>' SemVer, got '${semver}'`,
+      );
     }
   } else {
-    throw new Error(`Unsupported channel '${channel}'`);
+    if (!coreRe.test(semver)) {
+      throw new Error(`Stable channel requires a canonical 'X.Y.Z' SemVer without prerelease/build metadata, got '${semver}'`);
+    }
   }
 
   const pubkey = (tauriConf.plugins?.updater?.pubkey ?? "").trim();
@@ -184,7 +232,8 @@ function resolveTagCommit(repo, tag) {
   throw new Error(`Unexpected git object type '${obj.type}' for tag ${tag}`);
 }
 
-function cmdPrepare(channel) {
+function cmdPrepare(rawChannel) {
+  const channel = normalizeChannel(rawChannel);
   const release = validateVersions(channel);
   if (process.env.GITHUB_ACTIONS === "true" && !process.env.TAURI_SIGNING_PRIVATE_KEY) {
     throw new Error("Refusing release build: TAURI_SIGNING_PRIVATE_KEY secret is not configured.");
@@ -237,13 +286,13 @@ function cmdPrepare(channel) {
         "-f",
         `target_commitish=${expectedSha || "main"}`,
         "-f",
-        `name=project_alpha ${tag} (α ${release.displayVersion})`,
+        `name=project_alpha ${tag} (${channel === "unstable" ? `Unstable α ${release.displayVersion}` : `Stable ${release.semver}`})`,
         "-f",
         `body=${body}`,
         "-F",
         "draft=true",
         "-F",
-        `prerelease=${channel === "alpha"}`,
+        `prerelease=${channel === "unstable"}`,
       ]),
     );
     releaseId = created.id;
@@ -255,7 +304,71 @@ function cmdPrepare(channel) {
   console.log(`Prepared draft release ${tag} (id=${releaseId}, channel=${channel})`);
 }
 
-function cmdPublish(channel, releaseId) {
+function promoteFeedTag(repo, feedTag, title, notes, manifestPath, nextVersion) {
+  let existing = null;
+  try {
+    existing = JSON.parse(ghApi([`repos/${repo}/releases/tags/${feedTag}`]));
+  } catch (err) {
+    const stderrText = Buffer.isBuffer(err?.stderr)
+      ? err.stderr.toString("utf8")
+      : String(err?.stderr ?? "");
+    if (!/\(HTTP 404\)/.test(stderrText)) {
+      throw err;
+    }
+  }
+
+  if (existing) {
+    const prevManifestAsset = (existing.assets || []).find((a) => a.name === "latest.json");
+    if (prevManifestAsset) {
+      const prevRaw = ghApiBuffer([
+        "-H",
+        "Accept: application/octet-stream",
+        `repos/${repo}/releases/assets/${prevManifestAsset.id}`,
+      ]).toString("utf8");
+      const prevManifest = JSON.parse(prevRaw);
+      if (prevManifest?.version && compareSemver(nextVersion, prevManifest.version) < 0) {
+        throw new Error(
+          `Refusing to move feed '${feedTag}' backward from ${prevManifest.version} to ${nextVersion}.`,
+        );
+      }
+    }
+    // Keep rolling channel alias published, prerelease, and excluded from GitHub Latest.
+    ghApi([
+      `repos/${repo}/releases/${existing.id}`,
+      "-X",
+      "PATCH",
+      "-F",
+      "draft=false",
+      "-F",
+      "prerelease=true",
+      "-f",
+      "make_latest=false",
+    ]);
+  } else {
+    execFileSync(
+      "gh",
+      [
+        "release",
+        "create",
+        feedTag,
+        "--repo",
+        repo,
+        "--prerelease",
+        "--title",
+        title,
+        "--notes",
+        notes,
+      ],
+      { stdio: "inherit" },
+    );
+  }
+  execFileSync("gh", ["release", "upload", feedTag, manifestPath, "--repo", repo, "--clobber"], {
+    stdio: "inherit",
+  });
+}
+
+function cmdPublish(rawChannel, releaseId) {
+  const channel = normalizeChannel(rawChannel);
   if (!releaseId) throw new Error("--release-id is required for publish");
   const release = validateVersions(channel);
   const tauriConf = readJson("src-tauri/tauri.conf.json");
@@ -267,6 +380,9 @@ function cmdPublish(channel, releaseId) {
   const tag = `v${release.semver}`;
 
   const rel = JSON.parse(ghApi([`repos/${repo}/releases/${releaseId}`]));
+  if (rel.tag_name !== tag) {
+    throw new Error(`Release ID ${releaseId} belongs to tag '${rel.tag_name}', expected '${tag}'.`);
+  }
   const assets = rel.assets || [];
   const manifestAsset = assets.find((a) => a.name === "latest.json");
   if (!manifestAsset) {
@@ -310,6 +426,25 @@ function cmdPublish(channel, releaseId) {
 
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
+    // Guard against moving the Stable GitHub Latest pointer backward.
+    if (channel === "stable") {
+      try {
+        const currentLatest = JSON.parse(ghApi([`repos/${repo}/releases/latest`]));
+        if (currentLatest?.tag_name && compareSemver(release.semver, currentLatest.tag_name) < 0) {
+          throw new Error(
+            `Refusing to move Stable latest feed backward from ${currentLatest.tag_name} to ${tag}.`,
+          );
+        }
+      } catch (err) {
+        const stderrText = Buffer.isBuffer(err?.stderr)
+          ? err.stderr.toString("utf8")
+          : String(err?.stderr ?? "");
+        if (!/\(HTTP 404\)/.test(stderrText)) {
+          throw err;
+        }
+      }
+    }
+
     // Publish the immutable versioned release first.
     // Note: GitHub expects `make_latest` as a string ("true" | "false"), not JSON boolean.
     ghApi([
@@ -319,36 +454,33 @@ function cmdPublish(channel, releaseId) {
       "-F",
       "draft=false",
       "-F",
-      `prerelease=${channel === "alpha"}`,
+      `prerelease=${channel === "unstable"}`,
       "-f",
       `make_latest=${channel === "stable" ? "true" : "false"}`,
     ]);
 
-    // Promote validated latest.json to the `alpha-latest` prerelease channel when publishing alpha.
-    if (channel === "alpha") {
-      try {
-        execFileSync("gh", ["release", "view", "alpha-latest", "--repo", repo], { stdio: "ignore" });
-      } catch {
-        execFileSync(
-          "gh",
-          [
-            "release",
-            "create",
-            "alpha-latest",
-            "--repo",
-            repo,
-            "--prerelease",
-            "--title",
-            "project_alpha Alpha Update Channel",
-            "--notes",
-            "Rolling updater manifest pointer (`latest.json`) for the Ellada Alpha channel. Installer assets always live on immutable `v*` release tags.",
-          ],
-          { stdio: "inherit" },
+    // Promote validated latest.json to `unstable-latest` for unstable releases.
+    // Also promote `-alpha.<N>` bridge releases to legacy `alpha-latest` so older
+    // `v0.0.1-alpha.1` installs can seamlessly upgrade onto the new Unstable updater.
+    if (channel === "unstable") {
+      promoteFeedTag(
+        repo,
+        "unstable-latest",
+        "project_alpha Unstable Update Channel",
+        "Rolling updater manifest pointer (`latest.json`) for the Unstable channel. Installer assets always live on immutable `v*` release tags.",
+        manifestPath,
+        release.semver,
+      );
+      if (/-alpha\.\d+$/.test(release.semver)) {
+        promoteFeedTag(
+          repo,
+          "alpha-latest",
+          "project_alpha Legacy Alpha Bridge Channel",
+          "Compatibility bridge manifest (`latest.json`) upgrading `v0.0.1-alpha.1` installs to the Unstable channel.",
+          manifestPath,
+          release.semver,
         );
       }
-      execFileSync("gh", ["release", "upload", "alpha-latest", manifestPath, "--repo", repo, "--clobber"], {
-        stdio: "inherit",
-      });
     }
 
     console.log(`Published ${tag} (channel=${channel})`);
@@ -363,6 +495,6 @@ if (cmd === "prepare") {
 } else if (cmd === "publish") {
   cmdPublish(flags.channel, flags["release-id"]);
 } else {
-  console.error("Usage: node scripts/release.mjs <prepare|publish> --channel <alpha|stable> [--release-id <id>]");
+  console.error("Usage: node scripts/release.mjs <prepare|publish> --channel <unstable|stable> [--release-id <id>]");
   process.exit(1);
 }
