@@ -308,10 +308,17 @@
     playing = false;
     if (video) {
       video.pause();
-      if (src) {
+      if (!withinFar && !inPip) {
+        releaseFileHandle();
+        releaseVideo(video);
+        src = null;
+      } else if (src) {
         video.currentTime = pos;
         video.volume = vol;
       }
+    } else if (!withinFar && !inPip) {
+      releaseFileHandle();
+      src = null;
     }
   }
 
@@ -860,6 +867,7 @@
             registeredInController = false;
           }
           if (message.ephemeral) {
+            releaseFileHandle();
             releaseVideo(video);
             src = null;
           }

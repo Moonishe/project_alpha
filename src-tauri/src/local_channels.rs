@@ -421,7 +421,7 @@ pub async fn refresh_local_channels(
         let mut oldest = raw_messages.iter().map(|m| m.id()).min();
         let mut raw_seen_ids: std::collections::HashSet<i32> =
             raw_messages.iter().map(|m| m.id()).collect();
-        let mut contiguous_floor: Option<i32> = if raw_messages.len() < LOCAL_HISTORY_LIMIT {
+        let mut contiguous_floor: Option<i32> = if raw_messages.is_empty() {
             Some(1)
         } else {
             oldest
@@ -512,7 +512,7 @@ pub async fn refresh_local_channels(
             }
             raw_seen_ids.extend(messages.iter().map(|m| m.id()));
             if !jumped_gap {
-                if messages.len() < LOCAL_HISTORY_LIMIT {
+                if messages.is_empty() {
                     contiguous_floor = Some(1);
                 } else if let Some(p_min) = page_oldest {
                     contiguous_floor = Some(contiguous_floor.map_or(p_min, |cur| cur.min(p_min)));

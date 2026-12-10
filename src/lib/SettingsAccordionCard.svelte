@@ -442,6 +442,10 @@
     gap: 10px;
   }
 
+  .acc-embedded .acc-collapse:not(.open) .acc-inner {
+    padding-block: 0;
+  }
+
   .acc-embedded .acc-inner > :global(* + *) {
     border-top: 0;
   }

@@ -208,8 +208,20 @@ const __projectAlphaPlugin = (() => {
     }
   }
 
+  // Capture native MessageEvent.prototype.data getter as a bound function BEFORE
+  // untrusted plugin code runs so tampering with MessageEvent.prototype or
+  // Function.prototype.call cannot intercept/mutate host messages.
+  const _getMsgEventData =
+    typeof MessageEvent !== "undefined" && MessageEvent.prototype
+      ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get ?? null
+      : null;
+  const _readMsgEventData = _getMsgEventData
+    ? Function.prototype.call.bind(_getMsgEventData)
+    : null;
+
   addListener("message", async (ev) => {
-    const msg = ev.data || {};
+    const rawData = _readMsgEventData ? _readMsgEventData(ev) : ev.data;
+    const msg = rawData || {};
     try {
       if (msg.type === "sync" || msg.type === "updateSettings") {
         entryGen += 1;
@@ -905,10 +917,12 @@ export class PluginSandboxHost {
             });
             return;
           }
+          const canReadSettings =
+            p.grantedPermissions.includes("ui") || p.grantedPermissions.includes("storage");
           const slim = {
             id: p.id,
             grantedPermissions: p.grantedPermissions,
-            settings: p.settings,
+            settings: canReadSettings ? p.settings : {},
           };
           try {
             const res = (await this.postToSlot(slot, {

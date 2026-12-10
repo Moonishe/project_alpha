@@ -938,10 +938,14 @@ pub(crate) async fn send_prepared_text(
 pub async fn mark_read(tg: &Telegram, slot: Option<&str>, peer_id: i64) -> Result<(), UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let exception = with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id))?;
-    let send = send_read_profile(&tg.settings.privacy_for(&handles.slot), peer_id, exception);
+    let mut send = send_read_profile(&tg.settings.privacy_for(&handles.slot), peer_id, exception);
     if send {
         let peer = resolve_peer(&handles, peer_id).await?;
-        handles.client.mark_as_read(peer).await?;
+        let exception = with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id))?;
+        send = send_read_profile(&tg.settings.privacy_for(&handles.slot), peer_id, exception);
+        if send {
+            handles.client.mark_as_read(peer).await?;
+        }
     }
     with_db(&handles.db, |conn| {
         cache::clear_unread(conn, peer_id)?;

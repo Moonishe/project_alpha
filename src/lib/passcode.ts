@@ -98,11 +98,17 @@ function readStoredResult(): StoredReadResult {
     ) {
       return { kind: "corrupt" };
     }
+    const hasAnyPanic =
+      (parsed.panicSaltHex !== undefined && parsed.panicSaltHex !== null) ||
+      (parsed.panicHashHex !== undefined && parsed.panicHashHex !== null);
     const validPanic =
       typeof parsed.panicSaltHex === "string" &&
       typeof parsed.panicHashHex === "string" &&
       isEvenHex(parsed.panicSaltHex) &&
       isEvenHex(parsed.panicHashHex);
+    if (hasAnyPanic && !validPanic) {
+      return { kind: "corrupt" };
+    }
     return {
       kind: "ok",
       value: {

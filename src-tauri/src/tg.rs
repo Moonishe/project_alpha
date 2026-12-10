@@ -5583,17 +5583,15 @@ impl Accounts {
             self.bump_lifecycle(&final_slot);
         }
         write_account_file(&to, &AccountFile::from(&me))?;
-        if final_slot.as_str() == slot {
-            if inner.qr_slot.as_deref() == Some(final_slot.as_str()) {
-                self.qr_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                inner.qr_slot = None;
-                if let Some(task) = inner.qr_task.take() {
-                    task.stop().await;
-                }
+        if inner.qr_slot.as_deref() == Some(final_slot.as_str()) {
+            self.qr_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            inner.qr_slot = None;
+            if let Some(task) = inner.qr_task.take() {
+                task.stop().await;
             }
-            self.ensure_account(inner, &final_slot).login = Login::Idle;
         }
+        self.ensure_account(inner, &final_slot).login = Login::Idle;
         // Lazy hygiene: the scratch slot is gone and the final slot's old
         // (possibly demoted) record was replaced. Neither may stay marked lazy,
         // or the adopted account — now active — would refuse checkout.

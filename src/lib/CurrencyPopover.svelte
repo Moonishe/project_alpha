@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     CURRENCY_LABELS,
     convertAmount,
@@ -163,6 +163,11 @@
   $effect(() => {
     if (currencyPopover.open) {
       invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      void tick().then(() => {
+        if (currencyPopover.open) {
+          box?.querySelector<HTMLSelectElement>("select")?.focus();
+        }
+      });
       return () => {
         if (invoker?.isConnected && (!document.activeElement || document.activeElement === document.body || box?.contains(document.activeElement))) {
           invoker.focus();

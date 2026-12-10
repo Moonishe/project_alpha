@@ -385,7 +385,7 @@ pub async fn send_file(
         // Chunk-staged: the bytes are on disk; upload_stream reads them back in
         // chunks, so a large file never sits whole in memory.
         let path = actions::staging_path(&slot, &token)?;
-        let size = std::fs::metadata(&path)?.len();
+        let size = tokio::fs::metadata(&path).await?.len();
         let result = actions::send_file_staged(&tg, &slot, file, &path, size).await;
         if result.is_ok() {
             actions::discard_staged(&slot, &token);
@@ -470,7 +470,7 @@ pub async fn upload_file(
     let token = header("x-token");
     if header("x-staged") == "1" {
         let path = actions::staging_path(&slot, &token)?;
-        let size = std::fs::metadata(&path)?.len();
+        let size = tokio::fs::metadata(&path).await?.len();
         let result = actions::upload_file_staged(&tg, &slot, &name, &token, &path, size).await;
         if result.is_ok() {
             actions::discard_staged(&slot, &token);
@@ -1157,8 +1157,13 @@ pub async fn message_read_at(
 ) -> Result<Option<i64>, UiError> {
     ensure_main_window(&window)?;
     let handles = crate::actions::handles_for_action(&tg, slot.as_deref()).await?;
-    let conn = handles.db.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(crate::store::chats::message_read_at(&conn, peer_id, message_id)?)
+    let db = std::sync::Arc::clone(&handles.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::store::chats::message_read_at(&conn, peer_id, message_id).map_err(UiError::from)
+    })
+    .await
+    .map_err(UiError::internal)?
 }
 
 #[tauri::command]

@@ -2811,6 +2811,7 @@
         // Fallback smoothly to full cached download below.
       }
     }
+    if (viewer !== opened) return;
     const prevFlight = viewerFlight;
     const flight = acquireMessageFileUrl(
       message.peerId,
@@ -5904,6 +5905,8 @@
     // can seed the watermark without waiting for a live event.
     approxActivity = null;
     approxFetchKey = "";
+    channelJoinBusy = false;
+    localChannelBusy = false;
     if (topicId === null && (dialog.kind === "user" || dialog.kind === "group") && jobLive(job)) {
       api.chatReceipts(peerId, 500, accountSlot).then(
         revocable((list) => {
@@ -9679,14 +9682,23 @@
           class="lc-join"
           disabled={channelJoinBusy}
           onclick={async () => {
+            const targetPeer = peerId;
+            const targetSlot = accountSlot;
+            const targetOpenSeq = openSeq;
             channelJoinBusy = true;
             try {
-              channelStatus = await api.joinChannel(peerId, accountSlot);
+              const nextStatus = await api.joinChannel(targetPeer, targetSlot);
+              if (peerId !== targetPeer || accountSlot !== targetSlot || openSeq !== targetOpenSeq) return;
+              channelStatus = nextStatus;
               showToast("Вы подписались на канал");
             } catch (err) {
-              error = describeError(err);
+              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
+                error = describeError(err);
+              }
             } finally {
-              channelJoinBusy = false;
+              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
+                channelJoinBusy = false;
+              }
             }
           }}
         >{channelJoinBusy ? "Подписка…" : "Подписаться"}</button>
@@ -9698,21 +9710,32 @@
           disabled={localChannelBusy || !channelStatus.username}
           onclick={async () => {
             if (!channelStatus?.username) return;
+            const targetPeer = peerId;
+            const targetSlot = accountSlot;
+            const targetOpenSeq = openSeq;
+            const targetUsername = channelStatus.username;
+            const wasLocal = channelStatus.isLocal;
             localChannelBusy = true;
             try {
-              if (channelStatus.isLocal) {
-                await api.removeLocalChannel(peerId, accountSlot);
-                channelStatus = { ...channelStatus, isLocal: false };
+              if (wasLocal) {
+                await api.removeLocalChannel(targetPeer, targetSlot);
+                if (peerId !== targetPeer || accountSlot !== targetSlot || openSeq !== targetOpenSeq) return;
+                if (channelStatus) channelStatus = { ...channelStatus, isLocal: false };
                 showToast("Удалено из локальных каналов");
               } else {
-                await api.addLocalChannel(channelStatus.username, accountSlot);
-                channelStatus = { ...channelStatus, isLocal: true };
+                await api.addLocalChannel(targetUsername, targetSlot);
+                if (peerId !== targetPeer || accountSlot !== targetSlot || openSeq !== targetOpenSeq) return;
+                if (channelStatus) channelStatus = { ...channelStatus, isLocal: true };
                 showToast("Добавлено в локальные каналы");
               }
             } catch (err) {
-              error = describeError(err);
+              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
+                error = describeError(err);
+              }
             } finally {
-              localChannelBusy = false;
+              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
+                localChannelBusy = false;
+              }
             }
           }}
         >{#if channelStatus.isLocal}<Icon name="check-circle" size={14} /> {/if}Локально</button>
@@ -13119,7 +13142,7 @@
     transition: transform 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), background-color 150ms ease;
   }
 
-  :global(:root[data-theme="light"]) .reaction {
+  :global(:root[data-theme="light"]) .reaction:not(.mine) {
     background: rgb(15 23 42 / 7%);
     border-color: rgb(15 23 42 / 12%);
   }

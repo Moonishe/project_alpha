@@ -376,6 +376,16 @@ fn defer(db: &Db, id: i64, next_try: i64) -> Result<(), UiError> {
     })
 }
 
+fn defer_paused(db: &Db, id: i64, next_try: i64) -> Result<(), UiError> {
+    crate::chats::with_db(db, |conn| {
+        conn.execute(
+            "UPDATE outgoing_queue SET next_try = ?2 WHERE id = ?1",
+            params![id, next_try],
+        )
+        .map(|_| ())
+    })
+}
+
 fn fail(db: &Db, id: i64, code: &str) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
         conn.execute(
@@ -1155,7 +1165,7 @@ fn settle_delivery(
                 return Ok(None);
             }
             if error.code == "OUTBOX_PAUSED" {
-                retry(db, job.id, at + 1)?;
+                defer_paused(db, job.id, at + 1)?;
                 return Ok(None);
             }
             if let Some(delay) = retry_delay(&error, job.attempt) {

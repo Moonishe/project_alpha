@@ -729,7 +729,7 @@ fn save_dialog_row(
              mute_until = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.mute_until ELSE dialogs.mute_until END,
              contact = excluded.contact,
              bot = excluded.bot,
-             removed = 0,
+             removed = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN 0 ELSE dialogs.removed END,
              ghost_read = 0,
              local_pin_order = 0",
     )?
@@ -934,16 +934,14 @@ pub fn reconcile_dialog_generation_with_revs(
         // purged or marked removed just because the earlier server iterator didn't see it.
         if let Some(start_revs) = generation_start_revs {
             let mut cur_stmt = tx.prepare_cached("SELECT peer_id, live_rev FROM dialogs WHERE removed = 0")?;
-            let live_mutated: Vec<i64> = cur_stmt
+            let rows = cur_stmt
                 .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
-                .filter_map(|r| r.ok())
-                .filter_map(|(peer_id, rev)| {
-                    let initial = start_revs.get(&peer_id).copied().unwrap_or(0);
-                    (rev > initial).then_some(peer_id)
-                })
-                .collect();
-            for peer_id in live_mutated {
-                insert_seen.execute([peer_id])?;
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (peer_id, rev) in rows {
+                let initial = start_revs.get(&peer_id).copied().unwrap_or(0);
+                if rev > initial {
+                    insert_seen.execute([peer_id])?;
+                }
             }
         }
     }
@@ -1814,6 +1812,11 @@ pub fn reconcile_local_channel_deleted_in_tx(
     } else {
         // Consistent with `delete_messages_inner`: never hard-delete rows that carry cached
         // media_path references (mark deleted = 1 instead so saved/anti-delete media stays intact).
+        let mut tomb = conn.prepare_cached(
+            "INSERT OR IGNORE INTO message_tombstones (peer_id, message_id, deleted_at)
+             SELECT ?1, id, ?3 FROM messages
+             WHERE peer_id = ?1 AND id = ?2 AND deleted = 0 AND media_path IS NULL",
+        )?;
         let mut del = conn.prepare_cached(
             "DELETE FROM messages WHERE peer_id = ?1 AND id = ?2 AND deleted = 0 AND media_path IS NULL",
         )?;
@@ -1823,6 +1826,7 @@ pub fn reconcile_local_channel_deleted_in_tx(
              WHERE peer_id = ?1 AND id = ?2 AND deleted = 0 AND media_path IS NOT NULL",
         )?;
         for id in &missing {
+            tomb.execute(params![peer_id, id, now_unix])?;
             del.execute(params![peer_id, id])?;
             keep_media.execute(params![peer_id, id, now_unix])?;
         }
@@ -2344,7 +2348,10 @@ pub fn approximate_user_activity(
 pub fn mark_dialog_unread(conn: &Connection, peer_id: i64, on: bool) -> rusqlite::Result<()> {
     atomic_write(conn, |conn| {
         conn.prepare_cached(
-            "UPDATE dialogs SET unread = CASE WHEN ?2 THEN MAX(unread, 1) ELSE 0 END
+            "UPDATE dialogs
+             SET unread = CASE WHEN ?2 THEN MAX(unread, 1) ELSE 0 END,
+                 unread_mark = ?2,
+                 live_rev = live_rev + 1
              WHERE peer_id = ?1",
         )?
         .execute(params![peer_id, on])?;
@@ -2900,6 +2907,21 @@ fn sync_history_page_inner(
     } else {
         format!(" AND message_id NOT IN ({marks})")
     };
+    let missing_ids: Vec<i32> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM messages
+             WHERE peer_id = ?1 AND id >= ?2 AND id < ?3 AND deleted = 0{absent}"
+        ))?;
+        let mut out = Vec::new();
+        let rows = stmt.query_map(params![peer_id, lower, upper], |row| row.get::<_, i32>(0))?;
+        for r in rows {
+            out.push(r?);
+        }
+        out
+    };
+    if !missing_ids.is_empty() {
+        reconcile_deleted_unread(&tx, Some(peer_id), &missing_ids)?;
+    }
     if save {
         tx.execute(
             &format!(

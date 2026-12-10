@@ -417,10 +417,19 @@ pub async fn picker_media_thumb(
         return Ok(None);
     };
     let dir = tg.cache_dir_for(&handles.slot).join("picker");
+    if tokio::fs::symlink_metadata(&dir)
+        .await
+        .is_ok_and(|m| crate::tg::is_link(&m))
+    {
+        return Err(UiError::new(
+            "MEDIA_PATH_INVALID",
+            "refusing to access symlinked picker cache directory",
+        ));
+    }
     let mut final_path = dir.join(format!("{id}.{}", initial_thumb.ext));
     let cached_valid = tokio::fs::symlink_metadata(&final_path)
         .await
-        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() > 0);
+        .is_ok_and(|m| m.is_file() && !crate::tg::is_link(&m) && m.len() > 0);
     if !cached_valid {
         let _ = tokio::fs::create_dir_all(&dir).await;
         let source = cached.source.clone();

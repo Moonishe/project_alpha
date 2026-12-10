@@ -174,11 +174,14 @@
     }
   }
 
+  const slotDraftWipeGen = new Map<string, number>();
+
   async function hydrateCloudDrafts(slot: string) {
     if (!isTauriRuntime()) return;
+    const wipeGen = slotDraftWipeGen.get(slot) ?? 0;
     try {
       const remote = await api.getCloudDrafts(slot);
-      if (destroyed || !Array.isArray(remote) || remote.length === 0) return;
+      if (destroyed || (slotDraftWipeGen.get(slot) ?? 0) !== wipeGen || !Array.isArray(remote) || remote.length === 0) return;
       let changed = false;
       const next = { ...drafts };
       for (const d of remote) {
@@ -668,6 +671,7 @@
 
   async function clearSlotWebViewData(slot: string): Promise<boolean> {
     if (!slot) return true;
+    slotDraftWipeGen.set(slot, (slotDraftWipeGen.get(slot) ?? 0) + 1);
     cancelCloudDraftTimersForSlot(slot);
     const prefix = `${slot}:`;
     drafts = Object.fromEntries(
@@ -751,7 +755,9 @@
   }
 
   async function handleHeaderHoldUnlock() {
+    const job = startAccountJob(activeSlot);
     const status = securityStatus ?? (await api.securityStatus().catch(() => null));
+    if (destroyed || !accountJobIsCurrent(job)) return;
     if (status) securityStatus = status;
     if (!status?.hasPin) {
       openOverlay("settings");
@@ -902,12 +908,15 @@
     void api.roundWindowClose().catch(() => {});
     void pluginEngine.setSafeMode(true).catch(() => {});
     const targetSlot = activeSlot;
+    const job = startAccountJob(targetSlot);
     void clearSlotWebViewData(targetSlot);
     api
       .clearCache(targetSlot)
       .then((bytes) => {
         forgetMediaUrls(targetSlot);
-        cacheBytes = bytes;
+        if (!destroyed && activeSlot === targetSlot && accountJobIsCurrent(job)) {
+          cacheBytes = bytes;
+        }
       })
       .catch(() => {});
     if (!securityStatus || securityStatus.hasPin || securityStatus.revealed) {
@@ -3486,7 +3495,10 @@
       !event.repeat &&
       (event.code === "Slash" || event.key === "/" || (event.shiftKey && event.code === "KeyK"))
     ) {
-      if (!quickSwitcherOpen && modalOpen() && !drawer) return;
+      if (
+        !quickSwitcherOpen &&
+        (confirmLogout || overlayAboveDrawerOpen() || (modalOpen() && !drawer))
+      ) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (quickSwitcherOpen) {
@@ -3600,6 +3612,8 @@
       if (destroyed) return;
       activateAccount(account.slot);
       activeSlot = account.slot;
+      // Flush any live events from the old account that arrived while `accountsSwitch` was awaiting.
+      resetForAccountChange();
       onstate(next);
       await tick();
       if (destroyed) return;

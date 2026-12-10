@@ -275,10 +275,10 @@ export function squish(
     );
     [tx, velTx] = stepScalar(tx, velTx, targetTx, dt, profile.stiffness, profile.damping);
     [ty, velTy] = stepScalar(ty, velTy, targetTy, dt, profile.stiffness, profile.damping);
-    if (options.tilt || Math.abs(rx) >= EPSILON || Math.abs(ry) >= EPSILON) {
-      [rx, velRx] = stepScalar(rx, velRx, targetRx, dt, profile.stiffness, profile.damping);
-      [ry, velRy] = stepScalar(ry, velRy, targetRy, dt, profile.stiffness, profile.damping);
-    }
+    // Always advance rotation springs so disabling tilt mid-animation never freezes
+    // non-zero velocities above EPSILON in an infinite rAF loop.
+    [rx, velRx] = stepScalar(rx, velRx, targetRx, dt, profile.stiffness, profile.damping);
+    [ry, velRy] = stepScalar(ry, velRy, targetRy, dt, profile.stiffness, profile.damping);
 
     const settled =
       isSettled(scaleX, velScaleX, targetScaleX) &&

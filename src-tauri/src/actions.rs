@@ -1015,7 +1015,13 @@ fn shred_edit_requests(peer: &PeerRef, id: i32) -> [tl::functions::messages::Edi
     })
 }
 
-async fn shred_before_delete(handles: &crate::tg::Handles, peer: &PeerRef, peer_id: i64, ids: &[i32]) -> bool {
+async fn shred_before_delete(
+    handles: &crate::tg::Handles,
+    peer: &PeerRef,
+    peer_id: i64,
+    ids: &[i32],
+    ghost_offline_tg: Option<&Telegram>,
+) -> bool {
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<i32> = ids.iter().copied().filter(|&id| id > 0 && seen.insert(id)).collect();
     let (mut targets, missing) = with_db(&handles.db, |conn| {
@@ -1058,7 +1064,13 @@ async fn shred_before_delete(handles: &crate::tg::Handles, peer: &PeerRef, peer_
             }
             attempted = true;
             match handles.client.invoke(&request).await {
-                Ok(_) => (),
+                Ok(_) => {
+                    // Schedule offline immediately after every accepted edit so
+                    // ghost_online is not exposed across the 60ms pauses or remaining edits.
+                    if let Some(tg) = ghost_offline_tg {
+                        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+                    }
+                }
                 Err(grammers_client::InvocationError::Rpc(err)) if err.name == "MESSAGE_NOT_MODIFIED" => (),
                 // Skip the remaining edits on this message after a rejection.
                 Err(grammers_client::InvocationError::Rpc(err)) if err.code != 420 => continue 'messages,
@@ -1266,10 +1278,9 @@ pub async fn delete_messages(
     if snapshot.shred_before_delete
         && for_everyone
         && matches!(peer.id.kind(), PeerKind::User | PeerKind::Chat)
-        && shred_before_delete(&handles, &peer, peer_id, &clean_ids).await
-        && slot_privacy.ghost_online
     {
-        tg.schedule_offline_packet(handles.client.clone(), &handles.slot);
+        let ghost_tg = slot_privacy.ghost_online.then_some(tg);
+        shred_before_delete(&handles, &peer, peer_id, &clean_ids, ghost_tg).await;
     }
     let save = keep_locally.unwrap_or(slot_privacy.save_deleted);
     let total_chunks = clean_ids.len().div_ceil(MAX_TG_BATCH_IDS);
@@ -1450,7 +1461,10 @@ pub async fn forward(
                 suggested_post: None,
             };
             match handles.client.invoke(&request).await {
-                Ok(resp) => break Some(resp),
+                Ok(resp) => {
+                    schedule_send_offline(tg, &handles);
+                    break Some(resp);
+                }
                 Err(err)
                     if attempt == 0
                         && flood_wait_seconds(&err)
@@ -4999,6 +5013,7 @@ pub async fn delete_folder(
     folder_id: i32,
 ) -> Result<Vec<chats::Folder>, UiError> {
     let handles = handles_for_action(tg, slot).await?;
+    let resolved_slot = Some(handles.slot.as_str());
     handles
         .client
         .invoke(&tl::functions::messages::UpdateDialogFilter {
@@ -5006,7 +5021,7 @@ pub async fn delete_folder(
             filter: None,
         })
         .await?;
-    chats::folders(tg, slot, self_id).await
+    chats::folders(tg, resolved_slot, self_id).await
 }
 
 /// Updates the server-side order of Telegram chat folders and returns the refreshed list.
@@ -5017,12 +5032,13 @@ pub async fn reorder_folders(
     order: Vec<i32>,
 ) -> Result<Vec<chats::Folder>, UiError> {
     let handles = handles_for_action(tg, slot).await?;
+    let resolved_slot = Some(handles.slot.as_str());
     let full_order = build_dialog_filters_order(&order);
     handles
         .client
         .invoke(&tl::functions::messages::UpdateDialogFiltersOrder { order: full_order })
         .await?;
-    chats::folders(tg, slot, self_id).await
+    chats::folders(tg, resolved_slot, self_id).await
 }
 
 #[cfg(test)]

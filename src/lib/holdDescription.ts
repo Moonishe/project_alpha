@@ -424,9 +424,9 @@ export function holdDescription(
   }
 
   function onPointerDown(e: PointerEvent): void {
+    if (activePointerId !== null) return;
     clearSwallow();
     if (current.disabled || !current.text) return;
-    if (activePointerId !== null) return;
     if (e.pointerType !== "touch" && e.button > 0) return;
     const targetEl = e.target instanceof Element ? e.target : null;
     if (targetEl?.closest(SKIP_TARGET_SELECTOR)) return;

@@ -3,8 +3,6 @@
 //! Replaces heuristic JS `RegExp` backtracking with bounded finite-automaton compilation
 //! (`size_limit` / `dfa_size_limit`) plus curated RU/EN opt-in preset packs and live preview.
 
-use std::collections::HashSet;
-
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -105,13 +103,12 @@ fn compile_rules(
     custom_rules: &[String],
 ) -> Result<(Vec<CompiledRule>, Vec<FilterRuleError>), UiError> {
     let packs = builtin_preset_packs();
-    let wanted: HashSet<&str> = preset_ids.iter().map(String::as_str).collect();
 
     let mut raw_list: Vec<(Option<String>, String)> = Vec::new();
     let mut errors = Vec::new();
     let mut total_rules = 0usize;
     for pack in packs {
-        if wanted.contains(pack.id.as_str()) {
+        if preset_ids.iter().any(|id| id == &pack.id) {
             for r in pack.rules {
                 if total_rules >= MAX_FILTER_RULES {
                     return Err(UiError::new(

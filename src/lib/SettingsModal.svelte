@@ -225,13 +225,20 @@
     }
   }
 
+  let systemAccentGen = 0;
+
   async function toggleSystemAccentSync(enabled: boolean) {
+    const gen = ++systemAccentGen;
     prefs.systemAccentSync = enabled;
     saveSettings();
-    if (!enabled) return;
+    if (!enabled) {
+      syncingDwmAccent = false;
+      return;
+    }
     syncingDwmAccent = true;
     try {
       const raw = await api.getSystemAccent();
+      if (!modalAlive || gen !== systemAccentGen || !prefs.systemAccentSync) return;
       const hex = raw ? normalizeHexAccent(raw) : null;
       if (hex) {
         setCustomAccentColor(hex, true, true);
@@ -240,9 +247,11 @@
         showToast("Не удалось прочитать системный акцент Windows");
       }
     } catch {
-      showToast("Системный акцент недоступен");
+      if (modalAlive && gen === systemAccentGen && prefs.systemAccentSync) {
+        showToast("Системный акцент недоступен");
+      }
     } finally {
-      syncingDwmAccent = false;
+      if (gen === systemAccentGen) syncingDwmAccent = false;
     }
   }
 
@@ -1349,7 +1358,7 @@
       backupStatus = "Пресет отправлен в «Избранное» (без секретных ключей)";
       showToast("Пресет сохранён в «Избранное»", "ok");
     } catch (err) {
-      if (modalAlive) {
+      if (modalAlive && me.id === targetMeId && (!accountSlot || accountSlot === targetSlot)) {
         backupStatus = err instanceof Error ? err.message : "Не удалось сохранить в «Избранное»";
       }
     } finally {
@@ -1385,7 +1394,7 @@
       backupStatus = `Загружен пресет «${parsed.name}» из «Избранного»`;
       showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
     } catch (err) {
-      if (modalAlive) {
+      if (modalAlive && me.id === targetMeId && (!accountSlot || accountSlot === targetSlot)) {
         backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
       }
     } finally {
@@ -8411,6 +8420,7 @@
     inset: 0;
     z-index: 0;
     pointer-events: none;
+    opacity: 0;
     animation: preview-atm-fadeout calc(380ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
 
