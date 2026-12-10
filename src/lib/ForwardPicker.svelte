@@ -84,7 +84,11 @@
   // svelte-ignore state_referenced_locally
   let prevActiveSlot = activeSlot;
   $effect(() => {
-    if (activeSlot !== prevActiveSlot) {
+    const selectedStillValid =
+      !selectedSlot ||
+      selectedSlot === activeSlot ||
+      accounts.some((a) => a.slot === selectedSlot && a.userId > 0);
+    if (activeSlot !== prevActiveSlot || !selectedStillValid) {
       prevActiveSlot = activeSlot;
       foreignLoadSeq += 1;
       topicSeq += 1;

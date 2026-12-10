@@ -440,6 +440,7 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
         let mut writer = ogg::PacketWriter::new(&mut ogg);
         write_stream_headers(&mut writer, RATE, encoder.pre_skip)
             .map_err(|e| e.to_string())?;
+        let mut packets_seen = 0usize;
         loop {
             let packet = match format.next_packet() {
                 Ok(p) => p,
@@ -457,6 +458,13 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
                 }
                 Err(e) => return Err(format!("reading the audio failed: {e}")),
             };
+
+            // Bound total demuxed packets across ALL tracks before filtering so a
+            // crafted container with millions of non-audio laced frames cannot burn CPU.
+            packets_seen += 1;
+            if packets_seen > MAX_VOICE_MAX_PACKETS {
+                return Err("voice input exceeds maximum packet count".into());
+            }
 
             // A container can carry several tracks (or video+audio). Only the
             // chosen audio track belongs in the voice note; foreign packets

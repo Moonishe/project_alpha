@@ -345,6 +345,9 @@ impl Decoder<'_> {
         let entities = formats
             .iter()
             .filter_map(|(kind, target)| {
+                if *kind == "url" && !is_safe_rich_url(&text) {
+                    return None;
+                }
                 if let Some(target) = target {
                     let units = target.encode_utf16().count();
                     self.text_units = self.text_units.checked_sub(units)?;

@@ -1233,11 +1233,13 @@ fn parse_proxy_url(raw: &str) -> Option<String> {
     } else if host.chars().any(|c| {
         // A bare IPv6 has several colons and must be bracketed; the rest would
         // break the URL grammers builds.
-        c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '[' | ']' | ':')
+        c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | ':')
     }) {
         return None;
     }
-    Some(format!("socks5://{credentials}{host}:{port}"))
+    let normalized = format!("socks5://{credentials}{host}:{port}");
+    url::Url::parse(&normalized).ok()?;
+    Some(normalized)
 }
 
 /// Whether a persisted proxy string must keep the network blocked: it is
@@ -1255,31 +1257,115 @@ fn load(path: &Path) -> SettingsFile {
     load_with_status(path).0
 }
 
+fn decode_json_unicode_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Consume escaped backslash pairs `\\` intact so `\\u0074` stays literal
+        // instead of turning its second backslash into an escape introducer.
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+            out.push_str("\\\\");
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 5 < bytes.len() && bytes[i + 1] == b'u' {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        // Never inject raw structural quotes or backslashes from string
+                        // unicode escapes; preserve them as JSON escapes so string content
+                        // cannot forge keys or truncate values.
+                        match ch {
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            _ => out.push(ch),
+                        }
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_empty_or_whitespace_json_string(tail: &str) -> bool {
+    let Some(rest) = tail.strip_prefix('"') else {
+        return false;
+    };
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            // Only whitespace escapes count as whitespace; any other escape is content.
+            if !matches!(ch, 't' | 'n' | 'r' | 'f') {
+                return false;
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return true;
+        }
+        if !ch.is_whitespace() {
+            return false;
+        }
+    }
+    false
+}
+
 fn raw_mentions_proxy(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
+    let lossy = String::from_utf8_lossy(raw);
+    let text = if lossy.contains("\\u") {
+        std::borrow::Cow::Owned(decode_json_unicode_escapes(&lossy))
+    } else {
+        lossy
+    };
+    let text = text.as_ref();
     for key in ["\"proxyUrl\"", "\"proxies\"", "\"proxyEnabled\"", "\"tgWsProxyEnabled\""] {
-        let Some(at) = text.find(key) else {
-            continue;
-        };
-        let tail = text[at + key.len()..].trim_start();
-        let Some(tail) = tail.strip_prefix(':') else {
-            continue;
-        };
-        let tail = tail.trim_start();
-        match key {
-            "\"proxyUrl\"" => {
-                if !(tail.is_empty() || tail.starts_with("\"\"")) {
-                    return true;
-                }
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find(key) {
+            let at = cursor + rel;
+            cursor = at + key.len();
+            // Skip escaped quotes like `\"proxyUrl\"` inside another JSON string value.
+            if at > 0 && text.as_bytes()[at - 1] == b'\\' {
+                continue;
             }
-            "\"proxies\"" => {
-                if tail.starts_with('[') && !tail.trim_start_matches('[').trim_start().starts_with(']') {
-                    return true;
+            let tail = text[cursor..].trim_start();
+            let Some(tail) = tail.strip_prefix(':') else {
+                continue;
+            };
+            let tail = tail.trim_start();
+            match key {
+                "\"proxyUrl\"" => {
+                    if !(tail.is_empty()
+                        || tail.starts_with("null")
+                        || is_empty_or_whitespace_json_string(tail))
+                    {
+                        return true;
+                    }
                 }
-            }
-            _ => {
-                if tail.starts_with("true") {
-                    return true;
+                "\"proxies\"" => {
+                    if let Some(rest) = tail.strip_prefix('[') {
+                        if !rest.trim_start().starts_with(']') {
+                            return true;
+                        }
+                    } else if !tail.is_empty() && !tail.starts_with("null") {
+                        return true;
+                    }
+                }
+                _ => {
+                    if tail.starts_with("true") {
+                        return true;
+                    }
                 }
             }
         }
@@ -2226,5 +2312,21 @@ mod tests {
 
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_mentions_proxy_handles_unicode_escapes_backslashes_nested_keys_and_whitespace() {
+        // Unicode-escaped key name must still trigger the corrupt-settings proxy guard.
+        assert!(raw_mentions_proxy(br#"{"proxy\u0055rl":"socks5://p:1080","#));
+        // Escaped backslash + u0074 must NOT decode into whitespace \t.
+        assert!(raw_mentions_proxy(br#"{"proxyUrl":"\\u0074","#));
+        // Earlier empty nested key must NOT hide a later real proxyUrl.
+        assert!(raw_mentions_proxy(br#"{"ignored":{"proxyUrl":""},"proxyUrl":"socks5://p:1080","#));
+        // Nested empty array in proxies is non-empty and must trigger guard.
+        assert!(raw_mentions_proxy(br#"{"proxies":[[]] "#));
+        // Encoded quote inside unrelated string must NOT forge a proxy key.
+        assert!(!raw_mentions_proxy(br#"{"llmSystemPrompt":"\u0022proxyUrl\u0022:1","#));
+        // Whitespace-only proxyUrl (including \f) represents direct connection.
+        assert!(!raw_mentions_proxy(br#"{"proxyUrl":" \t\f ","#));
     }
 }

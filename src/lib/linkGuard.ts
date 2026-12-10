@@ -788,7 +788,14 @@ export function assessWebLink(
 
   const mode = opts?.mode ?? "warn";
   const labelHost = extractLabelHost(request.label);
-  const labelMismatch = labelHost !== null && !hostsMatchForLabel(labelHost, host);
+  // Bidi override/isolate controls inside a link label can visually reverse the
+  // displayed domain even when stripped characters match the href host.
+  const labelHasBidiSpoof = Boolean(
+    request.label && /[\u202A-\u202E\u2066-\u2069]/.test(request.label),
+  );
+  const labelMismatch =
+    (labelHost !== null && !hostsMatchForLabel(labelHost, host)) ||
+    (labelHasBidiSpoof && labelHost !== null);
 
   if (mode === "off") {
     if (labelMismatch) {
@@ -1177,7 +1184,18 @@ export function parseDomainListSnapshot(
     if (typeof item !== "string") {
       throw new Error("Domain snapshot contains a non-string domain entry");
     }
-    const normalized = normalizeHost(item);
+    let candidate = item.trim();
+    if (/[\s/@?#\\:%]/.test(candidate)) {
+      throw new Error(`Domain snapshot contains invalid domain: ${item}`);
+    }
+    if (/[^\x00-\x7f]/.test(candidate)) {
+      try {
+        candidate = new URL(`https://${candidate}`).hostname;
+      } catch {
+        throw new Error(`Domain snapshot contains invalid domain: ${item}`);
+      }
+    }
+    const normalized = normalizeHost(candidate);
     if (
       !normalized ||
       normalized.length > 253 ||

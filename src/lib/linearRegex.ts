@@ -318,7 +318,13 @@ function parseRegexAst(source: string, ignoreCase: boolean): AstNode | null {
       const pred = escapePredicate(source[pos++], ignoreCase);
       return pred ? { kind: "char", match: pred } : null;
     }
-    if (ch === "*" || ch === "+" || ch === "?" || ch === ")") {
+    if (
+      ch === "*" ||
+      ch === "+" ||
+      ch === "?" ||
+      ch === ")" ||
+      (ch === "{" && /^\{\d+(?:,\d*)?\}/.test(source.slice(pos)))
+    ) {
       return null;
     }
     pos++;

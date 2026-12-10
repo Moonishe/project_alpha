@@ -3028,7 +3028,13 @@ export function acquireMessageFileUrl(
       if (fileProgress.get(flightKey) === capturedProgress) {
         fileProgress.delete(flightKey);
       }
-      void api.cancelDownload(peerId, messageId, slot).catch(() => {});
+      const siblingKey = flightKey.endsWith(":auto")
+        ? flightKey.slice(0, -5)
+        : `${flightKey}:auto`;
+      const sibling = inFlightFiles.get(siblingKey);
+      if (!sibling || sibling.settled || sibling.consumers.size === 0) {
+        void api.cancelDownload(peerId, messageId, slot).catch(() => {});
+      }
     }
   };
 

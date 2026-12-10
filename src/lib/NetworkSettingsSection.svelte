@@ -150,11 +150,12 @@
   function toggleTgWs(enabled: boolean) {
     if (busy) return;
     const prevLocal = local;
+    const submittedMap = dcMapDraft;
     if (effective) local = { ...effective, tgWsProxyEnabled: enabled };
     void runAction(async () => {
       try {
         wsPingMs = undefined;
-        applyUpdated(await api.netSetTgWsProxy(enabled, dcMapDraft), true);
+        applyUpdated(await api.netSetTgWsProxy(enabled, submittedMap), dcMapDraft === submittedMap);
       } catch (err) {
         local = prevLocal;
         throw err;
@@ -163,9 +164,13 @@
   }
 
   function saveDcMap() {
+    const submittedMap = dcMapDraft;
     void runAction(async () => {
       wsPingMs = undefined;
-      applyUpdated(await api.netSetTgWsProxy(Boolean(effective?.tgWsProxyEnabled), dcMapDraft), true);
+      applyUpdated(
+        await api.netSetTgWsProxy(Boolean(effective?.tgWsProxyEnabled), submittedMap),
+        dcMapDraft === submittedMap,
+      );
     });
   }
 

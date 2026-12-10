@@ -898,7 +898,9 @@
       const totalFallbacks = transformFallbackCount + encodeFallbackCount;
       if (totalFallbacks > 0) {
         pendingFallbackFiles = processed;
-        pendingFallbackAsPhoto = sendAsPhoto;
+        // When compression failed and the user is promised "original without compression",
+        // confirm dispatch must send as uncompressed document (`false`), not compressed photo.
+        pendingFallbackAsPhoto = transformFallbackCount > 0 ? sendAsPhoto : false;
         if (transformFallbackCount > 0) {
           encodeFallbackWarning =
             transformFallbackCount === 1
@@ -1071,7 +1073,8 @@
             <button
               type="button"
               class="remove"
-              onclick={() => onremove(origIndex)}
+              disabled={encoding}
+              onclick={() => { if (!encoding) onremove(origIndex); }}
               aria-label="Убрать"
               use:squish={{ dragPull: true, scale: 0.94 }}
             >

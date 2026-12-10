@@ -18,6 +18,10 @@ import { api } from "../ipc";
 import * as ipcModule from "../ipc";
 import * as moderation from "../moderation.svelte";
 import { settings } from "../settings.svelte";
+import { assessWebLink, parseDomainListSnapshot } from "../linkGuard";
+import { compileLinearRegex } from "../linearRegex";
+import { stripImageMetadataBytes } from "../metadataStrip";
+import { getPasscodeState } from "../passcode";
 
 describe("Uncovered runtime audit regressions", () => {
   const mounted: Array<ReturnType<typeof mount>> = [];
@@ -455,5 +459,115 @@ describe("Uncovered runtime audit regressions", () => {
     flushSync();
     const confirmBtnB = host.querySelector<HTMLButtonElement>("button.st-btn-primary");
     expect(confirmBtnB).toBeTruthy();
+  });
+
+  it("linkGuard rejects Unicode userinfo smuggling in snapshots and flags bidi spoof labels", () => {
+    expect(() =>
+      parseDomainListSnapshot(
+        JSON.stringify({
+          version: 1,
+          expiresAt: Date.now() + 60_000,
+          domains: ["é@example.com"],
+        }),
+      ),
+    ).toThrow(/invalid domain/i);
+
+    const bidi = assessWebLink({
+      href: "https://example.com/pay",
+      label: "https://example.com/\u202egepj",
+    });
+    expect(bidi.kind).toBe("confirm");
+    if (bidi.kind === "confirm") {
+      expect(bidi.reasons).toContain("label-host-mismatch");
+    }
+  });
+
+  it("linearRegex rejects standalone and stacked counted quantifiers", () => {
+    expect(compileLinearRegex("{2,3}")).toBeNull();
+    expect(compileLinearRegex("a{2}{3}")).toBeNull();
+    expect(compileLinearRegex("a{2,4}")).not.toBeNull();
+  });
+
+  it("metadataStrip removes APP1 EXIF from multi-scan progressive JPEGs", () => {
+    // Minimal synthetic progressive JPEG: SOI + APP1(Exif) + SOS(1) + scan1 + SOS(2) + scan2 + EOI
+    const progressive = new Uint8Array([
+      0xff, 0xd8, // SOI
+      0xff, 0xe1, 0x00, 0x0a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x11, 0x22, // APP1 Exif
+      0xff, 0xda, 0x00, 0x04, 0x01, 0x02, // SOS #1
+      0xaa, 0xff, 0x00, 0xbb, // entropy scan #1 with stuffed 0xFF 0x00
+      0xff, 0xda, 0x00, 0x04, 0x03, 0x04, // SOS #2
+      0xcc, 0xdd, // entropy scan #2
+      0xff, 0xd9, // EOI
+    ]);
+    const res = stripImageMetadataBytes(progressive);
+    expect(res.format).toBe("jpeg");
+    expect(res.stripped).toBe(true);
+    expect(res.removedTags.length).toBeGreaterThan(0);
+    // Output must still contain both SOS scans and EOI, and no APP1 marker (0xFF 0xE1).
+    expect(res.bytes[0]).toBe(0xff);
+    expect(res.bytes[1]).toBe(0xd8);
+    expect(res.bytes[res.bytes.length - 2]).toBe(0xff);
+    expect(res.bytes[res.bytes.length - 1]).toBe(0xd9);
+    let hasApp1 = false;
+    for (let i = 0; i + 1 < res.bytes.length; i++) {
+      if (res.bytes[i] === 0xff && res.bytes[i + 1] === 0xe1) hasApp1 = true;
+    }
+    expect(hasApp1).toBe(false);
+  });
+
+  it("passcode treats malformed panic-code fields as corrupt instead of silently dropping panic protection", () => {
+    localStorage.setItem(
+      "project_alpha.passcode.v1",
+      JSON.stringify({
+        version: 1,
+        saltHex: "aabbccdd",
+        pinHashHex: "11223344",
+        panicSaltHex: "deadbeef",
+        panicHashHex: "NOT_HEX",
+        autoLockMinutes: 15,
+      }),
+    );
+    const st = getPasscodeState();
+    // Corrupt fail-closed record reports enabled=true with autoLockMinutes=0 (not the tampered 15).
+    expect(st.enabled).toBe(true);
+    expect(st.hasPanicCode).toBe(false);
+    expect(st.autoLockMinutes).toBe(0);
+    localStorage.removeItem("project_alpha.passcode.v1");
+  });
+
+  it("GlassColorPicker yields Escape to .hidden-pin-backdrop security overlay", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mounted.push(
+      mount(GlassColorPicker, {
+        target: host,
+        props: {
+          value: "#3b82f6",
+          label: "Accent",
+          oninput: vi.fn(),
+          oncommit: vi.fn(),
+        },
+      }),
+    );
+    flushSync();
+
+    const trigger = host.querySelector('[data-testid="glass-color-trigger"]') as HTMLButtonElement;
+    trigger.click();
+    flushSync();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+    const pinBackdrop = document.createElement("div");
+    pinBackdrop.className = "hidden-pin-backdrop";
+    document.body.appendChild(pinBackdrop);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    flushSync();
+    // Picker stays open while .hidden-pin-backdrop owns Escape.
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+    pinBackdrop.remove();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    flushSync();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 });

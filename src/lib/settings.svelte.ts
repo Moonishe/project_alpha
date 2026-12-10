@@ -1535,9 +1535,11 @@ export async function hydrateSettingsSecretsFromVault(): Promise<void> {
         secretsHydrated = true;
         persistSettingsNow();
       } else if (vaulted) {
+        // Prefer the authoritative OS-vaulted key over any stale legacy localStorage copy.
         confirmedMirroredGroqKey = vaulted;
         pendingMirroredGroqKey = null;
         secretsHydrated = true;
+        settings.groqApiKey = vaulted;
         persistSettingsNow();
       } else {
         confirmedMirroredGroqKey = "";

@@ -7,6 +7,7 @@
    * calibrated independently via Adaptive Gradient 2.0.
    */
   import { tick, untrack } from "svelte";
+  import { overlayAboveDrawerOpen } from "./overlay";
   import {
     contrastRatio,
     resolveAdaptiveGradient,
@@ -310,7 +311,7 @@
     cleanupDrag();
     flushCommit();
     open = false;
-    if (restoreFocus && !document.querySelector(".lock-overlay, .security-curtain")) {
+    if (restoreFocus && !overlayAboveDrawerOpen(portalEl)) {
       triggerEl?.focus({ preventScroll: true });
     }
   }
@@ -350,7 +351,7 @@
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector(".lock-overlay, .security-curtain")) return;
+      if (overlayAboveDrawerOpen(portalEl)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

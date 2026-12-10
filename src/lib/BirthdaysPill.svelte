@@ -89,8 +89,8 @@
   $effect(() => {
     const activeSlot = slot;
     open = false;
+    rawEntries = [];
     if (!settings.showBirthdaysPill) {
-      rawEntries = [];
       return;
     }
     let live = true;

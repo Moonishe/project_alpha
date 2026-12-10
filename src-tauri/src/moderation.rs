@@ -118,8 +118,23 @@ impl BlockList {
             }
         }
         let _reset = DuringRefreshReset::begin(self);
-        let peers = fetch_blocked(client, self).await?;
-        Ok(self.state().finish(peers))
+        for _attempt in 0..4 {
+            let peers = fetch_blocked(client, self).await?;
+            let mut state = self.state();
+            let has_deltas = state
+                .during_refresh
+                .as_ref()
+                .is_some_and(|d| !d.is_empty());
+            if has_deltas {
+                state.during_refresh = Some(HashMap::new());
+                continue;
+            }
+            return Ok(state.finish(peers));
+        }
+        Err(UiError::new(
+            "BLOCK_LIST_UNSTABLE",
+            "block list changed during scan; retry",
+        ))
     }
 
     pub(crate) fn hides(
@@ -458,14 +473,31 @@ pub async fn moderation_blocked_details(
     let handles = tg.handles_for(&slot).await?;
     let _guard = handles.ui.block_list.refresh_lock.lock().await;
     let _reset = DuringRefreshReset::begin(&handles.ui.block_list);
-    let (peers, mut details) = fetch_blocked_details(&handles).await?;
-    check_account(&tg, &handles)?;
-    let snapshot = {
+    let mut final_pair = None;
+    for _attempt in 0..4 {
+        let (peers, mut details) = fetch_blocked_details(&handles).await?;
+        check_account(&tg, &handles)?;
         let mut state = handles.ui.block_list.state();
+        let has_deltas = state
+            .during_refresh
+            .as_ref()
+            .is_some_and(|d| !d.is_empty());
+        if has_deltas {
+            state.during_refresh = Some(HashMap::new());
+            continue;
+        }
         if let Some(deltas) = state.during_refresh.as_ref() {
             apply_details_deltas(&mut details, deltas);
         }
-        state.finish(peers)
+        let snapshot = state.finish(peers);
+        final_pair = Some((snapshot, details));
+        break;
+    }
+    let Some((snapshot, details)) = final_pair else {
+        return Err(UiError::new(
+            "BLOCK_LIST_UNSTABLE",
+            "block list changed during scan; retry",
+        ));
     };
     handles.ui.send(vec![snapshot.into()]);
     Ok(details)
@@ -514,6 +546,7 @@ pub async fn moderation_set_peer_blocked(
             },
         ));
     }
+    let _refresh_guard = handles.ui.block_list.refresh_lock.lock().await;
     check_account(&tg, &handles)?;
     let success = if blocked {
         handles
@@ -532,7 +565,7 @@ pub async fn moderation_set_peer_blocked(
             })
             .await?
     };
-    check_account(&tg, &handles)?;
+    check_account(&tg, &handles)?;// keep check under guard before updating snapshot
     if !success {
         return Err(UiError::new(
             "BLOCK_CHANGE_REJECTED",

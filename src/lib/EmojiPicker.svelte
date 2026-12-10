@@ -74,6 +74,8 @@
     gifsLoaded = false;
     gifsLoading = false;
     gifsError = "";
+    accountGen += 1;
+    setLoadSeq += 1;
     untrack(() => {
       if (pickerTab === "stickers") void openStickersTab();
       else if (pickerTab === "gifs") void openGifsTab();
@@ -137,27 +139,33 @@
     }
     if (stickerLoading) return;
     const loadSlot = slot;
+    const loadGen = accountGen;
+    const listSeq = setLoadSeq;
     stickerLoading = true;
     stickerError = "";
     try {
       const sets = await api.stickerSetsList(loadSlot);
-      if (pickerDestroyed || slot !== loadSlot) return;
+      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
       stickerSets = sets;
       if (sets.length > 0) {
         await selectStickerSet(sets[0]);
       }
     } catch (err) {
-      if (!pickerDestroyed && slot === loadSlot) stickerError = describeError(err);
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) stickerError = describeError(err);
     } finally {
-      if (!pickerDestroyed && slot === loadSlot) stickerLoading = false;
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && listSeq === setLoadSeq) {
+        stickerLoading = false;
+      }
     }
   }
 
+  let accountGen = 0;
   let setLoadSeq = 0;
 
   async function selectStickerSet(set: StickerSetSummary) {
     const seq = ++setLoadSeq;
     const loadSlot = slot;
+    const loadGen = accountGen;
     activeSetId = set.id;
     stickerError = "";
     stickerLimit = STICKER_PAGE;
@@ -174,7 +182,7 @@
     stickerLoading = true;
     try {
       const items = await api.stickerSetItems(set.id, set.accessHash, loadSlot);
-      if (pickerDestroyed || slot !== loadSlot) return;
+      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
       setItemsCache.set(set.id, items);
       if (seq === setLoadSeq && activeSetId === set.id) {
         stickerItems = items;
@@ -183,11 +191,11 @@
         }
       }
     } catch (err) {
-      if (!pickerDestroyed && slot === loadSlot && seq === setLoadSeq && activeSetId === set.id) {
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && seq === setLoadSeq && activeSetId === set.id) {
         stickerError = describeError(err);
       }
     } finally {
-      if (!pickerDestroyed && slot === loadSlot && seq === setLoadSeq && activeSetId === set.id) {
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && seq === setLoadSeq && activeSetId === set.id) {
         stickerLoading = false;
       }
     }
@@ -201,11 +209,12 @@
     }
     if (gifsLoading) return;
     const loadSlot = slot;
+    const loadGen = accountGen;
     gifsLoading = true;
     gifsError = "";
     try {
       const items = await api.savedGifsList(loadSlot);
-      if (pickerDestroyed || slot !== loadSlot) return;
+      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
       savedGifs = items;
       gifsLoaded = true;
       gifLimit = GIF_PAGE;
@@ -213,9 +222,9 @@
         void queuePickerThumbs(items.slice(0, gifLimit).map((g) => g.docId));
       }
     } catch (err) {
-      if (!pickerDestroyed && slot === loadSlot) gifsError = describeError(err);
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) gifsError = describeError(err);
     } finally {
-      if (!pickerDestroyed && slot === loadSlot) gifsLoading = false;
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) gifsLoading = false;
     }
   }
 

@@ -1310,26 +1310,26 @@ function createPluginEngine() {
     let currentText = ctx.text;
     let lastToast: string | undefined;
 
-    for (const p of activePlugins) {
-      if (!p.grantedPermissions.includes("ui") || !/\bonCopyText\b/.test(p.source)) {
+    const opGen = syncGen;
+    for (const p of [...activePlugins]) {
+      if (!isPluginActiveWithPermission(p.id, "ui", opGen) || !/\bonCopyText\b/.test(p.source)) {
         continue;
       }
       const t0 = performance.now();
-      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<CopyTextHookResult>(p.id, "onCopyText", {
           ...ctx,
           text: currentText,
         });
         recordStat(p.id, performance.now() - t0, null);
-        if (!res || !isPluginActiveWithPermission(p.id, "ui", genAtStart)) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "ui", opGen)) continue;
         if (res.toast) lastToast = res.toast;
         if (res.action === "block") {
           pushActivity(p.id, "hook", "Копирование отменено плагином", "onCopyText");
           return { action: "block", toast: lastToast };
         }
         if (res.action === "modify" && typeof res.text === "string" && res.text !== currentText) {
-          const allowed = await guardPluginDlp(p, "copyToClipboard", res.text, "ui", genAtStart);
+          const allowed = await guardPluginDlp(p, "copyToClipboard", res.text, "ui", opGen);
           if (!allowed) continue;
           currentText = res.text;
           pushActivity(p.id, "hook", "Изменён копируемый текст", "onCopyText");
@@ -1342,6 +1342,9 @@ function createPluginEngine() {
       }
     }
 
+    if (safeMode || syncGen !== opGen) {
+      return { action: "allow" };
+    }
     if (currentText !== ctx.text) {
       return { action: "modify", text: currentText, toast: lastToast };
     }
@@ -1354,17 +1357,17 @@ function createPluginEngine() {
     let reason: string | undefined;
     let toast: string | undefined;
 
-    for (const p of activePlugins) {
-      if (!p.grantedPermissions.includes("messages.read") || !/\bonIncomingMessage\b/.test(p.source)) {
+    const opGen = syncGen;
+    for (const p of [...activePlugins]) {
+      if (!isPluginActiveWithPermission(p.id, "messages.read", opGen) || !/\bonIncomingMessage\b/.test(p.source)) {
         continue;
       }
-      const genAtStart = syncGen;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<IncomingMessageHookResult>(p.id, "onIncomingMessage", ctx);
         const elapsed = performance.now() - t0;
         recordStat(p.id, elapsed, null);
-        if (!res || !isPluginActiveWithPermission(p.id, "messages.read", genAtStart)) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.read", opGen)) continue;
         if (res.toast) toast = res.toast;
         if (res.hide) {
           hide = true;
@@ -1376,6 +1379,9 @@ function createPluginEngine() {
         recordStat(p.id, performance.now() - t0, msg);
         await handleRuntimeStrike(p.id, msg);
       }
+    }
+    if (safeMode || syncGen !== opGen) {
+      return {};
     }
     return { hide, reason, toast };
   }

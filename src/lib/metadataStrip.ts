@@ -200,15 +200,18 @@ function stripJpeg(bytes: Uint8Array): MetadataStripResult {
 
     if (marker === 0xda) {
       // SOS (Start of Scan): walk entropy-coded scan respecting 0xFF 0x00 byte
-      // stuffing and RST0..RST7 markers until the exact EOI (0xFF 0xD9) at EOF.
+      // stuffing and RST0..RST7 markers until EOI (0xFF 0xD9) or the next
+      // segment marker in a multi-scan progressive JPEG.
       sawSos = true;
       let scan = segEnd;
       let foundEoi = false;
+      let nextMarkerPos = -1;
       while (scan < bytes.length) {
         if (bytes[scan] !== 0xff) {
           scan += 1;
           continue;
         }
+        const ffStart = scan;
         while (scan < bytes.length && bytes[scan] === 0xff) scan += 1;
         if (scan >= bytes.length) {
           return { bytes, format: "jpeg", stripped: false, removedBytes: 0, removedTags: [], reason: "truncated-sos" };
@@ -226,9 +229,15 @@ function stripJpeg(bytes: Uint8Array): MetadataStripResult {
           foundEoi = true;
           break;
         }
-        // Progressive JPEGs may contain subsequent scans/tables after a scan;
-        // fail closed instead of dropping or mis-parsing multi-scan trailing segments.
-        return { bytes, format: "jpeg", stripped: false, removedBytes: 0, removedTags: [], reason: "unexpected-scan-marker" };
+        // Progressive JPEG: preserve this scan up to the next marker and
+        // continue the outer segment loop so inter-scan APP/COM markers are stripped too.
+        nextMarkerPos = ffStart;
+        break;
+      }
+      if (nextMarkerPos >= 0) {
+        kept.push(bytes.subarray(segStart, nextMarkerPos));
+        pos = nextMarkerPos;
+        continue;
       }
       if (!foundEoi) {
         return { bytes, format: "jpeg", stripped: false, removedBytes: 0, removedTags: [], reason: "missing-eoi" };

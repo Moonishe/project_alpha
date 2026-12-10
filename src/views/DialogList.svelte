@@ -1526,7 +1526,7 @@
 
   function onDragPointerCancel(event: PointerEvent) {
     if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
-    cancelChatDrag();
+    finishChatDrag(dragActive, false);
   }
 
   function handleRowPointerDown(event: PointerEvent, dialog: Dialog) {
