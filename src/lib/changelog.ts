@@ -137,10 +137,13 @@ export function readLastSeenVersion(): string | null {
 
 export function markVersionSeen(version: string): void {
   const normalized = formatDisplayVersion(version);
-  sessionSeenVersion = normalized;
+  const prev = readLastSeenVersion();
+  const effective =
+    prev && compareDisplayVersions(prev, normalized) > 0 ? prev : normalized;
+  sessionSeenVersion = effective;
   try {
     if (typeof localStorage !== "undefined") {
-      localStorage.setItem(LAST_SEEN_VERSION_KEY, normalized);
+      localStorage.setItem(LAST_SEEN_VERSION_KEY, effective);
     }
   } catch {
     // Keep session-level seen marker even if localStorage throws.

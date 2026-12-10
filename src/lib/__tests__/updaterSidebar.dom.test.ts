@@ -1,7 +1,8 @@
 import { fireEvent, render } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import SidebarUpdateCard from "../SidebarUpdateCard.svelte";
-import { formatBytesRu, type UpdateRelease } from "../updater.svelte";
+import { markVersionSeen, readLastSeenVersion, shouldShowWhatsNew } from "../changelog";
+import { formatBytesRu, updater, type UpdateRelease } from "../updater.svelte";
 
 const SAMPLE_RELEASE: UpdateRelease = {
   id: "upd-42",
@@ -89,5 +90,37 @@ describe("SidebarUpdateCard", () => {
     });
     await fireEvent.click(getByText("Повторить"));
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves ready_to_install and retryable prepare/install errors across check() calls and keeps markVersionSeen monotonic", async () => {
+    updater.setStateForTest({
+      kind: "ready_to_install",
+      release: SAMPLE_RELEASE,
+      attemptId: "att-ready",
+    });
+    await updater.check(false);
+    expect(updater.state.kind).toBe("ready_to_install");
+
+    for (const stage of ["prepare", "install"] as const) {
+      updater.setStateForTest({
+        kind: "error",
+        release: SAMPLE_RELEASE,
+        attemptId: `att-${stage}`,
+        stage,
+        message: "Temporary failure",
+        retryable: true,
+      });
+      await updater.check(false);
+      expect(updater.state.kind).toBe("error");
+      if (updater.state.kind === "error") {
+        expect(updater.state.stage).toBe(stage);
+      }
+    }
+    updater.setStateForTest({ kind: "idle" });
+
+    markVersionSeen("0.0.0.2");
+    markVersionSeen("0.0.0.1");
+    expect(readLastSeenVersion()).toBe("0.0.0.2");
+    expect(shouldShowWhatsNew("0.0.0.2")).toBe(false);
   });
 });

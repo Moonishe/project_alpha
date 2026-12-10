@@ -174,6 +174,7 @@
   import MessageImage from "../lib/MessageImage.svelte";
   import { allowMessageCacheLoad, beginMessageCacheEviction } from "../lib/messageMediaCache.svelte";
   import type { ViewerState } from "../lib/MediaViewer.svelte";
+  import { portalToOverlays } from "../lib/portal";
   import { lazyComponent } from "../lib/lazy.svelte";
   import RoundVideo from "../lib/RoundVideo.svelte";
   import RichText, { type MentionAvatarInfo } from "../lib/RichText.svelte";
@@ -10271,6 +10272,7 @@
   {/if}
 </div>
 
+<div class="chat-overlays-anchor"><div class="chat-overlays-portal" use:portalToOverlays>
 {#if photoPickerOpen && PhotoPickerModalLazy.current}
   {@const PhotoPickerModal = PhotoPickerModalLazy.current}
   <PhotoPickerModal
@@ -10944,8 +10946,14 @@
     </div>
   </div>
 {/if}
+</div></div>
 
 <style>
+  .chat-overlays-anchor,
+  .chat-overlays-portal {
+    display: contents;
+  }
+
   .chat {
     /* Painted once on the window-sized box: the pinned bar and the search
        bar shrink the scroll area, and a background on it would re-anchor the

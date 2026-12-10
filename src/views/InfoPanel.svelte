@@ -46,6 +46,12 @@
   import MessageImage from "../lib/MessageImage.svelte";
   import { createPillSpring, squish } from "../lib/liquidGlass";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "../lib/overlay";
+  import {
+    portalToOverlays,
+    viewerBackdropTransition,
+    viewerChromeTransition,
+    viewerMediaTransition,
+  } from "../lib/portal";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
   import type { ProfileRenderRow } from "../lib/plugins/types";
   import RestrictionsPanel from "../lib/RestrictionsPanel.svelte";
@@ -1837,6 +1843,7 @@
   {/if}
 </aside>
 
+<div class="info-overlays-anchor"><div class="info-overlays-portal" use:portalToOverlays>
 {#if signedGiftOpen && accountSlot && info?.id === peerId && info.kind === "user"}
   {#key `${accountSlot}:${peerId}`}
     <SignedGiftModal slot={accountSlot} recipientId={peerId} recipientName={info.title} onclose={() => (signedGiftOpen = false)} />
@@ -1855,7 +1862,27 @@
     aria-label={`Фотография профиля: ${avatarViewerTitle}`}
     tabindex="-1"
   >
-    <div class="viewer-bar">
+    <button
+      type="button"
+      class="viewer-backdrop"
+      tabindex="-1"
+      aria-hidden="true"
+      in:viewerBackdropTransition|global
+      out:viewerBackdropTransition|global={{ exit: true }}
+      onintrostart={() => {
+        avatarViewerEl?.classList.remove("closing");
+        avatarViewerEl?.removeAttribute("inert");
+      }}
+      onoutrostart={() => {
+        avatarViewerEl?.classList.add("closing");
+        avatarViewerEl?.setAttribute("inert", "");
+      }}
+    ></button>
+    <div
+      class="viewer-bar"
+      in:viewerChromeTransition|global={{ y: -8 }}
+      out:viewerChromeTransition|global={{ y: -6, exit: true }}
+    >
       <button
         type="button"
         class="viewer-close"
@@ -1867,7 +1894,12 @@
       ><Icon name="close" size={18} tone="solid" /></button>
     </div>
     <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-    <div class="stage" onclick={(event) => event.stopPropagation()}>
+    <div
+      class="stage"
+      onclick={(event) => event.stopPropagation()}
+      in:viewerMediaTransition|global
+      out:viewerMediaTransition|global={{ exit: true }}
+    >
       <img src={avatarViewerUrl} alt={avatarViewerTitle} class="avatar-full-img" />
     </div>
   </div>
@@ -1876,7 +1908,27 @@
 {#if viewer}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="viewer" bind:this={viewerEl} onkeydown={trapViewerTab} onclick={() => (viewer = null)} role="dialog" aria-modal="true" aria-label="Просмотр" tabindex="-1">
-    <div class="viewer-bar">
+    <button
+      type="button"
+      class="viewer-backdrop"
+      tabindex="-1"
+      aria-hidden="true"
+      in:viewerBackdropTransition|global
+      out:viewerBackdropTransition|global={{ exit: true }}
+      onintrostart={() => {
+        viewerEl?.classList.remove("closing");
+        viewerEl?.removeAttribute("inert");
+      }}
+      onoutrostart={() => {
+        viewerEl?.classList.add("closing");
+        viewerEl?.setAttribute("inert", "");
+      }}
+    ></button>
+    <div
+      class="viewer-bar"
+      in:viewerChromeTransition|global={{ y: -8 }}
+      out:viewerChromeTransition|global={{ y: -6, exit: true }}
+    >
       <button type="button" class="viewer-close" onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть"><Icon name="close" size={18} tone="solid" /></button>
       {#if viewer.playable && !viewer.exportProtected}
         {@const message = viewer}
@@ -1891,7 +1943,12 @@
       {/if}
     </div>
     <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-    <div class="stage" onclick={(event) => event.stopPropagation()}>
+    <div
+      class="stage"
+      onclick={(event) => event.stopPropagation()}
+      in:viewerMediaTransition|global
+      out:viewerMediaTransition|global={{ exit: true }}
+    >
       {#if viewerVideo && full}
         <!-- svelte-ignore a11y_media_has_caption -->
         <video
@@ -1987,8 +2044,14 @@
     onclose={() => (qrModalOpen = false)}
   />
 {/if}
+</div></div>
 
 <style>
+  .info-overlays-anchor,
+  .info-overlays-portal {
+    display: contents;
+  }
+
   .backdrop {
     position: absolute;
     inset: 0;
@@ -2838,10 +2901,46 @@
     z-index: var(--z-viewer, 60);
     display: flex;
     flex-direction: column;
-    background: rgb(0 0 0 / 92%);
+  }
+
+  .viewer:global(.closing) {
+    pointer-events: none;
+  }
+
+  .viewer-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border: none;
+    border-radius: 0;
+    background: rgb(6 10 18 / 68%);
+    backdrop-filter: blur(22px) saturate(1.26);
+    -webkit-backdrop-filter: blur(22px) saturate(1.26);
+    cursor: zoom-out;
+  }
+
+  :global(:root[data-theme="light"]) .viewer-backdrop {
+    background: rgb(10 14 24 / 56%);
+  }
+
+  :global(:root[data-hq="false"]) .viewer-backdrop,
+  :global(:root[data-eco="true"]) .viewer-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: rgb(6 10 18 / 88%);
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .viewer-backdrop {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      background: rgb(6 10 18 / 88%);
+    }
   }
 
   .viewer-bar {
+    position: relative;
+    z-index: 2;
     flex: none;
     display: flex;
     justify-content: space-between;
@@ -2866,6 +2965,8 @@
   }
 
   .stage {
+    position: relative;
+    z-index: 1;
     flex: 1;
     min-height: 0;
     display: flex;

@@ -219,7 +219,16 @@ class UpdaterController {
   }
 
   async check(silent = false): Promise<void> {
-    if (this.isBusy) return;
+    if (
+      this.isBusy ||
+      this.state.kind === "ready_to_install" ||
+      (this.state.kind === "error" &&
+        this.state.release !== null &&
+        this.state.retryable &&
+        (this.state.stage === "prepare" || this.state.stage === "install"))
+    ) {
+      return;
+    }
 
     if (!hasTauriRuntime()) {
       if (!silent) {
