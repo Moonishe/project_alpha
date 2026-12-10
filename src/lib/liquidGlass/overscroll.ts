@@ -28,6 +28,15 @@ const DEFAULT_MAX_PULL = 68;
 const SETTLE_PX = 0.25;
 const SETTLE_VEL = 0.5;
 const WHEEL_IDLE_MS = 95;
+
+const activeOverscrollResets = new Set<() => void>();
+
+/** Immediately snaps all active overscroll transforms back to rest (used on eco/suspend). */
+export function pauseAllOverscrolls(): void {
+  for (const reset of [...activeOverscrollResets]) {
+    reset();
+  }
+}
 const MAX_FRAME_S = 0.05;
 const FLING_VEL_THRESHOLD = 260;
 const FLING_VEL_SCALE = 0.22;
@@ -333,7 +342,10 @@ export function overscroll(
   function onTouchMove(event: TouchEvent): void {
     if (touchY === null || event.touches.length !== 1 || !scroller) return;
     const physics = getPhysics();
-    if (options.disabled || physics.maxPull <= 0 || prefersReducedMotion() || isEcoMode()) return;
+    if (options.disabled || physics.maxPull <= 0 || prefersReducedMotion() || isEcoMode()) {
+      if (rawPull !== 0 || Math.abs(offset) >= SETTLE_PX) snapZero();
+      return;
+    }
     const maxScroll = readMaxScroll(scroller);
     if (maxScroll <= 2) return;
     const maxPull = options.maxPull ?? physics.maxPull;
@@ -444,6 +456,30 @@ export function overscroll(
   }
 
   bindScroller(scroller);
+  activeOverscrollResets.add(snapZero);
+
+  const onRestrictionChange = (): void => {
+    if (prefersReducedMotion() || isEcoMode() || getPhysics().maxPull <= 0) {
+      snapZero();
+    }
+  };
+  let rootObserver: MutationObserver | null = null;
+  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+    rootObserver = new MutationObserver(onRestrictionChange);
+    rootObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-reduced-motion", "data-motion", "data-eco", "data-bg-idle"],
+    });
+  }
+  let reducedMql: MediaQueryList | null = null;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+      reducedMql.addEventListener?.("change", onRestrictionChange);
+    } catch {
+      reducedMql = null;
+    }
+  }
 
   return {
     update(next: OverscrollOptions = {}) {
@@ -459,6 +495,9 @@ export function overscroll(
       if (options.disabled || getPhysics().maxPull <= 0) snapZero();
     },
     destroy() {
+      rootObserver?.disconnect();
+      reducedMql?.removeEventListener?.("change", onRestrictionChange);
+      activeOverscrollResets.delete(snapZero);
       unbindScroller(scroller);
       snapZero();
     },

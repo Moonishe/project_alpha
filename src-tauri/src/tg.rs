@@ -3123,9 +3123,16 @@ impl Accounts {
             // otherwise that send's online window never closes.
             pending.store(false, std::sync::atomic::Ordering::Relaxed);
             let request = tl::functions::account::UpdateStatus { offline: true };
-            // Best effort: the online status expires on its own.
-            if let Err(err) = client.invoke(&request).await {
-                tracing::debug!("ghost online: offline packet failed: {err}");
+            // Best effort with a finite timeout so hanging RPCs can never stack
+            // unbounded background tasks and `Client` clones.
+            match tokio::time::timeout(Duration::from_secs(10), client.invoke(&request)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!("ghost online: offline packet failed: {err}");
+                }
+                Err(_) => {
+                    tracing::debug!("ghost online: offline packet timed out");
+                }
             }
         });
     }

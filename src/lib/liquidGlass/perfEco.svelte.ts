@@ -9,6 +9,7 @@ import { pageVisible } from "../viewport.svelte";
 import { evictUnreferencedAvatars } from "../ipc";
 import { evictAllGlass, refreshAllGlass, trimGlassCaches } from "./optics";
 import { pauseAllSprings } from "./spring";
+import { pauseAllOverscrolls } from "./overscroll";
 
 let rustMinimized = false;
 let rustBgIdle = false;
@@ -36,6 +37,7 @@ function applyEcoState(): void {
   if (nextSuspended && !wasSuspended) {
     evictAllGlass();
     pauseAllSprings();
+    pauseAllOverscrolls();
     evictUnreferencedAvatars();
   } else if (!nextSuspended && wasSuspended) {
     refreshAllGlass();

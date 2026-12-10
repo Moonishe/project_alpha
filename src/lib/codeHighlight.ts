@@ -41,10 +41,10 @@ const HASH_COMMENT_LANGS = new Set([
 ]);
 
 const TOKEN_RE_WITH_HASH =
-  /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|match|struct|enum|impl|fn|pub|use|mod|crate|trait|type|interface|class|extends|import|export|from|try|catch|finally|throw|new|def|class|elif|lambda|yield|pass|None|True|False|true|false|null|undefined|void|self|this|mut|ref|in|of|as)\b|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[a-zA-Z_]\w*(?=\s*\())/g;
+  /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|match|struct|enum|impl|fn|pub|use|mod|crate|trait|type|interface|class|extends|import|export|from|try|catch|finally|throw|new|def|class|elif|lambda|yield|pass|None|True|False|true|false|null|undefined|void|self|this|mut|ref|in|of|as)\b|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[a-zA-Z_]\w*(?=\s*\())/g;
 
 const TOKEN_RE_NO_HASH =
-  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|match|struct|enum|impl|fn|pub|use|mod|crate|trait|type|interface|class|extends|import|export|from|try|catch|finally|throw|new|def|class|elif|lambda|yield|pass|None|True|False|true|false|null|undefined|void|self|this|mut|ref|in|of|as)\b|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[a-zA-Z_]\w*(?=\s*\())/g;
+  /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|match|struct|enum|impl|fn|pub|use|mod|crate|trait|type|interface|class|extends|import|export|from|try|catch|finally|throw|new|def|class|elif|lambda|yield|pass|None|True|False|true|false|null|undefined|void|self|this|mut|ref|in|of|as)\b|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[a-zA-Z_]\w*(?=\s*\())/g;
 
 function supportsHashComments(lang?: string): boolean {
   if (!lang) return false;

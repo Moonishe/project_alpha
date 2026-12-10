@@ -33,6 +33,79 @@ pub const MAX_STREAM_SLICE: u64 = 1024 * 1024;
 const CACHE_CHUNK_SIZE: u64 = 512 * 1024;
 /// Soft cap on cached `stream_chunks/` entries per slot (≈ 128 MiB).
 const MAX_CACHED_CHUNKS: usize = 256;
+/// Abandoned `.tmp` stream chunks older than this are swept during pruning.
+const STALE_STREAM_TMP_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Coalesced per-directory stream-chunk pruning queue: guarantees at most ONE
+/// background blocking worker scans `stream_chunks/` at a time while never
+/// dropping a slot's pending prune request or concurrent new writes.
+static STREAM_PRUNE_QUEUE: OnceLock<
+    std::sync::Mutex<(bool, std::collections::HashSet<PathBuf>)>,
+> = OnceLock::new();
+
+/// Caps concurrent detached chunk-publication writes (max 8 × 512 KiB = 4 MiB)
+/// so rapid caller cancellations cannot stack unbounded buffers or leases.
+static STREAM_PUBLISH_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn enqueue_stream_prune(dir: PathBuf) {
+    let lock = STREAM_PRUNE_QUEUE.get_or_init(|| {
+        std::sync::Mutex::new((false, std::collections::HashSet::new()))
+    });
+    let should_spawn = {
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1.insert(dir);
+        if state.0 {
+            false
+        } else {
+            state.0 = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let batch: Vec<PathBuf> = {
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.1.is_empty() {
+                    state.0 = false;
+                    return;
+                }
+                state.1.drain().collect()
+            };
+            for dir in batch {
+                prune_stream_chunks_dir(&dir);
+            }
+        }
+    });
+}
+
+/// Cancellation-safe RAII cleanup for an in-flight `.tmp` chunk file.
+struct TempChunkGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempChunkGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempChunkGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 static CAPABILITY_TOKEN: OnceLock<String> = OnceLock::new();
 
@@ -230,21 +303,30 @@ async fn read_cached_chunk_bounded(path: &Path) -> Option<Vec<u8>> {
 
 fn prune_stream_chunks_dir(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("bin") {
-                return None;
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let ext = p.extension().and_then(|s| s.to_str());
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || crate::tg::is_link(&meta) {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if ext == Some("tmp") {
+            if mtime
+                .elapsed()
+                .is_ok_and(|age| age >= STALE_STREAM_TMP_AGE)
+            {
+                let _ = std::fs::remove_file(&p);
             }
-            let meta = std::fs::symlink_metadata(&p).ok()?;
-            if !meta.is_file() || crate::tg::is_link(&meta) {
-                return None;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            Some((mtime, p))
-        })
-        .collect();
+            continue;
+        }
+        if ext == Some("bin") {
+            files.push((mtime, p));
+        }
+    }
     if files.len() <= MAX_CACHED_CHUNKS {
         return;
     }
@@ -329,52 +411,106 @@ async fn publish_chunk_if_current(
     chunk_idx: u64,
     bytes: &[u8],
 ) -> bool {
+    let Ok((_, lease)) = tg
+        .begin_message_cache_access(Some(slot), peer_id, message_id)
+        .await
+    else {
+        return false;
+    };
+    publish_chunk_with_lease(
+        tg,
+        slot,
+        generation,
+        chunk_dir,
+        chunk_path,
+        peer_id,
+        message_id,
+        doc_id,
+        chunk_idx,
+        bytes,
+        lease,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_chunk_with_lease(
+    tg: &Telegram,
+    slot: &str,
+    generation: u64,
+    chunk_dir: &Path,
+    chunk_path: &Path,
+    peer_id: i64,
+    message_id: i32,
+    doc_id: i64,
+    chunk_idx: u64,
+    bytes: &[u8],
+    cache_lease: crate::media_cache::Lease,
+) -> bool {
     if bytes.is_empty()
         || !tg.slot_is_current(slot, generation)
         || tg.security.is_slot_hidden_now(slot)
     {
         return false;
     }
+    let sem = STREAM_PUBLISH_SEM
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)));
+    let Ok(publish_permit) = sem.clone().try_acquire_owned() else {
+        return false;
+    };
     // Reuse `tg.lock_slot_db(slot)` (held by `forget_account` across `bump_lifecycle`
     // and `erase_account_dir`) so `create_dir_all` can NEVER resurrect a deleted
     // `media/<slot>` directory concurrently with logout/wipe.
-    let _slot_guard = tg.lock_slot_db(slot).await;
+    let slot_guard = tg.lock_slot_db(slot).await;
     if !tg.slot_is_current(slot, generation) || tg.security.is_slot_hidden_now(slot) {
         return false;
     }
-    if tokio::fs::create_dir_all(chunk_dir).await.is_err() {
-        return false;
-    }
-    let mut nonce = [0u8; 8];
-    rand::fill(&mut nonce);
-    let tmp = chunk_dir.join(format!(
-        "{peer_id}_{message_id}_{doc_id}_{chunk_idx}.{}.{:016x}.tmp",
-        std::process::id(),
-        u64::from_le_bytes(nonce),
-    ));
-    let Ok(mut file) = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .await
-    else {
-        return false;
-    };
-    use tokio::io::AsyncWriteExt;
-    let wrote_ok = file.write_all(bytes).await.is_ok() && file.flush().await.is_ok();
-    drop(file);
-    if !wrote_ok {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return false;
-    }
-    if tokio::fs::rename(&tmp, chunk_path).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return false;
-    }
-    drop(_slot_guard);
-    let dir_owned = chunk_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || prune_stream_chunks_dir(&dir_owned));
-    true
+    let chunk_dir_owned = chunk_dir.to_path_buf();
+    let chunk_path_owned = chunk_path.to_path_buf();
+    let bytes_owned = bytes.to_vec();
+    // Run the entire atomic temp-write + rename inside one `spawn_blocking` task
+    // owning `slot_guard`, `cache_lease`, and `publish_permit`, so caller
+    // cancellation cannot release guards early or leave an unguarded `.tmp`.
+    tokio::task::spawn_blocking(move || {
+        let _publish_permit = publish_permit;
+        let _cache_lease = cache_lease;
+        let _slot_guard = slot_guard;
+        if std::fs::create_dir_all(&chunk_dir_owned).is_err() {
+            return false;
+        }
+        let mut nonce = [0u8; 8];
+        rand::fill(&mut nonce);
+        let tmp = chunk_dir_owned.join(format!(
+            "{peer_id}_{message_id}_{doc_id}_{chunk_idx}.{}.{:016x}.tmp",
+            std::process::id(),
+            u64::from_le_bytes(nonce),
+        ));
+        let mut tmp_guard = TempChunkGuard::new(tmp.clone());
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        else {
+            return false;
+        };
+        use std::io::Write;
+        let wrote_ok = file.write_all(&bytes_owned).is_ok() && file.flush().is_ok();
+        drop(file);
+        if !wrote_ok {
+            return false;
+        }
+        if std::fs::rename(&tmp, &chunk_path_owned).is_err() {
+            return false;
+        }
+        tmp_guard.disarm();
+        drop(_slot_guard);
+        drop(_cache_lease);
+        drop(_publish_permit);
+        enqueue_stream_prune(chunk_dir_owned);
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn fetch_chunk_bytes(
@@ -393,6 +529,11 @@ async fn fetch_chunk_bytes(
     if !is_current() {
         return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed"));
     }
+    // Hold the shared message-cache lease across cache probe, RPC, and chunk
+    // publication so concurrent message eviction cannot be defeated by a late chunk.
+    let (_, cache_lease) = tg
+        .begin_message_cache_access(Some(&handles.slot), peer_id, message_id)
+        .await?;
     let chunk_path = chunk_dir.join(chunk_cache_filename(peer_id, message_id, doc.id, chunk_idx));
     if let Some(cached) = read_cached_chunk_bounded(&chunk_path).await {
         if !is_current() {
@@ -438,7 +579,7 @@ async fn fetch_chunk_bytes(
         match rpc {
             Ok(tl::enums::upload::File::File(f)) => {
                 if !f.bytes.is_empty() {
-                    let _ = publish_chunk_if_current(
+                    let _ = publish_chunk_with_lease(
                         tg,
                         &handles.slot,
                         handles.generation,
@@ -449,6 +590,7 @@ async fn fetch_chunk_bytes(
                         doc.id,
                         chunk_idx,
                         &f.bytes,
+                        cache_lease,
                     )
                     .await;
                 }

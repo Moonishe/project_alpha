@@ -2017,7 +2017,7 @@
         size={avatarSize}
         {slot}
       />
-      {#if owed}
+      {#if owed && !(avatarOnly && dialog.unreadReactions > 0)}
         <span class="owed-pill owed-{owed.tier}" title={`Ждёт ответа: ${owed.label}`}>{owed.label}</span>
       {/if}
       {#if isOnline(dialog.presence, now)}<span class="online"></span>{/if}
