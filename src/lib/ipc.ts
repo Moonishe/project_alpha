@@ -695,7 +695,7 @@ export function folderMatcher(folder: Folder): (dialog: Dialog) => boolean {
     if (include.has(dialog.id) || pinned.has(dialog.id)) return true;
     if (folder.excludeArchived && dialog.archived) return false;
     if (folder.excludeMuted && dialog.muted) return false;
-    if (folder.excludeRead && dialog.unread === 0) return false;
+    if (folder.excludeRead && dialog.unread === 0 && !dialog.unreadMark) return false;
     switch (dialog.kind) {
       case "user":
         return dialog.bot ? folder.bots : dialog.contact ? folder.contacts : folder.nonContacts;
@@ -981,6 +981,7 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
     text: liveEdit ? old.text : fresh.text,
     entities: liveEdit ? old.entities : fresh.entities,
     richContent: liveEdit ? old.richContent : fresh.richContent,
+    web: liveEdit ? old.web : fresh.web,
     exportProtected: fresh.exportProtected ?? old.exportProtected,
     edited: old.edited || fresh.edited,
     deleted: old.deleted || fresh.deleted,
@@ -1033,8 +1034,8 @@ export function mergeHistoryPage(
         ...merged,
         text: old.text,
         entities: old.entities,
-        richContent: old.richContent ?? merged.richContent,
-        web: old.web ?? merged.web,
+        richContent: old.richContent,
+        web: old.web,
         edited: old.edited || merged.edited,
         poll: old.poll ?? merged.poll,
       });
@@ -2824,7 +2825,14 @@ export async function acquireSizedAvatar(
     created.url = url;
     settle(url);
   })();
-  return avatarHandle(key, created, await created.promise);
+  const resolvedUrl = await created.promise;
+  if (
+    avatarCache.get(key) !== created ||
+    currentMediaEpoch(normalizedSlot) !== created.epoch
+  ) {
+    return avatarHandle(key, created, assetUrl);
+  }
+  return avatarHandle(key, created, resolvedUrl);
 }
 
 export const acquireSharedSizedImage = acquireSizedAvatar;

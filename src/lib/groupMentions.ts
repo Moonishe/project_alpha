@@ -158,6 +158,8 @@ function protectedMentionRanges(text: string): TextRange[] {
   const ranges: TextRange[] = [];
   const len = text.length;
   let i = 0;
+  let nextCloseBracketCache = -1;
+  let noMoreCloseBrackets = false;
 
   while (i < len) {
     // Fenced code blocks ```...``` (unclosed fence protects through EOF).
@@ -196,8 +198,13 @@ function protectedMentionRanges(text: string): TextRange[] {
       continue;
     }
     // Markdown links / images: [label](destination) with balanced parentheses.
+    // Cache next `]` position so long runs of `[` never scan quadratically.
     if (text[i] === "[") {
-      const closeBracket = text.indexOf("]", i + 1);
+      if (!noMoreCloseBrackets && nextCloseBracketCache <= i) {
+        nextCloseBracketCache = text.indexOf("]", i + 1);
+        if (nextCloseBracketCache === -1) noMoreCloseBrackets = true;
+      }
+      const closeBracket = noMoreCloseBrackets ? -1 : nextCloseBracketCache;
       if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
         let depth = 1;
         let j = closeBracket + 2;

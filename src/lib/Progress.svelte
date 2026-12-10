@@ -43,6 +43,9 @@
     if (ratio >= 1) return "complete";
     return "running";
   });
+  const isIndeterminate = $derived(
+    effectiveState === "indeterminate" || (percent === null && effectiveState !== "complete"),
+  );
 </script>
 
 <div
@@ -51,11 +54,11 @@
   style:height="{size}px"
   role="progressbar"
   aria-label={label}
-  aria-valuenow={effectiveState === "complete" ? 100 : percent ?? undefined}
+  aria-valuenow={isIndeterminate ? undefined : effectiveState === "complete" ? 100 : percent ?? undefined}
   aria-valuemin={0}
   aria-valuemax={100}
 >
-  <svg viewBox="0 0 72 72" class:spin={percent === null && effectiveState !== "complete"} aria-hidden="true">
+  <svg viewBox="0 0 72 72" class:spin={isIndeterminate} aria-hidden="true">
     <circle class="track" cx="36" cy="36" r={RADIUS} />
     <circle
       class="bar"
@@ -63,16 +66,16 @@
       cy="36"
       r={RADIUS}
       stroke-dasharray={LENGTH}
-      stroke-dashoffset={percent === null && effectiveState !== "complete"
+      stroke-dashoffset={isIndeterminate
         ? LENGTH * 0.72
         : LENGTH * (1 - (effectiveState === "complete" ? 1 : ratio))}
     />
   </svg>
   <div
     class="progress-determinate"
-    class:hidden-meter={percent === null && effectiveState !== "complete"}
+    class:hidden-meter={isIndeterminate}
   >
-    {#if percent !== null || effectiveState === "complete"}
+    {#if !isIndeterminate}
       <span class="progress-pct" aria-hidden="true">{effectiveState === "complete" ? 100 : percent}%</span>
     {/if}
     <div

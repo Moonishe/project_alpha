@@ -34,11 +34,11 @@
   const clampedPos = $derived.by(() => {
     const w = typeof window !== "undefined" ? window.innerWidth : 960;
     const h = typeof window !== "undefined" ? window.innerHeight : 680;
-    const width = 300;
+    const width = Math.max(0, Math.min(300, w - 16));
     const estH = summaryMode ? Math.min(360, 140 + currencyPopover.matches.length * 26) : 190;
     const left = Math.max(8, Math.min(currencyPopover.x, w - width - 8));
     const top = Math.max(8, Math.min(currencyPopover.y, h - estH - 8));
-    return { left, top };
+    return { left, top, width };
   });
 
   const convertedPrimary = $derived.by(() => {
@@ -216,6 +216,7 @@
     aria-label="Пересчёт валют"
     style:left="{clampedPos.left}px"
     style:top="{clampedPos.top}px"
+    style:width="{clampedPos.width}px"
     bind:this={box}
     use:liquidGlass={{ radius: 16, tier: "menu", chromatic: true }}
   >

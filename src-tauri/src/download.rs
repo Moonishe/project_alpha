@@ -22,15 +22,15 @@ const FILE_MIGRATE_ERROR: i32 = 303;
 const MAX_DOWNLOAD_RETRIES: usize = 8;
 
 const DANGEROUS_AUTO_DOWNLOAD_EXTS: &[&str] = &[
-    "exe", "msi", "msp", "msix", "msixbundle", "appx", "appxbundle", "bat", "cmd", "com", "ps1", "psm1",
-    "psd1", "vbs", "vbe", "vb", "vbscript", "js", "jse", "ws", "wsf", "wsh", "wsc", "sct",
-    "hta", "cpl", "pif", "scr", "reg", "msc", "inf", "dll", "jar", "lnk", "url", "scf",
-    "chm", "vhd", "vhdx", "appref-ms", "settingcontent-ms", "library-ms",
+    "exe", "msi", "msp", "msix", "msixbundle", "appx", "appxbundle", "application", "bat", "cmd",
+    "com", "ps1", "psm1", "psd1", "vbs", "vbe", "vb", "vbscript", "js", "jse", "ws", "wsf", "wsh",
+    "wsc", "sct", "hta", "cpl", "pif", "scr", "reg", "msc", "inf", "dll", "jar", "lnk", "url",
+    "scf", "chm", "vhd", "vhdx", "appref-ms", "settingcontent-ms", "library-ms",
 ];
 
 const ARCHIVE_AUTO_DOWNLOAD_EXTS: &[&str] = &[
-    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "cab", "lha",
-    "lzh", "apk",
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "lzma", "lz4", "iso", "img",
+    "cab", "lha", "lzh", "apk",
 ];
 
 const DANGEROUS_AUTO_DOWNLOAD_MIMES: &[&str] = &[
@@ -39,6 +39,7 @@ const DANGEROUS_AUTO_DOWNLOAD_MIMES: &[&str] = &[
     "application/x-msdos-program",
     "application/vnd.microsoft.portable-executable",
     "application/x-msi",
+    "application/x-ms-application",
     "application/msixbundle",
     "application/x-ms-shortcut",
     "application/x-executable",

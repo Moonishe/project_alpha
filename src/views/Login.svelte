@@ -210,8 +210,8 @@
       }
       hiddenPinDraft = "";
       const next = await api.getState();
-      if (!alive || gen !== uiGen) return;
-      if (pinSeq === hiddenPinSeq && hiddenUnlockOpen) closeHiddenUnlockModal();
+      if (!alive || gen !== uiGen || pinSeq !== hiddenPinSeq || !hiddenUnlockOpen) return;
+      closeHiddenUnlockModal();
       applyState(next);
     } catch (err) {
       if (alive && pinSeq === hiddenPinSeq && hiddenUnlockOpen) {

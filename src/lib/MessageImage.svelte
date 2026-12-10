@@ -229,10 +229,12 @@
       if (message.deleted && message.mediaPath) {
         deletedMediaUrl(peerId, id, activeSlot).then(
           (url) => {
+            if (!current) return;
             pending = false;
-            if (current && visible && hasLoopSlot) loopSrc = url;
+            if (visible && hasLoopSlot) loopSrc = url;
           },
           () => {
+            if (!current) return;
             pending = false;
             if (hasLoopSlot) {
               hasLoopSlot = false;
@@ -243,10 +245,12 @@
       } else if (stkKey) {
         stickerFileUrl(peerId, id, stkKey, activeSlot).then(
           (url) => {
+            if (!current) return;
             pending = false;
-            if (current && visible && hasLoopSlot) loopSrc = url;
+            if (visible && hasLoopSlot) loopSrc = url;
           },
           () => {
+            if (!current) return;
             pending = false;
             if (hasLoopSlot) {
               hasLoopSlot = false;
@@ -260,10 +264,12 @@
         fileHandle = handle;
         handle.promise.then(
           (url) => {
+            if (!current) return;
             pending = false;
-            if (current && visible && hasLoopSlot) loopSrc = url;
+            if (visible && hasLoopSlot) loopSrc = url;
           },
           () => {
+            if (!current) return;
             pending = false;
             if (hasLoopSlot) {
               hasLoopSlot = false;

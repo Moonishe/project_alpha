@@ -654,19 +654,23 @@ impl SecurityStore {
             });
         }
         let (mut guard, mut file, outcome) = self.checked_attempt(|f| {
-            let outcome = if matches_hash(
+            // Compute both hashes unconditionally to avoid a timing oracle
+            // distinguishing panic PIN from main/wrong PINs.
+            let is_panic = matches_hash(
                 pin,
                 f.panic_pin_salt.as_deref(),
                 f.panic_pin_hash.as_deref(),
                 f.panic_pin_pepper.as_ref(),
-            ) {
-                PinOutcome::Panic
-            } else if matches_hash(
+            );
+            let is_main = matches_hash(
                 pin,
                 f.pin_salt.as_deref(),
                 f.pin_hash.as_deref(),
                 f.pin_pepper.as_ref(),
-            ) {
+            );
+            let outcome = if is_panic {
+                PinOutcome::Panic
+            } else if is_main {
                 PinOutcome::Ok
             } else {
                 PinOutcome::Invalid

@@ -2026,8 +2026,9 @@
 
   function dragEnd(event?: PointerEvent) {
     if (!resizing) return;
+    const width = sidebarW;
     resizing = false;
-    want = sidebarW;
+    want = width;
     saveWidth();
     const target = event?.currentTarget;
     if (target instanceof HTMLElement && document.activeElement === target) {
@@ -2534,6 +2535,7 @@
     navHistory = [];
     navCursor = -1;
     recentUnreadMsgKeys.clear();
+    localChannelsUnread = 0;
     navGen++;
     forumRefreshRetries = 0;
     cancelPrefetchWait();

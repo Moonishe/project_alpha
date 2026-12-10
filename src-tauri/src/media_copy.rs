@@ -114,8 +114,8 @@ fn is_path_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| crate::tg::is_link(&meta))
 }
 
-fn has_cache_link(_cache_dir: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| is_path_link(d))
+fn has_cache_link(cache_dir: &Path, dirs: &[PathBuf]) -> bool {
+    is_path_link(cache_dir) || dirs.iter().any(|d| is_path_link(d))
 }
 
 fn preserved_file(path: &Path) -> bool {

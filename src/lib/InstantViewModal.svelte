@@ -75,18 +75,23 @@
     };
     window.addEventListener("keydown", onKey, true);
     return () => {
+      ivDestroyed = true;
       window.removeEventListener("keydown", onKey, true);
       if (copiedTimer) clearTimeout(copiedTimer);
       if (invoker?.isConnected) invoker.focus();
     };
   });
 
+  let ivDestroyed = false;
+
   async function copyText(value: string) {
     try {
       await navigator.clipboard.writeText(value);
+      if (ivDestroyed) return;
       copied = true;
       if (copiedTimer) clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => {
+        if (ivDestroyed) return;
         copied = false;
         copiedTimer = null;
       }, 1500);

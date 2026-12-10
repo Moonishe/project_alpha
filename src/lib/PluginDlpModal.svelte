@@ -25,9 +25,16 @@
 
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (denyBtn ?? box)?.focus();
+    if (!document.querySelector(".lock-overlay, .security-curtain, .hidden-pin-backdrop")) {
+      (denyBtn ?? box)?.focus();
+    }
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      if (
+        invoker?.isConnected &&
+        !document.querySelector(".lock-overlay, .security-curtain, .hidden-pin-backdrop")
+      ) {
+        invoker.focus();
+      }
     };
   });
 
@@ -195,6 +202,7 @@
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     line-height: 1.45;
+    overflow-wrap: anywhere;
   }
 
   .dlp-list {

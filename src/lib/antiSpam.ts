@@ -49,6 +49,7 @@ export function spamSignature(m: Message): string | null {
   if (isIgnoredMessage(m)) return null;
 
   if (m.replyToId != null || Boolean(m.fwdName) || (m.fwdDate ?? 0) > 0) return null;
+  if (m.inlineKeyboard && m.inlineKeyboard.length > 0) return null;
 
   const senderKey = m.outgoing ? "out" : `in:${m.senderId ?? "unknown"}`;
   const normalizedText = m.text.trim().replace(/\s+/g, " ").toLowerCase();

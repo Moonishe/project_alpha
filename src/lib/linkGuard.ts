@@ -731,9 +731,15 @@ function hostsMatchForLabel(labelHost: string, targetHost: string): boolean {
 }
 
 function isHostInList(host: string, list: readonly string[] | ReadonlySet<string>): boolean {
-  const reg = registrableDomain(host);
   if (list instanceof Set) {
-    return list.has(host) || (reg !== "" && list.has(reg));
+    if (list.has(host)) return true;
+    // Check every dot-separated parent suffix so listed subdomains cover all descendants.
+    let dot = host.indexOf(".");
+    while (dot !== -1 && dot + 1 < host.length) {
+      if (list.has(host.slice(dot + 1))) return true;
+      dot = host.indexOf(".", dot + 1);
+    }
+    return false;
   }
   for (const entry of list) {
     const normalized = normalizeHost(entry);

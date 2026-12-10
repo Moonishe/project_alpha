@@ -154,10 +154,14 @@ pub fn redact_secrets(input: &str) -> String {
         "\"api_key\"",
         "\"apikey\"",
         "\"api_hash\"",
+        "\"phone_code_hash\"",
         "\"token\"",
         "\"secret\"",
         "\"password\"",
+        "\"passwd\"",
         "\"pass\"",
+        "\"bootstrap\"",
+        "\"bridge\"",
         "\"authorization\"",
     ] {
         out = redact_json_key_ci(&out, json_key);

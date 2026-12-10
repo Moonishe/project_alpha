@@ -107,8 +107,8 @@ function restoreCache(now: number) {
           supSet.add(id);
         }
       }
-      devIds.push(...devSet);
-      supporterIds.push(...supSet);
+      for (const id of devSet) devIds.push(id);
+      for (const id of supSet) supporterIds.push(id);
     } else {
       return;
     }

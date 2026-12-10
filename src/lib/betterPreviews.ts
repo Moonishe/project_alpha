@@ -53,6 +53,19 @@ function mapSocialHost(host: string): string | null {
 }
 
 function trimTrailingPunctuation(raw: string): { url: string; suffix: string } {
+  // Compute bracket balances in O(n) once so long runs of trailing `)` never scan quadratically.
+  let roundBal = 0;
+  let squareBal = 0;
+  let curlyBal = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "(") roundBal++;
+    else if (c === ")") roundBal--;
+    else if (c === "[") squareBal++;
+    else if (c === "]") squareBal--;
+    else if (c === "{") curlyBal++;
+    else if (c === "}") curlyBal--;
+  }
   let end = raw.length;
   while (end > 0) {
     const ch = raw[end - 1];
@@ -60,18 +73,20 @@ function trimTrailingPunctuation(raw: string): { url: string; suffix: string } {
       end -= 1;
       continue;
     }
-    if (ch === ")" || ch === "]" || ch === "}") {
-      const open = ch === ")" ? "(" : ch === "]" ? "[" : "{";
-      const slice = raw.slice(0, end);
-      let balance = 0;
-      for (const c of slice) {
-        if (c === open) balance += 1;
-        else if (c === ch) balance -= 1;
-      }
-      if (balance < 0) {
-        end -= 1;
-        continue;
-      }
+    if (ch === ")" && roundBal < 0) {
+      roundBal += 1;
+      end -= 1;
+      continue;
+    }
+    if (ch === "]" && squareBal < 0) {
+      squareBal += 1;
+      end -= 1;
+      continue;
+    }
+    if (ch === "}" && curlyBal < 0) {
+      curlyBal += 1;
+      end -= 1;
+      continue;
     }
     break;
   }

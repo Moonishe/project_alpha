@@ -32,6 +32,7 @@
   const slotKey = $derived(String(accountSlot));
   let alive = true;
   let loadSeq = 0;
+  let opSeq = 0;
   let loadedForSlot = "";
   onDestroy(() => {
     alive = false;
@@ -43,6 +44,9 @@
 
   $effect(() => {
     void slotKey;
+    opSeq += 1;
+    adding = false;
+    refreshing = false;
     channels = [];
     loadedForSlot = "";
     errorText = "";
@@ -99,32 +103,34 @@
     const raw = input.trim();
     if (!raw || adding) return;
     const reqSlot = slotKey;
+    const op = ++opSeq;
     adding = true;
     errorText = "";
     noticeText = "";
     try {
       const res = await api.addLocalChannel(raw, reqSlot);
-      if (!alive || slotKey !== reqSlot) return;
+      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
       input = "";
       if (res.softWarning) softWarning = true;
       await loadChannels();
     } catch (err) {
-      if (!alive || slotKey !== reqSlot) return;
+      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
       errorText = err instanceof Error ? err.message : String(err);
     } finally {
-      if (alive) adding = false;
+      if (alive && op === opSeq) adding = false;
     }
   }
 
   async function handleRefresh() {
     if (refreshing) return;
     const reqSlot = slotKey;
+    const op = ++opSeq;
     refreshing = true;
     errorText = "";
     noticeText = "";
     try {
       const res = await api.refreshLocalChannels(reqSlot);
-      if (!alive || slotKey !== reqSlot) return;
+      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
       if (res.floodWaitSec !== null) {
         noticeText = `FLOOD_WAIT: обновлено ${res.refreshed}, пауза ${res.floodWaitSec} с`;
       } else {
@@ -132,10 +138,10 @@
       }
       await loadChannels();
     } catch (err) {
-      if (!alive || slotKey !== reqSlot) return;
+      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
       errorText = err instanceof Error ? err.message : String(err);
     } finally {
-      if (alive) refreshing = false;
+      if (alive && op === opSeq) refreshing = false;
     }
   }
 

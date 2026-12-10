@@ -517,9 +517,7 @@ pub fn close_for_session_and_clear(
             }
         }
         if let Some(state_ref) = state.as_deref() {
-            if expected_session_id.is_some() {
-                state_ref.bump_close_epoch();
-            }
+            state_ref.bump_close_epoch();
             state_ref.set_latest_session(None);
         }
         close_in_memory(app)?

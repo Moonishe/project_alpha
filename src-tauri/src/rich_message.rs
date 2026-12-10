@@ -222,44 +222,54 @@ impl Decoder<'_> {
             B::Video(block) if !block.spoiler => {
                 self.document(block.video_id, &block.caption, next)
             }
-            B::List(block) => RichMessageBlock::List {
-                ordered: false,
-                start: 1,
-                items: block
-                    .items
-                    .iter()
-                    .take(128)
-                    .map_while(|item| {
-                        if !self.admit(next) {
-                            return None;
-                        }
-                        Some(match item {
-                            PageListItem::Text(t) => vec![self.text_block(&t.text, Paragraph, next + 1)],
-                            PageListItem::Blocks(b) => self.blocks(&b.blocks, next + 1),
-                        })
-                    })
-                    .collect(),
-            },
-            B::OrderedList(block) => RichMessageBlock::List {
-                ordered: true,
-                start: block.start.unwrap_or(1),
-                items: block
-                    .items
-                    .iter()
-                    .take(128)
-                    .map_while(|item| {
-                        if !self.admit(next) {
-                            return None;
-                        }
-                        Some(match item {
-                            PageListOrderedItem::Text(t) => {
-                                vec![self.text_block(&t.text, Paragraph, next + 1)]
+            B::List(block) => {
+                if block.items.len() > 128 {
+                    self.truncated = true;
+                }
+                RichMessageBlock::List {
+                    ordered: false,
+                    start: 1,
+                    items: block
+                        .items
+                        .iter()
+                        .take(128)
+                        .map_while(|item| {
+                            if !self.admit(next) {
+                                return None;
                             }
-                            PageListOrderedItem::Blocks(b) => self.blocks(&b.blocks, next + 1),
+                            Some(match item {
+                                PageListItem::Text(t) => vec![self.text_block(&t.text, Paragraph, next + 1)],
+                                PageListItem::Blocks(b) => self.blocks(&b.blocks, next + 1),
+                            })
                         })
-                    })
-                    .collect(),
-            },
+                        .collect(),
+                }
+            }
+            B::OrderedList(block) => {
+                if block.items.len() > 128 {
+                    self.truncated = true;
+                }
+                RichMessageBlock::List {
+                    ordered: true,
+                    start: block.start.unwrap_or(1),
+                    items: block
+                        .items
+                        .iter()
+                        .take(128)
+                        .map_while(|item| {
+                            if !self.admit(next) {
+                                return None;
+                            }
+                            Some(match item {
+                                PageListOrderedItem::Text(t) => {
+                                    vec![self.text_block(&t.text, Paragraph, next + 1)]
+                                }
+                                PageListOrderedItem::Blocks(b) => self.blocks(&b.blocks, next + 1),
+                            })
+                        })
+                        .collect(),
+                }
+            }
             B::Details(block) => RichMessageBlock::Details {
                 title: self.inlines(&block.title, next),
                 open: block.open,

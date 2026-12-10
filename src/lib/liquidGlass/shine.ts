@@ -13,6 +13,7 @@ export function glassShine(node: HTMLElement): { destroy(): void } {
     const ds = document.documentElement.dataset;
     if (
       ds.touchShine !== "on" ||
+      ds.hq === "false" ||
       ds.eco === "true" ||
       ds.bgIdle === "true" ||
       ds.reducedMotion === "true"
@@ -46,7 +47,10 @@ export function glassShine(node: HTMLElement): { destroy(): void } {
   }
 
   function onPointerMove(event: PointerEvent) {
-    if (!enabled()) return;
+    if (!enabled()) {
+      onPointerLeave();
+      return;
+    }
     lastX = event.clientX;
     lastY = event.clientY;
     if (!rafId && typeof requestAnimationFrame === "function") {
@@ -62,12 +66,35 @@ export function glassShine(node: HTMLElement): { destroy(): void } {
     delete node.dataset.shining;
   }
 
+  const onRestrictionChange = () => {
+    if (!enabled()) onPointerLeave();
+  };
+  let rootObserver: MutationObserver | null = null;
+  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+    rootObserver = new MutationObserver(onRestrictionChange);
+    rootObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-reduced-motion", "data-motion", "data-eco", "data-bg-idle", "data-hq", "data-touch-shine"],
+    });
+  }
+  let reducedMql: MediaQueryList | null = null;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+      reducedMql.addEventListener?.("change", onRestrictionChange);
+    } catch {
+      reducedMql = null;
+    }
+  }
+
   node.addEventListener("pointermove", onPointerMove, { passive: true });
   node.addEventListener("pointerleave", onPointerLeave, { passive: true });
   node.addEventListener("pointercancel", onPointerLeave, { passive: true });
 
   return {
     destroy() {
+      rootObserver?.disconnect();
+      reducedMql?.removeEventListener?.("change", onRestrictionChange);
       onPointerLeave();
       node.removeEventListener("pointermove", onPointerMove);
       node.removeEventListener("pointerleave", onPointerLeave);

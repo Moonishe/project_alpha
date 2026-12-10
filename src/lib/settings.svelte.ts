@@ -934,7 +934,8 @@ function load(): Stored {
     }
     return parseFromRaw(parsed as Record<string, unknown>);
   } catch {
-    if (rawStr && rawStr.trim().length > 0) {
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (!isTauri && rawStr && rawStr.trim().length > 0) {
       try {
         localStorage.setItem(`${KEY}.corrupt`, rawStr);
       } catch {
@@ -1512,6 +1513,11 @@ function mirrorGroqKeyToVault(keyVal: string) {
 /** Hydrates groqApiKey from the DPAPI-encrypted Rust vault and scrubs any legacy plaintext localStorage copy. */
 export async function hydrateSettingsSecretsFromVault(): Promise<void> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  try {
+    localStorage.removeItem(`${KEY}.corrupt`);
+  } catch {
+    // Ignore storage access errors while scrubbing legacy corrupt backup.
+  }
   const startGen = groqKeyGen;
   const run = secretChain
     .then(async () => {

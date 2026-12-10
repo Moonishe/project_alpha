@@ -533,6 +533,8 @@
   $effect(() => {
     const targetFolderId = activeFolderId;
     void folders.length;
+    void orderedFolders.length;
+    void folderUnread;
     revealActiveTab(targetFolderId);
   });
   function chooseFolder(id: number) {
@@ -632,6 +634,7 @@
   let folderChargeTimer: ReturnType<typeof setTimeout> | null = null;
   let suppressFolderDragClick = false;
   let folderSuppressResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let folderSuppressCleanup: (() => void) | null = null;
   let cancelFoldersStripDrag: (() => void) | null = null;
 
   function swallowFolderClick(event: MouseEvent) {
@@ -675,11 +678,14 @@
         window.removeEventListener("pointercancel", scheduleClear, true);
         suppressFolderDragClick = false;
         stripEl?.removeEventListener("click", swallowFolderClick, { capture: true });
+        folderSuppressCleanup = null;
       };
       const scheduleClear = () => {
         if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
         folderSuppressResetTimer = setTimeout(clearSuppression, 0);
       };
+      folderSuppressCleanup?.();
+      folderSuppressCleanup = clearSuppression;
       window.addEventListener("pointerup", scheduleClear, true);
       window.addEventListener("pointercancel", scheduleClear, true);
       if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
@@ -1602,6 +1608,7 @@
     clearDragSuppressionListeners();
     suppressDragClick = false;
     suppressDragContextMenu = false;
+    folderSuppressCleanup?.();
     if (folderSuppressResetTimer !== null) {
       clearTimeout(folderSuppressResetTimer);
       folderSuppressResetTimer = null;

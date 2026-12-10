@@ -112,9 +112,10 @@
     }
   }
 
-  async function refreshLogs() {
+  async function refreshLogs(overrideQuery?: string) {
     const seq = ++logSeq;
-    const q = logQuery.trim() || undefined;
+    const raw = overrideQuery ?? logQuery;
+    const q = raw.trim() || undefined;
     try {
       const next = await api.netLogsList(200, q);
       if (seq === logSeq) logs = next;
@@ -1363,7 +1364,7 @@
               class="os-input net-flex-input"
               bind:value={logQuery}
               placeholder="Фильтр (http, ws, doh, 200...)"
-              oninput={() => void refreshLogs()}
+              oninput={(e) => void refreshLogs((e.currentTarget as HTMLInputElement).value)}
             />
             <button type="button" class="ghost" onclick={() => void refreshLogs()}>Обновить</button>
             <button
@@ -1373,6 +1374,7 @@
                 try {
                   ++logSeq;
                   await api.netLogsClear();
+                  ++logSeq;
                   logs = [];
                 } catch (err) {
                   errorMsg = err instanceof Error ? err.message : String(err);

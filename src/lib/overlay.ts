@@ -125,6 +125,7 @@ export function visibleTabbables(root: HTMLElement): HTMLElement[] {
   const candidates = Array.from(root.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR));
   return candidates.filter((el) => {
     if (el.tabIndex < 0) return false;
+    if (el.matches(":disabled") || el.closest("[inert]")) return false;
     return isElementVisibleInContainer(el, root);
   });
 }
@@ -135,6 +136,7 @@ export function trapFocusInContainer(event: KeyboardEvent, root: HTMLElement | u
   const items = visibleTabbables(root);
   if (items.length === 0) {
     event.preventDefault();
+    if (!root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
     root.focus();
     return true;
   }

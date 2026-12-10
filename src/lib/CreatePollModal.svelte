@@ -217,8 +217,8 @@
 
     <div class="poll-actions">
       <button type="button" class="ghost" onclick={onclose}>Отмена</button>
-      <button type="submit" class="primary-btn" disabled={busy}>
-        {busy ? "Отправка…" : "Создать"}
+      <button type="submit" class="primary-btn" disabled={isBusy}>
+        {isBusy ? "Отправка…" : "Создать"}
       </button>
     </div>
     </fieldset>

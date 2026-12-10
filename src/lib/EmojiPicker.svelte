@@ -708,6 +708,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();

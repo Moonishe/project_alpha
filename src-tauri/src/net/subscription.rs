@@ -357,10 +357,7 @@ pub async fn fetch_subscription(
 
     const MAX_SUB_ENTRIES: usize = 500;
     let text = String::from_utf8_lossy(&bytes);
-    let mut entries = proxy_store::parse_proxy_links(&text);
-    if entries.len() > MAX_SUB_ENTRIES {
-        entries.truncate(MAX_SUB_ENTRIES);
-    }
+    let mut entries = proxy_store::parse_proxy_links_bounded(&text, MAX_SUB_ENTRIES);
     for entry in &mut entries {
         entry.subscription_id = Some(sub.id.clone());
     }

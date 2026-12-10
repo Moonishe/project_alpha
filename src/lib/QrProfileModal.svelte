@@ -94,12 +94,22 @@
     };
   });
 
+  let qrAlive = true;
+  $effect(() => {
+    qrAlive = true;
+    return () => {
+      qrAlive = false;
+    };
+  });
+
   async function copyLink() {
     try {
       await navigator.clipboard.writeText(profileUrl);
+      if (!qrAlive) return;
       copied = true;
       if (copiedTimer) clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => {
+        if (!qrAlive) return;
         copied = false;
         copiedTimer = null;
       }, 1500);

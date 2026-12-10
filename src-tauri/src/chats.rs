@@ -1445,6 +1445,8 @@ pub async fn burn_ephemeral(tg: &Telegram, slot: &str, peer_id: i64, message_id:
                             .is_ok();
                     if preserved {
                         preserved_path = Some(path);
+                    } else {
+                        let _ = tokio::fs::remove_file(&target).await;
                     }
                 } else {
                     let _ = tokio::fs::remove_file(&partial).await;

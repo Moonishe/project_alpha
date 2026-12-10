@@ -689,7 +689,14 @@ fn parse_socks_url_to_entry(raw: &str) -> Option<ProxyEntry> {
 
 /// Bulk-parses whitespace/newline-separated proxy links (with Base64 fallback).
 pub fn parse_proxy_links(raw: &str) -> Vec<ProxyEntry> {
-    let direct = collect_tokens(raw);
+    parse_proxy_links_bounded(raw, usize::MAX)
+}
+
+pub fn parse_proxy_links_bounded(raw: &str, max_entries: usize) -> Vec<ProxyEntry> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+    let direct = collect_tokens_bounded(raw, max_entries);
     if !direct.is_empty() {
         return direct;
     }
@@ -703,16 +710,19 @@ pub fn parse_proxy_links(raw: &str) -> Vec<ProxyEntry> {
         .or_else(|_| URL_SAFE.decode(trimmed));
     if let Ok(bytes) = decoded {
         if let Ok(text) = String::from_utf8(bytes) {
-            return collect_tokens(&text);
+            return collect_tokens_bounded(&text, max_entries);
         }
     }
     Vec::new()
 }
 
-fn collect_tokens(raw: &str) -> Vec<ProxyEntry> {
+fn collect_tokens_bounded(raw: &str, max_entries: usize) -> Vec<ProxyEntry> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::<String>::new();
     for token in raw.split_whitespace() {
+        if out.len() >= max_entries {
+            break;
+        }
         if let Some(entry) = parse_single_proxy_link(token) {
             if seen.insert(entry.id.clone()) {
                 out.push(entry);
