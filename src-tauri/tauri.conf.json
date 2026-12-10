@@ -58,7 +58,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlCOTdDRUI1NTU2MjRDOTUKUldTVlRHSlZ0YzZYbTlONXl2aW5KbDBJUGlGOUpjTjhKcStiUTBWekFPR29jYy9iZDF3cnZGZVIK",
       "endpoints": [
         "https://github.com/Moonishe/project_alpha/releases/latest/download/latest.json"
       ],
