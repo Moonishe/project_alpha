@@ -39,7 +39,6 @@ mod tg;
 mod transcribe;
 pub mod translate;
 mod tray;
-#[cfg(any(windows, test))]
 mod tray_badge;
 pub mod updater;
 mod updates;
