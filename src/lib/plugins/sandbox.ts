@@ -636,6 +636,8 @@ type WorkerSlot = {
   permsKey: string;
   loaded: boolean;
   pending: Map<number, PendingReq>;
+  callQueue: Array<{ start: () => void; reject: (err: Error) => void }>;
+  callActive: boolean;
   heartbeatInterval: ReturnType<typeof setInterval> | null;
   heartbeatTimeout: ReturnType<typeof setTimeout> | null;
   heartbeatReqId: number | null;
@@ -701,6 +703,11 @@ export class PluginSandboxHost {
       req.reject(new SandboxDisposedError(reason));
     }
     slot.pending.clear();
+    const queued = slot.callQueue.splice(0, slot.callQueue.length);
+    slot.callActive = false;
+    for (const item of queued) {
+      item.reject(new SandboxDisposedError(reason));
+    }
     slot.worker.terminate();
     try {
       URL.revokeObjectURL(slot.url);
@@ -746,6 +753,8 @@ export class PluginSandboxHost {
       permsKey: permissionsKey(plugin.grantedPermissions),
       loaded: false,
       pending,
+      callQueue: [],
+      callActive: false,
       heartbeatInterval: null,
       heartbeatTimeout: null,
       heartbeatReqId: null,
@@ -755,7 +764,7 @@ export class PluginSandboxHost {
     // (`setTimeout(() => { while (true) {} }, 0)`) when no hook call is pending.
     slot.heartbeatInterval = setInterval(() => {
       if (this.workers.get(plugin.id) !== slot || !slot.loaded) return;
-      if (slot.pending.size > 0 || slot.heartbeatReqId !== null) return;
+      if (slot.pending.size > 0 || slot.callActive || slot.heartbeatReqId !== null) return;
       const hbReqId = ++this.reqSeq;
       slot.heartbeatReqId = hbReqId;
       slot.heartbeatTimeout = setTimeout(() => {
@@ -813,7 +822,10 @@ export class PluginSandboxHost {
     return slot;
   }
 
-  private postToSlot(slot: WorkerSlot, payload: Record<string, unknown>): Promise<unknown> {
+  private dispatchToSlot(slot: WorkerSlot, payload: Record<string, unknown>): Promise<unknown> {
+    if (this.workers.get(slot.pluginId) !== slot) {
+      return Promise.reject(new SandboxDisposedError(`Plugin ${slot.pluginId} disposed`));
+    }
     const reqId = ++this.reqSeq;
     return new Promise((resolve, reject) => {
       const onTimeout = () => {
@@ -827,14 +839,11 @@ export class PluginSandboxHost {
         }
         reject(new SandboxDisposedError(`Plugin ${slot.pluginId} timed out after ${HOOK_TIMEOUT_MS}ms`));
       };
-      // When concurrent calls queue behind callChain, grant queue headroom until worker posts `started`.
-      const queuedDepth = payload.type === "call" ? Math.min(slot.pending.size + 1, 6) : 1;
-      const initialTimeoutMs = HOOK_TIMEOUT_MS * queuedDepth;
       let startedOnce = false;
       const pendingReq: PendingReq = {
         resolve,
         reject,
-        timer: setTimeout(onTimeout, initialTimeoutMs),
+        timer: setTimeout(onTimeout, HOOK_TIMEOUT_MS),
         armExecutionTimer() {
           if (startedOnce) return;
           startedOnce = true;
@@ -850,6 +859,46 @@ export class PluginSandboxHost {
         slot.pending.delete(reqId);
         clearTimeout(pendingReq.timer);
         reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private pumpSlotQueue(slot: WorkerSlot): void {
+    if (this.workers.get(slot.pluginId) !== slot) {
+      slot.callActive = false;
+      return;
+    }
+    const next = slot.callQueue.shift();
+    if (!next) {
+      slot.callActive = false;
+      return;
+    }
+    slot.callActive = true;
+    next.start();
+  }
+
+  private postToSlot(slot: WorkerSlot, payload: Record<string, unknown>): Promise<unknown> {
+    if (payload.type !== "call") {
+      return this.dispatchToSlot(slot, payload);
+    }
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        this.dispatchToSlot(slot, payload).then(
+          (value) => {
+            resolve(value);
+            this.pumpSlotQueue(slot);
+          },
+          (err) => {
+            reject(err);
+            this.pumpSlotQueue(slot);
+          },
+        );
+      };
+      if (!slot.callActive) {
+        slot.callActive = true;
+        start();
+      } else {
+        slot.callQueue.push({ start, reject });
       }
     });
   }

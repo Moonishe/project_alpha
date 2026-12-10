@@ -1041,6 +1041,7 @@ const FORGET_CHAT_TABLES: &[&str] = &[
     "peer_export_policy",
     "translations_cache",
     "outgoing_queue",
+    "peer_purge_holds",
 ];
 
 fn archive_chat_ops(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
@@ -1096,6 +1097,7 @@ pub fn clear_or_archive_chat_with_outbox(
     };
     if keep_cached {
         tx.execute("DELETE FROM outgoing_queue WHERE peer_id = ?1", [peer_id])?;
+        tx.execute("DELETE FROM peer_purge_holds WHERE peer_id = ?1", [peer_id])?;
         archive_chat_ops(&tx, peer_id)?;
     } else {
         for table in FORGET_CHAT_TABLES {

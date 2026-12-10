@@ -276,12 +276,24 @@ fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Optio
                 let mut query = conn.prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM outgoing_queue job
                      WHERE job.error IS NULL AND job.next_try <= ?1 AND NOT EXISTS (
+                         SELECT 1 FROM peer_purge_holds h WHERE h.peer_id = job.peer_id
+                     ) AND NOT EXISTS (
+                         SELECT 1 FROM outgoing_queue held WHERE held.peer_id = job.peer_id
+                             AND held.error IN (?3, ?4, ?5, ?6)
+                     ) AND NOT EXISTS (
                          SELECT 1 FROM outgoing_queue earlier WHERE earlier.id < job.id
                              AND earlier.peer_id = job.peer_id AND COALESCE(earlier.topic_id, ?2) = COALESCE(job.topic_id, ?2)
                              AND earlier.error IS NULL
                      ) ORDER BY job.id"
                 ))?;
-                let mut rows = query.query(params![now, GENERAL_TOPIC])?;
+                let mut rows = query.query(params![
+                    now,
+                    GENERAL_TOPIC,
+                    PEER_PURGE_PRE_RPC,
+                    PEER_PURGE_CONFIRMED,
+                    PEER_PURGE_PENDING,
+                    PEER_PURGE_INTERRUPTED
+                ])?;
                 // Keep strict FIFO per peer (each peer's oldest eligible lane head),
                 // then prioritize lightweight text/rich over unstarted heavy uploads
                 // across different peers.
@@ -406,6 +418,36 @@ fn retry(db: &Db, id: i64, now: i64) -> Result<(), UiError> {
     })
 }
 
+fn cancel_job(db: &Db, id: i64) -> Result<(), UiError> {
+    crate::chats::with_db(db, |conn| {
+        let tx = conn.transaction()?;
+        let row: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT peer_id, error FROM outgoing_queue WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((peer_id, Some(err))) = row {
+            if matches!(
+                err.as_str(),
+                PEER_PURGE_PRE_RPC
+                    | PEER_PURGE_CONFIRMED
+                    | PEER_PURGE_PENDING
+                    | PEER_PURGE_INTERRUPTED
+            ) {
+                tx.execute(
+                    "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND id != ?3 AND error IS NULL",
+                    params![peer_id, err, id],
+                )?;
+            }
+        }
+        tx.execute("DELETE FROM outgoing_queue WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 fn remove(db: &Db, id: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
         conn.execute("DELETE FROM outgoing_queue WHERE id = ?1", [id])
@@ -420,37 +462,56 @@ pub(crate) const PEER_PURGE_INTERRUPTED: &str = "PEER_PURGE_INTERRUPTED";
 
 pub(crate) fn mark_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
-        conn.execute(
-            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND (error IS NULL OR error = ?3)",
-            params![peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_INTERRUPTED],
-        )
-        .map(|_| ())
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2) ON CONFLICT(peer_id) DO NOTHING",
+            params![peer_id, PEER_PURGE_PRE_RPC],
+        )?;
+        tx.execute(
+            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error IS NULL",
+            params![peer_id, PEER_PURGE_PRE_RPC],
+        )?;
+        tx.commit()?;
+        Ok(())
     })
 }
 
 pub(crate) fn confirm_peer_purge(db: &Db, peer_id: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
-        conn.execute(
-            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error = ?3",
-            params![peer_id, PEER_PURGE_CONFIRMED, PEER_PURGE_PRE_RPC],
-        )
-        .map(|_| ())
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2)
+             ON CONFLICT(peer_id) DO UPDATE SET state = excluded.state",
+            params![peer_id, PEER_PURGE_CONFIRMED],
+        )?;
+        tx.execute(
+            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error IN (?3, ?4, ?5)",
+            params![
+                peer_id,
+                PEER_PURGE_CONFIRMED,
+                PEER_PURGE_PRE_RPC,
+                PEER_PURGE_INTERRUPTED,
+                PEER_PURGE_PENDING
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     })
 }
 
 pub(crate) fn clear_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
-        conn.execute(
-            "UPDATE outgoing_queue SET error = NULL WHERE peer_id = ?1 AND error IN (?2, ?3, ?4, ?5)",
-            params![
-                peer_id,
-                PEER_PURGE_PRE_RPC,
-                PEER_PURGE_CONFIRMED,
-                PEER_PURGE_PENDING,
-                PEER_PURGE_INTERRUPTED
-            ],
-        )
-        .map(|_| ())
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM peer_purge_holds WHERE peer_id = ?1 AND state = ?2",
+            params![peer_id, PEER_PURGE_PRE_RPC],
+        )?;
+        tx.execute(
+            "UPDATE outgoing_queue SET error = NULL WHERE peer_id = ?1 AND error = ?2",
+            params![peer_id, PEER_PURGE_PRE_RPC],
+        )?;
+        tx.commit()?;
+        Ok(())
     })
 }
 
@@ -458,6 +519,7 @@ pub(crate) fn reconcile_peer_purge_pending(
     db: &Db,
     queue: &Queue,
     slot: &str,
+    generation: u64,
 ) -> Result<(), UiError> {
     // A live purge inserts into `suppressed` before writing PRE_RPC. Holding
     // `suppressed` across the reset guarantees no new PRE_RPC can appear
@@ -467,7 +529,7 @@ pub(crate) fn reconcile_peer_purge_pending(
         .lock()
         .map(|set| {
             set.iter()
-                .filter(|(s, _, _)| s == slot)
+                .filter(|(s, g, _)| s == slot && *g == generation)
                 .map(|(_, _, p)| *p)
                 .collect()
         })
@@ -476,13 +538,29 @@ pub(crate) fn reconcile_peer_purge_pending(
     live.extend(
         suppressed
             .keys()
-            .filter(|(s, _, _)| s == slot)
+            .filter(|(s, g, _)| s == slot && *g == generation)
             .map(|(_, _, p)| *p),
     );
     crate::chats::with_db(db, |conn| {
+        let tx = conn.transaction()?;
+        // Backfill peer-level holds from any legacy pre-v42 outgoing_queue purge markers.
+        tx.execute(
+            "INSERT INTO peer_purge_holds (peer_id, state)
+             SELECT DISTINCT peer_id, error FROM outgoing_queue
+             WHERE error IN (?1, ?2, ?3, ?4)
+             ON CONFLICT(peer_id) DO NOTHING",
+            params![
+                PEER_PURGE_CONFIRMED,
+                PEER_PURGE_PENDING,
+                PEER_PURGE_INTERRUPTED,
+                PEER_PURGE_PRE_RPC
+            ],
+        )?;
         let peers: Vec<i64> = {
-            let mut stmt = conn.prepare_cached(
-                "SELECT DISTINCT peer_id FROM outgoing_queue WHERE error = ?1",
+            let mut stmt = tx.prepare_cached(
+                "SELECT peer_id FROM peer_purge_holds WHERE state = ?1
+                 UNION
+                 SELECT DISTINCT peer_id FROM outgoing_queue WHERE error = ?1",
             )?;
             let rows = stmt.query_map([PEER_PURGE_PRE_RPC], |r| r.get(0))?;
             rows.collect::<Result<_, _>>()?
@@ -492,24 +570,36 @@ pub(crate) fn reconcile_peer_purge_pending(
                 // Fail closed: the app may have crashed after Telegram processed
                 // delete_dialog but before confirm_peer_purge hit SQLite. Never
                 // auto-send queued messages into a potentially deleted chat.
-                conn.execute(
+                tx.execute(
+                    "UPDATE peer_purge_holds SET state = ?3 WHERE peer_id = ?1 AND state = ?2",
+                    params![peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_INTERRUPTED],
+                )?;
+                tx.execute(
                     "UPDATE outgoing_queue SET error = ?3 WHERE peer_id = ?1 AND error = ?2",
                     params![peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_INTERRUPTED],
                 )?;
             }
         }
-        conn.execute(
+        tx.execute(
+            "UPDATE peer_purge_holds SET state = ?2 WHERE state = ?1",
+            params![PEER_PURGE_PENDING, PEER_PURGE_CONFIRMED],
+        )?;
+        tx.execute(
             "UPDATE outgoing_queue SET error = ?2 WHERE error = ?1",
             params![PEER_PURGE_PENDING, PEER_PURGE_CONFIRMED],
         )?;
+        tx.commit()?;
         Ok(())
     })
 }
 
 fn remove_for_peer(db: &Db, peer_id: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
-        conn.execute("DELETE FROM outgoing_queue WHERE peer_id = ?1", [peer_id])
-            .map(|_| ())
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM outgoing_queue WHERE peer_id = ?1", [peer_id])?;
+        tx.execute("DELETE FROM peer_purge_holds WHERE peer_id = ?1", [peer_id])?;
+        tx.commit()?;
+        Ok(())
     })
 }
 
@@ -1419,7 +1509,7 @@ pub(crate) async fn change_outgoing(
         return Ok(());
     };
     if cancel {
-        remove(&handles.db, id)?;
+        cancel_job(&handles.db, id)?;
         discard_files(&tg.outbox_folder(&handles), job.staged_ids());
     } else {
         if job.error.as_deref().is_some_and(|e| {
@@ -1497,7 +1587,12 @@ pub(crate) async fn work(app: tauri::AppHandle) {
                 continue;
             }
             if !reconciled.contains(&key) {
-                match reconcile_peer_purge_pending(&handles.db, queue_ref, &handles.slot) {
+                match reconcile_peer_purge_pending(
+                    &handles.db,
+                    queue_ref,
+                    &handles.slot,
+                    handles.generation,
+                ) {
                     Ok(()) => {
                         reconciled.insert(key.clone());
                     }
@@ -2002,7 +2097,7 @@ mod tests {
         // Across restart + reconcile, confirmed purge stays hidden while other_peer is ready.
         let db = crate::store::open(&path).unwrap();
         let q = Queue::default();
-        reconcile_peer_purge_pending(&db, &q, "s").unwrap();
+        reconcile_peer_purge_pending(&db, &q, "s", 1).unwrap();
         let ready = next_ready(&db, 105).unwrap().unwrap();
         assert_eq!(ready.id, other_peer);
         remove(&db, other_peer).unwrap();
@@ -2016,41 +2111,80 @@ mod tests {
             Some("CHAT_WRITE_FORBIDDEN")
         );
 
-        // On RPC rollback, clear_peer_purge_pending restores purge-marked rows only.
+        // A rollback after a prior confirmed remote purge must NOT release the durable hold.
         clear_peer_purge_pending(&db, 10).unwrap();
-        let restored = next_ready(&db, 105).unwrap().unwrap();
-        assert_eq!(restored.id, target_pending);
+        assert!(next_ready(&db, 105).unwrap().is_none());
+        assert_eq!(
+            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_CONFIRMED)
+        );
         assert_eq!(
             get(&db, target_failed).unwrap().unwrap().error.as_deref(),
             Some("CHAT_WRITE_FORBIDDEN")
         );
 
+        // A new job enqueued for a peer with an active PEER_PURGE_CONFIRMED hold must NOT be
+        // selected by next_ready, and cancelling the older held row must transfer the hold
+        // onto the newer row rather than releasing it before local cleanup completes.
+        let blocked_new = enqueue(&db, 10, None, None, &[504], &text("blocked"), 102).unwrap();
+        assert!(next_ready(&db, 105).unwrap().is_none());
+        cancel_job(&db, target_pending).unwrap();
+        assert!(next_ready(&db, 105).unwrap().is_none());
+        assert_eq!(
+            get(&db, blocked_new).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_CONFIRMED)
+        );
+        // Even if every queued row for peer 10 is cancelled, the independent peer_purge_holds
+        // record still blocks later enqueues until local cleanup succeeds.
+        cancel_job(&db, blocked_new).unwrap();
+        let after_cancel = enqueue(&db, 10, None, None, &[506], &text("after-cancel"), 103).unwrap();
+        assert!(next_ready(&db, 105).unwrap().is_none());
+        assert_eq!(get(&db, after_cancel).unwrap().unwrap().error.as_deref(), None);
+        remove_for_peer(&db, 10).unwrap();
+
+        // Fresh pre-RPC rollback on a peer with no prior purge hold restores PEER_PURGE_PRE_RPC rows cleanly.
+        let fresh_retry = enqueue(&db, 30, None, None, &[505], &text("fresh"), 102).unwrap();
+        mark_peer_purge_pending(&db, 30).unwrap();
+        assert_eq!(
+            get(&db, fresh_retry).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_PRE_RPC)
+        );
+        clear_peer_purge_pending(&db, 30).unwrap();
+        let restored = next_ready(&db, 105).unwrap().unwrap();
+        assert_eq!(restored.id, fresh_retry);
+
         // Live suppressed peer must survive reconcile; stale pre-RPC fails closed
         // into PEER_PURGE_INTERRUPTED once no live guard holds it so a crash
         // between remote delete_dialog and local confirmation can never auto-send.
-        let guard = q.suppress_peer("s", 1, 10);
-        mark_peer_purge_pending(&db, 10).unwrap();
-        reconcile_peer_purge_pending(&db, &q, "s").unwrap();
+        let guard = q.suppress_peer("s", 1, 30);
+        mark_peer_purge_pending(&db, 30).unwrap();
+        reconcile_peer_purge_pending(&db, &q, "s", 1).unwrap();
         assert_eq!(
-            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            get(&db, fresh_retry).unwrap().unwrap().error.as_deref(),
             Some(PEER_PURGE_PRE_RPC)
         );
         drop(guard);
-        reconcile_peer_purge_pending(&db, &q, "s").unwrap();
+        reconcile_peer_purge_pending(&db, &q, "s", 1).unwrap();
         assert!(next_ready(&db, 105).unwrap().is_none());
         assert_eq!(
-            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            get(&db, fresh_retry).unwrap().unwrap().error.as_deref(),
             Some(PEER_PURGE_INTERRUPTED)
         );
-        // Retrying deletion picks up PEER_PURGE_INTERRUPTED rows and moves them through purge.
-        mark_peer_purge_pending(&db, 10).unwrap();
+        // Rolling back a failed retry must preserve PEER_PURGE_INTERRUPTED as well.
+        mark_peer_purge_pending(&db, 30).unwrap();
         assert_eq!(
-            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
-            Some(PEER_PURGE_PRE_RPC)
+            get(&db, fresh_retry).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_INTERRUPTED)
         );
-        confirm_peer_purge(&db, 10).unwrap();
+        clear_peer_purge_pending(&db, 30).unwrap();
         assert_eq!(
-            get(&db, target_pending).unwrap().unwrap().error.as_deref(),
+            get(&db, fresh_retry).unwrap().unwrap().error.as_deref(),
+            Some(PEER_PURGE_INTERRUPTED)
+        );
+        // Retrying deletion and confirming upgrades PEER_PURGE_INTERRUPTED -> PEER_PURGE_CONFIRMED.
+        confirm_peer_purge(&db, 30).unwrap();
+        assert_eq!(
+            get(&db, fresh_retry).unwrap().unwrap().error.as_deref(),
             Some(PEER_PURGE_CONFIRMED)
         );
 

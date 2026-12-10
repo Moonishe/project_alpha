@@ -416,6 +416,7 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     let _ = tx.send(encode_frame(FRAME_OPEN, STREAM_ID, &[])).await;
+    let tx_down = tx.clone();
 
     let (mut c_read, mut c_write) = tokio::io::split(client);
     let read_task = async move {
@@ -506,6 +507,16 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
                         }
                     }
                     FRAME_CLOSE if sid == STREAM_ID => return Ok(()),
+                    FRAME_PING => {
+                        if tx_down
+                            .send(encode_frame(FRAME_PONG, 0, &payload))
+                            .await
+                            .is_err()
+                        {
+                            return Err(());
+                        }
+                    }
+                    FRAME_WINDOW | FRAME_PONG => {}
                     _ => {}
                 }
             }

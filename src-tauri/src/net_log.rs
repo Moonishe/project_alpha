@@ -211,7 +211,13 @@ fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
             cursor = start + after.len() - value.len() + end;
             continue;
         }
+        let key_start = input[..pos]
+            .bytes()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+            .map_or(0, |idx| idx + 1);
+        let in_uri_query = key_start > 0 && matches!(input.as_bytes()[key_start - 1], b'?' | b'&');
         if marker_lower.ends_with('=')
+            && !in_uri_query
             && let Some(&quote @ (b'"' | b'\'')) = after.as_bytes().first()
         {
             let mut escaped = false;
@@ -229,7 +235,7 @@ fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
             continue;
         }
         let end = after
-            .find(|c: char| matches!(c, '&' | '#' | ' ' | '\t' | '\r' | '\n' | '"' | '\''))
+            .find(|c: char| matches!(c, '&' | '#' | ' ' | '\t' | '\r' | '\n' | '"'))
             .unwrap_or(after.len());
         if end > 0 {
             result.push_str("***");
@@ -360,5 +366,13 @@ mod tests {
             );
         }
         assert!(clean.contains("user=me"), "non-secret query param should stay visible: {clean}");
+
+        let apostrophe_query = "https://proxy.example/?pass=alpha'beta&refresh_token='gamma'delta&user=ok";
+        let redacted = redact_secrets(apostrophe_query);
+        assert!(!redacted.contains("alpha"));
+        assert!(!redacted.contains("beta"));
+        assert!(!redacted.contains("gamma"));
+        assert!(!redacted.contains("delta"));
+        assert!(redacted.contains("user=ok"));
     }
 }
