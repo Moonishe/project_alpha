@@ -10196,13 +10196,14 @@
         class:send-active={sendMode}
         use:liquidGlass={{ radius: 24, tier: "orb", chromatic: true }}
         use:squish={{ dragPull: true }}
-        disabled={sendMode && (sending || p2pBusy || draft.trim().length === 0)}
+        disabled={updater.editingPausedForInstall || (sendMode && (sending || p2pBusy || draft.trim().length === 0))}
         onclick={() => {
+          if (updater.editingPausedForInstall) return;
           if (sendMode) void send();
           else if (updater.canStartVoiceRecording()) recording = true;
         }}
         oncontextmenu={(event) => {
-          if (!sendMode || editing || p2pBusy || draft.trim().length === 0) return;
+          if (updater.editingPausedForInstall || !sendMode || editing || p2pBusy || draft.trim().length === 0) return;
           const sendItems: MenuItem[] = [
             { label: "Форматированное сообщение…", icon: "edit", action: () => { richEditorOpen = true; } },
             { label: "Отправить без звука", icon: "bell-off", action: () => void send({ silent: true }) },

@@ -140,6 +140,7 @@ struct VerifiedUpdate {
 struct CandidateUpdate {
     id: String,
     channel: ReleaseChannel,
+    proxy: Option<url::Url>,
     update: Update,
 }
 
@@ -359,11 +360,14 @@ fn classify_updater_error(err: &tauri_plugin_updater::Error) -> UpdaterError {
     }
 }
 
-async fn confirm_endpoint_404(endpoint: &str) -> bool {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-    {
+async fn confirm_endpoint_404(endpoint: &str, proxy: Option<&url::Url>) -> bool {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
+    if let Some(proxy_url) = proxy {
+        if let Ok(p) = reqwest::Proxy::all(proxy_url.as_str()) {
+            builder = builder.proxy(p);
+        }
+    }
+    let client = match builder.build() {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -377,17 +381,22 @@ async fn check_endpoint(
     app: &AppHandle,
     endpoint: &str,
     channel: ReleaseChannel,
+    proxy: Option<url::Url>,
 ) -> Result<Option<Update>, UpdaterError> {
     let parsed_url = endpoint
         .parse()
         .map_err(|e| UpdaterError::new("invalid_manifest", format!("Bad endpoint: {e}")))?;
-    let updater = app
+    let mut builder = app
         .updater_builder()
         .timeout(Duration::from_secs(300))
         .version_comparator(move |current, remote| {
             is_version_eligible(&current.to_string(), &remote.version.to_string(), channel)
                 .is_some()
-        })
+        });
+    if let Some(ref proxy_url) = proxy {
+        builder = builder.proxy(proxy_url.clone());
+    }
+    let updater = builder
         .endpoints(vec![parsed_url])
         .map_err(|e| classify_updater_error(&e))?
         .build()
@@ -395,7 +404,7 @@ async fn check_endpoint(
     match updater.check().await {
         Ok(upd) => Ok(upd),
         Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
-            if confirm_endpoint_404(endpoint).await {
+            if confirm_endpoint_404(endpoint, proxy.as_ref()).await {
                 Err(UpdaterError::new(
                     "not_found",
                     "Манифест обновлений пока не опубликован.",
@@ -453,6 +462,7 @@ pub async fn updater_set_channel(
 pub async fn updater_check(
     app: AppHandle,
     service: State<'_, UpdaterService>,
+    tg: State<'_, crate::tg::Telegram>,
     channel: ReleaseChannel,
 ) -> Result<CheckReply, UpdaterError> {
     let op_gen = {
@@ -496,30 +506,36 @@ pub async fn updater_check(
 
     let current_ver = app.package_info().version.to_string();
     let endpoint = endpoint_for_channel(channel);
+    let proxy_res = crate::net::http_client::resolve_http_proxy_url(&tg.settings);
 
-    let mut found: Option<Update> = None;
+    let mut found: Option<(Option<url::Url>, Update)> = None;
     let mut hard_error: Option<UpdaterError> = None;
 
-    match check_endpoint(&app, endpoint, channel).await {
-        Ok(Some(upd)) => {
-            if validate_artifact_url(upd.download_url.as_str(), Some(upd.version.as_str())).is_ok() {
-                if is_version_eligible(&current_ver, &upd.version, channel).is_some() {
-                    found = Some(upd);
-                }
-            } else {
-                hard_error = Some(UpdaterError::new(
-                    "invalid_manifest",
-                    "Обнаружен пакет с неподтверждённым адресом загрузки.",
-                ));
-            }
-        }
-        Ok(None) => {}
-        Err(err) if err.code == "not_found" => {
-            // Unpublished channel feed (e.g., before the first release on this channel) is treated as up-to-date.
-        }
+    match proxy_res {
         Err(err) => {
-            hard_error = Some(err);
+            hard_error = Some(UpdaterError::new("network", err.message));
         }
+        Ok(proxy) => match check_endpoint(&app, endpoint, channel, proxy.clone()).await {
+            Ok(Some(upd)) => {
+                if validate_artifact_url(upd.download_url.as_str(), Some(upd.version.as_str())).is_ok() {
+                    if is_version_eligible(&current_ver, &upd.version, channel).is_some() {
+                        found = Some((proxy, upd));
+                    }
+                } else {
+                    hard_error = Some(UpdaterError::new(
+                        "invalid_manifest",
+                        "Обнаружен пакет с неподтверждённым адресом загрузки.",
+                    ));
+                }
+            }
+            Ok(None) => {}
+            Err(err) if err.code == "not_found" => {
+                // Unpublished channel feed (e.g., before the first release on this channel) is treated as up-to-date.
+            }
+            Err(err) => {
+                hard_error = Some(err);
+            }
+        },
     }
 
     let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,7 +546,7 @@ pub async fn updater_check(
         ));
     }
 
-    if let Some(upd) = found {
+    if let Some((offer_proxy, upd)) = found {
         let offer_id = format!("upd-{}", NEXT_OFFER_ID.fetch_add(1, Ordering::Relaxed));
         let reply = CheckReply::Available {
             id: offer_id.clone(),
@@ -541,6 +557,7 @@ pub async fn updater_check(
         g.candidate = Some(CandidateUpdate {
             id: offer_id,
             channel,
+            proxy: offer_proxy,
             update: upd,
         });
         g.verified = None;
@@ -560,10 +577,14 @@ pub async fn updater_check(
 #[tauri::command]
 pub async fn updater_download(
     service: State<'_, UpdaterService>,
+    tg: State<'_, crate::tg::Telegram>,
     update_id: String,
     progress: Channel<UpdateEvent>,
 ) -> Result<(), UpdaterError> {
-    let (op_gen, offer_channel, update) = {
+    let current_proxy = crate::net::http_client::resolve_http_proxy_url(&tg.settings)
+        .map_err(|err| UpdaterError::new("network", err.message))?;
+
+    let (op_gen, offer_channel, offer_proxy, update) = {
         let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.enabled {
             return Err(UpdaterError::new("disabled", "Автообновление отключено."));
@@ -597,6 +618,16 @@ pub async fn updater_download(
             g.candidate = Some(cand);
             return Err(UpdaterError::new("stale_update", "Идентификатор обновления устарел."));
         }
+        // If proxy settings changed since the check, invalidate the stale offer so the frontend
+        // re-checks using the current proxy route instead of downloading over the old route.
+        if cand.proxy != current_proxy {
+            g.generation = g.generation.wrapping_add(1);
+            g.phase = UpdaterPhase::Idle;
+            return Err(UpdaterError::new(
+                "stale_update",
+                "Настройки прокси изменились — повторите проверку обновлений.",
+            ));
+        }
         if let Err(err) =
             validate_artifact_url(cand.update.download_url.as_str(), Some(cand.update.version.as_str()))
         {
@@ -605,7 +636,7 @@ pub async fn updater_download(
         }
         g.generation = g.generation.wrapping_add(1);
         g.phase = UpdaterPhase::Downloading;
-        (g.generation, cand.channel, cand.update)
+        (g.generation, cand.channel, cand.proxy, cand.update)
     };
 
     let dl_id = update_id.clone();
@@ -669,6 +700,7 @@ pub async fn updater_download(
             g.candidate = Some(CandidateUpdate {
                 id: dl_id,
                 channel: offer_channel,
+                proxy: offer_proxy,
                 update,
             });
             g.phase = UpdaterPhase::Available;

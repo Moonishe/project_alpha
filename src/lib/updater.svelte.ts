@@ -148,6 +148,8 @@ class UpdaterController {
   recordingBlockedForInstall = $state(false);
   editingPausedForInstall = $state(false);
   selfUpdateSupported = $state(true);
+  lastCheckOutcome = $state<"up_to_date" | null>(null);
+  channelError = $state<string | null>(null);
   private switchingChannel = $state(false);
 
   private attemptCounter = 0;
@@ -176,17 +178,23 @@ class UpdaterController {
   async setChannel(next: ReleaseChannel): Promise<boolean> {
     if (this.channel === next) return true;
     // Refuse channel switches while a check, download, verification, or install is active.
-    if (this.isBusy) return false;
+    if (this.isBusy) {
+      this.channelError = "Дождитесь завершения текущей операции обновления.";
+      return false;
+    }
     this.switchingChannel = true;
+    this.channelError = null;
     try {
       if (hasTauriRuntime()) {
         try {
           await invoke("updater_set_channel", { channel: next });
-        } catch {
+        } catch (err) {
+          this.channelError = describeUpdaterError(err);
           return false;
         }
       }
       this.channel = next;
+      this.lastCheckOutcome = null;
       this.opGeneration += 1;
       try {
         if (typeof localStorage !== "undefined") {
@@ -276,38 +284,73 @@ class UpdaterController {
     };
 
     let current: BackendUpdaterSnapshot | null = initialSnap;
+    let acquiredInstallBarriers = false;
+    let installConfirmedEnded = false;
+    let consecutivePollErrors = 0;
     const deadline = Date.now() + 310_000;
-    while (Date.now() < deadline) {
-      if (myGen !== this.opGeneration || this.channel !== requestedChannel) return true;
-      if (!current || current.active_channel !== requestedChannel) return false;
-      const rel = toRelease(current);
-      if (current.phase === "ready" && rel) {
-        this.state = { kind: "ready_to_install", release: rel, attemptId };
-        return true;
-      }
-      if (current.phase === "available" && rel) {
-        this.state = { kind: "available", release: rel, attemptId };
-        return true;
-      }
-      if (current.phase === "installing" && rel) {
-        this.state = { kind: "installing", release: rel, attemptId };
-        return true;
-      }
-      if (current.phase === "downloading") {
-        if (rel) {
-          this.state = { kind: "downloading", release: rel, attemptId, receivedBytes: 0, totalBytes: null };
+    try {
+      while (acquiredInstallBarriers || Date.now() < deadline) {
+        if (myGen !== this.opGeneration || this.channel !== requestedChannel) return true;
+        if (!current) {
+          consecutivePollErrors += 1;
+          if (!acquiredInstallBarriers && consecutivePollErrors >= 5) return false;
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          current = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
+          continue;
         }
-      } else if (current.phase === "verifying") {
-        if (rel) {
-          this.state = { kind: "verifying", release: rel, attemptId, step: "signature" };
+        consecutivePollErrors = 0;
+        if (current.active_channel !== requestedChannel) {
+          if (acquiredInstallBarriers && current.phase !== "installing") {
+            installConfirmedEnded = true;
+          }
+          return false;
         }
-      } else if (current.phase !== "checking") {
-        return false;
+        const rel = toRelease(current);
+        if (current.phase === "ready" && rel) {
+          if (acquiredInstallBarriers) installConfirmedEnded = true;
+          this.state = { kind: "ready_to_install", release: rel, attemptId };
+          return true;
+        }
+        if (current.phase === "available" && rel) {
+          if (acquiredInstallBarriers) installConfirmedEnded = true;
+          this.state = { kind: "available", release: rel, attemptId };
+          return true;
+        }
+        if (current.phase === "installing") {
+          if (!acquiredInstallBarriers) {
+            acquiredInstallBarriers = true;
+            this.recordingBlockedForInstall = true;
+            this.editingPausedForInstall = true;
+          }
+          if (rel) {
+            this.state = { kind: "installing", release: rel, attemptId };
+          }
+        } else if (current.phase === "downloading") {
+          if (acquiredInstallBarriers) installConfirmedEnded = true;
+          if (rel) {
+            this.state = { kind: "downloading", release: rel, attemptId, receivedBytes: 0, totalBytes: null };
+          }
+        } else if (current.phase === "verifying") {
+          if (acquiredInstallBarriers) installConfirmedEnded = true;
+          if (rel) {
+            this.state = { kind: "verifying", release: rel, attemptId, step: "signature" };
+          }
+        } else if (current.phase !== "checking") {
+          if (acquiredInstallBarriers) installConfirmedEnded = true;
+          return false;
+        } else if (acquiredInstallBarriers) {
+          installConfirmedEnded = true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        current = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
       }
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      current = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
+      return false;
+    } finally {
+      if (acquiredInstallBarriers && installConfirmedEnded) {
+        this.recordingBlockedForInstall = false;
+        this.editingPausedForInstall = false;
+      }
     }
-    return false;
   }
 
   async check(silent = false): Promise<void> {
@@ -334,6 +377,8 @@ class UpdaterController {
 
     const myGen = ++this.opGeneration;
     const requestedChannel = this.channel;
+    this.channelError = null;
+    this.lastCheckOutcome = null;
     this.state = { kind: "checking" };
     try {
       const snap = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
@@ -361,7 +406,8 @@ class UpdaterController {
         if (
           snap.phase === "checking" ||
           snap.phase === "downloading" ||
-          snap.phase === "verifying"
+          snap.phase === "verifying" ||
+          snap.phase === "installing"
         ) {
           const recovered = await this.recoverInFlightFromBackend(myGen, requestedChannel, snap);
           if (recovered || myGen !== this.opGeneration || this.channel !== requestedChannel) {
@@ -381,6 +427,7 @@ class UpdaterController {
       }
       if (reply.status === "up_to_date") {
         this.state = { kind: "idle" };
+        if (!silent) this.lastCheckOutcome = "up_to_date";
         return;
       }
       if (reply.status === "ready") {

@@ -64,6 +64,12 @@ fn resolve_active_socks(
 /// Returns whether HTTP requests will be routed through an active SOCKS5 proxy
 /// (honoring VPN bypass and fail-closed corrupt-settings checks).
 pub fn has_active_http_proxy(settings: &Settings) -> Result<bool, UiError> {
+    Ok(resolve_http_proxy_url(settings)?.is_some())
+}
+
+/// Resolves the active `socks5h://` (or HTTP) proxy URL for outbound HTTP clients
+/// such as the Tauri auto-updater, honoring VPN bypass and fail-closed settings checks.
+pub fn resolve_http_proxy_url(settings: &Settings) -> Result<Option<Url>, UiError> {
     if !settings.network_allowed() {
         return Err(UiError::new(
             "NETWORK_BLOCKED",
@@ -72,7 +78,18 @@ pub fn has_active_http_proxy(settings: &Settings) -> Result<bool, UiError> {
     }
     let app = settings.get();
     let vpn_bypass = app.bypass_proxy_on_vpn && vpn::is_vpn_active();
-    Ok(resolve_active_socks(&app, settings.proxy_url(), vpn_bypass)?.is_some())
+    let active_socks = resolve_active_socks(&app, settings.proxy_url(), vpn_bypass)?;
+    let Some(raw) = active_socks else {
+        return Ok(None);
+    };
+    let normalized = if let Some(rest) = raw.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else {
+        raw
+    };
+    let parsed = Url::parse(&normalized)
+        .map_err(|e| UiError::new("PROXY_INVALID", format!("Некорректный адрес прокси: {e}")))?;
+    Ok(Some(parsed))
 }
 
 /// Builds a pooled `reqwest::Client` configured for `target_url`, honoring SOCKS5 proxy
