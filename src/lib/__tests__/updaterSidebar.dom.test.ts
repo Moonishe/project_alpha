@@ -144,6 +144,17 @@ describe("SidebarUpdateCard", () => {
     expect(switched).toBe(true);
     expect(updater.channel).toBe("stable");
     expect(updater.state.kind).toBe("idle");
+    expect(updater.lastCheckOutcome).toBeNull();
+    expect(updater.channelError).toBeNull();
+
+    // Channel switch while busy refuses cleanly and surfaces channelError.
+    updater.setStateForTest({ kind: "checking" });
+    const blocked = await updater.setChannel("unstable");
+    expect(blocked).toBe(false);
+    expect(updater.channel).toBe("stable");
+    expect(updater.channelError).toBeTruthy();
+
+    updater.setStateForTest({ kind: "idle" });
     await updater.setChannel("unstable");
   });
 });

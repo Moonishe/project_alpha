@@ -232,6 +232,108 @@ function resolveTagCommit(repo, tag) {
   throw new Error(`Unexpected git object type '${obj.type}' for tag ${tag}`);
 }
 
+function resolveCommitishSha(repo, refName) {
+  if (!refName) return null;
+  if (/^[0-9a-f]{40}$/i.test(refName)) return refName.toLowerCase();
+  try {
+    const commit = JSON.parse(ghApi([`repos/${repo}/commits/${encodeURIComponent(refName)}`]));
+    return typeof commit?.sha === "string" ? commit.sha.toLowerCase() : null;
+  } catch (err) {
+    const stderrText = Buffer.isBuffer(err?.stderr)
+      ? err.stderr.toString("utf8")
+      : String(err?.stderr ?? "");
+    if (/\(HTTP 404\)|\(HTTP 422\)/.test(stderrText)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function findReleaseByTag(repo, tag) {
+  const raw = ghApi([
+    `repos/${repo}/releases?per_page=100`,
+    "--paginate",
+    "--jq",
+    `.[] | select(.tag_name == ${JSON.stringify(tag)}) | {id, tag_name, draft, target_commitish}`,
+  ]);
+  if (!raw) return null;
+  const firstLine = raw.split(/\r?\n/).find((line) => line.trim().length > 0);
+  return firstLine ? JSON.parse(firstLine) : null;
+}
+
+function formatManifestNotes(release, relBody) {
+  if (Array.isArray(release.notes)) {
+    const lines = release.notes.map((line) => String(line).trim()).filter(Boolean);
+    if (lines.length > 0) return lines.map((line) => `- ${line}`).join("\n");
+  } else if (typeof release.notes === "string" && release.notes.trim()) {
+    return release.notes.trim();
+  }
+  if (typeof relBody === "string" && relBody.trim()) {
+    return relBody.trim();
+  }
+  return `project_alpha ${release.semver} — «${release.codename}»`;
+}
+
+function ensureTagAtExpectedSha(repo, tag, expectedSha) {
+  if (!expectedSha) return;
+  const existingTagSha = resolveTagCommit(repo, tag);
+  if (existingTagSha) {
+    if (existingTagSha.toLowerCase() !== expectedSha.toLowerCase()) {
+      throw new Error(
+        `Tag ${tag} points to commit ${existingTagSha}, refusing to publish binaries built from ${expectedSha}.`,
+      );
+    }
+    return;
+  }
+  try {
+    ghApi([
+      `repos/${repo}/git/refs`,
+      "-X",
+      "POST",
+      "-f",
+      `ref=refs/tags/${tag}`,
+      "-f",
+      `sha=${expectedSha}`,
+    ]);
+  } catch (err) {
+    const racedSha = resolveTagCommit(repo, tag);
+    if (racedSha && racedSha.toLowerCase() === expectedSha.toLowerCase()) {
+      return;
+    }
+    throw err;
+  }
+}
+
+function inspectFeedTagForDowngrade(repo, feedTag, nextVersion) {
+  let existing = null;
+  try {
+    existing = JSON.parse(ghApi([`repos/${repo}/releases/tags/${feedTag}`]));
+  } catch (err) {
+    const stderrText = Buffer.isBuffer(err?.stderr)
+      ? err.stderr.toString("utf8")
+      : String(err?.stderr ?? "");
+    if (!/\(HTTP 404\)/.test(stderrText)) {
+      throw err;
+    }
+  }
+  if (!existing) return null;
+  const prevManifestAsset = (existing.assets || []).find((a) => a.name === "latest.json");
+  if (prevManifestAsset) {
+    const prevRaw = ghApiBuffer([
+      "-H",
+      "Accept: application/octet-stream",
+      `repos/${repo}/releases/assets/${prevManifestAsset.id}`,
+    ]).toString("utf8");
+    const prevManifest = JSON.parse(prevRaw);
+    if (prevManifest?.version && compareSemver(nextVersion, prevManifest.version) < 0) {
+      throw new Error(
+        `Refusing to move feed '${feedTag}' backward from ${prevManifest.version} to ${nextVersion}.`,
+      );
+    }
+  }
+  return existing;
+}
+
 function cmdPrepare(rawChannel) {
   const channel = normalizeChannel(rawChannel);
   const release = validateVersions(channel);
@@ -242,18 +344,14 @@ function cmdPrepare(rawChannel) {
   const tag = `v${release.semver}`;
   const expectedSha = process.env.GITHUB_SHA || "";
 
-  if (expectedSha) {
-    const existingTagSha = resolveTagCommit(repo, tag);
-    if (existingTagSha && existingTagSha !== expectedSha) {
-      throw new Error(
-        `Tag ${tag} already points to commit ${existingTagSha}, refusing to build from ${expectedSha}.`,
-      );
-    }
+  const existingTagSha = expectedSha ? resolveTagCommit(repo, tag) : null;
+  if (expectedSha && existingTagSha && existingTagSha.toLowerCase() !== expectedSha.toLowerCase()) {
+    throw new Error(
+      `Tag ${tag} already points to commit ${existingTagSha}, refusing to build from ${expectedSha}.`,
+    );
   }
 
-  const existingPages = JSON.parse(ghApi([`repos/${repo}/releases`, "--paginate", "--slurp"]) || "[]");
-  const releases = existingPages.flat();
-  const match = releases.find((r) => r.tag_name === tag);
+  const match = findReleaseByTag(repo, tag);
 
   if (match && !match.draft) {
     throw new Error(`Release ${tag} is already published; bump release.json before releasing again.`);
@@ -261,10 +359,13 @@ function cmdPrepare(rawChannel) {
 
   let releaseId;
   if (match) {
-    if (expectedSha && match.target_commitish && match.target_commitish !== expectedSha) {
-      throw new Error(
-        `Existing draft ${tag} targets ${match.target_commitish}, refusing reuse for ${expectedSha}.`,
-      );
+    if (expectedSha && !existingTagSha && match.target_commitish) {
+      const resolvedTargetSha = resolveCommitishSha(repo, match.target_commitish);
+      if (!resolvedTargetSha || resolvedTargetSha !== expectedSha.toLowerCase()) {
+        throw new Error(
+          `Existing draft ${tag} targets ${match.target_commitish} (${resolvedTargetSha ?? "unresolved"}), refusing reuse for ${expectedSha}.`,
+        );
+      }
     }
     releaseId = match.id;
   } else {
@@ -305,33 +406,9 @@ function cmdPrepare(rawChannel) {
 }
 
 function promoteFeedTag(repo, feedTag, title, notes, manifestPath, nextVersion) {
-  let existing = null;
-  try {
-    existing = JSON.parse(ghApi([`repos/${repo}/releases/tags/${feedTag}`]));
-  } catch (err) {
-    const stderrText = Buffer.isBuffer(err?.stderr)
-      ? err.stderr.toString("utf8")
-      : String(err?.stderr ?? "");
-    if (!/\(HTTP 404\)/.test(stderrText)) {
-      throw err;
-    }
-  }
+  const existing = inspectFeedTagForDowngrade(repo, feedTag, nextVersion);
 
   if (existing) {
-    const prevManifestAsset = (existing.assets || []).find((a) => a.name === "latest.json");
-    if (prevManifestAsset) {
-      const prevRaw = ghApiBuffer([
-        "-H",
-        "Accept: application/octet-stream",
-        `repos/${repo}/releases/assets/${prevManifestAsset.id}`,
-      ]).toString("utf8");
-      const prevManifest = JSON.parse(prevRaw);
-      if (prevManifest?.version && compareSemver(nextVersion, prevManifest.version) < 0) {
-        throw new Error(
-          `Refusing to move feed '${feedTag}' backward from ${prevManifest.version} to ${nextVersion}.`,
-        );
-      }
-    }
     // Keep rolling channel alias published, prerelease, and excluded from GitHub Latest.
     ghApi([
       `repos/${repo}/releases/${existing.id}`,
@@ -424,9 +501,7 @@ function cmdPublish(rawChannel, releaseId) {
       verifyMinisignSignature(pubkey, entry.signature, payload);
     }
 
-    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
-
-    // Guard against moving the Stable GitHub Latest pointer backward.
+    // Pre-flight rollback checks BEFORE mutating/publishing the versioned release.
     if (channel === "stable") {
       try {
         const currentLatest = JSON.parse(ghApi([`repos/${repo}/releases/latest`]));
@@ -443,7 +518,40 @@ function cmdPublish(rawChannel, releaseId) {
           throw err;
         }
       }
+    } else {
+      inspectFeedTagForDowngrade(repo, "unstable-latest", release.semver);
+      if (/-alpha\.\d+$/.test(release.semver)) {
+        inspectFeedTagForDowngrade(repo, "alpha-latest", release.semver);
+      }
     }
+
+    // Populate release notes into latest.json so both Stable and Unstable clients display them.
+    manifest.notes = formatManifestNotes(release, rel.body);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    // Secure tag -> GITHUB_SHA identity right before publishing so external tag moves cannot mislabel binaries.
+    ensureTagAtExpectedSha(repo, tag, process.env.GITHUB_SHA || "");
+
+    // Upload enriched latest.json back to the versioned draft release BEFORE making it public.
+    const existingLatestAsset = assets.find((a) => a.name === "latest.json");
+    if (existingLatestAsset) {
+      ghApi([`repos/${repo}/releases/assets/${existingLatestAsset.id}`, "-X", "DELETE"]);
+    }
+    const uploadUrl = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets?name=latest.json`;
+    execFileSync(
+      "gh",
+      [
+        "api",
+        uploadUrl,
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "--input",
+        manifestPath,
+      ],
+      { stdio: "inherit" },
+    );
 
     // Publish the immutable versioned release first.
     // Note: GitHub expects `make_latest` as a string ("true" | "false"), not JSON boolean.

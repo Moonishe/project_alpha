@@ -6563,8 +6563,12 @@
                       aria-label="Канал обновлений"
                       value={updater.channel}
                       disabled={updater.isBusy}
-                      onchange={(e) =>
-                        void updater.setChannel(e.currentTarget.value === "stable" ? "stable" : "unstable")}
+                      onchange={async (e) => {
+                        const sel = e.currentTarget;
+                        const next = sel.value === "stable" ? "stable" : "unstable";
+                        const ok = await updater.setChannel(next);
+                        if (!ok) sel.value = updater.channel;
+                      }}
                     >
                       <option value="stable">Stable</option>
                       <option value="unstable">Unstable</option>
@@ -6578,6 +6582,72 @@
                       {updater.state.kind === "checking" ? "Проверка…" : "Проверить"}
                     </button>
                   </div>
+                  {#if updater.channelError}
+                    <div class="updater-inline-status error" role="alert">{updater.channelError}</div>
+                  {/if}
+                  {#if updater.state.kind === "available"}
+                    {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
+                    <div class="updater-inline-status" role="status">
+                      <span>Доступна {verLabel}</span>
+                      <button
+                        type="button"
+                        class="primary compact-reset"
+                        onclick={() => void updater.startDownload(true)}
+                      >
+                        Обновить
+                      </button>
+                    </div>
+                  {:else if updater.state.kind === "downloading"}
+                    {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
+                    {@const pct =
+                      updater.state.totalBytes && updater.state.totalBytes > 0
+                        ? Math.min(100, Math.round((updater.state.receivedBytes / updater.state.totalBytes) * 100))
+                        : null}
+                    <div class="updater-inline-status" role="status">
+                      <span>Загрузка {verLabel}{pct !== null ? ` · ${pct}%` : "…"}</span>
+                    </div>
+                  {:else if updater.state.kind === "verifying"}
+                    <div class="updater-inline-status" role="status">
+                      <span>{updater.state.step === "drafts" ? "Сохранение черновиков…" : "Проверка подписи…"}</span>
+                    </div>
+                  {:else if updater.state.kind === "waiting_recording"}
+                    <div class="updater-inline-status" role="status">
+                      <span>Ждём окончания записи голосового…</span>
+                    </div>
+                  {:else if updater.state.kind === "ready_to_install"}
+                    {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
+                    <div class="updater-inline-status" role="status">
+                      <span>Готово · {verLabel}</span>
+                      <button
+                        type="button"
+                        class="primary compact-reset"
+                        onclick={() => void updater.installNow()}
+                      >
+                        Установить
+                      </button>
+                    </div>
+                  {:else if updater.state.kind === "installing"}
+                    <div class="updater-inline-status" role="status">
+                      <span>Установка обновления…</span>
+                    </div>
+                  {:else if updater.state.kind === "disabled"}
+                    <div class="updater-inline-status dim" role="status">{updater.state.reason}</div>
+                  {:else if updater.state.kind === "error"}
+                    <div class="updater-inline-status error" role="alert">
+                      <span>{updater.state.message}</span>
+                      {#if updater.state.retryable}
+                        <button
+                          type="button"
+                          class="ghost compact-reset"
+                          onclick={() => void updater.retry()}
+                        >
+                          Повторить
+                        </button>
+                      {/if}
+                    </div>
+                  {:else if updater.lastCheckOutcome === "up_to_date"}
+                    <div class="updater-inline-status ok" role="status">Установлена актуальная версия</div>
+                  {/if}
                 </div>
               </div>
               <p class="dim hint">
@@ -9268,6 +9338,25 @@
     min-height: 28px;
     padding: 2px 24px 2px 8px;
     font-size: var(--fs-xs);
+  }
+
+  .updater-inline-status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    text-align: right;
+  }
+
+  .updater-inline-status.ok {
+    color: var(--accent);
+  }
+
+  .updater-inline-status.error {
+    color: var(--danger);
   }
 
   .signout-box {

@@ -385,6 +385,10 @@
       clearTimeout(updaterCheckTimer);
       updaterCheckTimer = null;
     }
+    if (updaterInterval !== null) {
+      clearInterval(updaterInterval);
+      updaterInterval = null;
+    }
     unsubscribeEvents?.();
     unsubscribeEvents = null;
     closeMenu();
@@ -1533,8 +1537,23 @@
   let whatsNewRelease = $state<ChangelogEntry | null>(null);
   let whatsNewIsInstalled = $state(false);
   let whatsNewAutoChecked = false;
+  let pendingWhatsNewVersion = $state<string | null>(null);
   let updaterCheckScheduled = false;
   let updaterCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let updaterInterval: ReturnType<typeof setInterval> | null = null;
+
+  $effect(() => {
+    const pending = pendingWhatsNewVersion;
+    if (!pending || destroyed || appLocked || settings || saver || whatsNewRelease) return;
+    pendingWhatsNewVersion = null;
+    whatsNewAutoChecked = true;
+    if (shouldShowWhatsNew(pending)) {
+      whatsNewIsInstalled = true;
+      whatsNewRelease = getBundledChangelog(pending);
+    } else {
+      seedInitialSeenVersion(pending);
+    }
+  });
 
   const MAX_DLP_QUEUE = 20;
   const savedTtlKeys = new Set<string>();
@@ -2350,11 +2369,16 @@
       (value) => {
         version = value;
         if (!destroyed && !whatsNewAutoChecked) {
-          whatsNewAutoChecked = true;
-          if (shouldShowWhatsNew(value) && !settings && !saver && !appLocked) {
-            whatsNewIsInstalled = true;
-            whatsNewRelease = getBundledChangelog(value);
+          if (shouldShowWhatsNew(value)) {
+            if (!settings && !saver && !appLocked) {
+              whatsNewAutoChecked = true;
+              whatsNewIsInstalled = true;
+              whatsNewRelease = getBundledChangelog(value);
+            } else {
+              pendingWhatsNewVersion = value;
+            }
           } else {
+            whatsNewAutoChecked = true;
             seedInitialSeenVersion(value);
           }
         }
@@ -2367,6 +2391,9 @@
         updaterCheckTimer = null;
         if (!destroyed) void updater.check(true);
       }, 2500);
+      updaterInterval = setInterval(() => {
+        if (!destroyed) void updater.check(true);
+      }, 4 * 60 * 60 * 1000);
     }
     if (prefs.autoUpdateTrackingFilter) {
       void updateTrackingFilter()
