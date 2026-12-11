@@ -10,7 +10,10 @@
   import { squish } from "./liquidGlass";
   import { normalizeProgress, progressMotion, type ProgressState } from "./progressMotion";
   import { formatVersionBadge } from "./changelog";
+  import { api } from "./ipc";
   import { formatBytesRu, type UpdateState } from "./updater.svelte";
+
+  const translatedNotesCache = new Map<string, string[]>();
 
   let {
     state: updateState,
@@ -18,6 +21,8 @@
     hasConsumedCompletion,
     onCompletionConsumed,
     onDownload,
+    onCancel,
+    onSkip,
     onInstall,
     onRetry,
     onOpenWhatsNew,
@@ -27,6 +32,8 @@
     hasConsumedCompletion?: (token: string) => boolean;
     onCompletionConsumed?: (token: string) => void;
     onDownload: () => void;
+    onCancel?: () => void;
+    onSkip?: () => void;
     onInstall: () => void;
     onRetry: () => void;
     onOpenWhatsNew: (version: string, notes: readonly string[]) => void;
@@ -34,6 +41,57 @@
 
   const uid = $props.id();
   let notesOpen = $state(false);
+  let showTranslated = $state(false);
+  let translating = $state(false);
+  let translatedLines = $state<string[] | null>(null);
+  let translateError = $state("");
+  let translatedForKey = $state("");
+  let translateSeq = 0;
+
+  async function toggleTranslateNotes() {
+    if (!release) return;
+    if (showTranslated) {
+      showTranslated = false;
+      return;
+    }
+    const targetLang = (typeof navigator !== "undefined" ? navigator.language : "ru").split("-")[0] || "ru";
+    const cacheKey = `${release.version}:${targetLang}`;
+    const cached = translatedNotesCache.get(cacheKey);
+    if (cached) {
+      translatedLines = cached;
+      translatedForKey = cacheKey;
+      translateError = "";
+      showTranslated = true;
+      return;
+    }
+    const seq = ++translateSeq;
+    translating = true;
+    translateError = "";
+    try {
+      const joined = previewNotes.join("\n");
+      const res = await api.translateText(joined, { targetLang });
+      if (seq !== translateSeq) return;
+      const out = (res?.text ?? "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (out.length > 0) {
+        translatedNotesCache.set(cacheKey, out);
+        translatedLines = out;
+        translatedForKey = cacheKey;
+        showTranslated = true;
+      } else {
+        translateError = "Перевод не вернул текст";
+      }
+    } catch {
+      if (seq !== translateSeq) return;
+      translateError = "Не удалось перевести заметки";
+    } finally {
+      if (seq === translateSeq) {
+        translating = false;
+      }
+    }
+  }
 
   const visible = $derived(
     updateState.kind !== "idle" &&
@@ -42,7 +100,18 @@
   );
 
   const release = $derived("release" in updateState ? updateState.release : null);
+  const releaseVersionKey = $derived(release?.version ?? "");
   const attemptId = $derived("attemptId" in updateState ? updateState.attemptId : "none");
+
+  $effect(() => {
+    void releaseVersionKey;
+    translateSeq += 1;
+    showTranslated = false;
+    translating = false;
+    translatedLines = null;
+    translateError = "";
+    translatedForKey = "";
+  });
 
   const progressRatio = $derived.by<number | null>(() => {
     if (updateState.kind === "downloading") {
@@ -220,17 +289,30 @@
     {#if notesOpen && release}
       <div class="update-card__preview" id="{uid}-notes">
         <ul>
-          {#each previewNotes as line, idx (idx)}
+          {#each (showTranslated && translatedLines && translatedForKey.startsWith(`${release.version}:`) ? translatedLines : previewNotes) as line, idx (idx)}
             <li>{line}</li>
           {/each}
         </ul>
-        <button
-          type="button"
-          class="update-card__whatsnew-link"
-          onclick={() => onOpenWhatsNew(release.version, release.notes)}
-        >
-          Открыть «Что нового»
-        </button>
+        {#if translateError}
+          <div class="update-card__translate-err">{translateError}</div>
+        {/if}
+        <div class="update-card__preview-links">
+          <button
+            type="button"
+            class="update-card__whatsnew-link"
+            onclick={() => onOpenWhatsNew(release.version, release.notes)}
+          >
+            Открыть «Что нового»
+          </button>
+          <button
+            type="button"
+            class="update-card__whatsnew-link"
+            disabled={translating}
+            onclick={() => void toggleTranslateNotes()}
+          >
+            {translating ? "Переводим…" : showTranslated ? "Оригинал" : "Перевести"}
+          </button>
+        </div>
       </div>
     {/if}
 
@@ -249,6 +331,16 @@
       {/if}
 
       {#if updateState.kind === "available"}
+        {#if onSkip}
+          <button
+            type="button"
+            class="update-card__ghost"
+            title="Пропустить эту версию в фоновых проверках"
+            onclick={onSkip}
+          >
+            Пропустить
+          </button>
+        {/if}
         <button
           type="button"
           class="update-card__primary"
@@ -256,6 +348,14 @@
           onclick={onDownload}
         >
           Обновить
+        </button>
+      {:else if updateState.kind === "downloading" && onCancel}
+        <button
+          type="button"
+          class="update-card__ghost"
+          onclick={onCancel}
+        >
+          Отмена
         </button>
       {:else if updateState.kind === "ready_to_install"}
         <button
@@ -390,6 +490,19 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .update-card__preview-links {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .update-card__translate-err {
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--danger, #f87171);
   }
 
   .update-card__whatsnew-link {

@@ -897,6 +897,8 @@ export class PluginSandboxHost {
       if (!slot.callActive) {
         slot.callActive = true;
         start();
+      } else if (slot.callQueue.length >= 64) {
+        reject(new Error("Plugin call queue overflow"));
       } else {
         slot.callQueue.push({ start, reject });
       }

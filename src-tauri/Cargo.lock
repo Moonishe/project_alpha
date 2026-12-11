@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "project_alpha"
-version = "0.0.1-alpha.1"
+version = "0.0.2-unstable.1"
 dependencies = [
  "aes",
  "base64 0.22.1",

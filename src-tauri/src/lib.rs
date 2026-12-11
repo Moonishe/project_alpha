@@ -74,8 +74,14 @@ pub fn run() {
         // first; starting project_alpha again just brings the running one forward.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A duplicate autostart launch must not unexpectedly open the
-            // already running tray instance. An ordinary second launch does.
-            if !args.iter().any(|arg| arg == tray::MINIMIZED_ARG) {
+            // already running tray instance. An ordinary second launch or Jump List action does.
+            if let Some(action) = tray::parse_action_from_args(args.iter()) {
+                let bring_front = !matches!(
+                    action,
+                    tray::ShellAction::ToggleGhost | tray::ShellAction::ToggleStreamer
+                );
+                tray::dispatch_shell_action(app, action, bring_front);
+            } else if !args.iter().any(|arg| arg == tray::MINIMIZED_ARG) {
                 tray::show_main(app);
             }
         }))
@@ -304,11 +310,23 @@ pub fn run() {
             if let Err(error) = tray::init(app.handle()) {
                 tracing::error!(%error, "tray initialization failed");
             }
+            #[cfg(windows)]
+            if let Ok(exe) = std::env::current_exe() {
+                let app_id = app.config().identifier.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = crate::windows_shell::install_jump_list(&app_id, &exe, 32512) {
+                        tracing::debug!(%error, "could not register Windows Taskbar Jump List");
+                    }
+                });
+            }
             // The main window has `create: false` in `tauri.conf.json` so
             // starting into the tray never spawns WebView2 at all.
+            let startup_action = tray::parse_action_from_args(std::env::args());
             let minimized = std::env::args_os()
                 .any(|arg| arg == std::ffi::OsStr::new(tray::MINIMIZED_ARG));
-            if !minimized || !tray::available() {
+            if let Some(action) = startup_action {
+                tray::dispatch_shell_action(app.handle(), action, true);
+            } else if !minimized || !tray::available() {
                 tray::show_main(app.handle());
             }
             // Register Tauri v2 Updater only when a non-empty signing public key is
@@ -656,7 +674,10 @@ pub fn run() {
             updater::updater_set_channel,
             updater::updater_check,
             updater::updater_download,
+            updater::updater_cancel_download,
             updater::install_and_relaunch,
+            tray::sync_tray_menu,
+            tray::take_pending_shell_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

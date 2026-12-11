@@ -59,7 +59,9 @@
   import { DEVICE_PRESETS, type SettingsTab } from "../lib/devicePresets";
   import { lazyComponent } from "../lib/lazy.svelte";
   import SidebarUpdateCard from "../lib/SidebarUpdateCard.svelte";
-  import WhatsNewModal from "../lib/WhatsNewModal.svelte";
+  import QuickChatsDock from "../lib/QuickChatsDock.svelte";
+  import { pageVisible } from "../lib/viewport.svelte";
+  const WhatsNewModalLazy = lazyComponent(() => import("../lib/WhatsNewModal.svelte"));
   import {
     buildPreviewChangelogEntry,
     formatDisplayVersion,
@@ -218,6 +220,70 @@
     }
   }
 
+  let passcodeReady = $state(false);
+  let shellQueueTick = $state(0);
+
+  async function executeShellActionAsync(action: import("../lib/ipc").ShellActionEvent): Promise<boolean> {
+    if (destroyed || !passcodeReady || appLocked) return false;
+    if (action.kind === "open_saved") {
+      openSaved();
+      return true;
+    }
+    if (action.kind === "toggle_ghost") {
+      await quickToggleGhostForActive();
+      return true;
+    }
+    if (action.kind === "toggle_streamer") {
+      toggleStreamerMode();
+      return true;
+    }
+    if (action.kind === "switch_account" && action.slot) {
+      let found = accounts.find((a) => a.slot === action.slot);
+      if (!found) {
+        await loadAccounts();
+        if (destroyed || !passcodeReady || appLocked) return false;
+        found = accounts.find((a) => a.slot === action.slot);
+      }
+      if (found) {
+        await switchAccount(found);
+      }
+      return true;
+    }
+    return true;
+  }
+
+  async function runSerializedShellActions() {
+    const {
+      pendingShellActionsQueue,
+      requeueShellActionFront,
+      tryAcquireShellActionDrain,
+      releaseShellActionDrain,
+    } = await import("../lib/ipc");
+    if (destroyed || !passcodeReady || appLocked || pendingShellActionsQueue.length === 0) return;
+    if (!tryAcquireShellActionDrain()) return;
+    try {
+      while (!destroyed && passcodeReady && !appLocked && pendingShellActionsQueue.length > 0) {
+        const next = pendingShellActionsQueue.shift()!;
+        const ran = await executeShellActionAsync(next);
+        if (!ran) {
+          // Always restore unexecuted actions to the shared queue before releasing
+          // drain ownership so a newly mounted Main resumes strictly in FIFO order.
+          requeueShellActionFront(next);
+          break;
+        }
+      }
+    } finally {
+      releaseShellActionDrain();
+    }
+  }
+
+  $effect(() => {
+    void shellQueueTick;
+    if (passcodeReady && !appLocked) {
+      void runSerializedShellActions();
+    }
+  });
+
   onMount(() => {
     let lastFocusRefreshAt = 0;
     const refresh = () => {
@@ -233,6 +299,18 @@
     void hydrateSettingsSecretsFromVault();
     void hydrateCloudDrafts(activeSlot);
     void refreshStories(activeSlot);
+    const drainShellActionQueue = () => {
+      if (!isTauriRuntime()) return;
+      void import("../lib/ipc")
+        .then(async (m) => {
+          const items = await m.takePendingShellAction();
+          // Always append to the shared module queue regardless of component lifetime
+          // because Rust has already popped these items.
+          m.enqueueShellActions(items);
+        })
+        .catch(() => {});
+    };
+
     void syncPasscodeWithBackend().then((st) => {
       if (destroyed) return;
       passcodeState = {
@@ -243,10 +321,39 @@
       if (st.corrupt || (st.enabled && !initialUnlocked)) {
         appLocked = true;
       }
+      passcodeReady = true;
     });
     window.addEventListener("focus", refresh);
+    let unlistenShellAction: (() => void) | null = null;
+    let unsubscribeShellQueue: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void import("../lib/ipc").then((m) => {
+        if (destroyed) return;
+        unsubscribeShellQueue = m.subscribeShellActionQueue(() => {
+          if (!destroyed) shellQueueTick += 1;
+        });
+      });
+      // Subscribe BEFORE the initial drain so actions dispatched during mount are never missed.
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen("shell-action-pending", () => drainShellActionQueue()),
+        )
+        .then((unlisten) => {
+          if (destroyed) {
+            unlisten();
+            return;
+          }
+          unlistenShellAction = unlisten;
+          drainShellActionQueue();
+        })
+        .catch(() => {
+          drainShellActionQueue();
+        });
+    }
     return () => {
       window.removeEventListener("focus", refresh);
+      unlistenShellAction?.();
+      unsubscribeShellQueue?.();
       for (const entry of cloudDraftTimers.values()) {
         clearTimeout(entry.timer);
         entry.flush();
@@ -352,8 +459,121 @@
   let loading = $state(false);
   let error = $state("");
   let activeId = $state<number | null>(null);
+  let splitPeerId = $state<number | null>(null);
+  let splitWidth = $state(420);
+  let splitDragging = $state(false);
   let online = $state(true);
   let chat = $state<ReturnType<typeof Chat>>();
+  let splitChat = $state<ReturnType<typeof Chat>>();
+
+  const quickChatIds = $derived(prefs.quickChatsBarPeersBySlot[activeSlot] ?? []);
+  const quickChatDialogs = $derived.by(() => {
+    if (quickChatIds.length === 0) return [] as Dialog[];
+    const byId = new Map<number, Dialog>();
+    for (const d of dialogs) byId.set(d.id, d);
+    const out: Dialog[] = [];
+    for (const id of quickChatIds) {
+      const d = byId.get(id);
+      if (d) out.push(d);
+    }
+    return out;
+  });
+
+  const splitDialog = $derived(
+    splitPeerId !== null && splitPeerId !== activeId
+      ? dialogs.find((d) => d.id === splitPeerId) ?? null
+      : null,
+  );
+
+  function toggleQuickChat(dialog: Dialog) {
+    const slotKey = activeSlot;
+    const prev = prefs.quickChatsBarPeersBySlot[slotKey] ?? [];
+    const next = prev.includes(dialog.id)
+      ? prev.filter((id) => id !== dialog.id)
+      : [...prev, dialog.id].slice(0, 24);
+    prefs.quickChatsBarPeersBySlot = { ...prefs.quickChatsBarPeersBySlot, [slotKey]: next };
+    saveSettings();
+  }
+
+  function removeQuickChat(peerId: number) {
+    const slotKey = activeSlot;
+    const prev = prefs.quickChatsBarPeersBySlot[slotKey] ?? [];
+    if (!prev.includes(peerId)) return;
+    prefs.quickChatsBarPeersBySlot = {
+      ...prefs.quickChatsBarPeersBySlot,
+      [slotKey]: prev.filter((id) => id !== peerId),
+    };
+    saveSettings();
+  }
+
+  function reorderQuickChats(orderedIds: number[]) {
+    const slotKey = activeSlot;
+    const existing = prefs.quickChatsBarPeersBySlot[slotKey] ?? [];
+    const existingSet = new Set(existing);
+    // Only reorder IDs that already belong to this slot and preserve any saved
+    // peers whose dialogs have not loaded yet.
+    const validReordered: number[] = [];
+    for (const id of orderedIds) {
+      if (existingSet.has(id) && !validReordered.includes(id)) {
+        validReordered.push(id);
+      }
+    }
+    const reorderedSet = new Set(validReordered);
+    let cursor = 0;
+    const merged = existing.map((id) => (reorderedSet.has(id) ? validReordered[cursor++] : id));
+    prefs.quickChatsBarPeersBySlot = {
+      ...prefs.quickChatsBarPeersBySlot,
+      [slotKey]: merged.slice(0, 24),
+    };
+    saveSettings();
+  }
+
+  function openSplitChat(dialog: Dialog) {
+    if (winW < 920) {
+      showToast("Расширьте окно (от 920 px), чтобы открыть второй чат рядом", "info");
+      open(dialog);
+      return;
+    }
+    if (activeId === null) {
+      open(dialog);
+      return;
+    }
+    if (dialog.id === activeId) return;
+    splitPeerId = dialog.id;
+  }
+
+  function swapSplitChat() {
+    if (!splitDialog || activeId === null) return;
+    const prevPrimary = activeId;
+    const nextPrimary = splitDialog;
+    splitPeerId = prevPrimary;
+    open(nextPrimary);
+  }
+
+  let splitDragStartX = 0;
+  let splitDragStartW = 420;
+  function splitDragStart(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    splitDragging = true;
+    splitDragStartX = event.clientX;
+    splitDragStartW = effectiveSplitW;
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  }
+  function splitDragMove(event: PointerEvent) {
+    if (!splitDragging) return;
+    const delta = splitDragStartX - event.clientX;
+    splitWidth = Math.max(320, Math.min(720, Math.round(splitDragStartW + delta)));
+  }
+  function splitDragEnd(event: PointerEvent) {
+    if (!splitDragging) return;
+    splitDragging = false;
+    try {
+      (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
 
   /** Unsent texts by chat, kept for this computer only. */
   /** The "Экономия памяти" window. */
@@ -1543,6 +1763,12 @@
   let updaterInterval: ReturnType<typeof setInterval> | null = null;
 
   $effect(() => {
+    if (whatsNewRelease) {
+      void WhatsNewModalLazy.load();
+    }
+  });
+
+  $effect(() => {
     const pending = pendingWhatsNewVersion;
     if (!pending || destroyed || appLocked || settings || saver || whatsNewRelease) return;
     pendingWhatsNewVersion = null;
@@ -2037,8 +2263,22 @@
       Math.max(COMPACT_W, sidebarBudget(winW, dockId !== null) - MIN_CHAT_W),
     ),
   );
+  const SPLIT_GRIP_W = 6;
   const compact = $derived(sidebarW <= COMPACT_W);
   const floating = $derived(!compact && winW >= 680);
+  const renderedSidebarW = $derived(
+    forumSidebarOpen && activeForum?.mode === "ready" ? forumSidebarW : sidebarW,
+  );
+  const stageWidth = $derived(
+    Math.max(0, sidebarBudget(winW, dockId !== null) - renderedSidebarW),
+  );
+  const maxSplitW = $derived(Math.max(MIN_CHAT_W, stageWidth - MIN_CHAT_W - SPLIT_GRIP_W));
+  const splitVisible = $derived(
+    Boolean(splitDialog && winW >= 920 && stageWidth >= 2 * MIN_CHAT_W + SPLIT_GRIP_W),
+  );
+  const effectiveSplitW = $derived(
+    Math.max(MIN_CHAT_W, Math.min(splitWidth, maxSplitW)),
+  );
 
   const normalizedStories = $derived.by(() => {
     if (storiesGroups.length === 0) return storiesGroups;
@@ -2533,14 +2773,15 @@
    * of waiting for the network. Nothing is marked read.
    */
   async function prefetch() {
-    if (destroyed || !prefs.prefetchChats) return;
+    if (destroyed || !prefs.prefetchChats || !pageVisible()) return;
     const job = startAccountJob(activeSlot);
     const top = dialogs.filter((dialog) => !dialog.archived).slice(0, PREFETCH_CHATS);
     if (top.length === 0) return;
     if (top.length > 1 && !(await waitPrefetch(PREFETCH_INITIAL_DELAY_MS, job))) return;
     for (let i = 0; i < top.length; i += 1) {
-      if (destroyed || !accountJobIsCurrent(job)) return;
+      if (destroyed || !prefs.prefetchChats || !pageVisible() || !accountJobIsCurrent(job)) return;
       if (i > 0 && !(await waitPrefetch(PREFETCH_STAGGER_MS, job))) return;
+      if (destroyed || !prefs.prefetchChats || !pageVisible() || !accountJobIsCurrent(job)) return;
       const dialog = top[i];
       try {
         await api.prefetchHistory(dialog.id, PREFETCH_PAGE, activeSlot);
@@ -2678,6 +2919,7 @@
     closeMenu();
     closeOverlays();
     activeId = null;
+    splitPeerId = null;
     dialogs = [];
     foldersGen++;
     folders = [];
@@ -2831,6 +3073,22 @@
   }
   $effect(() => {
     api.setUnread(unreadTotal, activeSlot).catch(() => {});
+  });
+  $effect(() => {
+    if (!isTauriRuntime()) return;
+    const eff = effectivePrivacy(privacy, activeSlot);
+    const ghostOn = Boolean(eff && (eff.ghostRead || eff.ghostOnline || eff.ghostTyping));
+    const streamerOn = Boolean(prefs.streamerMode || privacy?.streamerMode);
+    const list = accounts.length > 0
+      ? accounts.map((a) => ({
+          slot: a.slot,
+          name: sanitizeDisplayLabel(a.name || a.username || a.slot),
+          unread: a.slot === activeSlot ? unreadTotal : (a.unread ?? 0),
+        }))
+      : [{ slot: activeSlot, name: sanitizeDisplayLabel(me.name || me.username || activeSlot), unread: unreadTotal }];
+    void import("../lib/ipc")
+      .then((m) => m.syncTrayMenu(list, activeSlot, ghostOn, streamerOn))
+      .catch(() => {});
   });
 
   function patchStoryMeta(peerId: number, fields: { archived?: boolean; muted?: boolean }) {
@@ -3238,7 +3496,10 @@
     // or no-op batches leave the list untouched).
     if (list && listDirty) dialogs = list;
     // One chat batch: the open chat rebuilds its message list once, not per event.
-    if (chatEvents.length) chat?.receiveBatch(chatEvents);
+    if (chatEvents.length) {
+      chat?.receiveBatch(chatEvents);
+      splitChat?.receiveBatch(chatEvents);
+    }
   }
 
   function handleEvent(
@@ -3687,6 +3948,23 @@
       !event.ctrlKey &&
       !event.metaKey &&
       !event.shiftKey &&
+      /^[1-9]$/.test(event.key)
+    ) {
+      if (modalOpen()) return;
+      const idx = Number.parseInt(event.key, 10) - 1;
+      const target = prefs.quickChatsBarEnabled ? quickChatDialogs[idx] : undefined;
+      if (target) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        open(target);
+        return;
+      }
+    }
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
       (event.key === "ArrowUp" || event.key === "ArrowDown")
     ) {
       if (modalOpen()) return;
@@ -3947,6 +4225,9 @@
       {online}
       onopennetwork={() => openOverlay("settings", "memory")}
       onopen={open}
+      onopensplit={openSplitChat}
+      {quickChatIds}
+      ontogglequickchat={toggleQuickChat}
       onend={() => loadPage(false)}
       onmenu={() => openOverlay("drawer")}
       updateBadge={updater.hasBadge}
@@ -4012,6 +4293,21 @@
     {/if}
   </aside>
   <section>
+    {#if prefs.quickChatsBarEnabled && quickChatDialogs.length > 0}
+      <QuickChatsDock
+        dialogs={quickChatDialogs}
+        {activeId}
+        splitId={splitVisible ? splitDialog?.id ?? null : null}
+        slot={activeSlot}
+        showNames={prefs.quickChatsBarShowNames}
+        onopen={open}
+        onopensplit={openSplitChat}
+        onremove={removeQuickChat}
+        onreorder={reorderQuickChats}
+      />
+    {/if}
+    <div class="stage-panes">
+    <div class="primary-pane">
     {#if active}
       {#if possibleForum !== null && (!activeForum || activeForum.mode === "loading" || activeForum.mode === "error")}
         <div class="forum-discovery">
@@ -4139,6 +4435,110 @@
         onopenchat={openChat}
       />
     {/if}
+    </div>
+    {#if splitVisible && splitDialog}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <div
+        class="split-grip"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Ширина второго чата"
+        aria-valuenow={effectiveSplitW}
+        aria-valuemin={MIN_CHAT_W}
+        aria-valuemax={maxSplitW}
+        tabindex="0"
+        onpointerdown={splitDragStart}
+        onpointermove={splitDragMove}
+        onpointerup={splitDragEnd}
+        onpointercancel={splitDragEnd}
+        onkeydown={(e) => {
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            splitWidth = Math.min(maxSplitW, effectiveSplitW + 24);
+          } else if (e.key === "ArrowRight") {
+            e.preventDefault();
+            splitWidth = Math.max(MIN_CHAT_W, effectiveSplitW - 24);
+          } else if (e.key === "Home") {
+            e.preventDefault();
+            splitWidth = MIN_CHAT_W;
+          } else if (e.key === "End") {
+            e.preventDefault();
+            splitWidth = maxSplitW;
+          }
+        }}
+      ></div>
+      <div class="split-pane" style:width="{effectiveSplitW}px" data-testid="split-chat-pane">
+        <div class="split-pane-bar">
+          <span class="split-pane-label streamer-mask">
+            <Icon name="layers" size={13} />
+            <span>{sanitizeDisplayLabel(splitDialog.title)}</span>
+          </span>
+          <div class="split-pane-actions">
+            <button
+              type="button"
+              class="split-pane-btn"
+              title="Поменять чаты местами"
+              aria-label="Поменять чаты местами"
+              onclick={swapSplitChat}
+            >
+              <Icon name="refresh" size={13} />
+            </button>
+            <button
+              type="button"
+              class="split-pane-btn"
+              title="Закрыть второй чат"
+              aria-label="Закрыть второй чат"
+              onclick={() => (splitPeerId = null)}
+            >
+              <Icon name="close" size={13} />
+            </button>
+          </div>
+        </div>
+        <div class="split-pane-body">
+          {#key `split:${activeSlot}:${splitDialog.id}:${chatEpoch}`}
+            {@const mountedSlot = activeSlot}
+            {@const mountedPeer = splitDialog.id}
+            <Chat
+              bind:this={splitChat}
+              dialog={splitDialog}
+              slot={activeSlot}
+              appSettings={privacy}
+              onsettingsUpdated={(next) => (privacy = next)}
+              selfName={me.name}
+              selfUsername={me.username}
+              {mentionLookup}
+              {now}
+              typing={typing[splitDialog.id] ?? null}
+              {otherUnreadCount}
+              onnextunread={openNextUnread}
+              {onread}
+              {onsent}
+              oninfo={() => ((infoId = splitDialog.id), (infoProfile = false))}
+              onclean={() => {
+                cleanerPeerId = splitDialog.id;
+                cleanerOpen = true;
+              }}
+              onforward={(ids, dropAuthor) => {
+                if (accounts.length === 0) void loadAccounts();
+                forwarding = { from: splitDialog.id, ids, dropAuthor };
+              }}
+              onopensettings={(tab) => {
+                closeOverlays();
+                settingsInitialTab = tab;
+                settings = true;
+              }}
+              onopenchat={openChat}
+              initialDraft={drafts[forumDraftKey(activeSlot, splitDialog.id, null)] ?? ""}
+              jumpTo={null}
+              onjumped={() => {}}
+              ondraft={(text, update) =>
+                saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? null)}
+            />
+          {/key}
+        </div>
+      </div>
+    {/if}
+    </div>
   </section>
   {#if dockId !== null && InfoPanelLazy.current}
     {@const InfoPanel = InfoPanelLazy.current}
@@ -4594,6 +4994,8 @@
         hasConsumedCompletion={(token) => updater.hasConsumedCompletion(token)}
         onCompletionConsumed={(token) => updater.markCompletionConsumed(token)}
         onDownload={() => void updater.startDownload(true)}
+        onCancel={() => void updater.cancelDownload()}
+        onSkip={() => updater.skipCurrentUpdate()}
         onInstall={() => void updater.installNow()}
         onRetry={() => void updater.retry()}
         onOpenWhatsNew={(ver, notes) => {
@@ -4804,7 +5206,8 @@
   />
 {/if}
 
-{#if whatsNewRelease}
+{#if whatsNewRelease && WhatsNewModalLazy.current}
+  {@const WhatsNewModal = WhatsNewModalLazy.current}
   <WhatsNewModal
     release={whatsNewRelease}
     motion={prefs.highQuality && isProgressMotionAllowed()}
@@ -4819,6 +5222,16 @@
       openOverlay("settings", "appearance");
     }}
   />
+{:else if whatsNewRelease && WhatsNewModalLazy.error}
+  <div class="whats-new-err-backdrop" role="dialog" aria-modal="true" aria-label="Ошибка загрузки окна «Что нового»">
+    <div class="whats-new-err-card">
+      <p>Не удалось загрузить окно «Что нового».</p>
+      <div class="whats-new-err-actions">
+        <button type="button" onclick={() => void WhatsNewModalLazy.load()}>Повторить</button>
+        <button type="button" onclick={() => (whatsNewRelease = null)}>Закрыть</button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 {#if quickSwitcherOpen && QuickSwitcherModalLazy.current}
@@ -5156,11 +5569,128 @@
     isolation: isolate;
     min-width: 0;
     min-height: 0;
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
     background: var(--chat-bg);
     transition:
       border-radius 280ms cubic-bezier(0.22, 1, 0.36, 1),
       border-color 260ms ease;
+  }
+
+  .stage-panes {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .primary-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .split-grip {
+    flex-shrink: 0;
+    width: 6px;
+    cursor: col-resize;
+    position: relative;
+    background: transparent;
+    z-index: 5;
+  }
+
+  .split-grip::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 2px;
+    width: 1px;
+    background: var(--contour-edge, var(--border));
+    transition: width 120ms ease, background-color 120ms ease;
+  }
+
+  .split-grip:hover::after,
+  .split-grip:focus-visible::after {
+    width: 3px;
+    left: 1px;
+    background: var(--accent);
+  }
+
+  .split-pane {
+    flex-shrink: 0;
+    min-width: 320px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+    background: var(--chat-bg);
+  }
+
+  .split-pane-bar {
+    flex-shrink: 0;
+    height: 32px;
+    padding: 0 8px 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid var(--contour-edge, var(--border));
+    background: color-mix(in srgb, var(--bg-elevated, var(--bg)) 78%, transparent);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .split-pane-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .split-pane-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .split-pane-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .split-pane-btn:hover {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--text);
+  }
+
+  .split-pane-body {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
   }
 
   .forum-discovery {
@@ -6125,5 +6655,35 @@
   .streamer-pill:focus-visible {
     outline: 2px solid var(--focus-ring, var(--accent));
     outline-offset: 2px;
+  }
+
+  .whats-new-err-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal, 60);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--backdrop-scrim, rgba(8, 12, 20, 0.56));
+    backdrop-filter: blur(10px);
+  }
+
+  .whats-new-err-card {
+    max-width: 340px;
+    padding: 18px 20px;
+    border-radius: 16px;
+    border: 1px solid var(--contour-edge, var(--border));
+    background: var(--glass-bg-elevated, var(--bg-raised));
+    color: var(--text);
+    box-shadow: var(--glass-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .whats-new-err-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
 </style>

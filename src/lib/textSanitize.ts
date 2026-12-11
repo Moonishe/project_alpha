@@ -107,25 +107,29 @@ const SUPPLEMENTARY_COMBINING_RE = /\p{M}/u;
 
 /** O(N) zero-allocation check for combining marks, Zalgo, bidi overrides, oversized glyphs, or invisible filler floods. */
 export function hasZalgoOrControl(text: string): boolean {
+  let hasSupplementary = false;
   for (let i = 0; i < text.length; i++) {
     const cu = text.charCodeAt(i);
     if (isFastSuspectBmp(cu)) {
       return true;
     }
     if (cu >= 0xd800 && cu <= 0xdbff && i + 1 < text.length) {
-      const cp = text.codePointAt(i)!;
-      if (
-        (cp >= 0x12000 && cp <= 0x1467f) ||
-        (cp >= 0x1d165 && cp <= 0x1d1ad) ||
-        (cp >= 0xe0000 && cp <= 0xe01ef) ||
-        SUPPLEMENTARY_COMBINING_RE.test(text.slice(i, i + 2))
-      ) {
-        return true;
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        const cp = text.codePointAt(i)!;
+        if (
+          (cp >= 0x12000 && cp <= 0x1467f) ||
+          (cp >= 0x1d165 && cp <= 0x1d1ad) ||
+          (cp >= 0xe0000 && cp <= 0xe01ef)
+        ) {
+          return true;
+        }
+        hasSupplementary = true;
+        i++;
       }
-      i++;
     }
   }
-  return false;
+  return hasSupplementary && SUPPLEMENTARY_COMBINING_RE.test(text);
 }
 
 const EMPTY_ENTITIES: readonly { offset: number; length: number }[] = [];
@@ -145,7 +149,7 @@ export function sanitizeTextWithEntities<T extends { offset: number; length: num
   }
 
   const len = text.length;
-  const shift = new Int32Array(len + 1);
+  const shift = entities.length > 0 ? new Int32Array(len + 1) : null;
   let out = "";
   let markRun = 0;
   let zwjRun = 0;
@@ -159,8 +163,10 @@ export function sanitizeTextWithEntities<T extends { offset: number; length: num
     const step = cp > 0xffff ? 2 : 1;
     const ch = text.slice(i, i + step);
 
-    shift[i] = out.length;
-    if (step === 2) shift[i + 1] = out.length;
+    if (shift) {
+      shift[i] = out.length;
+      if (step === 2) shift[i + 1] = out.length;
+    }
 
     if (isControlOrZeroWidth(cp)) {
       i += step;
@@ -226,9 +232,9 @@ export function sanitizeTextWithEntities<T extends { offset: number; length: num
 
     i += step;
   }
-  shift[len] = out.length;
+  if (shift) shift[len] = out.length;
 
-  if (entities.length === 0) {
+  if (!shift || entities.length === 0) {
     return { text: out, entities: entities as T[] };
   }
 

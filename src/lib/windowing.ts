@@ -6,4 +6,4 @@
 export const EST_ROW_H = 72;
 
 /** Extra pixels mounted above and below the viewport. */
-export const OVERSCAN_PX = 1200;
+export const OVERSCAN_PX = 1080;

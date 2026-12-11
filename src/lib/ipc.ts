@@ -2525,7 +2525,7 @@ function evictAvatars(): void {
   }
 }
 
-/** Evicts all unreferenced (`refs === 0`) cached avatars and revokes their blob URLs. */
+/** Evicts all unreferenced (`refs === 0`) cached avatars and picker thumb URLs. */
 export function evictUnreferencedAvatars(): number {
   let evicted = 0;
   for (const [key, entry] of avatarCache) {
@@ -2534,6 +2534,7 @@ export function evictUnreferencedAvatars(): number {
     revokeBlobUrl(entry.url);
     evicted += 1;
   }
+  pickerThumbUrls.clear();
   return evicted;
 }
 
@@ -2998,10 +2999,8 @@ export function acquireMessageFileUrl(
       })
       .finally(() => {
         onProgress.onmessage = () => {};
-        if (
-          fileProgress.get(flightKey) === capturedProgressEntry &&
-          capturedProgressEntry.listeners.size === 0
-        ) {
+        capturedProgressEntry.listeners.clear();
+        if (fileProgress.get(flightKey) === capturedProgressEntry) {
           fileProgress.delete(flightKey);
         }
       });
@@ -3024,7 +3023,7 @@ export function acquireMessageFileUrl(
   const release = () => {
     if (released) return;
     released = true;
-    if (onprogress) capturedProgress.listeners.delete(consumerToken);
+    capturedProgress.listeners.delete(consumerToken);
     if (
       capturedEntry.settled &&
       capturedProgress.listeners.size === 0 &&
@@ -3167,4 +3166,71 @@ export function cleanerCancel(expectedSlot?: string): Promise<void> {
 
 export function setRecordingAudioMute(muted: boolean): Promise<void> {
   return invoke<void>("set_recording_audio_mute", { muted });
+}
+
+export type ShellActionEvent =
+  | { kind: "open_saved" }
+  | { kind: "switch_account"; slot: string }
+  | { kind: "toggle_ghost" }
+  | { kind: "toggle_streamer" };
+
+export function syncTrayMenu(
+  accounts: Array<{ slot: string; name: string; unread: number }>,
+  activeSlot: string,
+  ghostMode: boolean,
+  streamerMode: boolean,
+): Promise<void> {
+  return invoke<void>("sync_tray_menu", {
+    accounts,
+    activeSlot,
+    ghostMode,
+    streamerMode,
+  });
+}
+
+/** Module-level FIFO queue, drain lock & listener surviving Main.svelte remounts across account switches. */
+export const pendingShellActionsQueue: ShellActionEvent[] = [];
+const shellActionQueueListeners = new Set<() => void>();
+let shellActionDrainOwner = false;
+
+function notifyShellActionQueue(): void {
+  for (const fn of shellActionQueueListeners) fn();
+}
+
+export function enqueueShellActions(items: readonly ShellActionEvent[] | null | undefined): void {
+  if (!Array.isArray(items) || items.length === 0) return;
+  pendingShellActionsQueue.push(...items);
+  if (pendingShellActionsQueue.length > 128) {
+    pendingShellActionsQueue.splice(0, pendingShellActionsQueue.length - 128);
+  }
+  notifyShellActionQueue();
+}
+
+export function requeueShellActionFront(action: ShellActionEvent): void {
+  pendingShellActionsQueue.unshift(action);
+  if (pendingShellActionsQueue.length > 128) pendingShellActionsQueue.splice(128);
+}
+
+export function tryAcquireShellActionDrain(): boolean {
+  if (shellActionDrainOwner) return false;
+  shellActionDrainOwner = true;
+  return true;
+}
+
+export function releaseShellActionDrain(): void {
+  shellActionDrainOwner = false;
+  if (pendingShellActionsQueue.length > 0) {
+    notifyShellActionQueue();
+  }
+}
+
+export function subscribeShellActionQueue(listener: () => void): () => void {
+  shellActionQueueListeners.add(listener);
+  return () => {
+    shellActionQueueListeners.delete(listener);
+  };
+}
+
+export function takePendingShellAction(): Promise<ShellActionEvent[]> {
+  return invoke<ShellActionEvent[]>("take_pending_shell_action");
 }

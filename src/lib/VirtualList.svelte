@@ -1,6 +1,8 @@
 <script lang="ts" generics="T">
   import { onDestroy, untrack, type Snippet } from "svelte";
   import { overscroll } from "./liquidGlass";
+  import { settings as prefs } from "./settings.svelte";
+  import { smoothWheel } from "./smoothScroll";
 
   // Fixed-height rows: only the rows in view (plus a small margin) exist in
   // the DOM, so the list costs the same with 50 items or 50 000.
@@ -19,7 +21,8 @@
     onend?: () => void;
   } = $props();
 
-  const OVERSCAN = 8;
+  const OVERSCAN = 4;
+  const LOAD_MORE_MARGIN = 12;
 
   let viewport = $state<HTMLDivElement>();
   let scrollTop = $state(0);
@@ -62,7 +65,7 @@
   let lastEndLen = -1;
   $effect(() => {
     const len = items.length;
-    const nearEnd = height > 0 && last >= len - OVERSCAN;
+    const nearEnd = height > 0 && last >= len - LOAD_MORE_MARGIN;
     if (nearEnd && (!wasNearEnd || len !== lastEndLen)) {
       wasNearEnd = true;
       lastEndLen = len;
@@ -109,6 +112,7 @@
   class="viewport"
   bind:this={viewport}
   onscroll={scheduleScroll}
+  use:smoothWheel={{ enabled: prefs.smoothWheelScroll, speed: prefs.smoothWheelSpeed }}
 >
   <div class="spacer" use:overscroll={{ scroller: viewport }} style:height="{totalHeight}px">
     <div class="rows" class:scrolling={isScrolling} style:transform="translateY({first * rowHeight}px)">

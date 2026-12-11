@@ -59,6 +59,7 @@
   const cacheSlot = $derived(slot ?? getCurrentAccountSlot());
   const cacheState = $derived(preserved ? null : messageCacheState(cacheSlot, message.peerId, message.id));
   let loadSeq = 0;
+  let suppressAutoplayOnce = false;
   const allowSession = $derived(!message.ephemeral && !message.deleted);
   const canPip = $derived(
     Boolean(
@@ -229,6 +230,12 @@
     try {
       await openRoundWindow(settings.floatingRoundScale, payload);
       roundPlayback.confirmHandoff(handedOff.generation);
+      const activeSess = roundPlayback.session;
+      if (!destroyed && video && matchesSession(activeSess) && activeSess.owner === "floating") {
+        // Release the inline video decoder while the floating window owns playback
+        // so WebView2 does not retain two decoded 640x640 round video pipelines.
+        releaseVideo(video);
+      }
     } catch {
       const rolledBack = roundPlayback.rollback(handedOff.generation);
       if (rolledBack && !destroyed && video && src && active) {
@@ -273,13 +280,19 @@
 
     position = pos;
     if (video && src) {
-      video.currentTime = pos;
       video.volume = vol;
-      if (resumeIfPlaying && wasPlaying && active) {
-        video.play().catch(() => {});
+      if (!video.getAttribute("src")) {
+        suppressAutoplayOnce = !(resumeIfPlaying && wasPlaying && active);
+        video.src = src;
+        video.load();
       } else {
-        video.pause();
-        playing = false;
+        video.currentTime = pos;
+        if (resumeIfPlaying && wasPlaying && active) {
+          video.play().catch(() => {});
+        } else {
+          video.pause();
+          playing = false;
+        }
       }
     }
   }
@@ -806,7 +819,11 @@
             if (video.currentTime === 0 && position > 0) video.currentTime = position;
             // Only play if still the active round (another may have taken over
             // while the file loaded).
-            if (active && pageVisible() && !isFloatingOwner()) video.play().catch(() => {});
+            if (suppressAutoplayOnce) {
+              suppressAutoplayOnce = false;
+            } else if (active && pageVisible() && !isFloatingOwner()) {
+              video.play().catch(() => {});
+            }
           }
         }}
         onerror={() => {

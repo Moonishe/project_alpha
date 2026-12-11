@@ -60,6 +60,9 @@
     online,
     onopennetwork,
     onopen,
+    onopensplit,
+    quickChatIds = [],
+    ontogglequickchat,
     onend,
     onmenu,
     updateBadge = false,
@@ -100,6 +103,9 @@
     onopenstory,
   }: {
     onpin: (dialog: Dialog) => void;
+    onopensplit?: (dialog: Dialog) => void;
+    quickChatIds?: readonly number[];
+    ontogglequickchat?: (dialog: Dialog) => void;
     onpinfolder?: (folderId: number, dialog: Dialog, pinned: boolean) => void;
     onunread: (dialog: Dialog) => void;
     onarchive: (dialog: Dialog) => void;
@@ -1795,8 +1801,21 @@
     const pinnedInScope = capturedFolder
       ? (capturedFolder.pinnedPeers?.includes(dialog.id) ?? false)
       : dialog.pinned;
+    const inQuickDock = quickChatIds.includes(dialog.id);
     openMenu(event, [
       { label: "Открыть", icon: "open", action: () => onopen(dialog) },
+      ...(onopensplit
+        ? [{ label: "Открыть чат рядом", icon: "layers" as const, action: () => onopensplit(dialog) }]
+        : []),
+      ...(ontogglequickchat
+        ? [
+            {
+              label: inQuickDock ? "Убрать из быстрой панели" : "В быструю панель",
+              icon: inQuickDock ? ("unpin" as const) : ("pin" as const),
+              action: () => ontogglequickchat(dialog),
+            },
+          ]
+        : []),
       ...(!capturedFolder || onpinfolder
         ? [
             {

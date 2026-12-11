@@ -314,6 +314,12 @@ type Stored = {
   showMentionAvatars: boolean;
   audioCrossfadeMs: AudioCrossfadeMs;
   touchRippleFx: boolean;
+  // Wave 8 (MawGram adaptations: smooth wheel scroll, Quick Chats Dock).
+  smoothWheelScroll: boolean;
+  smoothWheelSpeed: number;
+  quickChatsBarEnabled: boolean;
+  quickChatsBarShowNames: boolean;
+  quickChatsBarPeersBySlot: Record<string, number[]>;
 };
 
 export const REACTIONS_TOTAL_MODES = ["off", "heart", "number"] as const;
@@ -523,6 +529,11 @@ const DEFAULTS: Stored = {
   showMentionAvatars: false,
   audioCrossfadeMs: 0,
   touchRippleFx: false,
+  smoothWheelScroll: true,
+  smoothWheelSpeed: 1.0,
+  quickChatsBarEnabled: true,
+  quickChatsBarShowNames: true,
+  quickChatsBarPeersBySlot: {},
 };
 
 const SIZES: readonly TextSize[] = ["small", "normal", "large"];
@@ -628,6 +639,9 @@ const BOOL_KEYS = [
   "showOwedRings",
   "showMentionAvatars",
   "touchRippleFx",
+  "smoothWheelScroll",
+  "quickChatsBarEnabled",
+  "quickChatsBarShowNames",
 ] as const;
 
 function pickEnum<T extends string>(raw: unknown, allowed: readonly T[], fallback: T): T {
@@ -958,6 +972,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
     linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
     photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
     neuralTyping: { ...DEFAULT_NEURAL_TYPING },
+    quickChatsBarPeersBySlot: {},
   };
   out.textSize = pickEnum(raw.textSize, SIZES, DEFAULTS.textSize);
   if (typeof raw.textScalePct === "number" && Number.isFinite(raw.textScalePct)) {
@@ -1150,6 +1165,22 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   out.neuralTyping = loadNeuralTyping(raw.neuralTyping);
   if (typeof raw.groqApiKey === "string" && raw.groqApiKey.length <= 256) {
     out.groqApiKey = raw.groqApiKey.trim();
+  }
+  out.smoothWheelSpeed = Math.round(pickNum(raw.smoothWheelSpeed, 0.5, 2.0, DEFAULTS.smoothWheelSpeed) * 20) / 20;
+  if (raw.quickChatsBarPeersBySlot && typeof raw.quickChatsBarPeersBySlot === "object" && !Array.isArray(raw.quickChatsBarPeersBySlot)) {
+    const map: Record<string, number[]> = {};
+    for (const [slotKey, list] of Object.entries(raw.quickChatsBarPeersBySlot as Record<string, unknown>)) {
+      if (typeof slotKey !== "string" || slotKey.length > 64 || !Array.isArray(list)) continue;
+      const uniq: number[] = [];
+      for (const id of list) {
+        if (typeof id === "number" && Number.isSafeInteger(id) && !uniq.includes(id)) {
+          uniq.push(id);
+          if (uniq.length >= 24) break;
+        }
+      }
+      if (uniq.length > 0) map[slotKey] = uniq;
+    }
+    out.quickChatsBarPeersBySlot = map;
   }
   if (typeof raw.voicePlaybackRate === "number" && [0.75, 1, 1.25, 1.5, 1.75, 2].includes(raw.voicePlaybackRate)) {
     out.voicePlaybackRate = raw.voicePlaybackRate;
@@ -1634,6 +1665,7 @@ export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
     linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
     photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
     neuralTyping: { ...DEFAULT_NEURAL_TYPING },
+    quickChatsBarPeersBySlot: {},
   };
 }
 
@@ -1663,6 +1695,9 @@ export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"
     linkGuardAllowlist: [...settings.linkGuardAllowlist],
     photoPickerCustomFolders: [...settings.photoPickerCustomFolders],
     neuralTyping: { ...settings.neuralTyping },
+    quickChatsBarPeersBySlot: Object.fromEntries(
+      Object.entries(settings.quickChatsBarPeersBySlot).map(([k, v]) => [k, [...v]]),
+    ),
     // Redact sensitive API token from portable backups.
     groqApiKey: "",
   };

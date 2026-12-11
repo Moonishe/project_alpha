@@ -275,18 +275,21 @@ describe("acquireMessageFileUrl shared flight and cancellation", () => {
     expect(callsOf("cancel_download")).toHaveLength(0);
   });
 
-  it("deletes the fileProgress entry when release() runs after a settled acquireMessageFileUrl with onprogress", async () => {
+  it("deletes the fileProgress entry immediately when acquireMessageFileUrl settles and keeps release() idempotent", async () => {
     const activeDownload = deferredInvoke<string>("message_file");
     const progress: number[] = [];
+    const deleteSpy = vi.spyOn(Map.prototype, "delete");
     const flight = acquireMessageFileUrl(7, 777, (b) => progress.push(b), "A");
 
     activeDownload.resolve("settled.mp4");
     await expect(flight.promise).resolves.toBe("settled.mp4");
     await Promise.resolve();
 
-    const deleteSpy = vi.spyOn(Map.prototype, "delete");
-    flight.release();
     expect(deleteSpy).toHaveBeenCalledWith("A:f:7:777");
+
+    deleteSpy.mockClear();
+    flight.release();
+    expect(deleteSpy).not.toHaveBeenCalledWith("A:f:7:777");
 
     deleteSpy.mockClear();
     flight.release();

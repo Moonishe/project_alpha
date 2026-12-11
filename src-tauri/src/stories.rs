@@ -364,29 +364,40 @@ fn prune_stories_dir(dir: &std::path::Path, max_files: usize) {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let ext = p.extension().and_then(|s| s.to_str())?;
-            if !matches!(ext, "jpg" | "mp4" | "webm") {
-                return None;
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, PathBuf)>> =
+        std::collections::BinaryHeap::with_capacity(max_files.saturating_add(1));
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !matches!(ext, "jpg" | "mp4" | "webm") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || crate::tg::is_link(&meta) {
+            continue;
+        }
+        if max_files == 0 {
+            let _ = std::fs::remove_file(p);
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if newest.len() < max_files {
+            newest.push(std::cmp::Reverse((mtime, p)));
+        } else if newest
+            .peek()
+            .is_some_and(|std::cmp::Reverse((oldest, _))| mtime > *oldest)
+        {
+            if let Some(std::cmp::Reverse((_, evicted))) = newest.pop() {
+                let _ = std::fs::remove_file(evicted);
             }
-            let meta = std::fs::symlink_metadata(&p).ok()?;
-            if !meta.is_file() || crate::tg::is_link(&meta) {
-                return None;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            Some((mtime, p))
-        })
-        .collect();
-    if files.len() <= max_files {
-        return;
-    }
-    files.sort_by_key(|(t, _)| *t);
-    let drop_n = files.len() - max_files;
-    for (_, p) in files.into_iter().take(drop_n) {
-        let _ = std::fs::remove_file(p);
+            newest.push(std::cmp::Reverse((mtime, p)));
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 

@@ -298,12 +298,16 @@ async fn read_cached_chunk_bounded(path: &Path) -> Option<Vec<u8>> {
     if buf.is_empty() || buf.len() as u64 > CACHE_CHUNK_SIZE {
         return None;
     }
+    if buf.capacity() > buf.len().saturating_add(64 * 1024) {
+        buf.shrink_to_fit();
+    }
     Some(buf)
 }
 
 fn prune_stream_chunks_dir(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, PathBuf)>> =
+        std::collections::BinaryHeap::with_capacity(MAX_CACHED_CHUNKS.saturating_add(1));
     for e in rd.flatten() {
         let p = e.path();
         let ext = p.extension().and_then(|s| s.to_str());
@@ -324,16 +328,20 @@ fn prune_stream_chunks_dir(dir: &Path) {
             continue;
         }
         if ext == Some("bin") {
-            files.push((mtime, p));
+            if newest.len() < MAX_CACHED_CHUNKS {
+                newest.push(std::cmp::Reverse((mtime, p)));
+            } else if newest
+                .peek()
+                .is_some_and(|std::cmp::Reverse((oldest, _))| mtime > *oldest)
+            {
+                if let Some(std::cmp::Reverse((_, evicted))) = newest.pop() {
+                    let _ = std::fs::remove_file(evicted);
+                }
+                newest.push(std::cmp::Reverse((mtime, p)));
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
         }
-    }
-    if files.len() <= MAX_CACHED_CHUNKS {
-        return;
-    }
-    files.sort_by_key(|(t, _)| *t);
-    let drop_count = files.len().saturating_sub(MAX_CACHED_CHUNKS);
-    for (_, p) in files.into_iter().take(drop_count) {
-        let _ = std::fs::remove_file(p);
     }
 }
 

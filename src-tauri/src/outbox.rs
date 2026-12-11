@@ -245,8 +245,8 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         row: &rusqlite::Row<'_>,
         col: usize,
     ) -> rusqlite::Result<T> {
-        let value: String = row.get(col)?;
-        serde_json::from_str(&value).map_err(|error| {
+        let value = row.get_ref(col)?.as_str()?;
+        serde_json::from_str(value).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 col,
                 rusqlite::types::Type::Text,
@@ -308,7 +308,15 @@ fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Optio
                                     job_id = bad_id,
                                     "isolating corrupt outbox row so it cannot poison queue: {err}"
                                 );
-                                corrupt_rows.push((bad_id, format!("CORRUPT_ROW: {err}")));
+                                let mut reason = format!("CORRUPT_ROW: {err}");
+                                if reason.len() > 512 {
+                                    let mut end = 512;
+                                    while end > 0 && !reason.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    reason.truncate(end);
+                                }
+                                corrupt_rows.push((bad_id, reason));
                                 continue;
                             }
                             return Err(err);

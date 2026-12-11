@@ -4273,6 +4273,47 @@
                 {/if}
 
                 <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Плавная прокрутка колёсиком</span>
+                      <span class="pref-note">Мягкая инерция для колеса мыши без влияния на тачпад</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.smoothWheelScroll}
+                      onchange={(event) => {
+                        prefs.smoothWheelScroll = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.smoothWheelScroll} aria-hidden="true"></span>
+                  </label>
+
+                  {#if prefs.smoothWheelScroll}
+                    <div class="pref-stack compact-slider-card">
+                      <div class="range-head">
+                        <span class="pref-title">Скорость прокрутки</span>
+                        <span class="pref-note">{prefs.smoothWheelSpeed.toFixed(2)}×</span>
+                      </div>
+                      <input
+                        type="range"
+                        class="os-range"
+                        min="0.5"
+                        max="2"
+                        step="0.05"
+                        aria-label="Скорость плавной прокрутки колёсиком"
+                        value={prefs.smoothWheelSpeed}
+                        oninput={(event) => {
+                          prefs.smoothWheelSpeed = Number(event.currentTarget.value);
+                          saveSettings();
+                        }}
+                      />
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="pref-grid-2">
                   <label class="pref-row compact" class:pref-span-full={!prefs.photoPickerPlus}>
                     <span class="pref-copy">
                       <span class="pref-title">Быстрый медиа-пикер</span>
@@ -5328,6 +5369,45 @@
                   />
                 </label>
 
+              <div class="sec-divider-head">Быстрая панель чатов (Quick Chats Dock)</div>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Показывать быструю панель</span>
+                      <span class="pref-note">Закреплённые чаты над перепиской (Alt+1..9, СКМ — рядом)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      class="sr-only-input"
+                      checked={prefs.quickChatsBarEnabled}
+                      onchange={(event) => {
+                        prefs.quickChatsBarEnabled = event.currentTarget.checked;
+                        saveSettings();
+                      }}
+                    />
+                    <span class="os-switch" class:on={prefs.quickChatsBarEnabled} aria-hidden="true"></span>
+                  </label>
+
+                  {#if prefs.quickChatsBarEnabled}
+                    <label class="pref-row compact">
+                      <span class="pref-copy">
+                        <span class="pref-title">Названия чатов в доке</span>
+                        <span class="pref-note">Выключите для компактного ряда одних аватарок</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        class="sr-only-input"
+                        checked={prefs.quickChatsBarShowNames}
+                        onchange={(event) => {
+                          prefs.quickChatsBarShowNames = event.currentTarget.checked;
+                          saveSettings();
+                        }}
+                      />
+                      <span class="os-switch" class:on={prefs.quickChatsBarShowNames} aria-hidden="true"></span>
+                    </label>
+                  {/if}
+                </div>
+
               <div class="sec-divider-head">Радар упоминаний (Keyword Radar)</div>
                 <label class="pref-row">
                   <span class="pref-copy">
@@ -5441,6 +5521,47 @@
                       </button>
                     {/each}
                   </div>
+                  {#if prefs.contextQuickActions.length > 1}
+                    <div class="quick-order-row" aria-label="Порядок быстрых иконок">
+                      {#each prefs.contextQuickActions as qId, idx (qId)}
+                        <span class="quick-order-pill">
+                          <button
+                            type="button"
+                            class="quick-order-move"
+                            disabled={idx === 0}
+                            aria-label="Сдвинуть влево"
+                            onclick={() => {
+                              const next = [...prefs.contextQuickActions];
+                              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                              prefs.contextQuickActions = next;
+                              saveSettings();
+                            }}
+                          >←</button>
+                          <span>{{
+                            reply: "Ответить",
+                            copy: "Копировать",
+                            forward: "Переслать",
+                            pin: "Закрепить",
+                            delete: "Удалить",
+                            edit: "Изменить",
+                            select: "Выделить",
+                          }[qId]}</span>
+                          <button
+                            type="button"
+                            class="quick-order-move"
+                            disabled={idx === prefs.contextQuickActions.length - 1}
+                            aria-label="Сдвинуть вправо"
+                            onclick={() => {
+                              const next = [...prefs.contextQuickActions];
+                              [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                              prefs.contextQuickActions = next;
+                              saveSettings();
+                            }}
+                          >→</button>
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
                 </div>
                 <div class="ghost-subhead">Двойной ПКМ</div>
                 <div class="pref-row wrap">
@@ -9415,6 +9536,45 @@
     font: inherit;
     font-size: var(--fs-sm);
     line-height: 1.35;
+  }
+
+  .quick-order-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .quick-order-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge, var(--border));
+    background: color-mix(in srgb, var(--bg-input, var(--bg)) 65%, transparent);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text);
+  }
+
+  .quick-order-move {
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    padding: 0 3px;
+    border-radius: 4px;
+    line-height: 1;
+  }
+
+  .quick-order-move:hover:not(:disabled) {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+
+  .quick-order-move:disabled {
+    opacity: 0.3;
+    cursor: default;
   }
 
   .chip-row {

@@ -49,9 +49,14 @@ function hasSortedId(arr: Float64Array, target: number): boolean {
 }
 
 function toSortedFloat64(ids: Iterable<number>): Float64Array {
-  const unique = Array.from(new Set(ids));
-  unique.sort((a, b) => a - b);
-  return new Float64Array(unique);
+  const set = ids instanceof Set ? ids : new Set(ids);
+  const out = new Float64Array(set.size);
+  let i = 0;
+  for (const id of set) {
+    out[i++] = id;
+  }
+  out.sort();
+  return out;
 }
 
 export function badgesForPeer(id: number | null, localProjectAlpha = false): ClientBadge[] {
@@ -68,10 +73,12 @@ export function badgesForPeer(id: number | null, localProjectAlpha = false): Cli
   return badges;
 }
 
+const MAX_CACHE_CHARS = 4 * 1024 * 1024;
+
 function restoreCache(now: number) {
   try {
     const stored = readMigratedStorage(CACHE_KEY, LEGACY_CACHE_KEY);
-    if (!stored) return;
+    if (!stored || stored.length > MAX_CACHE_CHARS) return;
     const parsed = JSON.parse(stored) as {
       v?: unknown;
       time?: unknown;

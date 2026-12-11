@@ -360,8 +360,8 @@ fn shared_doh_client() -> Result<&'static reqwest::Client, UiError> {
             .no_proxy()
             .timeout(DOH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(1)
             .build()
             .map_err(|e| e.to_string())
     }) {

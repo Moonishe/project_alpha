@@ -194,8 +194,8 @@ async fn client_for_url_inner(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(4);
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(1);
 
     if let Some(ref remote_dns_url) = remote_proxy {
         let proxy = reqwest::Proxy::all(remote_dns_url)
@@ -216,7 +216,7 @@ async fn client_for_url_inner(
         .map_err(|e| UiError::new("NETWORK", e.to_string()))?;
     if pin.is_none() {
         let mut guard = client_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= 16 {
+        if guard.len() >= 8 {
             guard.clear();
         }
         guard.insert(cache_key, client.clone());

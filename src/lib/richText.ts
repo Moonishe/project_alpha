@@ -71,17 +71,44 @@ export function groupPieces(pieces: Piece[]): PieceGroup[] {
 const URL_PATTERN = /(?:https?:\/\/|(?:project-alpha|kyus):\/\/settings\/)[^\s<>"']+/g;
 
 function trimAutoUrl(raw: string): string {
-  let url = raw;
-  for (;;) {
-    const before = url;
-    url = url.replace(/[.,;:!?\]]+$/, "");
-    if (url.endsWith(")")) {
-      const opens = (url.match(/\(/g) ?? []).length;
-      const closes = (url.match(/\)/g) ?? []).length;
-      if (closes > opens) url = url.slice(0, -1);
-    }
-    if (url === before) return url;
+  let end = raw.length;
+  let opens = 0;
+  let closes = 0;
+  let openBrackets = 0;
+  let closeBrackets = 0;
+  for (let i = 0; i < end; i++) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 40) opens += 1;
+    else if (ch === 41) closes += 1;
+    else if (ch === 91) openBrackets += 1;
+    else if (ch === 93) closeBrackets += 1;
   }
+  while (end > 0) {
+    const ch = raw.charCodeAt(end - 1);
+    if (
+      ch === 46 || // .
+      ch === 44 || // ,
+      ch === 59 || // ;
+      ch === 58 || // :
+      ch === 33 || // !
+      ch === 63    // ?
+    ) {
+      end -= 1;
+      continue;
+    }
+    if (ch === 41 && closes > opens) {
+      closes -= 1;
+      end -= 1;
+      continue;
+    }
+    if (ch === 93 && closeBrackets > openBrackets) {
+      closeBrackets -= 1;
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return end === raw.length ? raw : raw.slice(0, end);
 }
 
 export function autoLinkEntities(source: string): Entity[] {

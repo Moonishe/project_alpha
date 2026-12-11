@@ -112,6 +112,8 @@ pub struct UpdaterSnapshot {
     pub update_id: Option<String>,
     pub version: Option<String>,
     pub notes: Option<String>,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
     pub self_update_supported: bool,
 }
 
@@ -144,6 +146,14 @@ struct CandidateUpdate {
     update: Update,
 }
 
+struct ActiveDownloadMeta {
+    id: String,
+    version: String,
+    notes: Option<String>,
+    downloaded_bytes: std::sync::Arc<AtomicU64>,
+    total_bytes: std::sync::Arc<AtomicU64>,
+}
+
 struct InnerState {
     enabled: bool,
     disabled_reason: Option<String>,
@@ -151,7 +161,10 @@ struct InnerState {
     phase: UpdaterPhase,
     active_channel: Option<ReleaseChannel>,
     candidate: Option<CandidateUpdate>,
+    active_download: Option<ActiveDownloadMeta>,
     verified: Option<VerifiedUpdate>,
+    download_cancel: Option<std::sync::Arc<tokio::sync::Notify>>,
+    download_cancelled: bool,
 }
 
 pub struct UpdaterService {
@@ -172,28 +185,46 @@ impl UpdaterService {
                 },
                 active_channel: None,
                 candidate: None,
+                active_download: None,
                 verified: None,
+                download_cancel: None,
+                download_cancelled: false,
             }),
         }
     }
 
     pub fn snapshot(&self) -> UpdaterSnapshot {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (update_id, version, notes) = if let Some(ref v) = g.verified {
-            (
-                Some(v.id.clone()),
-                Some(v.update.version.clone()),
-                v.update.body.clone(),
-            )
-        } else if let Some(ref c) = g.candidate {
-            (
-                Some(c.id.clone()),
-                Some(c.update.version.clone()),
-                c.update.body.clone(),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (update_id, version, notes, downloaded_bytes, total_bytes) =
+            if let Some(ref v) = g.verified {
+                (
+                    Some(v.id.clone()),
+                    Some(v.update.version.clone()),
+                    v.update.body.clone(),
+                    None,
+                    None,
+                )
+            } else if let Some(ref d) = g.active_download {
+                let dl = d.downloaded_bytes.load(Ordering::Relaxed);
+                let tot = d.total_bytes.load(Ordering::Relaxed);
+                (
+                    Some(d.id.clone()),
+                    Some(d.version.clone()),
+                    d.notes.clone(),
+                    Some(dl),
+                    if tot > 0 { Some(tot) } else { None },
+                )
+            } else if let Some(ref c) = g.candidate {
+                (
+                    Some(c.id.clone()),
+                    Some(c.update.version.clone()),
+                    c.update.body.clone(),
+                    None,
+                    None,
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         UpdaterSnapshot {
             phase: g.phase.clone(),
             enabled: g.enabled,
@@ -202,6 +233,8 @@ impl UpdaterService {
             update_id,
             version,
             notes,
+            downloaded_bytes,
+            total_bytes,
             self_update_supported: self_update_supported(),
         }
     }
@@ -225,9 +258,11 @@ pub fn self_update_supported() -> bool {
 }
 
 /// Validates that a version string is strictly newer than `current` (by SemVer precedence)
-/// and strictly belongs to the requested channel:
-/// - `Stable`: non-prerelease versions only (`X.Y.Z`).
-/// - `Unstable`: unstable prerelease versions only (`X.Y.Z-unstable.<N>` or `X.Y.Z-alpha.<N>`).
+/// and strictly belongs to the requested channel under the `0.001 / 0.010` scheme:
+/// - `Stable`: non-prerelease versions only (`X.Y.Z`); for `0.0.N` series, `N > 0 && N % 10 == 0`
+///   (`0.0.10` -> `0.010`, `0.0.20` -> `0.020`, `0.0.100` -> `0.100`, `0.0.110` -> `0.110`).
+/// - `Unstable`: prerelease versions only (`X.Y.Z-unstable.<M>` or legacy `X.Y.Z-alpha.<M>`);
+///   for `0.0.N-unstable.<M>`, `N > 0 && N % 10 != 0` (`0.0.1-unstable.1` -> `0.001`, `0.0.2-unstable.1` -> `0.002`).
 /// Neither channel ever crosses into the other channel's releases.
 pub fn is_version_eligible(current: &str, candidate: &str, channel: ReleaseChannel) -> Option<Version> {
     let cur = Version::parse(current).ok()?;
@@ -235,14 +270,22 @@ pub fn is_version_eligible(current: &str, candidate: &str, channel: ReleaseChann
     if !cand.cmp_precedence(&cur).is_gt() {
         return None;
     }
+    let is_zero_series = cand.major == 0 && cand.minor == 0;
     let allowed = match channel {
-        ReleaseChannel::Stable => cand.pre.is_empty(),
-        ReleaseChannel::Unstable => ["unstable.", "alpha."].into_iter().any(|prefix| {
-            cand.pre
-                .as_str()
-                .strip_prefix(prefix)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        }),
+        ReleaseChannel::Stable => {
+            cand.pre.is_empty() && (!is_zero_series || (cand.patch > 0 && cand.patch % 10 == 0))
+        }
+        ReleaseChannel::Unstable => {
+            let pre = cand.pre.as_str();
+            let valid_tag = ["unstable.", "alpha."].into_iter().any(|prefix| {
+                pre.strip_prefix(prefix)
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            });
+            let valid_zero_step = !is_zero_series
+                || pre.starts_with("alpha.")
+                || (cand.patch > 0 && cand.patch % 10 != 0);
+            valid_tag && valid_zero_step
+        }
     };
     allowed.then_some(cand)
 }
@@ -584,7 +627,15 @@ pub async fn updater_download(
     let current_proxy = crate::net::http_client::resolve_http_proxy_url(&tg.settings)
         .map_err(|err| UpdaterError::new("network", err.message))?;
 
-    let (op_gen, offer_channel, offer_proxy, update) = {
+    let (
+        op_gen,
+        offer_channel,
+        offer_proxy,
+        update,
+        cancel_notify,
+        downloaded_atomic,
+        total_atomic,
+    ) = {
         let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.enabled {
             return Err(UpdaterError::new("disabled", "Автообновление отключено."));
@@ -634,55 +685,101 @@ pub async fn updater_download(
             g.phase = UpdaterPhase::Idle;
             return Err(err);
         }
+        let downloaded_atomic = std::sync::Arc::new(AtomicU64::new(0));
+        let total_atomic = std::sync::Arc::new(AtomicU64::new(0));
         g.generation = g.generation.wrapping_add(1);
         g.phase = UpdaterPhase::Downloading;
-        (g.generation, cand.channel, cand.proxy, cand.update)
+        g.download_cancelled = false;
+        g.active_download = Some(ActiveDownloadMeta {
+            id: cand.id.clone(),
+            version: cand.update.version.clone(),
+            notes: cand.update.body.clone(),
+            downloaded_bytes: downloaded_atomic.clone(),
+            total_bytes: total_atomic.clone(),
+        });
+        let cancel_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        g.download_cancel = Some(cancel_notify.clone());
+        (
+            g.generation,
+            cand.channel,
+            cand.proxy,
+            cand.update,
+            cancel_notify,
+            downloaded_atomic,
+            total_atomic,
+        )
     };
 
     let dl_id = update_id.clone();
     let chunk_id = dl_id.clone();
     let progress_chunk = progress.clone();
     let progress_done = progress.clone();
-    let downloaded = std::sync::Arc::new(AtomicU64::new(0));
-    let downloaded_cb = downloaded.clone();
+    let downloaded_cb = downloaded_atomic;
+    let total_cb = total_atomic;
     let last_emit = std::sync::Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
     let last_emit_cb = last_emit.clone();
 
-    let result = update
-        .download(
-            move |chunk_len, content_len| {
-                let acc = downloaded_cb.fetch_add(chunk_len as u64, Ordering::Relaxed)
-                    + chunk_len as u64;
-                let total = content_len.filter(|&n| n > 0);
-                let mut guard = last_emit_cb.lock().unwrap_or_else(|e| e.into_inner());
-                let is_complete = total.is_some_and(|t| acc >= t);
-                if is_complete || guard.elapsed() >= Duration::from_millis(60) {
-                    *guard = Instant::now();
-                    let _ = progress_chunk.send(UpdateEvent::Downloading {
-                        id: chunk_id.clone(),
-                        downloaded: acc,
-                        total,
-                    });
-                }
-            },
-            move || {
-                // Download stream ended; signature verification runs immediately after inside `download()`.
-                let _ = progress_done.send(UpdateEvent::Verifying {
-                    id: update_id.clone(),
+    let download_fut = update.download(
+        move |chunk_len, content_len| {
+            let acc = downloaded_cb.fetch_add(chunk_len as u64, Ordering::Relaxed)
+                + chunk_len as u64;
+            let total = content_len.filter(|&n| n > 0);
+            if let Some(t) = total {
+                total_cb.store(t, Ordering::Relaxed);
+            }
+            let mut guard = last_emit_cb.lock().unwrap_or_else(|e| e.into_inner());
+            let is_complete = total.is_some_and(|t| acc >= t);
+            if is_complete || guard.elapsed() >= Duration::from_millis(60) {
+                *guard = Instant::now();
+                let _ = progress_chunk.send(UpdateEvent::Downloading {
+                    id: chunk_id.clone(),
+                    downloaded: acc,
+                    total,
                 });
-            },
-        )
-        .await;
+            }
+        },
+        move || {
+            // Download stream ended; signature verification runs immediately after inside `download()`.
+            let _ = progress_done.send(UpdateEvent::Verifying {
+                id: update_id.clone(),
+            });
+        },
+    );
+
+    let outcome: Result<Result<Vec<u8>, tauri_plugin_updater::Error>, ()> = tokio::select! {
+        biased;
+        _ = cancel_notify.notified() => Err(()),
+        res = download_fut => Ok(res),
+    };
 
     let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.download_cancel = None;
+    g.active_download = None;
+    let was_cancelled = outcome.is_err() || g.download_cancelled;
+    g.download_cancelled = false;
+    if was_cancelled {
+        // User explicitly cancelled the download (even if cancellation raced with completion):
+        // preserve the candidate and return to Available so they can resume/retry cleanly.
+        g.candidate = Some(CandidateUpdate {
+            id: dl_id,
+            channel: offer_channel,
+            proxy: offer_proxy,
+            update,
+        });
+        g.phase = UpdaterPhase::Available;
+        return Err(UpdaterError::new("cancelled", "Загрузка обновления отменена."));
+    }
     if g.generation != op_gen {
+        if g.phase == UpdaterPhase::Downloading {
+            g.phase = UpdaterPhase::Idle;
+        }
         return Err(UpdaterError::new(
             "stale_update",
             "Загрузка была отменена новым запросом.",
         ));
     }
 
-    match result {
+    match outcome.unwrap() {
         Ok(bytes) => {
             let id = dl_id;
             g.verified = Some(VerifiedUpdate {
@@ -707,6 +804,19 @@ pub async fn updater_download(
             Err(classify_updater_error(&err))
         }
     }
+}
+
+#[tauri::command]
+pub fn updater_cancel_download(service: State<'_, UpdaterService>) -> Result<(), UpdaterError> {
+    let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if g.phase == UpdaterPhase::Downloading {
+        g.download_cancelled = true;
+        if let Some(notify) = g.download_cancel.take() {
+            g.generation = g.generation.wrapping_add(1);
+            notify.notify_one();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -804,27 +914,32 @@ mod tests {
 
     #[test]
     fn semver_eligibility_strictly_isolates_stable_and_unstable_channels() {
-        // Unstable updates ONLY from unstable/alpha prereleases, NEVER from stable releases.
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-alpha.2", ReleaseChannel::Unstable).is_some());
-        assert!(is_version_eligible("0.0.1-alpha.2", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_some());
-        assert!(is_version_eligible("0.0.1-unstable.1", "0.0.1-unstable.2", ReleaseChannel::Unstable).is_some());
-        assert!(is_version_eligible("0.0.1", "0.0.2-unstable.1", ReleaseChannel::Unstable).is_some());
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1", ReleaseChannel::Unstable).is_none());
-        assert!(is_version_eligible("0.0.1-unstable.1", "0.0.1", ReleaseChannel::Unstable).is_none());
+        // Unstable updates ONLY from unstable/alpha prereleases (0.0.N-unstable.1 with N % 10 != 0),
+        // NEVER from stable releases or 0.0.10-unstable.1 (multiples of 10 are reserved for Stable).
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.2-unstable.1", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.9-unstable.1", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.10", "0.0.11-unstable.1", ReleaseChannel::Unstable).is_some());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.10-unstable.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.10", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.10", ReleaseChannel::Unstable).is_none());
         // Downgrades, equal versions, and build-metadata-only bumps are rejected.
-        assert!(is_version_eligible("0.0.1-unstable.2", "0.0.1-unstable.2", ReleaseChannel::Unstable).is_none());
-        assert!(is_version_eligible("0.0.1-unstable.2", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_none());
-        assert!(is_version_eligible("0.0.1-unstable.1", "0.0.1-unstable.1+build2", ReleaseChannel::Unstable).is_none());
-        assert!(is_version_eligible("0.0.1", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.2-unstable.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.1-unstable.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.2-unstable.1+build2", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.10", "0.0.9-unstable.1", ReleaseChannel::Unstable).is_none());
         // Unexpected prerelease tags are rejected on unstable channel.
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-beta.1", ReleaseChannel::Unstable).is_none());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.2-beta.1", ReleaseChannel::Unstable).is_none());
 
-        // Stable updates ONLY from non-prerelease stable versions, NEVER from unstable/alpha.
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1", ReleaseChannel::Stable).is_some());
-        assert!(is_version_eligible("0.0.1", "0.0.2", ReleaseChannel::Stable).is_some());
-        assert!(is_version_eligible("0.0.1", "0.0.2-unstable.1", ReleaseChannel::Stable).is_none());
-        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.1-alpha.2", ReleaseChannel::Stable).is_none());
-        assert!(is_version_eligible("0.0.2-unstable.1", "0.0.1", ReleaseChannel::Stable).is_none());
+        // Stable updates ONLY from non-prerelease stable versions (0.0.N with N % 10 == 0 -> 0.010, 0.020, 0.100, 0.110).
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.10", ReleaseChannel::Stable).is_some());
+        assert!(is_version_eligible("0.0.10", "0.0.20", ReleaseChannel::Stable).is_some());
+        assert!(is_version_eligible("0.0.20", "0.0.100", ReleaseChannel::Stable).is_some());
+        assert!(is_version_eligible("0.0.100", "0.0.110", ReleaseChannel::Stable).is_some());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.2", ReleaseChannel::Stable).is_none());
+        assert!(is_version_eligible("0.0.10", "0.0.11-unstable.1", ReleaseChannel::Stable).is_none());
+        assert!(is_version_eligible("0.0.1-alpha.1", "0.0.2-unstable.1", ReleaseChannel::Stable).is_none());
+        assert!(is_version_eligible("0.0.20", "0.0.10", ReleaseChannel::Stable).is_none());
     }
 
     #[test]
