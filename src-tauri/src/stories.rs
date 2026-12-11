@@ -765,18 +765,29 @@ pub async fn list_stories(
     }
 
     let peer_ids: Vec<i64> = by_peer.keys().copied().collect();
-    let mut dialog_meta = crate::chats::with_db(&handles.db, |conn| {
-        crate::store::chats::dialog_story_meta(conn, &peer_ids)
-    })
-    .unwrap_or_default();
-
+    // Resolve authoritative `(archived, muted)` directly from Telegram `GetPeerDialogs`
+    // first so unverified local placeholder dialog rows never bypass fail-closed filtering.
+    // For peers missing from the remote reply, only accept `archived = true` from SQLite
+    // (placeholders default to `archived = 0`, so unresolved non-archived rows stay `None`).
+    let mut dialog_meta = fetch_remote_dialog_meta(&handles, &peer_ids).await;
+    let mut db_muted_only: HashMap<i64, bool> = HashMap::new();
     let missing_ids: Vec<i64> = peer_ids
         .iter()
         .copied()
         .filter(|pid| !dialog_meta.contains_key(pid))
         .collect();
     if !missing_ids.is_empty() {
-        dialog_meta.extend(fetch_remote_dialog_meta(&handles, &missing_ids).await);
+        if let Ok(db_meta) = crate::chats::with_db(&handles.db, |conn| {
+            crate::store::chats::dialog_story_meta(conn, &missing_ids)
+        }) {
+            for (pid, (db_archived, db_muted)) in db_meta {
+                if db_archived {
+                    dialog_meta.insert(pid, (true, db_muted));
+                } else if db_muted {
+                    db_muted_only.insert(pid, true);
+                }
+            }
+        }
     }
 
     let mut groups: Vec<PeerStoryGroup> = by_peer
@@ -789,6 +800,8 @@ pub async fn list_stories(
             if let Some(&(archived, dialog_muted)) = dialog_meta.get(&group.peer_id) {
                 group.archived = Some(archived);
                 group.muted |= dialog_muted;
+            } else if db_muted_only.get(&group.peer_id).copied().unwrap_or(false) {
+                group.muted = true;
             }
             group.unread_count = group
                 .items

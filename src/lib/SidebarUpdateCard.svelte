@@ -9,6 +9,7 @@
   import Icon from "./Icon.svelte";
   import { squish } from "./liquidGlass";
   import { normalizeProgress, progressMotion, type ProgressState } from "./progressMotion";
+  import { formatVersionBadge } from "./changelog";
   import { formatBytesRu, type UpdateState } from "./updater.svelte";
 
   let {
@@ -93,8 +94,9 @@
 
   const subtitle = $derived.by(() => {
     if (updateState.kind === "available") {
+      const ver = formatVersionBadge(updateState.release.version, updateState.release.displayVersion);
       const sz = formatBytesRu(updateState.release.sizeBytes);
-      return sz ? `α ${updateState.release.displayVersion} · ${sz}` : `α ${updateState.release.displayVersion}`;
+      return sz ? `${ver} · ${sz}` : ver;
     }
     if (updateState.kind === "downloading") {
       if (progressPercent !== null) {
@@ -114,7 +116,8 @@
       return "Ждём окончания записи голосового…";
     }
     if (updateState.kind === "ready_to_install") {
-      return `α ${updateState.release.displayVersion} · Готово к установке`;
+      const ver = formatVersionBadge(updateState.release.version, updateState.release.displayVersion);
+      return `${ver} · Готово к установке`;
     }
     if (updateState.kind === "installing") {
       return "Запускаем установку…";
@@ -142,7 +145,7 @@
   );
   const liveAnnouncement = $derived.by(() => {
     if (updateState.kind === "available") {
-      return `Доступно обновление α ${updateState.release.displayVersion}`;
+      return `Доступно обновление ${formatVersionBadge(updateState.release.version, updateState.release.displayVersion)}`;
     }
     if (updateState.kind === "verifying") {
       return updateState.step === "signature"
@@ -153,7 +156,7 @@
       return "Ожидаем окончания записи голосового сообщения";
     }
     if (updateState.kind === "ready_to_install") {
-      return `Обновление α ${updateState.release.displayVersion} готово к установке`;
+      return `Обновление ${formatVersionBadge(updateState.release.version, updateState.release.displayVersion)} готово к установке`;
     }
     if (updateState.kind === "installing") {
       return "Запускаем установку обновления";

@@ -1271,4 +1271,93 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     expect(onopenstory).toHaveBeenCalledWith(102, "archive");
     archiveView.unmount();
   });
+
+  it("never lets an unverified placeholder live dialog override authoritative archived/muted story metadata", () => {
+    const nowSec = 10_000;
+    // Placeholder live dialogs carry default archived=false, muted=false.
+    const dialogs: Dialog[] = [
+      makeDialog({ id: 201, title: "PlaceholderArchivedMuted", photoId: null, archived: false, muted: false }),
+      makeDialog({ id: 202, title: "PlaceholderUnknown", photoId: null, archived: false, muted: false }),
+    ];
+    const mkItem = (peerId: number, expireDate: number) => ({
+      id: 1,
+      peerId,
+      date: nowSec - 60,
+      expireDate,
+      caption: "",
+      kind: "photo" as const,
+      duration: 0,
+      pinned: false,
+      closeFriends: false,
+      noforwards: false,
+      out: false,
+      viewsCount: null,
+    });
+
+    const view = mountList({
+      slot: "acc1",
+      dialogs,
+      now: nowSec,
+      stories: [
+        {
+          peerId: 201,
+          title: "PlaceholderArchivedMuted",
+          username: null,
+          photoId: "stale-photo",
+          archived: true,
+          muted: true,
+          storiesHidden: false,
+          maxReadId: 0,
+          unreadCount: 1,
+          items: [mkItem(201, nowSec + 3600)],
+        },
+        {
+          peerId: 202,
+          title: "PlaceholderUnknown",
+          username: null,
+          photoId: null,
+          archived: null,
+          muted: false,
+          storiesHidden: false,
+          maxReadId: 0,
+          unreadCount: 1,
+          items: [mkItem(202, nowSec + 3600)],
+        },
+      ],
+    });
+
+    // Neither peer may leak into the main strip.
+    expect(view.target.querySelectorAll(".stories-strip .story-pill").length).toBe(0);
+    // Archive chip still appears (because archiveHasAnyStories is true even when archivedCount === 0),
+    // and must NOT acquire .has-stories because authoritative remote metadata says muted: true.
+    const archiveBtn = view.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    expect(archiveBtn).not.toBeNull();
+    expect(archiveBtn!.classList.contains("has-stories")).toBe(false);
+    view.unmount();
+
+    // Once authoritatively unmuted, Archive chip acquires .has-stories.
+    const unmutedView = mountList({
+      slot: "acc1",
+      dialogs,
+      now: nowSec,
+      stories: [
+        {
+          peerId: 201,
+          title: "PlaceholderArchivedMuted",
+          username: null,
+          photoId: null,
+          archived: true,
+          muted: false,
+          storiesHidden: false,
+          maxReadId: 0,
+          unreadCount: 1,
+          items: [mkItem(201, nowSec + 3600)],
+        },
+      ],
+    });
+    const unmutedArchiveBtn = unmutedView.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    expect(unmutedArchiveBtn).not.toBeNull();
+    expect(unmutedArchiveBtn!.classList.contains("has-stories")).toBe(true);
+    unmutedView.unmount();
+  });
 });

@@ -14,7 +14,7 @@
   import TrayIconPreview from "./TrayIconPreview.svelte";
   import { isWindowsDesktop } from "./desktopAppearance";
   import { trapFocusInContainer } from "./overlay";
-  import type { ChangelogEntry } from "./changelog";
+  import { formatVersionBadge, type ChangelogEntry } from "./changelog";
   import { squish } from "./liquidGlass";
 
   let {
@@ -110,7 +110,7 @@
       <div class="whats-new__heading">
         <span class="whats-new__kicker">Что нового</span>
         <h2 id="{uid}-title" class="whats-new__title">
-          Версия α {release.version} — «{release.title}»
+          Версия {formatVersionBadge(release.semver, release.version)} — «{release.title}»
         </h2>
         {#if release.calendar}
           <div class="whats-new__calendar">
@@ -232,6 +232,18 @@
             <li>{line}</li>
           {/each}
         </ul>
+      {:else if release.changes && release.changes.length > 0}
+        <details class="release-changes-drawer" data-testid="whats-new-all-changes">
+          <summary class="release-changes-drawer__summary">
+            <span>Все изменения релиза ({release.changes.length})</span>
+            <Icon name="chevron-down" size={14} tone="solid" />
+          </summary>
+          <ul class="release-changes release-changes--nested">
+            {#each release.changes as line, idx (idx)}
+              <li>{line}</li>
+            {/each}
+          </ul>
+        </details>
       {/if}
     </div>
 
@@ -359,6 +371,10 @@
     flex-direction: column;
     gap: 14px;
     scrollbar-gutter: stable;
+  }
+
+  .whats-new__body > * {
+    flex-shrink: 0;
   }
 
   .release-hero {
@@ -631,6 +647,51 @@
     gap: 6px;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     color: var(--text);
+  }
+
+  .release-changes-drawer {
+    border-radius: 16px;
+    border: 1px solid var(--contour-edge);
+    background: color-mix(in srgb, var(--bg-elevated, var(--bg-input)) 52%, transparent);
+    overflow: hidden;
+  }
+
+  .release-changes-drawer__summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .release-changes-drawer__summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .release-changes-drawer__summary :global(svg) {
+    transition: transform 180ms ease;
+    color: var(--text-dim);
+  }
+
+  .release-changes-drawer[open] .release-changes-drawer__summary :global(svg) {
+    transform: rotate(180deg);
+  }
+
+  .release-changes--nested {
+    border: none;
+    border-top: 1px solid var(--contour-edge);
+    border-radius: 0;
+    background: transparent;
+    padding-top: 10px;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.42;
   }
 
   .whats-new__footer {

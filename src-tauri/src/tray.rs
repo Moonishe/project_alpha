@@ -313,7 +313,7 @@ fn set_window_pixels<R: Runtime>(window: &tauri::WebviewWindow<R>, status: TrayS
             false
         }
     };
-    let applied = native_ok || tauri_ok;
+    let applied = native_ok && tauri_ok;
     WINDOW_ICON_DIRTY.store(!applied, std::sync::atomic::Ordering::Relaxed);
     applied
 }
