@@ -13,8 +13,10 @@ use windows::{
             Variant::VT_LPWSTR,
         },
         UI::Shell::{
+            Common::{IObjectArray, IObjectCollection},
+            DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW,
             PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
-            SHStrDupW,
+            SHStrDupW, ShellLink,
         },
         UI::WindowsAndMessaging::{
             CreateIcon, DestroyIcon, HICON, ICON_BIG, SendMessageW,
@@ -42,6 +44,65 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: APP_MODEL,
     pid: 5,
 };
+// System.Title ({F29F85E0-4FF9-1068-AB91-08002B27B3D9}, 2) for Windows Jump List task labels.
+const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
+    pid: 2,
+};
+
+/// Registers native Windows Taskbar Jump List quick actions pointing back to this executable.
+/// Each task passes a clean `--action=<id>` flag handled on cold start and single-instance wake.
+pub fn install_jump_list(app_id: &str, exe: &Path, icon_id: u16) -> Result<()> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+    struct CoGuard(bool);
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _guard = CoGuard(need_uninit);
+
+    let list: ICustomDestinationList =
+        unsafe { CoCreateInstance(&DestinationList, None, CLSCTX_ALL)? };
+    unsafe { list.SetAppID(&HSTRING::from(app_id))? };
+
+    let mut min_slots: u32 = 0;
+    let _removed: IObjectArray = unsafe { list.BeginList(&mut min_slots)? };
+
+    let collection: IObjectCollection =
+        unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_ALL)? };
+
+    let tasks = [
+        ("Избранное", "--action=saved", "Открыть Избранное"),
+        ("Переключить Ghost Мод", "--action=toggle-ghost", "Включить или выключить Ghost Мод"),
+        ("Режим стримера", "--action=toggle-streamer", "Скрыть личные данные на экране"),
+    ];
+
+    let exe_w = HSTRING::from(exe.as_os_str());
+    for (title, args, desc) in tasks {
+        let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_ALL)? };
+        unsafe {
+            link.SetPath(&exe_w)?;
+            link.SetArguments(&HSTRING::from(args))?;
+            link.SetDescription(&HSTRING::from(desc))?;
+            link.SetIconLocation(&exe_w, -(icon_id as i32))?;
+            let store: IPropertyStore = windows::core::Interface::cast(&link)?;
+            set_text(&store, &PKEY_TITLE, title)?;
+            store.Commit()?;
+            collection.AddObject(&link)?;
+        }
+    }
+
+    let array: IObjectArray = windows::core::Interface::cast(&collection)?;
+    unsafe {
+        list.AddUserTasks(&array)?;
+        list.CommitList()?;
+    }
+    Ok(())
+}
 
 pub fn assign(hwnd: HWND, app_id: &str, name: &str, exe: &Path, icon_id: u16) -> Result<()> {
     let store = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd)? };
@@ -98,14 +159,14 @@ pub fn set_taskbar_icon_rgba(hwnd: HWND, rgba: &[u8], side: u32) -> Result<()> {
     if side == 0 || rgba.len() != expected {
         return Ok(());
     }
-    let pixel_count = (side as usize) * (side as usize);
     let mut bgra = rgba.to_vec();
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    // For 32bpp ARGB/BGRA Win32 icons, an all-zero AND mask delegates transparency
-    // cleanly to the per-pixel alpha channel without jagged 1-bit halos.
-    let and_mask = vec![0u8; pixel_count];
+    // For 32bpp ARGB/BGRA Win32 icons, an all-zero 1bpp AND mask (DWORD-aligned scanlines)
+    // delegates transparency cleanly to the per-pixel alpha channel without jagged 1-bit halos.
+    let mask_stride = ((side as usize).saturating_add(31) / 32) * 4;
+    let and_mask = vec![0u8; mask_stride.saturating_mul(side as usize)];
     let hicon = unsafe {
         CreateIcon(
             None,

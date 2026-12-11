@@ -44,8 +44,23 @@
   let mediaSeq = 0;
   let viewerAlive = true;
 
+  function videoTeardown(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        node.pause();
+        node.removeAttribute("src");
+        node.load();
+      },
+    };
+  }
+
   onDestroy(() => {
     viewerAlive = false;
+    if (videoEl) {
+      videoEl.pause();
+      videoEl.removeAttribute("src");
+      videoEl.load();
+    }
   });
 
   $effect(() => {
@@ -412,6 +427,7 @@
           <!-- svelte-ignore a11y_media_has_caption -->
           <video
             class="stories-media"
+            use:videoTeardown
             bind:this={videoEl}
             src={mediaSrc}
             autoplay

@@ -6,8 +6,8 @@
 //! one back, and the frontend reloads its state from the backend.
 
 use tauri::{
-    AppHandle, Manager, Runtime,
-    menu::{MenuBuilder, MenuItem},
+    AppHandle, Emitter, Manager, Runtime,
+    menu::{CheckMenuItem, Menu, MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 #[cfg(windows)]
@@ -29,6 +29,186 @@ pub fn available() -> bool {
 
 /// Command-line flag for starting into the tray (used by autostart).
 pub const MINIMIZED_ARG: &str = "--minimized";
+pub const ACTION_ARG_PREFIX: &str = "--action=";
+
+/// Structured action routed from Windows Jump List / Tray context menu into the main WebView.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShellAction {
+    OpenSaved,
+    SwitchAccount { slot: String },
+    ToggleGhost,
+    ToggleStreamer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayAccountEntry {
+    pub slot: String,
+    pub name: String,
+    pub unread: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TrayMenuState {
+    accounts: Vec<TrayAccountEntry>,
+    active_slot: String,
+    ghost_mode: bool,
+    streamer_mode: bool,
+}
+
+static TRAY_MENU_STATE: std::sync::Mutex<Option<TrayMenuState>> = std::sync::Mutex::new(None);
+static PENDING_SHELL_ACTIONS: std::sync::Mutex<Vec<ShellAction>> = std::sync::Mutex::new(Vec::new());
+const MAX_PENDING_SHELL_ACTIONS: usize = 16;
+
+/// Parses a `--action=...` CLI argument (used by Windows Taskbar Jump List tasks).
+pub fn parse_action_from_args<I, S>(args: I) -> Option<ShellAction>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for raw in args {
+        let s = raw.as_ref();
+        if let Some(val) = s.strip_prefix(ACTION_ARG_PREFIX) {
+            return match val {
+                "saved" => Some(ShellAction::OpenSaved),
+                "toggle-ghost" => Some(ShellAction::ToggleGhost),
+                "toggle-streamer" => Some(ShellAction::ToggleStreamer),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Dispatches a tray or Jump List action: always appends to the FIFO `PENDING_SHELL_ACTIONS`
+/// queue and notifies any live main window to drain sequentially after enforcing app-lock state.
+/// Never flips native `STREAMER_MODE` directly before frontend lock authorization.
+pub fn dispatch_shell_action<R: Runtime>(app: &AppHandle<R>, action: ShellAction, bring_to_front: bool) {
+    if let Ok(mut pending) = PENDING_SHELL_ACTIONS.lock() {
+        if pending.len() >= MAX_PENDING_SHELL_ACTIONS {
+            pending.remove(0);
+        }
+        pending.push(action);
+    }
+    if bring_to_front || app.get_webview_window(MAIN).is_none() {
+        show_main(app);
+    }
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let _ = window.emit("shell-action-pending", ());
+    }
+}
+
+#[tauri::command]
+pub fn take_pending_shell_action() -> Vec<ShellAction> {
+    PENDING_SHELL_ACTIONS
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+fn build_tray_menu<R: Runtime>(app: &AppHandle<R>, state: Option<&TrayMenuState>) -> tauri::Result<Menu<R>> {
+    let open = MenuItem::with_id(app, "open", "Открыть project_alpha", true, None::<&str>)?;
+    let saved = MenuItem::with_id(app, "saved", "Избранное", true, None::<&str>)?;
+    let mut builder = MenuBuilder::new(app).item(&open).item(&saved);
+
+    if let Some(st) = state {
+        if !st.accounts.is_empty() {
+            builder = builder.separator();
+            for (idx, acc) in st.accounts.iter().take(16).enumerate() {
+                let prefix = if acc.slot == st.active_slot { "● " } else { "   " };
+                let label = if st.streamer_mode {
+                    format!("{prefix}Аккаунт {}", idx + 1)
+                } else if acc.unread > 0 {
+                    format!("{prefix}{} ({})", acc.name, acc.unread)
+                } else {
+                    format!("{prefix}{}", acc.name)
+                };
+                let id = format!("acc:{}", acc.slot);
+                let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
+                builder = builder.item(&item);
+            }
+        }
+        builder = builder.separator();
+        let ghost = CheckMenuItem::with_id(app, "toggle_ghost", "Ghost Мод", true, st.ghost_mode, None::<&str>)?;
+        let streamer = CheckMenuItem::with_id(
+            app,
+            "toggle_streamer",
+            "Режим стримера",
+            true,
+            st.streamer_mode,
+            None::<&str>,
+        )?;
+        builder = builder.item(&ghost).item(&streamer);
+    } else {
+        builder = builder.separator();
+        let ghost = CheckMenuItem::with_id(app, "toggle_ghost", "Ghost Мод", true, false, None::<&str>)?;
+        let streamer = CheckMenuItem::with_id(
+            app,
+            "toggle_streamer",
+            "Режим стримера",
+            true,
+            STREAMER_MODE.load(std::sync::atomic::Ordering::Relaxed),
+            None::<&str>,
+        )?;
+        builder = builder.item(&ghost).item(&streamer);
+    }
+
+    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    builder.separator().item(&quit).build()
+}
+
+#[tauri::command]
+pub fn sync_tray_menu<R: Runtime>(
+    app: AppHandle<R>,
+    accounts: Vec<TrayAccountEntry>,
+    active_slot: String,
+    ghost_mode: bool,
+    streamer_mode: bool,
+) -> Result<(), crate::error::UiError> {
+    let next = TrayMenuState {
+        accounts: accounts.into_iter().take(16).collect(),
+        active_slot,
+        ghost_mode,
+        streamer_mode,
+    };
+    let changed = {
+        let mut guard = TRAY_MENU_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.as_ref() == Some(&next) {
+            false
+        } else {
+            *guard = Some(next.clone());
+            true
+        }
+    };
+    if !changed || !available() {
+        return Ok(());
+    }
+    static REBUILD_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if REBUILD_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Ok(());
+    }
+    let handle = app.clone();
+    let dispatch = app.run_on_main_thread(move || {
+        REBUILD_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        let latest = TRAY_MENU_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let (Some(tray), Some(state)) = (handle.tray_by_id(MAIN), latest.as_ref()) {
+            if let Ok(menu) = build_tray_menu(&handle, Some(state)) {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
+    });
+    if dispatch.is_err() {
+        REBUILD_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
+}
 
 /// Label of the main window, as given by the first entry in `tauri.conf.json`.
 const MAIN: &str = "main";
@@ -112,13 +292,7 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         });
         status
     };
-    let open = MenuItem::with_id(app, "open", "Открыть project_alpha", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = MenuBuilder::new(app)
-        .item(&open)
-        .separator()
-        .item(&quit)
-        .build()?;
+    let menu = build_tray_menu(app, None)?;
 
     let build_tray = || {
         TrayIconBuilder::with_id(MAIN)
@@ -126,11 +300,23 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             .menu(&menu)
             // Left click opens the window; the menu is for the right button only.
             .show_menu_on_left_click(false)
-            .on_menu_event(|app, event| match event.id().as_ref() {
-                "open" => show_main(app),
-                // A real exit: `Some` code is not stopped by `prevent_exit`.
-                "quit" => app.exit(0),
-                _ => {}
+            .on_menu_event(|app, event| {
+                let id = event.id().as_ref();
+                match id {
+                    "open" => show_main(app),
+                    "saved" => dispatch_shell_action(app, ShellAction::OpenSaved, true),
+                    "toggle_ghost" => dispatch_shell_action(app, ShellAction::ToggleGhost, false),
+                    "toggle_streamer" => dispatch_shell_action(app, ShellAction::ToggleStreamer, false),
+                    // A real exit: `Some` code is not stopped by `prevent_exit`.
+                    "quit" => app.exit(0),
+                    _ if id.starts_with("acc:") => {
+                        let slot = id.trim_start_matches("acc:").to_string();
+                        if !slot.is_empty() {
+                            dispatch_shell_action(app, ShellAction::SwitchAccount { slot }, true);
+                        }
+                    }
+                    _ => {}
+                }
             })
             .on_tray_icon_event(|tray, event| {
                 if let TrayIconEvent::Click {

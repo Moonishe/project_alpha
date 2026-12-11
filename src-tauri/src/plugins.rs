@@ -289,6 +289,12 @@ impl PluginStore {
                 let reg = serde_json::from_slice::<RegistryFile>(&bytes).map_err(|e| {
                     UiError::new("PLUGIN_STORE_CORRUPT", format!("corrupt plugin registry: {e}"))
                 })?;
+                if reg.plugins.len() > MAX_PLUGINS {
+                    return Err(UiError::new(
+                        "PLUGIN_REGISTRY_TOO_LARGE",
+                        format!("too many plugins in registry (max {MAX_PLUGINS})"),
+                    ));
+                }
                 let mut seen = HashSet::new();
                 for meta in &reg.plugins {
                     let id = validate_plugin_id(&meta.id)

@@ -167,10 +167,7 @@ where
 
     let start = cursor.loaded;
     let resync_id = cursor.generation;
-    // Capture per-dialog live_rev BEFORE the network page fetch so unchanged
-    // rows refresh cleanly while concurrent live updates stay protected (#014).
-    let page_revs = with_db(db, |conn| cache::dialog_live_revs(conn)).unwrap_or_default();
-    let (mut rows, done, preserve_removed, unlimited_pins) = match &mut cursor.state {
+    let (mut rows, done, preserve_removed, unlimited_pins, page_revs) = match &mut cursor.state {
         DialogCursorState::Done => {
             return Ok(DialogPage {
                 dialogs: Vec::new(),
@@ -186,6 +183,9 @@ where
             unlimited_pins,
             ..
         } => {
+            // Capture per-dialog live_rev BEFORE the network page fetch so unchanged
+            // rows refresh cleanly while concurrent live updates stay protected (#014).
+            let page_revs = with_db(db, |conn| cache::dialog_live_revs(conn)).unwrap_or_default();
             if start == 0 && start_revs.is_empty() {
                 *start_revs = page_revs.clone();
             }
@@ -198,7 +198,7 @@ where
                     return Err(err);
                 }
             };
-            (page.0, page.1, *preserve_removed, *unlimited_pins)
+            (page.0, page.1, *preserve_removed, *unlimited_pins, page_revs)
         }
     };
 

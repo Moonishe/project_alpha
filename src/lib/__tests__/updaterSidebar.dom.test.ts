@@ -11,8 +11,8 @@ import { formatBytesRu, updater, type UpdateRelease } from "../updater.svelte";
 
 const SAMPLE_RELEASE: UpdateRelease = {
   id: "upd-42",
-  version: "0.0.1-alpha.2",
-  displayVersion: "0.0.0.2",
+  version: "0.0.2-unstable.1",
+  displayVersion: "0.002",
   sizeBytes: 14_200_000,
   notes: ["Улучшенная палитра стекла", "Исправлена стабильность трея"],
 };
@@ -22,6 +22,8 @@ describe("SidebarUpdateCard", () => {
     expect(formatBytesRu(14_200_000)).toBe("14,2 МБ");
 
     const onDownload = vi.fn();
+    const onCancel = vi.fn();
+    const onSkip = vi.fn();
     const onInstall = vi.fn();
     const onRetry = vi.fn();
     const onOpenWhatsNew = vi.fn();
@@ -31,6 +33,8 @@ describe("SidebarUpdateCard", () => {
         state: { kind: "available", release: SAMPLE_RELEASE, attemptId: "att-1" },
         motion: true,
         onDownload,
+        onCancel,
+        onSkip,
         onInstall,
         onRetry,
         onOpenWhatsNew,
@@ -38,18 +42,21 @@ describe("SidebarUpdateCard", () => {
     });
 
     expect(getByTestId("sidebar-update-card")).toBeTruthy();
-    expect(getByTestId("sidebar-update-card").textContent).toContain("α 0.0.0.2");
+    expect(getByTestId("sidebar-update-card").textContent).toContain("0.002");
 
     // Expand inline changelog preview and open full What's New modal.
     await fireEvent.click(getByText("Изменения"));
     expect(getByText("Улучшенная палитра стекла")).toBeTruthy();
     await fireEvent.click(getByText("Открыть «Что нового»"));
-    expect(onOpenWhatsNew).toHaveBeenCalledWith("0.0.1-alpha.2", SAMPLE_RELEASE.notes);
+    expect(onOpenWhatsNew).toHaveBeenCalledWith("0.0.2-unstable.1", SAMPLE_RELEASE.notes);
+
+    await fireEvent.click(getByText("Пропустить"));
+    expect(onSkip).toHaveBeenCalledTimes(1);
 
     await fireEvent.click(getByText("Обновить"));
     expect(onDownload).toHaveBeenCalledTimes(1);
 
-    // Downloading state renders real progress percentage & progressbar.
+    // Downloading state renders real progress percentage & Cancel button.
     await rerender({
       state: {
         kind: "downloading",
@@ -60,11 +67,15 @@ describe("SidebarUpdateCard", () => {
       },
       motion: true,
       onDownload,
+      onCancel,
+      onSkip,
       onInstall,
       onRetry,
       onOpenWhatsNew,
     });
     expect(getByText("50%")).toBeTruthy();
+    await fireEvent.click(getByText("Отмена"));
+    expect(onCancel).toHaveBeenCalledTimes(1);
 
     // Waiting for active voice recording before installing.
     await rerender({
@@ -123,10 +134,11 @@ describe("SidebarUpdateCard", () => {
     }
     updater.setStateForTest({ kind: "idle" });
 
-    markVersionSeen("0.0.0.2");
-    markVersionSeen("0.0.0.1");
-    expect(readLastSeenVersion()).toBe("0.0.0.2");
-    expect(shouldShowWhatsNew("0.0.0.2")).toBe(false);
+    markVersionSeen("0.0.2-unstable.1");
+    markVersionSeen("0.0.1-alpha.1");
+    expect(readLastSeenVersion()).toBe("0.0.2-unstable.1");
+    expect(shouldShowWhatsNew("0.0.2-unstable.1")).toBe(false);
+    expect(shouldShowWhatsNew("0.0.2-unstable.2")).toBe(true);
   });
 
   it("switches strictly between stable and unstable channels, clearing stale offers, and orders unstable versions", async () => {

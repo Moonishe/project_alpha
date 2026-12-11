@@ -103,6 +103,7 @@
   import { EST_ROW_H, OVERSCAN_PX } from "../lib/windowing";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
   import { progressMotion } from "../lib/progressMotion";
+  import { smoothWheel } from "../lib/smoothScroll";
   import { updater } from "../lib/updater.svelte";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
@@ -8937,6 +8938,7 @@
       class:has-scrubber={prefs.chatTimelineScrubber}
       bind:this={scroller}
       onscroll={scheduleScroll}
+      use:smoothWheel={{ enabled: prefs.smoothWheelScroll, speed: prefs.smoothWheelSpeed }}
       onclickcapture={altClick}
       onpointerdowncapture={dragStart}
     >

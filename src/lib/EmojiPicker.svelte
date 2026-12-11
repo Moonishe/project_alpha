@@ -53,14 +53,23 @@
   let gifsError = $state("");
   const visibleSavedGifs = $derived(savedGifs.slice(0, gifLimit));
 
+  const THUMB_MAP_LIMIT = 96;
+  const THUMB_CONCURRENCY = 4;
   let thumbMap = $state<Record<string, string>>({});
   let thumbGen = 0;
   let pickerDestroyed = false;
+  let thumbQueue: string[] = [];
+  let thumbKeepIds = new Set<string>();
+  const thumbQueuedSet = new Set<string>();
+  let thumbActiveWorkers = 0;
 
   $effect(() => {
     void slot;
     thumbGen += 1;
     setLoadSeq += 1;
+    thumbQueue = [];
+    thumbQueuedSet.clear();
+    thumbKeepIds.clear();
     setItemsCache.clear();
     thumbMap = {};
     stickerSets = [];
@@ -82,22 +91,70 @@
     });
   });
 
-  async function queuePickerThumbs(docIds: string[]) {
-    const gen = ++thumbGen;
-    const loadSlot = slot;
-    const pending = docIds.filter((id) => !thumbMap[id]);
-    if (pending.length === 0) return;
-    const CONCURRENCY = 4;
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < pending.length && !pickerDestroyed && gen === thumbGen && slot === loadSlot) {
-        const docId = pending[cursor++];
+  function pruneThumbMap(keepIds: ReadonlySet<string>) {
+    const keys = Object.keys(thumbMap);
+    if (keys.length <= THUMB_MAP_LIMIT) return;
+    const next: Record<string, string> = {};
+    let kept = 0;
+    // Always preserve every currently visible/requested tile so scrolled-back tiles never go blank.
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      if (keepIds.has(k)) {
+        next[k] = thumbMap[k];
+        kept += 1;
+      }
+    }
+    for (let i = keys.length - 1; i >= 0 && kept < THUMB_MAP_LIMIT; i--) {
+      const k = keys[i];
+      if (!(k in next)) {
+        next[k] = thumbMap[k];
+        kept += 1;
+      }
+    }
+    thumbMap = next;
+  }
+
+  async function runThumbWorker() {
+    try {
+      while (!pickerDestroyed && thumbQueue.length > 0) {
+        const gen = thumbGen;
+        const loadSlot = slot;
+        const docId = thumbQueue.shift()!;
+        thumbQueuedSet.delete(docId);
+        if (thumbMap[docId]) continue;
         const url = await pickerMediaThumbUrl(docId, loadSlot);
         if (pickerDestroyed || gen !== thumbGen || slot !== loadSlot || !url) continue;
         thumbMap = { ...thumbMap, [docId]: url };
+        if (Object.keys(thumbMap).length > THUMB_MAP_LIMIT) {
+          pruneThumbMap(thumbKeepIds);
+        }
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, worker));
+    } finally {
+      thumbActiveWorkers -= 1;
+      if (!pickerDestroyed && thumbQueue.length > 0 && thumbActiveWorkers < THUMB_CONCURRENCY) {
+        thumbActiveWorkers += 1;
+        void runThumbWorker();
+      }
+    }
+  }
+
+  function queuePickerThumbs(docIds: string[]) {
+    thumbGen += 1;
+    thumbQueue = [];
+    thumbQueuedSet.clear();
+    thumbKeepIds = new Set(docIds);
+    pruneThumbMap(thumbKeepIds);
+    for (const id of docIds) {
+      if (!thumbMap[id] && !thumbQueuedSet.has(id)) {
+        thumbQueuedSet.add(id);
+        thumbQueue.push(id);
+      }
+    }
+    const needed = Math.min(THUMB_CONCURRENCY - thumbActiveWorkers, thumbQueue.length);
+    for (let i = 0; i < needed; i++) {
+      thumbActiveWorkers += 1;
+      void runThumbWorker();
+    }
   }
 
   function loadMoreStickers() {
@@ -646,6 +703,10 @@
       pickerDestroyed = true;
       setLoadSeq += 1;
       thumbGen += 1;
+      thumbQueue = [];
+      thumbQueuedSet.clear();
+      thumbKeepIds.clear();
+      thumbMap = {};
       setItemsCache.clear();
       cancelAnimationFrame(mountRestRaf);
       if (scrollGroupRaf) cancelAnimationFrame(scrollGroupRaf);

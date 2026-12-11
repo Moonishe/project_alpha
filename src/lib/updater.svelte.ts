@@ -71,6 +71,50 @@ type BackendUpdateEvent =
   | { type: "ready"; id: string };
 
 const CHANNEL_STORAGE_KEY = "project_alpha.updateChannel";
+const SKIPPED_STORAGE_KEY = "project_alpha.updater.skipped";
+
+type SkippedMap = Partial<Record<ReleaseChannel, string>>;
+
+function readSkippedMap(): SkippedMap {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(SKIPPED_STORAGE_KEY) : null;
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    // Migrate legacy single-entry format `{ channel, version }` cleanly.
+    if (
+      (parsed.channel === "stable" || parsed.channel === "unstable") &&
+      typeof parsed.version === "string" &&
+      parsed.version.trim()
+    ) {
+      return { [parsed.channel]: parsed.version.trim() };
+    }
+    const out: SkippedMap = {};
+    if (typeof parsed.stable === "string" && parsed.stable.trim()) {
+      out.stable = parsed.stable.trim();
+    }
+    if (typeof parsed.unstable === "string" && parsed.unstable.trim()) {
+      out.unstable = parsed.unstable.trim();
+    }
+    return out;
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+function writeSkippedMap(map: SkippedMap): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (map.stable || map.unstable) {
+      localStorage.setItem(SKIPPED_STORAGE_KEY, JSON.stringify(map));
+    } else {
+      localStorage.removeItem(SKIPPED_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function parseNotes(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -138,6 +182,8 @@ type BackendUpdaterSnapshot = {
   update_id?: string | null;
   version?: string | null;
   notes?: string | null;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
   self_update_supported?: boolean;
 };
 
@@ -150,7 +196,12 @@ class UpdaterController {
   selfUpdateSupported = $state(true);
   lastCheckOutcome = $state<"up_to_date" | null>(null);
   channelError = $state<string | null>(null);
+  cancelError = $state<string | null>(null);
+  skippedByChannel = $state<SkippedMap>(readSkippedMap());
   private switchingChannel = $state(false);
+  private cancellingDownload = $state(false);
+  private downloadInFlight = $state(false);
+  private activeDownloadPromise: Promise<void> | null = null;
 
   private attemptCounter = 0;
   private opGeneration = 0;
@@ -167,6 +218,8 @@ class UpdaterController {
   get isBusy(): boolean {
     return (
       this.switchingChannel ||
+      this.cancellingDownload ||
+      this.downloadInFlight ||
       this.state.kind === "checking" ||
       this.state.kind === "downloading" ||
       this.state.kind === "verifying" ||
@@ -328,7 +381,15 @@ class UpdaterController {
         } else if (current.phase === "downloading") {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
           if (rel) {
-            this.state = { kind: "downloading", release: rel, attemptId, receivedBytes: 0, totalBytes: null };
+            const received =
+              typeof current.downloaded_bytes === "number" && Number.isFinite(current.downloaded_bytes)
+                ? Math.max(0, current.downloaded_bytes)
+                : 0;
+            const total =
+              typeof current.total_bytes === "number" && Number.isFinite(current.total_bytes) && current.total_bytes > 0
+                ? current.total_bytes
+                : null;
+            this.state = { kind: "downloading", release: rel, attemptId, receivedBytes: received, totalBytes: total };
           }
         } else if (current.phase === "verifying") {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
@@ -444,6 +505,10 @@ class UpdaterController {
         };
         return;
       }
+      if (silent && this.skippedByChannel[requestedChannel] === reply.version) {
+        this.state = { kind: "idle" };
+        return;
+      }
       this.state = {
         kind: "available",
         attemptId: this.nextAttemptId(),
@@ -480,10 +545,19 @@ class UpdaterController {
         ? st.release
         : null;
     if (!release) return;
+    if (this.skippedByChannel[this.channel] === release.version) {
+      const next = { ...this.skippedByChannel };
+      delete next[this.channel];
+      this.skippedByChannel = next;
+      writeSkippedMap(next);
+    }
 
     const myGen = ++this.opGeneration;
     const attemptId = this.nextAttemptId();
     let settled = false;
+    this.cancellingDownload = false;
+    this.cancelError = null;
+    this.downloadInFlight = true;
     this.state = {
       kind: "downloading",
       release,
@@ -492,66 +566,149 @@ class UpdaterController {
       totalBytes: release.sizeBytes,
     };
 
-    try {
-      const channel = new Channel<BackendUpdateEvent>();
-      channel.onmessage = (event) => {
-        if (settled || myGen !== this.opGeneration || event.id !== release.id) return;
-        if (event.type === "downloading") {
-          const fallbackSize = this.currentRelease()?.sizeBytes ?? release.sizeBytes;
-          const total = event.total && event.total > 0 ? event.total : fallbackSize;
-          this.state = {
-            kind: "downloading",
-            release: total !== release.sizeBytes ? { ...release, sizeBytes: total } : release,
-            attemptId,
-            receivedBytes: event.downloaded,
-            totalBytes: total,
-          };
-        } else if (event.type === "verifying") {
-          this.state = {
-            kind: "verifying",
-            release: this.currentRelease() ?? release,
-            attemptId,
-            step: "signature",
-          };
+    let shouldAutoInstall = false;
+
+    const runDownload = async () => {
+      try {
+        const channel = new Channel<BackendUpdateEvent>();
+        channel.onmessage = (event) => {
+          if (settled || this.cancellingDownload || myGen !== this.opGeneration || event.id !== release.id) return;
+          if (event.type === "downloading") {
+            const fallbackSize = this.currentRelease()?.sizeBytes ?? release.sizeBytes;
+            const total = event.total && event.total > 0 ? event.total : fallbackSize;
+            this.state = {
+              kind: "downloading",
+              release: total !== release.sizeBytes ? { ...release, sizeBytes: total } : release,
+              attemptId,
+              receivedBytes: event.downloaded,
+              totalBytes: total,
+            };
+          } else if (event.type === "verifying") {
+            this.state = {
+              kind: "verifying",
+              release: this.currentRelease() ?? release,
+              attemptId,
+              step: "signature",
+            };
+          }
+          // Intentionally wait for `updater_download` promise resolution before marking
+          // `ready_to_install` so install cannot race with a still-settling download command.
+        };
+
+        await invoke<void>("updater_download", {
+          updateId: release.id,
+          progress: channel,
+        });
+        settled = true;
+        if (myGen !== this.opGeneration) return;
+        const wasCancelling = this.cancellingDownload;
+
+        const verifiedRelease = this.currentRelease() ?? release;
+        this.state = {
+          kind: "ready_to_install",
+          release: verifiedRelease,
+          attemptId,
+        };
+
+        shouldAutoInstall = autoInstall && !wasCancelling && this.selfUpdateSupported;
+      } catch (err) {
+        settled = true;
+        if (myGen !== this.opGeneration) return;
+        const code =
+          err && typeof err === "object" && "code" in err && typeof err.code === "string"
+            ? err.code
+            : "download";
+        if (code === "cancelled") {
+          this.state = { kind: "available", release: this.currentRelease() ?? release, attemptId };
+          return;
         }
-        // Intentionally wait for `updater_download` promise resolution before marking
-        // `ready_to_install` so install cannot race with a still-settling download command.
-      };
+        const needsRecheck = code === "not_ready" || code === "stale_update";
+        this.state = {
+          kind: "error",
+          release: needsRecheck ? null : this.currentRelease() ?? release,
+          attemptId,
+          stage: needsRecheck ? "check" : code === "signature" ? "verify" : "download",
+          message: describeUpdaterError(err),
+          retryable: code !== "signature" && code !== "unsupported",
+        };
+      } finally {
+        this.downloadInFlight = false;
+      }
+    };
 
-      await invoke<void>("updater_download", {
-        updateId: release.id,
-        progress: channel,
-      });
-      settled = true;
-      if (myGen !== this.opGeneration) return;
+    const promise = runDownload().finally(() => {
+      if (this.activeDownloadPromise === promise) {
+        this.activeDownloadPromise = null;
+      }
+    });
+    this.activeDownloadPromise = promise;
+    await promise;
+    const afterKind = (this.state as UpdateState).kind;
+    if (shouldAutoInstall && myGen === this.opGeneration && afterKind === "ready_to_install") {
+      await this.installNow();
+    }
+  }
 
-      const verifiedRelease = this.currentRelease() ?? release;
-      this.state = {
-        kind: "ready_to_install",
-        release: verifiedRelease,
-        attemptId,
-      };
-
-      if (autoInstall && this.selfUpdateSupported) {
-        await this.installNow();
+  /** Cancels an active download cleanly and waits for the backend download command to settle. */
+  async cancelDownload(): Promise<void> {
+    if (this.state.kind !== "downloading" || this.cancellingDownload) return;
+    const release = this.state.release;
+    const attemptId = this.state.attemptId;
+    const myGen = this.opGeneration;
+    const pendingDownload = this.activeDownloadPromise;
+    this.cancellingDownload = true;
+    this.cancelError = null;
+    try {
+      if (hasTauriRuntime()) {
+        await invoke("updater_cancel_download");
+        if (pendingDownload) {
+          await pendingDownload;
+        } else if (this.opGeneration === myGen && (this.state as UpdateState).kind === "downloading") {
+          this.state = { kind: "available", release, attemptId };
+        }
+      } else if (this.opGeneration === myGen && (this.state as UpdateState).kind === "downloading") {
+        this.state = { kind: "available", release, attemptId };
       }
     } catch (err) {
-      settled = true;
-      if (myGen !== this.opGeneration) return;
-      const code =
-        err && typeof err === "object" && "code" in err && typeof err.code === "string"
-          ? err.code
-          : "download";
-      const needsRecheck = code === "not_ready" || code === "stale_update";
-      this.state = {
-        kind: "error",
-        release: needsRecheck ? null : this.currentRelease() ?? release,
-        attemptId,
-        stage: needsRecheck ? "check" : code === "signature" ? "verify" : "download",
-        message: describeUpdaterError(err),
-        retryable: code !== "signature" && code !== "unsupported",
-      };
+      // Do NOT overwrite active downloading or already-ready state if the backend download is still running
+      // or finished cleanly; surface the cancellation failure separately.
+      this.cancelError = describeUpdaterError(err);
+      if (!pendingDownload && !this.activeDownloadPromise && this.opGeneration === myGen && (this.state as UpdateState).kind === "downloading") {
+        this.state = {
+          kind: "error",
+          release,
+          attemptId,
+          stage: "download",
+          message: this.cancelError,
+          retryable: true,
+        };
+      }
+    } finally {
+      this.cancellingDownload = false;
     }
+  }
+
+  /** Skips the currently offered version for silent background checks on this channel. */
+  skipCurrentUpdate(): void {
+    const release = this.currentRelease();
+    if (!release || this.isBusy) return;
+    const next: SkippedMap = { ...this.skippedByChannel, [this.channel]: release.version };
+    this.skippedByChannel = next;
+    writeSkippedMap(next);
+    this.state = { kind: "idle" };
+  }
+
+  /** Clears any skipped-version suppression (for the active channel, or all channels). */
+  clearSkippedVersion(channel?: ReleaseChannel): void {
+    if (channel) {
+      const next = { ...this.skippedByChannel };
+      delete next[channel];
+      this.skippedByChannel = next;
+      writeSkippedMap(next);
+      return;
+    }
+    this.skippedByChannel = {};
+    writeSkippedMap({});
   }
 
   async installNow(): Promise<void> {

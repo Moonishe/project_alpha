@@ -99,15 +99,47 @@ function validateVersions(channel) {
   const coreRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   const unstableRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(unstable|alpha)\.(0|[1-9]\d*)$/;
 
+  const formatThreeDigit = (n) => `${Math.floor(n / 1000)}.${String(n % 1000).padStart(3, "0")}`;
+
   if (normalizedChannel === "unstable") {
-    if (!unstableRe.test(semver)) {
+    const m = unstableRe.exec(semver);
+    if (!m) {
       throw new Error(
         `Unstable channel requires a canonical 'X.Y.Z-unstable.<N>' or 'X.Y.Z-alpha.<N>' SemVer, got '${semver}'`,
       );
     }
+    if (m[1] === "0" && m[2] === "0" && m[4] === "unstable") {
+      const n = Number(m[3]);
+      if (n <= 0 || n % 10 === 0) {
+        throw new Error(
+          `Unstable 0.0.N-unstable.1 release cannot use a multiple of 10 (reserved for Stable): got '${semver}'`,
+        );
+      }
+      const expectedDisplay = formatThreeDigit(n);
+      if (release.displayVersion !== expectedDisplay) {
+        throw new Error(
+          `release.json displayVersion mismatch: expected '${expectedDisplay}' for '${semver}', got '${release.displayVersion}'`,
+        );
+      }
+    }
   } else {
-    if (!coreRe.test(semver)) {
+    const m = coreRe.exec(semver);
+    if (!m) {
       throw new Error(`Stable channel requires a canonical 'X.Y.Z' SemVer without prerelease/build metadata, got '${semver}'`);
+    }
+    if (m[1] === "0" && m[2] === "0") {
+      const n = Number(m[3]);
+      if (n <= 0 || n % 10 !== 0) {
+        throw new Error(
+          `Stable 0.0.N release must be a multiple of 10 (e.g. 0.0.10 -> 0.010, 0.0.20 -> 0.020), got '${semver}'`,
+        );
+      }
+      const expectedDisplay = formatThreeDigit(n);
+      if (release.displayVersion !== expectedDisplay) {
+        throw new Error(
+          `release.json displayVersion mismatch: expected '${expectedDisplay}' for '${semver}', got '${release.displayVersion}'`,
+        );
+      }
     }
   }
 

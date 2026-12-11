@@ -39,7 +39,7 @@
 
   onMount(() => {
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    onPresented?.(release.version);
+    onPresented?.(release.semver || release.version);
     closeBtnEl?.focus({ preventScroll: true });
 
     // Mark background siblings inert while the modal dialog is active.

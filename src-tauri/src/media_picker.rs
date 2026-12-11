@@ -291,28 +291,53 @@ pub(crate) fn scan_media_folders(
         if detected_added >= MAX_DETECTED_SUBFOLDERS {
             break;
         }
+        let remaining = MAX_DETECTED_SUBFOLDERS.saturating_sub(detected_added);
+        if remaining == 0 {
+            break;
+        }
         let Ok(entries) = fs::read_dir(&pic_root) else {
             continue;
         };
-        let mut subdirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        subdirs.sort_by(|a, b| {
-            a.file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .cmp(&b.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-        });
-        for sub_path in subdirs {
-            if detected_added >= MAX_DETECTED_SUBFOLDERS {
-                break;
+        // Stream subdirectories keeping only the lexicographically first `remaining`
+        // validated non-empty media folders in a bounded max-heap (O(remaining) RAM).
+        let mut heap: std::collections::BinaryHeap<(String, String, PathBuf, u32)> =
+            std::collections::BinaryHeap::with_capacity(remaining + 1);
+        let mut root_seen: HashSet<String> = HashSet::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
             }
-            let Some(clean_sub) = validate_real_dir(&sub_path) else {
+            let path = entry.path();
+            let sort_key = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if heap.len() >= remaining
+                && heap.peek().is_some_and(|(max_key, ..)| sort_key >= *max_key)
+            {
+                continue;
+            }
+            let Some(clean_sub) = validate_real_dir(&path) else {
                 continue;
             };
             let key = dir_dedup_key(&clean_sub);
-            if seen.contains(&key) {
+            if seen.contains(&key) || !root_seen.insert(key.clone()) {
                 continue;
             }
             let count = count_folder_media(&clean_sub);
-            if count == 0 || !seen.insert(key.clone()) {
+            if count == 0 {
+                continue;
+            }
+            if heap.len() >= remaining {
+                heap.pop();
+            }
+            heap.push((sort_key, key, clean_sub, count));
+        }
+        for (_, key, clean_sub, count) in heap.into_sorted_vec() {
+            if detected_added >= MAX_DETECTED_SUBFOLDERS {
+                break;
+            }
+            if !seen.insert(key.clone()) {
                 continue;
             }
             folders.push(LocalMediaFolder {

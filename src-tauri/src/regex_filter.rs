@@ -3,6 +3,8 @@
 //! Replaces heuristic JS `RegExp` backtracking with bounded finite-automaton compilation
 //! (`size_limit` / `dfa_size_limit`) plus curated RU/EN opt-in preset packs and live preview.
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -164,6 +166,42 @@ fn compile_rules(
     Ok((compiled, errors))
 }
 
+struct CachedCompiledRules {
+    preset_ids: Vec<String>,
+    custom_rules: Vec<String>,
+    compiled: Arc<Vec<CompiledRule>>,
+    errors: Vec<FilterRuleError>,
+}
+
+static COMPILED_CACHE: OnceLock<Mutex<Option<CachedCompiledRules>>> = OnceLock::new();
+
+fn compile_rules_cached(
+    preset_ids: &[String],
+    custom_rules: &[String],
+) -> Result<(Arc<Vec<CompiledRule>>, Vec<FilterRuleError>), UiError> {
+    let cache = COMPILED_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = guard.as_ref() {
+            if hit.preset_ids.as_slice() == preset_ids
+                && hit.custom_rules.as_slice() == custom_rules
+            {
+                return Ok((Arc::clone(&hit.compiled), hit.errors.clone()));
+            }
+        }
+    }
+    let (compiled, errors) = compile_rules(preset_ids, custom_rules)?;
+    let compiled = Arc::new(compiled);
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some(CachedCompiledRules {
+        preset_ids: preset_ids.to_vec(),
+        custom_rules: custom_rules.to_vec(),
+        compiled: Arc::clone(&compiled),
+        errors: errors.clone(),
+    });
+    Ok((compiled, errors))
+}
+
 pub fn match_batch(
     preset_ids: &[String],
     custom_rules: &[String],
@@ -175,7 +213,7 @@ pub fn match_batch(
             format!("максимум {MAX_BATCH_TEXTS} текстов за один запрос"),
         ));
     }
-    let (compiled, errors) = compile_rules(preset_ids, custom_rules)?;
+    let (compiled, errors) = compile_rules_cached(preset_ids, custom_rules)?;
     let compiled_count = compiled.len();
     let mut matches = Vec::with_capacity(texts.len());
     for (index, text) in texts.iter().enumerate() {

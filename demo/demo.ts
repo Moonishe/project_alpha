@@ -308,7 +308,7 @@ mockIPC((cmd, args) => {
     case "get_state":
       return { stage: "ready", me: ME };
     case "plugin:app|version":
-      return "0.0.1-alpha.1";
+      return "0.0.2-unstable.1";
     case "cached_dialogs":
       return dialogs;
     case "load_dialogs":
@@ -627,7 +627,7 @@ mockIPC((cmd, args) => {
       return { status: "upToDate" };
     case "get_app_version":
     case "plugin:app|version":
-      return "0.0.1-alpha.1";
+      return "0.0.2-unstable.1";
     case "lookup_wiki_summary":
       return {
         title: String(a.query ?? "Эллада"),
