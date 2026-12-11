@@ -29,6 +29,8 @@
   let videoEl = $state<HTMLVideoElement>();
   let groupIndex = $state(0);
   let storyIndex = $state(0);
+  let trackedPeerId = $state<number | null>(null);
+  let trackedStoryId = $state<number | null>(null);
   let lastInitPeerId = $state<number | null>(null);
   let lastInitSlot = $state<string | null>(null);
   let paused = $state(false);
@@ -67,12 +69,32 @@
       const idx = groups.findIndex((g) => g.peerId === targetPeer);
       groupIndex = idx >= 0 ? idx : 0;
       const grp = groups[groupIndex];
-      const firstUnread = grp ? grp.items.findIndex((s) => s.id > grp.maxReadId) : -1;
+      const firstUnread = grp ? grp.items.findIndex((s) => s.id > grp.maxReadId && !s.out) : -1;
       storyIndex = firstUnread >= 0 ? firstUnread : 0;
+      trackedPeerId = grp?.peerId ?? null;
+      trackedStoryId = grp?.items[storyIndex]?.id ?? null;
       paused = false;
       return;
     }
-    // Clamp indices if `groups` shrinks reactively while the viewer is open.
+    // Preserve viewed peer and story identity across reactive `groups` updates
+    // so removing an earlier group does not shift the viewer onto an unrelated peer.
+    if (trackedPeerId !== null) {
+      const peerIdx = groups.findIndex((g) => g.peerId === trackedPeerId);
+      if (peerIdx >= 0) {
+        groupIndex = peerIdx;
+        const grp = groups[peerIdx];
+        const sIdx =
+          trackedStoryId !== null ? grp.items.findIndex((s) => s.id === trackedStoryId) : -1;
+        if (sIdx >= 0) {
+          storyIndex = sIdx;
+        } else if (grp.items.length > 0 && storyIndex >= grp.items.length) {
+          storyIndex = grp.items.length - 1;
+        }
+        trackedStoryId = grp.items[storyIndex]?.id ?? null;
+        return;
+      }
+    }
+    // Clamp indices if the currently viewed peer itself disappeared.
     if (groupIndex >= len) {
       groupIndex = len - 1;
       storyIndex = 0;
@@ -82,6 +104,9 @@
         storyIndex = itemLen - 1;
       }
     }
+    const clampedGrp = groups[groupIndex];
+    trackedPeerId = clampedGrp?.peerId ?? null;
+    trackedStoryId = clampedGrp?.items[storyIndex]?.id ?? null;
   });
 
   $effect(() => {
@@ -129,12 +154,17 @@
     paused = false;
     if (storyIndex + 1 < grp.items.length) {
       storyIndex += 1;
+      trackedPeerId = grp.peerId;
+      trackedStoryId = grp.items[storyIndex]?.id ?? null;
       progress = 0;
       return;
     }
     if (groupIndex + 1 < groups.length) {
       groupIndex += 1;
       storyIndex = 0;
+      const nextGrp = groups[groupIndex];
+      trackedPeerId = nextGrp?.peerId ?? null;
+      trackedStoryId = nextGrp?.items[0]?.id ?? null;
       progress = 0;
       return;
     }
@@ -145,6 +175,8 @@
     paused = false;
     if (storyIndex > 0) {
       storyIndex -= 1;
+      trackedPeerId = currentGroup?.peerId ?? null;
+      trackedStoryId = currentGroup?.items[storyIndex]?.id ?? null;
       progress = 0;
       return;
     }
@@ -152,6 +184,8 @@
       groupIndex -= 1;
       const prevGrp = groups[groupIndex];
       storyIndex = Math.max(0, (prevGrp?.items.length ?? 1) - 1);
+      trackedPeerId = prevGrp?.peerId ?? null;
+      trackedStoryId = prevGrp?.items[storyIndex]?.id ?? null;
       progress = 0;
     }
   }

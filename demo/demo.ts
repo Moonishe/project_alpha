@@ -264,6 +264,8 @@ const demoAccounts: Row[] = [
   },
 ];
 
+let demoUpdateChannel: "stable" | "unstable" = "unstable";
+
 const info: Row = {
   id: ANNA,
   kind: "user",
@@ -556,7 +558,76 @@ mockIPC((cmd, args) => {
     case "plugins_list":
       return { plugins: [], safeMode: false, strikes: 0 };
     case "stories_list":
-      return [];
+      return [
+        {
+          peerId: ANNA,
+          title: "Анна Морозова",
+          username: "anna",
+          photoId: "p1001",
+          archived: false,
+          muted: false,
+          storiesHidden: false,
+          maxReadId: 0,
+          unreadCount: 1,
+          items: [
+            {
+              id: 1,
+              peerId: ANNA,
+              date: now - 300,
+              expireDate: now + 3600,
+              caption: "История Анны",
+              kind: "photo",
+              duration: 0,
+              pinned: false,
+              closeFriends: false,
+              noforwards: false,
+              out: false,
+              viewsCount: 7,
+            },
+          ],
+        },
+        {
+          peerId: 1099,
+          title: "Архивный канал",
+          username: "arch_demo",
+          photoId: null,
+          archived: true,
+          muted: false,
+          storiesHidden: false,
+          maxReadId: 0,
+          unreadCount: 1,
+          items: [
+            {
+              id: 2,
+              peerId: 1099,
+              date: now - 180,
+              expireDate: now + 3600,
+              caption: "История из архива",
+              kind: "photo",
+              duration: 0,
+              pinned: false,
+              closeFriends: false,
+              noforwards: false,
+              out: false,
+              viewsCount: 14,
+            },
+          ],
+        },
+      ];
+    case "updater_get_channel":
+      return demoUpdateChannel;
+    case "updater_set_channel": {
+      const next = String(a.channel ?? "");
+      if (next === "stable" || next === "unstable") demoUpdateChannel = next;
+      return demoUpdateChannel;
+    }
+    case "updater_status":
+      return { configured: true, channel: demoUpdateChannel, downloadedVersion: null };
+    case "updater_check":
+      return { status: "upToDate" };
+    case "get_app_version":
+    case "plugin:app|version":
+      return "0.0.1-alpha.1";
     case "lookup_wiki_summary":
       return {
         title: String(a.query ?? "Эллада"),

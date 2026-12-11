@@ -11,7 +11,7 @@
   import Icon, { type IconName } from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
-  import { formatDisplayVersion } from "./changelog";
+  import { formatDisplayVersion, formatVersionBadge } from "./changelog";
   import { updater } from "./updater.svelte";
   import { liquidGlass, createPillSpring, glassShine, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
@@ -6555,7 +6555,7 @@
                     onclick={() => onopenwhatsnew?.()}
                   >
                     <Logo size={18} />
-                    <span>project_alpha α {formatDisplayVersion(version)}</span>
+                    <span>project_alpha {formatVersionBadge(version, formatDisplayVersion(version))}</span>
                   </button>
                   <div class="updater-inline-controls">
                     <select

@@ -1907,7 +1907,19 @@
 
 {#if viewer}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="viewer" bind:this={viewerEl} onkeydown={trapViewerTab} onclick={() => (viewer = null)} role="dialog" aria-modal="true" aria-label="Просмотр" tabindex="-1">
+  <div
+    class="viewer"
+    bind:this={viewerEl}
+    onkeydown={trapViewerTab}
+    onclick={() => {
+      viewerEl?.querySelector("video")?.pause();
+      viewer = null;
+    }}
+    role="dialog"
+    aria-modal="true"
+    aria-label="Просмотр"
+    tabindex="-1"
+  >
     <button
       type="button"
       class="viewer-backdrop"
@@ -1920,6 +1932,7 @@
         viewerEl?.removeAttribute("inert");
       }}
       onoutrostart={() => {
+        viewerEl?.querySelector("video")?.pause();
         viewerEl?.classList.add("closing");
         viewerEl?.setAttribute("inert", "");
       }}
@@ -1929,7 +1942,16 @@
       in:viewerChromeTransition|global={{ y: -8 }}
       out:viewerChromeTransition|global={{ y: -6, exit: true }}
     >
-      <button type="button" class="viewer-close" onclick={(event) => { event.stopPropagation(); viewer = null; }} aria-label="Закрыть"><Icon name="close" size={18} tone="solid" /></button>
+      <button
+        type="button"
+        class="viewer-close"
+        onclick={(event) => {
+          event.stopPropagation();
+          viewerEl?.querySelector("video")?.pause();
+          viewer = null;
+        }}
+        aria-label="Закрыть"
+      ><Icon name="close" size={18} tone="solid" /></button>
       {#if viewer.playable && !viewer.exportProtected}
         {@const message = viewer}
         <button

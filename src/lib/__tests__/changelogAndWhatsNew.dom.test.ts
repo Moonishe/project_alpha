@@ -6,6 +6,7 @@ import {
   LAST_SEEN_VERSION_KEY,
   compareDisplayVersions,
   formatDisplayVersion,
+  formatVersionBadge,
   markVersionSeen,
   shouldShowWhatsNew,
 } from "../changelog";
@@ -18,6 +19,10 @@ describe("Ellada 0.0.0.1 changelog & WhatsNewModal", () => {
   it("maps machine SemVer to Ellada display version and compares 4-segment versions numerically", () => {
     expect(formatDisplayVersion("0.0.1-alpha.1")).toBe("0.0.0.1");
     expect(formatDisplayVersion("0.0.1-alpha.10")).toBe("0.0.0.10");
+    expect(formatVersionBadge("0.0.1-alpha.1")).toBe("α 0.0.0.1");
+    expect(formatVersionBadge("0.0.1")).toBe("0.0.1");
+    expect(formatVersionBadge("0.0.1+build.42")).toBe("0.0.1");
+    expect(compareDisplayVersions("0.0.1-alpha.1+build.7", "0.0.1-alpha.1")).toBe(0);
     expect(compareDisplayVersions("0.0.0.10", "0.0.0.2")).toBe(1);
     expect(compareDisplayVersions("0.0.0.1", "0.0.0.1")).toBe(0);
 
@@ -47,6 +52,7 @@ describe("Ellada 0.0.0.1 changelog & WhatsNewModal", () => {
     expect(getByText(/Версия α 0\.0\.0\.1 — «Исток»/)).toBeTruthy();
     expect(getByText(/Олимпиада I · Гекатомбеон/)).toBeTruthy();
     expect(getByTestId("whats-new-hero")).toBeTruthy();
+    expect(getByTestId("whats-new-all-changes")).toBeTruthy();
 
     const reactBtn = getByTestId("whats-new-reaction");
     expect(reactBtn.textContent).toContain("12");

@@ -31,31 +31,6 @@ export const LAST_SEEN_VERSION_KEY = "project_alpha.lastSeenVersion";
 let sessionSeenVersion: string | null = null;
 
 export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
-  "0.0.0.2": {
-    version: "0.0.0.2",
-    semver: "0.0.1-alpha.2",
-    title: "Рассвет",
-    calendar: {
-      russian: "Олимпиада I · Метагейтнион",
-      ancientGreek: "Ὀλυμπιὰς Αʹ · Μεταγειτνιών",
-    },
-    layout: "compact",
-    highlights: [
-      {
-        title: "Раздельные каналы Stable и Unstable",
-        text: "Unstable обновляется строго от нестабильных релизов, Stable — только от стабильных.",
-      },
-      {
-        title: "Истории, аватарки и обводка Архива",
-        text: "Истории архивных чатов скрыты из основной ленты, в кружках отображаются реальные аватарки, а Архив подсвечивается при незаглушённых историях.",
-      },
-    ],
-    changes: [
-      "Плавный анимированный блюр и портал просмотрщика медиа поверх всех панелей.",
-      "Список чатов теперь растягивается до 1200 px (с сохранением ширины при открытии дока).",
-      "Исправлено уезжание плавающего окна «Настройки» за края экрана при уменьшении окна.",
-    ],
-  },
   "0.0.0.1": {
     version: "0.0.0.1",
     semver: "0.0.1-alpha.1",
@@ -68,13 +43,20 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
     hero: "adaptive-gradient",
     highlights: [
       {
-        title: "Живые градиенты и стеклянная палитра",
-        text: "Иконки, реакции, трей и стекло автоматически калибруются по контрасту OKLCH для тёмной и светлой тем.",
+        title: "Fluid Liquid Glass 2.0 и живые градиенты",
+        text: "Иконки, реакции, трей, стеклянная палитра и пресет «Эллада» автоматически калибруются по контрасту OKLCH для тёмной и светлой тем.",
       },
       {
-        title: "Тихие обновления прямо в боковом меню",
-        text: "Загрузка идёт в фоне с заливкой логотипа α, сохраняет черновики и дожидается конца записи голосового.",
+        title: "Тихие обновления Stable / Unstable",
+        text: "Подписанная загрузка в фоне с заливкой α и поддержкой прокси, сохранение черновиков и ожидание конца записи голосового.",
       },
+    ],
+    changes: [
+      "Истории: фильтрация архивных чатов, реальные аватарки в кружках и просмотрщике, акцентная обводка Архива при незаглушённых историях.",
+      "Просмотрщик медиа: DOM-портал поверх всех панелей и плавный анимированный блюр при открытии и закрытии.",
+      "Настройки и макет: сворачиваемые аккордеоны во всех 6 вкладках, удержание плавающего окна в экране и расширение списка чатов до 1200 px.",
+      "15 нативных адаптаций AyuGram (Ghost Mode, очистка метаданных, инспектор каналов, регион номера, суммарные реакции) и быстрые команды .wiki / .gh по ПКМ.",
+      "Оптимизация ОЗУ, плавный скролл, фикс иконки Windows и мерцания после Alt+Tab, плюс 5 волн аудита безопасности (DPAPI, SSRF, Outbox, песочница).",
     ],
   },
 };
@@ -94,11 +76,22 @@ export function formatDisplayVersion(raw: string | null | undefined): string {
 }
 
 /**
+ * Formats a version badge with the `α ` prefix only for prerelease / Ellada 4-segment alpha versions,
+ * keeping stable SemVer releases (e.g. `0.0.1`) unprefixed.
+ */
+export function formatVersionBadge(semverOrRaw: string | null | undefined, displayOverride?: string): string {
+  const raw = (semverOrRaw ?? "").trim().replace(/^v/i, "").split("+")[0] ?? "";
+  const display = displayOverride ?? formatDisplayVersion(raw);
+  const isPrerelease = raw.includes("-") || /^\d+\.\d+\.\d+\.\d+$/.test(raw) || /^\d+\.\d+\.\d+\.\d+$/.test(display);
+  return isPrerelease ? `α ${display}` : display;
+}
+
+/**
  * Compares 3- or 4-segment numeric display versions safely (`0.0.0.10 > 0.0.0.2`).
  */
 export function compareDisplayVersions(a: string, b: string): number {
   const split = (v: string) => {
-    const clean = formatDisplayVersion(v).split("+")[0] ?? "";
+    const clean = formatDisplayVersion((v.split("+")[0] ?? "").trim());
     const dash = clean.indexOf("-");
     const core = (dash >= 0 ? clean.slice(0, dash) : clean)
       .split(".")

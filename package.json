@@ -1,6 +1,6 @@
 {
   "name": "project_alpha",
-  "version": "0.0.1-alpha.2",
+  "version": "0.0.1-alpha.1",
   "description": "Ultralight Telegram desktop client (Tauri + Rust + Svelte)",
   "type": "module",
   "scripts": {

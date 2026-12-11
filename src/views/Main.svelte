@@ -2044,22 +2044,37 @@
     if (storiesGroups.length === 0) return storiesGroups;
     const byId = new Map<number, Dialog>();
     for (const d of dialogs) byId.set(d.id, d);
-    return storiesGroups.map((grp) => {
+    return storiesGroups.flatMap((grp) => {
+      const items = (grp.items ?? []).filter((s) => !s.expireDate || s.expireDate > now);
+      if (items.length === 0) return [];
       const live = byId.get(grp.peerId);
-      if (!live) return grp;
       const storiesHidden = Boolean(grp.storiesHidden);
-      return {
-        ...grp,
-        photoId: live.photoId ?? grp.photoId ?? null,
-        archived: live.archived,
-        muted: live.muted || storiesHidden,
-      };
+      const unreadCount = items.filter((s) => s.id > grp.maxReadId && !s.out).length;
+      const archived: boolean | null =
+        grp.archived === true || live?.archived === true
+          ? true
+          : grp.archived === false
+            ? false
+            : null;
+      const muted = Boolean(grp.muted) || storiesHidden;
+      if (!live) {
+        return [{ ...grp, items, unreadCount, archived, muted }];
+      }
+      return [
+        {
+          ...grp,
+          items,
+          unreadCount,
+          photoId: live.photoId,
+          archived,
+          muted,
+        },
+      ];
     });
   });
 
   const viewerStoryGroups = $derived.by(() =>
     normalizedStories.filter((grp) => {
-      if (!grp.items || grp.items.length === 0) return false;
       if (activeStoryScope === "archive") return grp.archived === true;
       return grp.archived === false && !grp.storiesHidden;
     }),
@@ -2789,9 +2804,11 @@
   async function toggleMute(dialog: Dialog) {
     const job = startAccountJob(activeSlot);
     try {
-      await api.setMuted(dialog.id, !dialog.muted, activeSlot);
+      const nextMuted = !dialog.muted;
+      await api.setMuted(dialog.id, nextMuted, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      patch(dialog.id, { muted: !dialog.muted });
+      patch(dialog.id, { muted: nextMuted });
+      patchStoryMeta(dialog.id, { muted: nextMuted });
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
@@ -2816,12 +2833,19 @@
     api.setUnread(unreadTotal, activeSlot).catch(() => {});
   });
 
+  function patchStoryMeta(peerId: number, fields: { archived?: boolean; muted?: boolean }) {
+    if (!storiesGroups.some((g) => g.peerId === peerId)) return;
+    storiesGroups = storiesGroups.map((g) => (g.peerId === peerId ? { ...g, ...fields } : g));
+  }
+
   async function toggleArchive(dialog: Dialog) {
     const job = startAccountJob(activeSlot);
     try {
-      await api.archiveDialog(dialog.id, !dialog.archived, activeSlot);
+      const nextArchived = !dialog.archived;
+      await api.archiveDialog(dialog.id, nextArchived, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      patch(dialog.id, { archived: !dialog.archived });
+      patch(dialog.id, { archived: nextArchived });
+      patchStoryMeta(dialog.id, { archived: nextArchived });
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
@@ -2861,6 +2885,7 @@
           await api.archiveDialog(dialogId, true, targetSlot);
           if (!destroyed && activeSlot === targetSlot && accountJobIsCurrent(job)) {
             patch(dialogId, { archived: true });
+            patchStoryMeta(dialogId, { archived: true });
           }
         },
         {
@@ -3245,11 +3270,13 @@
       if (dialog && dialog.archived !== event.archived) {
         listDirty = patchIn(ensureList(), event.peerId, { archived: event.archived }) || listDirty;
       }
+      patchStoryMeta(event.peerId, { archived: event.archived });
     } else if (event.type === "dialogMuted") {
       const dialog = readList().find((d) => d.id === event.peerId);
       if (dialog && dialog.muted !== event.muted) {
         listDirty = patchIn(ensureList(), event.peerId, { muted: event.muted }) || listDirty;
       }
+      patchStoryMeta(event.peerId, { muted: event.muted });
     } else if (event.type === "foldersChanged") {
       void loadFolders(me.id, activeSlot);
     } else if (event.type === "draft") {
@@ -4105,7 +4132,10 @@
         {now}
         profile={infoProfile}
         onclose={() => (infoId = null)}
-        onmuted={(muted) => patch(targetInfoId, { muted })}
+        onmuted={(muted) => {
+          patch(targetInfoId, { muted });
+          patchStoryMeta(targetInfoId, { muted });
+        }}
         onopenchat={openChat}
       />
     {/if}
@@ -4122,7 +4152,10 @@
           profile={infoId !== null && infoProfile}
           docked
           onclose={closeDock}
-          onmuted={(muted) => patch(targetDockId, { muted })}
+          onmuted={(muted) => {
+            patch(targetDockId, { muted });
+            patchStoryMeta(targetDockId, { muted });
+          }}
           onopenchat={openChat}
         />
       {/key}

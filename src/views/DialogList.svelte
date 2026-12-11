@@ -388,40 +388,58 @@
     return map;
   });
 
-  function hasActiveStory(grp: PeerStoryGroup, nowSec: number): boolean {
-    if (!grp.items || grp.items.length === 0) return false;
-    return grp.items.some((item) => !item.expireDate || item.expireDate > nowSec);
+  function activeStoryItems(grp: PeerStoryGroup, nowSec: number) {
+    if (!grp.items || grp.items.length === 0) return [];
+    return grp.items.filter((item) => !item.expireDate || item.expireDate > nowSec);
   }
 
   const resolvedStories = $derived.by(() =>
-    stories.map((grp) => {
+    stories.flatMap((grp) => {
+      const items = activeStoryItems(grp, now);
+      if (items.length === 0) return [];
       const live = dialogLookup.get(grp.peerId);
       const storiesHidden = Boolean(grp.storiesHidden);
-      const archived = live ? live.archived : (grp.archived ?? null);
-      const muted = live ? live.muted || storiesHidden : Boolean(grp.muted) || storiesHidden;
-      const photoId = live ? (live.photoId ?? grp.photoId ?? null) : (grp.photoId ?? null);
-      return {
-        ...grp,
-        photoId,
-        archived,
-        muted,
-        storiesHidden,
-      };
+      // Never let an unverified placeholder live dialog (`archived: false`) downgrade
+      // authoritative `archived: true` or promote unknown `null` into the main strip.
+      const archived: boolean | null =
+        grp.archived === true || live?.archived === true
+          ? true
+          : grp.archived === false
+            ? false
+            : null;
+      // Preserve authoritative remote/event mute state rather than letting an
+      // unverified placeholder live dialog (`muted: false`) light up the Archive ring.
+      const muted = Boolean(grp.muted) || storiesHidden;
+      const photoId = live ? live.photoId : (grp.photoId ?? null);
+      const unreadCount = items.filter((s) => s.id > grp.maxReadId && !s.out).length;
+      return [
+        {
+          ...grp,
+          items,
+          unreadCount,
+          photoId,
+          archived,
+          muted,
+          storiesHidden,
+        },
+      ];
     }),
   );
 
   const visibleStories = $derived.by(() =>
     resolvedStories.filter((grp) => {
-      if (!hasActiveStory(grp, now)) return false;
       if (showArchive) return grp.archived === true;
       // Fail closed: exclude archived AND unknown archive status from main strip.
       return grp.archived === false && !grp.storiesHidden;
     }),
   );
 
+  const archiveHasAnyStories = $derived(
+    resolvedStories.some((grp) => grp.archived === true),
+  );
   const archiveHasUnmutedStories = $derived(
     resolvedStories.some(
-      (grp) => grp.archived === true && !grp.muted && !grp.storiesHidden && hasActiveStory(grp, now),
+      (grp) => grp.archived === true && !grp.muted && !grp.storiesHidden,
     ),
   );
   const archiveHasUnreadUnmutedStories = $derived(
@@ -430,8 +448,7 @@
         grp.archived === true &&
         !grp.muted &&
         !grp.storiesHidden &&
-        grp.unreadCount > 0 &&
-        hasActiveStory(grp, now),
+        grp.unreadCount > 0,
     ),
   );
   // Local titles match immediately. Remote message search has an explicit
@@ -2326,17 +2343,17 @@
     {/if}
   </header>
 
-  {#if !query.trim() && ((archivedCount > 0 && !showArchive) || (settings.showBirthdaysPill && (!compact || compactSearchOpen)))}
+  {#if !query.trim() && (((archivedCount > 0 || archiveHasAnyStories) && !showArchive) || (settings.showBirthdaysPill && (!compact || compactSearchOpen)))}
     <div class="quick-chips" class:compact-mode={compact && !compactSearchOpen}>
-      {#if archivedCount > 0 && !showArchive}
+      {#if (archivedCount > 0 || archiveHasAnyStories) && !showArchive}
         <button
           type="button"
           class="archive quick-chip"
           class:icon-only={compact && !compactSearchOpen}
           class:has-stories={archiveHasUnmutedStories}
           class:has-unread-stories={archiveHasUnreadUnmutedStories}
-          title={compact ? "Архив" : `Архив · ${formatCount(archivedCount)} ${chatsWord(archivedCount)}`}
-          aria-label={`Архив (${formatCount(archivedCount)})`}
+          title={compact || archivedCount === 0 ? "Архив" : `Архив · ${formatCount(archivedCount)} ${chatsWord(archivedCount)}`}
+          aria-label={archivedCount > 0 ? `Архив (${formatCount(archivedCount)})` : "Архив"}
           onclick={() => (showArchive = true)}
         >
           <span class="archive-icon" aria-hidden="true">
@@ -2344,7 +2361,9 @@
           </span>
           <span class="body" aria-hidden={compact && !compactSearchOpen}>
             <span class="title">Архив</span>
-            <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
+            {#if archivedCount > 0}
+              <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
+            {/if}
           </span>
         </button>
       {/if}
