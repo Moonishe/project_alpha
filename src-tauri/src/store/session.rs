@@ -32,11 +32,31 @@ fn known_dc_options() -> [DcOption; 5] {
         auth_key: None,
     };
     [
-        dc(1, [149, 154, 175, 53], [0x2001, 0xb28, 0xf23d, 0xf001, 0, 0, 0, 0xa]),
-        dc(2, [149, 154, 167, 41], [0x2001, 0x67c, 0x4e8, 0xf002, 0, 0, 0, 0xa]),
-        dc(3, [149, 154, 175, 100], [0x2001, 0xb28, 0xf23d, 0xf003, 0, 0, 0, 0xa]),
-        dc(4, [149, 154, 167, 92], [0x2001, 0x67c, 0x4e8, 0xf004, 0, 0, 0, 0xa]),
-        dc(5, [91, 108, 56, 104], [0x2001, 0xb28, 0xf23f, 0xf005, 0, 0, 0, 0xa]),
+        dc(
+            1,
+            [149, 154, 175, 53],
+            [0x2001, 0xb28, 0xf23d, 0xf001, 0, 0, 0, 0xa],
+        ),
+        dc(
+            2,
+            [149, 154, 167, 41],
+            [0x2001, 0x67c, 0x4e8, 0xf002, 0, 0, 0, 0xa],
+        ),
+        dc(
+            3,
+            [149, 154, 175, 100],
+            [0x2001, 0xb28, 0xf23d, 0xf003, 0, 0, 0, 0xa],
+        ),
+        dc(
+            4,
+            [149, 154, 167, 92],
+            [0x2001, 0x67c, 0x4e8, 0xf004, 0, 0, 0, 0xa],
+        ),
+        dc(
+            5,
+            [91, 108, 56, 104],
+            [0x2001, 0xb28, 0xf23f, 0xf005, 0, 0, 0, 0xa],
+        ),
     ]
 }
 
@@ -289,15 +309,26 @@ impl SqliteSession {
                         Some(existing) => {
                             // self_id must always track a self peer, even when
                             // the row itself would not change.
-                            if matches!(peer, PeerInfo::User { is_self: Some(true), .. })
-                                && cache.self_id != Some(id)
+                            if matches!(
+                                peer,
+                                PeerInfo::User {
+                                    is_self: Some(true),
+                                    ..
+                                }
+                            ) && cache.self_id != Some(id)
                             {
                                 return true;
                             }
                             let mut probe = existing.clone();
                             probe.extend_info(peer);
                             (cache.self_id == Some(id)
-                                && matches!(probe, PeerInfo::User { is_self: Some(false), .. }))
+                                && matches!(
+                                    probe,
+                                    PeerInfo::User {
+                                        is_self: Some(false),
+                                        ..
+                                    }
+                                ))
                                 || !persistent_eq(&probe, existing)
                         }
                     }
@@ -344,10 +375,22 @@ impl SqliteSession {
         let mut cache = self.cache()?;
         for info in merged_list {
             if let Some(id) = info.id().bot_api_dialog_id() {
-                if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
+                if matches!(
+                    info,
+                    PeerInfo::User {
+                        is_self: Some(true),
+                        ..
+                    }
+                ) {
                     cache.self_id = Some(id);
                 } else if cache.self_id == Some(id)
-                    && matches!(info, PeerInfo::User { is_self: Some(false), .. })
+                    && matches!(
+                        info,
+                        PeerInfo::User {
+                            is_self: Some(false),
+                            ..
+                        }
+                    )
                 {
                     cache.self_id = None;
                 }
@@ -382,7 +425,13 @@ impl SqliteSession {
         if let Some(info) = &found {
             if let Some(id) = info.id().bot_api_dialog_id() {
                 let mut cache = self.cache()?;
-                if matches!(info, PeerInfo::User { is_self: Some(true), .. }) {
+                if matches!(
+                    info,
+                    PeerInfo::User {
+                        is_self: Some(true),
+                        ..
+                    }
+                ) {
                     cache.self_id = Some(id);
                 }
                 cache.insert_peer(id, info.clone());
@@ -483,7 +532,8 @@ pub fn write_update_state_in_tx(
             tx.prepare_cached("DELETE FROM update_state")?.execute([])?;
             tx.prepare_cached("INSERT INTO update_state VALUES (?1, ?2, ?3, ?4)")?
                 .execute(params![state.pts, state.qts, state.date, state.seq])?;
-            tx.prepare_cached("DELETE FROM channel_state")?.execute([])?;
+            tx.prepare_cached("DELETE FROM channel_state")?
+                .execute([])?;
             for channel in &state.channels {
                 tx.prepare_cached("INSERT OR REPLACE INTO channel_state VALUES (?1, ?2)")?
                     .execute(params![channel.id, channel.pts])?;
@@ -499,9 +549,12 @@ pub fn write_update_state_in_tx(
             }
         }
         UpdateState::Secondary { qts } => {
-            let updated = tx.prepare_cached("UPDATE update_state SET qts = ?1")?.execute([qts])?;
+            let updated = tx
+                .prepare_cached("UPDATE update_state SET qts = ?1")?
+                .execute([qts])?;
             if updated == 0 {
-                tx.prepare_cached("INSERT INTO update_state VALUES (0, ?1, 0, 0)")?.execute([qts])?;
+                tx.prepare_cached("INSERT INTO update_state VALUES (0, ?1, 0, 0)")?
+                    .execute([qts])?;
             }
         }
         UpdateState::Channel { id, pts } => {
@@ -572,7 +625,9 @@ fn read_peer(conn: &Connection, peer: PeerId) -> rusqlite::Result<Option<PeerInf
             .optional()?,
         // `PeerId::self_user()` has no numeric ID: find the row flagged as self.
         None => conn
-            .prepare_cached("SELECT peer_id, hash, subtype FROM peer_info WHERE subtype & ?1 LIMIT 1")?
+            .prepare_cached(
+                "SELECT peer_id, hash, subtype FROM peer_info WHERE subtype & ?1 LIMIT 1",
+            )?
             .query_row([USER_SELF], map_row)
             .optional()?,
     };
@@ -605,7 +660,11 @@ fn write_peer(conn: &Connection, peer: &PeerInfo) -> rusqlite::Result<()> {
         return Ok(());
     };
     conn.prepare_cached("INSERT OR REPLACE INTO peer_info VALUES (?1, ?2, ?3)")?
-        .execute(params![peer_id, peer.auth().map(PeerAuth::hash), subtype_of(peer)])?;
+        .execute(params![
+            peer_id,
+            peer.auth().map(PeerAuth::hash),
+            subtype_of(peer)
+        ])?;
     Ok(())
 }
 
@@ -613,7 +672,11 @@ fn subtype_of(peer: &PeerInfo) -> Option<u8> {
     match peer {
         PeerInfo::User { bot, is_self, .. } => {
             let bits = if bot.unwrap_or_default() { USER_BOT } else { 0 }
-                | if is_self.unwrap_or_default() { USER_SELF } else { 0 };
+                | if is_self.unwrap_or_default() {
+                    USER_SELF
+                } else {
+                    0
+                };
             (bits != 0).then_some(bits)
         }
         PeerInfo::Chat { .. } => None,
@@ -765,7 +828,12 @@ mod tests {
         for i in 0..(super::PEER_CACHE_CAP as i64 + 1) {
             cache.insert_peer(
                 i,
-                PeerInfo::User { id: i, auth: None, bot: None, is_self: None },
+                PeerInfo::User {
+                    id: i,
+                    auth: None,
+                    bot: None,
+                    is_self: None,
+                },
             );
         }
         assert_eq!(cache.peers.len(), super::PEER_CACHE_CAP);
@@ -783,7 +851,12 @@ mod tests {
             // One more than the cap so the oldest peer (id 1) is FIFO-evicted
             // from memory while every peer stays written through to SQLite.
             let peers: Vec<PeerInfo> = (1..=(super::PEER_CACHE_CAP as i64 + 1))
-                .map(|id| PeerInfo::User { id, auth: None, bot: None, is_self: None })
+                .map(|id| PeerInfo::User {
+                    id,
+                    auth: None,
+                    bot: None,
+                    is_self: None,
+                })
                 .collect();
             session.cache_peers(peers).await.unwrap();
             // Proof that the next lookup really takes the database path: the
@@ -969,7 +1042,12 @@ mod tests {
             // Unknown peer: a miss, not a cached None — a later write resolves.
             assert_eq!(session.peer(user(1)).await.unwrap(), None);
             session
-                .cache_peer(PeerInfo::User { id: 1, auth: None, bot: None, is_self: None })
+                .cache_peer(PeerInfo::User {
+                    id: 1,
+                    auth: None,
+                    bot: None,
+                    is_self: None,
+                })
                 .await
                 .unwrap();
             let full = PeerInfo::User {
@@ -984,7 +1062,12 @@ mod tests {
 
             // The self peer resolves through the cache's self id.
             session
-                .cache_peer(PeerInfo::User { id: 5, auth: None, bot: Some(false), is_self: Some(true) })
+                .cache_peer(PeerInfo::User {
+                    id: 5,
+                    auth: None,
+                    bot: Some(false),
+                    is_self: Some(true),
+                })
                 .await
                 .unwrap();
             assert!(session.peer(PeerId::self_user()).await.unwrap().is_some());
@@ -998,7 +1081,10 @@ mod tests {
 
     #[test]
     fn survives_reopen_and_wipe() {
-        let path = std::env::temp_dir().join(format!("project_alpha-session-test-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "project_alpha-session-test-{}.db",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         let dc_option = DcOption {
             id: 4,
@@ -1083,8 +1169,11 @@ mod tests {
     #[test]
     fn dc_commit_failures_do_not_change_the_memory_cache() {
         let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
-        session.conn().unwrap().execute_batch(
-            "PRAGMA foreign_keys = ON;
+        session
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
              CREATE TABLE home_commit_guard (
                  orphan INTEGER REFERENCES dc_home(dc_id) DEFERRABLE INITIALLY DEFERRED
              );
@@ -1092,8 +1181,8 @@ mod tests {
              WHEN NEW.dc_id = 3 BEGIN
                  INSERT INTO home_commit_guard VALUES (999);
              END;",
-        )
-        .unwrap();
+            )
+            .unwrap();
         session.store_home_dc(3).unwrap_err();
         assert_eq!(session.home_dc_id().unwrap(), DEFAULT_DC);
         let rows: i64 = session
@@ -1104,8 +1193,11 @@ mod tests {
         assert_eq!(rows, 0, "the failed home-DC transaction rolls back");
 
         let session = SqliteSession::load(store::open(":memory:").unwrap()).unwrap();
-        session.conn().unwrap().execute_batch(
-            "PRAGMA foreign_keys = ON;
+        session
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
              CREATE TABLE option_commit_guard (
                  orphan INTEGER REFERENCES dc_option(dc_id) DEFERRABLE INITIALLY DEFERRED
              );
@@ -1113,8 +1205,8 @@ mod tests {
              WHEN NEW.dc_id = 6 BEGIN
                  INSERT INTO option_commit_guard VALUES (999);
              END;",
-        )
-        .unwrap();
+            )
+            .unwrap();
         let option = DcOption {
             id: 6,
             auth_key: Some([9; 256]),
@@ -1125,7 +1217,11 @@ mod tests {
         let rows: i64 = session
             .conn()
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM dc_option WHERE dc_id = 6", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM dc_option WHERE dc_id = 6",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(rows, 0, "the failed DC-option transaction rolls back");
         assert!(!session.has_auth_key());
@@ -1167,15 +1263,18 @@ mod tests {
     /// Counts every `write_peer` (INSERT OR REPLACE fires AFTER INSERT) so a
     /// no-op `cache_peers` can be proven to issue zero writes.
     fn install_peer_write_counter(session: &SqliteSession) {
-        session.conn().unwrap().execute_batch(
-            "CREATE TABLE peer_write_log (n INTEGER);
+        session
+            .conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE peer_write_log (n INTEGER);
              INSERT INTO peer_write_log VALUES (0);
              CREATE TRIGGER count_peer_writes AFTER INSERT ON peer_info
              BEGIN
                  UPDATE peer_write_log SET n = n + 1;
              END;",
-        )
-        .unwrap();
+            )
+            .unwrap();
     }
 
     fn peer_write_count(session: &SqliteSession) -> i64 {
@@ -1205,22 +1304,43 @@ mod tests {
                 },
             ];
             session.cache_peers(peers.clone()).await.unwrap();
-            assert_eq!(peer_write_count(&session), 2, "first store writes both peers");
+            assert_eq!(
+                peer_write_count(&session),
+                2,
+                "first store writes both peers"
+            );
 
             // Identical peers: phase 1 finds them clean and returns before any
             // conn lock or transaction.
             session.cache_peers(peers.clone()).await.unwrap();
-            assert_eq!(peer_write_count(&session), 2, "repeated store writes nothing");
+            assert_eq!(
+                peer_write_count(&session),
+                2,
+                "repeated store writes nothing"
+            );
 
             // A partial update carrying no new persistent field is also clean.
             session
                 .cache_peers(vec![
-                    PeerInfo::User { id: 1, auth: None, bot: None, is_self: None },
-                    PeerInfo::Channel { id: 2, auth: None, kind: None },
+                    PeerInfo::User {
+                        id: 1,
+                        auth: None,
+                        bot: None,
+                        is_self: None,
+                    },
+                    PeerInfo::Channel {
+                        id: 2,
+                        auth: None,
+                        kind: None,
+                    },
                 ])
                 .await
                 .unwrap();
-            assert_eq!(peer_write_count(&session), 2, "no-op partial merge writes nothing");
+            assert_eq!(
+                peer_write_count(&session),
+                2,
+                "no-op partial merge writes nothing"
+            );
             // The known access hashes survived in the cache.
             assert_eq!(
                 session.peer(user(1)).await.unwrap().unwrap().auth(),
@@ -1255,7 +1375,11 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(peer_write_count(&session), 2, "a changed hash forces a write");
+            assert_eq!(
+                peer_write_count(&session),
+                2,
+                "a changed hash forces a write"
+            );
             assert_eq!(
                 session.peer(user(1)).await.unwrap(),
                 Some(PeerInfo::User {
@@ -1286,8 +1410,16 @@ mod tests {
             session.cache().unwrap().self_id = None;
             install_peer_write_counter(&session);
             session.cache_peer(me.clone()).await.unwrap();
-            assert_eq!(session.cache().unwrap().self_id, Some(7), "self_id is restored");
-            assert_eq!(peer_write_count(&session), 0, "the unchanged row is not rewritten");
+            assert_eq!(
+                session.cache().unwrap().self_id,
+                Some(7),
+                "self_id is restored"
+            );
+            assert_eq!(
+                peer_write_count(&session),
+                0,
+                "the unchanged row is not rewritten"
+            );
             assert_eq!(session.peer(PeerId::self_user()).await.unwrap(), Some(me));
         });
     }
@@ -1341,8 +1473,15 @@ mod tests {
             .cloned()
             .expect("the concurrent stores filled the peer cache")
             .auth();
-        assert_eq!(cache_auth, db_auth, "cache must not diverge from the committed row");
-        assert_ne!(cache_auth, Some(PeerAuth::from_hash(5)), "a concurrent store won");
+        assert_eq!(
+            cache_auth, db_auth,
+            "cache must not diverge from the committed row"
+        );
+        assert_ne!(
+            cache_auth,
+            Some(PeerAuth::from_hash(5)),
+            "a concurrent store won"
+        );
     }
 
     /// Intra-batch duplicates fold per id BEFORE the dirty filter, with
@@ -1364,14 +1503,26 @@ mod tests {
             // so nothing is written and the cache keeps the seeded value.
             session
                 .cache_peers(vec![
-                    PeerInfo::User { id: 1, auth: Some(PeerAuth::from_hash(11)), bot: None, is_self: None },
+                    PeerInfo::User {
+                        id: 1,
+                        auth: Some(PeerAuth::from_hash(11)),
+                        bot: None,
+                        is_self: None,
+                    },
                     seeded,
                 ])
                 .await
                 .unwrap();
             assert_eq!(peer_write_count(&session), 0, "the folded batch is a no-op");
             assert_eq!(
-                session.cache().unwrap().peers.get(&1).cloned().unwrap().auth(),
+                session
+                    .cache()
+                    .unwrap()
+                    .peers
+                    .get(&1)
+                    .cloned()
+                    .unwrap()
+                    .auth(),
                 Some(PeerAuth::from_hash(5)),
                 "the last copy wins inside the batch"
             );
@@ -1379,12 +1530,26 @@ mod tests {
             // Complementary copies write ONCE with every field merged.
             session
                 .cache_peers(vec![
-                    PeerInfo::User { id: 1, auth: None, bot: Some(true), is_self: None },
-                    PeerInfo::User { id: 1, auth: Some(PeerAuth::from_hash(21)), bot: None, is_self: None },
+                    PeerInfo::User {
+                        id: 1,
+                        auth: None,
+                        bot: Some(true),
+                        is_self: None,
+                    },
+                    PeerInfo::User {
+                        id: 1,
+                        auth: Some(PeerAuth::from_hash(21)),
+                        bot: None,
+                        is_self: None,
+                    },
                 ])
                 .await
                 .unwrap();
-            assert_eq!(peer_write_count(&session), 1, "one folded write, not one per copy");
+            assert_eq!(
+                peer_write_count(&session),
+                1,
+                "one folded write, not one per copy"
+            );
             assert_eq!(
                 session.peer(user(1)).await.unwrap(),
                 Some(PeerInfo::User {
@@ -1400,7 +1565,8 @@ mod tests {
     #[test]
     fn salt_survives_reopen_and_wipe_clears_it() {
         use grammers_client::sender::SaltStore;
-        let path = std::env::temp_dir().join(format!("project_alpha-salt-test-{}.db", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("project_alpha-salt-test-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let key = [7u8; 256];
 
@@ -1443,7 +1609,11 @@ mod tests {
                         ChannelState { id: 7, pts: 8 },
                     ],
                 }),
-                UpdateState::Primary { pts: 2, date: 4, seq: 5 },
+                UpdateState::Primary {
+                    pts: 2,
+                    date: 4,
+                    seq: 5,
+                },
                 UpdateState::Secondary { qts: 3 },
                 UpdateState::Channel { id: 7, pts: 9 },
             ]
@@ -1488,7 +1658,11 @@ mod tests {
                     channels: vec![ChannelState { id: 5, pts: 6 }],
                 })
             },
-            || UpdateState::Primary { pts: 7, date: 8, seq: 9 },
+            || UpdateState::Primary {
+                pts: 7,
+                date: 8,
+                seq: 9,
+            },
             || UpdateState::Secondary { qts: 10 },
             || UpdateState::Channel { id: 11, pts: 12 },
         ];
@@ -1506,7 +1680,10 @@ mod tests {
             let session = SqliteSession::load(db).unwrap();
             let reference = block_on(async { ref_session.updates_state().await.unwrap() });
             let shared = block_on(async { session.updates_state().await.unwrap() });
-            assert_eq!(shared, reference, "variant {index} must persist identically");
+            assert_eq!(
+                shared, reference,
+                "variant {index} must persist identically"
+            );
         }
 
         // Explicit INSERT-fallback check: Secondary over an EMPTY update_state
@@ -1521,7 +1698,13 @@ mod tests {
         let session = SqliteSession::load(db).unwrap();
         assert_eq!(
             block_on(async { session.updates_state().await.unwrap() }),
-            UpdatesState { pts: 0, qts: 42, date: 0, seq: 0, channels: Vec::new() }
+            UpdatesState {
+                pts: 0,
+                qts: 42,
+                date: 0,
+                seq: 0,
+                channels: Vec::new()
+            }
         );
     }
 

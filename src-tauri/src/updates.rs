@@ -1,15 +1,18 @@
 //! Live updates: one task reads Telegram's update stream, keeps the local
 //! cache in step and forwards what the window needs to redraw.
 
+use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use grammers_client::sender::{UpdatesBatchMeta, UpdatesConfiguration, UpdatesSyncEvent};
 use grammers_client::update::Update;
 use grammers_client::{Client, InvocationError, tl};
-use grammers_client::sender::{UpdatesBatchMeta, UpdatesConfiguration, UpdatesSyncEvent};
+use grammers_session::Session;
 use grammers_session::types::{PeerId, UpdateState, UpdatesState};
 use grammers_session::updates::{MessageBox, State, UpdatesLike};
 use rusqlite::OptionalExtension;
@@ -23,8 +26,9 @@ use crate::media_copy;
 use crate::moderation::{self, BlockList, BlockedPeersSnapshot};
 use crate::settings::Settings;
 use crate::store::Db;
-use crate::store::session::{SqliteSession, write_update_state_in_tx};
+use crate::store::auto_mute;
 use crate::store::chats::{self as cache, MessageRow, Presence};
+use crate::store::session::{SqliteSession, write_update_state_in_tx};
 use crate::welcome::{self, EphemeralChatMessage};
 
 /// Updates arriving within this window travel to the window as one batch,
@@ -59,14 +63,18 @@ pub enum ReadOutboxSource {
 }
 
 #[derive(Clone, Serialize, ts_rs::TS)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum UiEvent {
     /// A message was sent or received in `message.peer_id`.
     Message {
-        message: MessageRow,
+        message: Box<MessageRow>,
         /// Enough to show a chat that is not in the list yet.
-        peer: PeerSummary,
+        peer: Box<PeerSummary>,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         topic_id: Option<i32>,
@@ -78,9 +86,17 @@ pub enum UiEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         silent: Option<bool>,
+        // Keep unloaded archived chats out of the main list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        archived: Option<bool>,
+        // Cached dialog mute flag for this peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        muted: Option<bool>,
     },
     Edited {
-        message: MessageRow,
+        message: Box<MessageRow>,
     },
     BlockedPeers {
         peers: Vec<i64>,
@@ -99,13 +115,23 @@ pub enum UiEvent {
         peer_id: i64,
         topic_ids: Vec<i32>,
     },
-    /// `peer_id` is only known for channels and supergroups.
+    /// Local actions and channel updates include the exact peer. Other
+    /// Telegram updates may only carry account-wide, non-channel IDs.
     Deleted {
         peer_id: Option<i64>,
         ids: Vec<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        keep_locally: Option<bool>,
     },
     Connection {
         online: bool,
+    },
+    ProxyHealth {
+        proxy_id: String,
+        latency_ms: Option<i32>,
+        status: crate::net::proxy_health::ProxyHealthStatus,
+        checked_at: i64,
     },
     OutgoingQueue {
         peer_id: i64,
@@ -139,7 +165,9 @@ pub enum UiEvent {
         #[ts(optional)]
         topic_id: Option<i32>,
         // Closed value set: see `typing_action` below.
-        #[ts(type = "\"typing\" | \"cancel\" | \"voice\" | \"round\" | \"video\" | \"photo\" | \"file\" | \"sticker\"")]
+        #[ts(
+            type = "\"typing\" | \"cancel\" | \"voice\" | \"round\" | \"video\" | \"photo\" | \"file\" | \"sticker\""
+        )]
         action: &'static str,
     },
     /// The pinned messages of `peer_id` changed.
@@ -216,11 +244,12 @@ pub enum UiEvent {
 /// `subscribe` and every account's sink writes its tagged batches into it;
 /// with no window attached, events are simply not sent and the cache alone
 /// keeps up.
-/// Currently focused chat + optional forum topic in the main window (#041).
+/// Chat tails visible in the main window. The split pane has no topic filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ActiveView {
     pub(crate) peer_id: Option<i64>,
     pub(crate) topic_id: Option<i32>,
+    pub(crate) secondary_peer_id: Option<i64>,
 }
 
 impl ActiveView {
@@ -229,36 +258,462 @@ impl ActiveView {
             Some(pid) if pid != 0 => Self {
                 peer_id: Some(pid),
                 topic_id,
+                secondary_peer_id: None,
             },
             _ => Self::default(),
         }
+    }
+
+    pub(crate) fn with_secondary(mut self, peer_id: Option<i64>) -> Self {
+        self.secondary_peer_id = peer_id.filter(|id| *id != 0 && Some(*id) != self.peer_id);
+        self
     }
 }
 
 /// Returns true iff `view` is actively viewing the chat (and topic, when a
 /// specific forum topic is open) of an incoming message (#041).
 pub(crate) fn view_covers_message(view: ActiveView, peer_id: i64, topic_id: Option<i32>) -> bool {
-    view.peer_id == Some(peer_id) && (view.topic_id.is_none() || view.topic_id == topic_id)
+    view.secondary_peer_id == Some(peer_id)
+        || (view.peer_id == Some(peer_id)
+            && view
+                .topic_id
+                .is_none_or(|id| id == topic_id.unwrap_or(crate::forum::GENERAL_TOPIC)))
+}
+
+struct LocalDeletion {
+    peer_id: i64,
+    ids: HashSet<i32>,
+    save: bool,
+}
+
+/// A Telegram deletion may arrive before the corresponding RPC completes.
+/// The override lives only as long as that call, including cancellation/error.
+#[must_use]
+pub(crate) struct LocalDeletionGuard<'a> {
+    sink: &'a UiSink,
+    request: Arc<LocalDeletion>,
+}
+
+impl Drop for LocalDeletionGuard<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.sink.local_deletions.lock();
+        pending.retain(|request| !Arc::ptr_eq(request, &self.request));
+        if pending.is_empty() {
+            *pending = Vec::new();
+        }
+    }
+}
+
+const UPLOAD_PROGRESS_COALESCE_INTERVAL: Duration = Duration::from_millis(75);
+
+#[derive(Default)]
+struct UploadProgressState {
+    last_sent: Option<std::time::Instant>,
+    pending_bytes: Option<u64>,
+    timer_scheduled: bool,
+}
+
+struct UiTransport {
+    account: String,
+    channel: Mutex<Option<Channel<Vec<UiEventEnvelope>>>>,
+    window_active: std::sync::atomic::AtomicBool,
+}
+
+impl UiTransport {
+    fn send(&self, events: Vec<UiEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        // Filtering happens HERE, after apply() and notify(): every
+        // account's cache and notifications must still see every event.
+        if !self
+            .window_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut slot = self.channel.lock();
+        if slot.is_none() {
+            return;
+        }
+        // The account tag travels with every event, so the window can tell
+        // its own chats from another account's.
+        let batch: Vec<UiEventEnvelope> = events
+            .into_iter()
+            .map(|event| UiEventEnvelope {
+                account: self.account.clone(),
+                event,
+            })
+            .collect();
+        // A failed send means the window is gone: stop trying until it returns.
+        if slot
+            .as_ref()
+            .is_some_and(|channel| channel.send(batch).is_err())
+        {
+            *slot = None;
+        }
+    }
 }
 
 pub struct UiSink {
+    pub(crate) mute_serial: tokio::sync::Mutex<()>,
+    local_deletions: Mutex<Vec<Arc<LocalDeletion>>>,
     /// Which account this sink speaks for (slot and display name).
     account: String,
     name: String,
-    channel: Mutex<Option<Channel<Vec<UiEventEnvelope>>>>,
+    transport: Arc<UiTransport>,
+    upload_progress: Arc<Mutex<HashMap<String, UploadProgressState>>>,
     /// The app, for system notifications; set once at start-up.
     app: std::sync::OnceLock<tauri::AppHandle>,
     /// The chat + optional forum topic open in the window: its messages need
     /// no notification while the window has focus (#041).
     active_view: Mutex<ActiveView>,
-    /// Whether the window currently shows this account. Foreign accounts'
-    /// events are dropped at SEND time (the window discards them anyway);
-    /// the cache and the backend notifications still process everything.
-    /// Defaults to true: a sink without a manager (tests) behaves as active.
-    window_active: std::sync::atomic::AtomicBool,
     security: std::sync::OnceLock<Arc<crate::security::SecurityStore>>,
     settings: std::sync::OnceLock<Arc<crate::settings::Settings>>,
     pub(crate) block_list: BlockList,
+}
+
+fn auto_mute_account_current(ui: &UiSink, generation: u64) -> bool {
+    use tauri::Manager;
+    ui.app
+        .get()
+        .and_then(|app| app.try_state::<crate::tg::Telegram>())
+        .is_some_and(|tg| tg.slot_is_current(&ui.account, generation))
+}
+
+async fn db_blocking<T, F>(db: &Db, f: F) -> Result<T, crate::error::UiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || chats::with_db(&db, f))
+        .await
+        .map_err(crate::error::UiError::internal)?
+}
+
+/// The queue is durable, but its runner belongs to the account's update task.
+/// Switching the visible slot keeps using these captured account handles;
+/// logout/forget invalidates the generation and aborts the runner.
+fn unix_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Waits for either a policy/queue event or the next persisted retry deadline.
+/// A bounded retry is used only after a local database error.
+async fn wait_auto_mute(
+    wake: &mut tokio::sync::watch::Receiver<u64>,
+    deadline: Option<i64>,
+) -> bool {
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_sub(unix_now_seconds());
+            if remaining <= 0 {
+                return true;
+            }
+            tokio::select! {
+                changed = wake.changed() => changed.is_ok(),
+                _ = tokio::time::sleep(Duration::from_secs(remaining as u64)) => true,
+            }
+        }
+        None => wake.changed().await.is_ok(),
+    }
+}
+
+async fn run_auto_mute(
+    client: Client,
+    db: Db,
+    session: Arc<SqliteSession>,
+    ui: Arc<UiSink>,
+    settings: Arc<Settings>,
+    generation: u64,
+) {
+    let mut wake = settings.subscribe_auto_mute_wake();
+    let mut baseline_retry_at = 0;
+    loop {
+        if !auto_mute_account_current(&ui, generation) {
+            return;
+        }
+        let enabled = settings.snapshot().auto_mute_new_chats;
+        if let Err(err) = db_blocking(&db, move |conn| auto_mute::sync_policy(conn, enabled)).await
+        {
+            tracing::warn!("automatic mute policy sync failed: {}", err.message);
+            if !wait_auto_mute(&mut wake, Some(unix_now_seconds().saturating_add(5))).await {
+                return;
+            }
+            continue;
+        }
+
+        let mut baseline_ready = match db_blocking(&db, |conn| auto_mute::baseline_ready(conn))
+            .await
+        {
+            Ok(ready) => ready,
+            Err(err) => {
+                tracing::warn!("automatic mute baseline check failed: {}", err.message);
+                if !wait_auto_mute(&mut wake, Some(unix_now_seconds().saturating_add(5))).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        if enabled
+            && settings.network_allowed()
+            && !baseline_ready
+            && unix_now_seconds() >= baseline_retry_at
+        {
+            // The visible list is paginated. Establish a full baseline without
+            // requiring the user to scroll every existing dialog first.
+            let mut dialogs = client.iter_dialogs();
+            let mut retry_baseline = false;
+            'baseline: loop {
+                if !auto_mute_account_current(&ui, generation) {
+                    return;
+                }
+                if !settings.snapshot().auto_mute_new_chats || !settings.network_allowed() {
+                    break;
+                }
+                match db_blocking(&db, |conn| auto_mute::baseline_ready(conn)).await {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!("automatic mute baseline check failed: {}", err.message);
+                        retry_baseline = true;
+                        break;
+                    }
+                }
+
+                let next_dialog = {
+                    let next = tokio::time::timeout(Duration::from_secs(30), dialogs.next());
+                    tokio::pin!(next);
+                    loop {
+                        tokio::select! {
+                            changed = wake.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                if !settings.snapshot().auto_mute_new_chats || !settings.network_allowed() {
+                                    break 'baseline;
+                                }
+                                if db_blocking(&db, |conn| auto_mute::baseline_ready(conn))
+                                    .await
+                                    .unwrap_or(false)
+                                {
+                                    break 'baseline;
+                                }
+                            }
+                            result = &mut next => break result,
+                        }
+                    }
+                };
+                match next_dialog {
+                    Ok(Ok(Some(dialog))) => {
+                        if !auto_mute_account_current(&ui, generation) {
+                            return;
+                        }
+                        let peer_id = chats::dialog_id(dialog.peer_id());
+                        if let Err(err) = db_blocking(&db, move |conn| {
+                            auto_mute::remember_existing(conn, peer_id)
+                        })
+                        .await
+                        {
+                            tracing::warn!("automatic mute baseline write failed: {}", err.message);
+                            retry_baseline = true;
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        if auto_mute_account_current(&ui, generation) {
+                            if let Err(err) =
+                                db_blocking(&db, |conn| auto_mute::finish_baseline(conn)).await
+                            {
+                                tracing::warn!(
+                                    "automatic mute baseline commit failed: {}",
+                                    err.message
+                                );
+                                retry_baseline = true;
+                            }
+                        }
+                        break;
+                    }
+                    _ => {
+                        retry_baseline = true;
+                        break;
+                    }
+                }
+            }
+            if retry_baseline {
+                baseline_retry_at = unix_now_seconds().saturating_add(30);
+            }
+            baseline_ready = match db_blocking(&db, |conn| auto_mute::baseline_ready(conn)).await {
+                Ok(ready) => ready,
+                Err(err) => {
+                    tracing::warn!("automatic mute baseline check failed: {}", err.message);
+                    if !wait_auto_mute(&mut wake, Some(unix_now_seconds().saturating_add(5))).await
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            };
+        }
+
+        let enabled_now = settings.snapshot().auto_mute_new_chats;
+        let now = unix_now_seconds();
+        let queued = db_blocking(&db, move |conn| {
+            // Baseline requests may have awaited while the user changed the
+            // switch; never replay the value captured before that network work.
+            auto_mute::sync_policy(conn, enabled_now)?;
+            auto_mute::due(conn, now)
+        })
+        .await;
+        let peers = match queued {
+            Ok(peers) => peers,
+            Err(err) => {
+                tracing::warn!("automatic mute queue: {}", err.message);
+                if !wait_auto_mute(&mut wake, Some(unix_now_seconds().saturating_add(5))).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let mut retry_storage = false;
+        if settings.snapshot().auto_mute_new_chats && settings.network_allowed() {
+            for peer_id in peers {
+                let _guard = ui.mute_serial.lock().await;
+                if !auto_mute_account_current(&ui, generation) {
+                    return;
+                }
+                if !settings.snapshot().auto_mute_new_chats || !settings.network_allowed() {
+                    continue;
+                }
+                match db_blocking(&db, move |conn| auto_mute::pending(conn, peer_id)).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) => {
+                        tracing::warn!("automatic mute pending check failed: {}", err.message);
+                        retry_storage = true;
+                        break;
+                    }
+                }
+                let result = tokio::time::timeout(Duration::from_secs(30), async {
+                    let id = PeerId::from_bot_api_dialog_id(peer_id).ok_or_else(|| {
+                        crate::error::UiError::new("PEER_UNKNOWN", "unknown chat")
+                    })?;
+                    let peer = session
+                        .peer_ref(id)
+                        .await
+                        .map_err(crate::error::UiError::internal)?
+                        .ok_or_else(|| {
+                            crate::error::UiError::new("PEER_UNKNOWN", "unknown chat")
+                        })?;
+                    chats::update_notify_mute(&client, peer, true).await
+                })
+                .await;
+                if !auto_mute_account_current(&ui, generation) {
+                    return;
+                }
+                if matches!(result, Ok(Ok(()))) {
+                    let settings_bg = settings.clone();
+                    match db_blocking(&db, move |conn| {
+                        if !settings_bg.snapshot().auto_mute_new_chats
+                            || !auto_mute::pending(conn, peer_id)?
+                        {
+                            return Ok(false);
+                        }
+                        let tx = conn.transaction()?;
+                        cache::set_muted(&tx, peer_id, true)?;
+                        auto_mute::cancel(&tx, peer_id)?;
+                        tx.commit()?;
+                        Ok(true)
+                    })
+                    .await
+                    {
+                        Ok(true) => {
+                            ui.send(vec![UiEvent::DialogMuted {
+                                peer_id,
+                                muted: true,
+                            }]);
+                            use tauri::Manager;
+                            if let Some(tg) = ui
+                                .app
+                                .get()
+                                .and_then(|app| app.try_state::<crate::tg::Telegram>())
+                            {
+                                tg.recompute_unread();
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "automatic mute result could not be saved: {}",
+                                err.message
+                            );
+                            retry_storage = true;
+                            break;
+                        }
+                    }
+                } else {
+                    // This includes missing peer refs and temporary disconnects.
+                    // Retry with bounded exponential delay, preserving the queue on disk.
+                    let wait_seconds = match &result {
+                        Ok(Err(err)) => err.wait_seconds.unwrap_or(0),
+                        _ => 0,
+                    };
+                    let failed_at = unix_now_seconds();
+                    if let Err(err) = db_blocking(&db, move |conn| {
+                        auto_mute::failed(conn, peer_id, failed_at, wait_seconds)
+                    })
+                    .await
+                    {
+                        tracing::warn!("automatic mute retry could not be saved: {}", err.message);
+                        retry_storage = true;
+                        break;
+                    }
+                    tracing::warn!(
+                        "automatic mute deferred after an unsuccessful Telegram request"
+                    );
+                    if wait_seconds > 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if retry_storage {
+            if !wait_auto_mute(&mut wake, Some(unix_now_seconds().saturating_add(5))).await {
+                return;
+            }
+            continue;
+        }
+
+        let mut next_deadline = None;
+        if settings.snapshot().auto_mute_new_chats && settings.network_allowed() {
+            if baseline_ready {
+                match db_blocking(&db, |conn| auto_mute::next_due(conn)).await {
+                    Ok(deadline) => next_deadline = deadline,
+                    Err(err) => {
+                        tracing::warn!("automatic mute deadline check failed: {}", err.message);
+                        next_deadline = Some(unix_now_seconds().saturating_add(5));
+                    }
+                }
+            }
+            if !baseline_ready {
+                let baseline_deadline = baseline_retry_at.max(unix_now_seconds());
+                next_deadline = match next_deadline {
+                    Some(current) => Some(current.min(baseline_deadline)),
+                    None => Some(baseline_deadline),
+                };
+            }
+        }
+
+        if !wait_auto_mute(&mut wake, next_deadline).await {
+            return;
+        }
+    }
 }
 
 /// How many accounts are registered right now. Notification titles carry
@@ -276,16 +731,189 @@ impl UiSink {
     /// `name` is what notifications prefix the chat with.
     pub fn with_account(account: &str, name: &str) -> Self {
         Self {
+            mute_serial: tokio::sync::Mutex::new(()),
             account: account.to_owned(),
             name: name.to_owned(),
-            channel: Mutex::new(None),
+            transport: Arc::new(UiTransport {
+                account: account.to_owned(),
+                channel: Mutex::new(None),
+                window_active: std::sync::atomic::AtomicBool::new(true),
+            }),
+            upload_progress: Arc::new(Mutex::new(HashMap::new())),
+            local_deletions: Mutex::new(Vec::new()),
             app: std::sync::OnceLock::new(),
             active_view: Mutex::new(ActiveView::default()),
-            window_active: std::sync::atomic::AtomicBool::new(true),
             security: std::sync::OnceLock::new(),
             settings: std::sync::OnceLock::new(),
             block_list: BlockList::default(),
         }
+    }
+
+    /// Telegram supplies a peer for channels. Other message IDs share one
+    /// account-wide namespace, so a scoped match can recover the exact peer.
+    fn buffer_deletion(
+        &self,
+        ops: &mut Vec<CacheOp>,
+        media: &mut Vec<(Option<i64>, Vec<i32>)>,
+        events: &mut Vec<UiEvent>,
+        peer: Option<i64>,
+        ids: Vec<i32>,
+        default: bool,
+    ) {
+        let mut enqueue = |peer_id: Option<i64>, ids: Vec<i32>, keep_locally: Option<bool>| {
+            if keep_locally.unwrap_or(default) {
+                ops.push(CacheOp::MarkDeleted {
+                    peer_id,
+                    ids: ids.clone(),
+                });
+                media.push((peer_id, ids.clone()));
+            } else {
+                ops.push(CacheOp::Delete {
+                    peer_id,
+                    ids: ids.clone(),
+                });
+            }
+            events.push(UiEvent::Deleted {
+                peer_id,
+                ids,
+                keep_locally,
+            });
+        };
+        let requests = self.local_deletions.lock().clone();
+        if requests.is_empty() {
+            return enqueue(peer, ids, None);
+        }
+        let mut groups = Vec::new();
+        let mut indices = HashMap::new();
+        for id in ids {
+            let request = requests.iter().rev().find(|request| {
+                let in_scope = match peer {
+                    Some(peer_id) => request.peer_id == peer_id,
+                    None => request.peer_id > cache::CHANNEL_ID_CEILING,
+                };
+                in_scope && request.ids.contains(&id)
+            });
+            let key = request.map_or((peer, None), |req| (Some(req.peer_id), Some(req.save)));
+            let index = *indices.entry(key).or_insert_with(|| {
+                groups.push((key.0, key.1, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].2.push(id);
+        }
+        for (peer_id, keep_locally, ids) in groups {
+            enqueue(peer_id, ids, keep_locally);
+        }
+    }
+
+    pub(crate) fn track_local_deletion(
+        &self,
+        peer_id: i64,
+        ids: &[i32],
+        save: bool,
+    ) -> LocalDeletionGuard<'_> {
+        let request = Arc::new(LocalDeletion {
+            peer_id,
+            ids: ids.iter().copied().collect(),
+            save,
+        });
+        self.local_deletions.lock().push(Arc::clone(&request));
+        LocalDeletionGuard {
+            sink: self,
+            request,
+        }
+    }
+
+    /// Forward only confirmed IDs, after the preview and badge are durable.
+    pub(crate) fn commit_local_deletion(
+        &self,
+        db: &Db,
+        peer_id: i64,
+        ids: &[i32],
+        save: bool,
+    ) -> Result<(), crate::error::UiError> {
+        self.commit_local_deletion_with_snapshots(db, peer_id, ids, save, &[])
+    }
+
+    pub(crate) fn commit_local_deletion_with_snapshots(
+        &self,
+        db: &Db,
+        peer_id: i64,
+        ids: &[i32],
+        save: bool,
+        snapshots: &[MessageRow],
+    ) -> Result<(), crate::error::UiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let events = chats::with_db(db, |conn| {
+            let tx = conn.transaction()?;
+            if save && !snapshots.is_empty() {
+                // Cleaner searches can reach far beyond the live cache. Never
+                // replace a newer edit, an existing copy or a hard deletion.
+                let mut pending: HashSet<_> = ids.iter().copied().collect();
+                let mut exists =
+                    tx.prepare_cached("SELECT 1 FROM messages WHERE peer_id = ?1 AND id = ?2")?;
+                for row in snapshots {
+                    if row.peer_id == peer_id
+                        && row.outgoing
+                        && !row.ephemeral
+                        && pending.remove(&row.id)
+                        && !exists.exists((peer_id, row.id))?
+                    {
+                        cache::save_messages_inner(&tx, std::slice::from_ref(row))?;
+                    }
+                }
+            }
+            let changed = cache::apply_deletion_inner(&tx, save, Some(peer_id), ids)?;
+            let events = deletion_events(&tx, peer_id, ids.to_vec(), save, changed)?;
+            tx.commit()?;
+            Ok(events)
+        })?;
+        self.send(events);
+        Ok(())
+    }
+
+    /// Async callers must not wait for the SQLite mutex on a Tokio worker.
+    pub(crate) async fn commit_local_deletion_with_snapshots_async(
+        &self,
+        db: &Db,
+        peer_id: i64,
+        ids: &[i32],
+        save: bool,
+        snapshots: &[MessageRow],
+    ) -> Result<(), crate::error::UiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids = ids.to_vec();
+        let snapshots = snapshots.to_vec();
+        let events = chats::with_db_async(db, move |conn| {
+            let tx = conn.transaction()?;
+            if save && !snapshots.is_empty() {
+                // Cleaner searches can reach far beyond the live cache. Never
+                // replace a newer edit, an existing copy or a hard deletion.
+                let mut pending: HashSet<_> = ids.iter().copied().collect();
+                let mut exists =
+                    tx.prepare_cached("SELECT 1 FROM messages WHERE peer_id = ?1 AND id = ?2")?;
+                for row in &snapshots {
+                    if row.peer_id == peer_id
+                        && row.outgoing
+                        && !row.ephemeral
+                        && pending.remove(&row.id)
+                        && !exists.exists((peer_id, row.id))?
+                    {
+                        cache::save_messages_inner(&tx, std::slice::from_ref(row))?;
+                    }
+                }
+            }
+            let changed = cache::apply_deletion_inner(&tx, save, Some(peer_id), &ids)?;
+            let events = deletion_events(&tx, peer_id, ids, save, changed)?;
+            tx.commit()?;
+            Ok(events)
+        })
+        .await?;
+        self.send(events);
+        Ok(())
     }
 
     pub fn set_security(&self, security: Arc<crate::security::SecurityStore>) {
@@ -299,7 +927,8 @@ impl UiSink {
     /// The manager marks exactly the shown account's sink active; the rest
     /// stop serializing events the window would only discard.
     pub fn set_window_active(&self, on: bool) {
-        self.window_active
+        self.transport
+            .window_active
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -308,9 +937,7 @@ impl UiSink {
     }
 
     pub(crate) fn set_active_view(&self, view: ActiveView) {
-        if let Ok(mut guard) = self.active_view.lock() {
-            *guard = view;
-        }
+        *self.active_view.lock() = view;
     }
 
     #[allow(dead_code)]
@@ -328,58 +955,78 @@ impl UiSink {
         peer: &PeerSummary,
         topic_id: Option<i32>,
         sender: &str,
+        alert_epoch: u64,
     ) {
         use tauri::Manager;
-        use tauri_plugin_notification::NotificationExt;
 
-        if message.outgoing {
+        if message.outgoing || crate::tray::notification_epoch() != Some(alert_epoch) {
             return;
         }
         if let Some(sec) = self.security.get() {
-            if sec.should_hide_notifications(&self.account) {
+            if sec.should_hide_notifications(&self.account) || sec.is_slot_hidden_now(&self.account)
+            {
                 return;
             }
         }
         let Some(app) = self.app.get() else { return };
-        let looking = app.get_webview_window("main").is_some_and(|window| {
-            window.is_focused().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+        let main = app.get_webview_window("main");
+        let active_account = self
+            .transport
+            .window_active
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let looking = main.as_ref().is_some_and(|window| {
+            window.is_visible().unwrap_or(false)
+                && window.is_focused().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(true)
         });
-        let active = self
-            .active_view
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_default();
-        if looking
-            && view_covers_message(active, message.peer_id, topic_id)
-            && self.window_active.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let active = *self.active_view.lock();
+        if looking && view_covers_message(active, message.peer_id, topic_id) && active_account {
             return;
         }
-        // One query serves both: the cache connection is shared, so the
-        // shorter it stays locked, the less sends and loads stall behind it.
-        let (muted, listed_title) = match db.lock() {
-            Ok(conn) => cache::muted_and_title(&conn, message.peer_id),
-            Err(_) => (None, None),
+        // One query serves mute, title, and avatar photo_id. Fail closed if the
+        // DB lock fails so a muted private chat never leaks a notification.
+        let (muted, listed_title, listed_photo_id) = match db.lock() {
+            Ok(conn) => match auto_mute::pending(&conn, message.peer_id).and_then(|pending| {
+                if pending {
+                    Ok((Some(true), None, None))
+                } else {
+                    cache::muted_title_and_photo_checked(&conn, message.peer_id)
+                }
+            }) {
+                Ok(meta) => meta,
+                Err(_) => return,
+            },
+            Err(_) => return,
         };
         // A chat missing from the list: private chats ring, others stay quiet.
         if muted.unwrap_or(message.peer_id < 0) {
             return;
         }
-        #[cfg(windows)]
-        crate::tray::pulse(app);
-        let (is_streamer_mode, is_spoiler_chat) = self
+        let passcode_locked = app
+            .try_state::<crate::vault::AppPasscodeStore>()
+            .is_some_and(|store| store.is_locked());
+        let (is_streamer_mode, is_spoiler_chat, is_ghost_read) = self
             .settings
             .get()
             .map(|s| {
+                let priv_cfg = s.privacy_for(&self.account);
                 (
-                    s.get().streamer_mode,
-                    s.privacy_for(&self.account).spoiler_chat_ids.contains(&message.peer_id),
+                    s.snapshot().streamer_mode,
+                    priv_cfg.spoiler_chat_ids.contains(&message.peer_id),
+                    priv_cfg.ghost_read,
                 )
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false));
+        if is_streamer_mode {
+            return;
+        }
+        #[cfg(windows)]
+        crate::tray::pulse(app, alert_epoch);
+        let redacted = is_spoiler_chat || passcode_locked;
         // Updates do not always carry the chat's details; the list has its
         // name, and in a private chat the sender is the chat.
-        let mut title = if is_streamer_mode {
+        #[allow(unused_mut)]
+        let mut title = if passcode_locked {
             "project_alpha".to_owned()
         } else if is_spoiler_chat {
             "Скрытый чат".to_owned()
@@ -394,12 +1041,20 @@ impl UiSink {
         } else {
             "Новое сообщение".to_owned()
         };
-        // With several accounts signed in, the name tells whose message it is.
-        if !is_streamer_mode && ACCOUNTS.load(std::sync::atomic::Ordering::Relaxed) > 1 {
+        let multi_account = ACCOUNTS.load(std::sync::atomic::Ordering::Relaxed) > 1;
+        // With several accounts signed in, put the account name in attribution on
+        // Windows Toasts (and in title on fallback platforms).
+        let attribution = if !redacted && multi_account {
+            format!("project_alpha · {}", self.name)
+        } else {
+            "project_alpha".to_owned()
+        };
+        #[cfg(not(windows))]
+        if !redacted && multi_account {
             title = format!("{} · {title}", self.name);
         }
-        let body = if is_streamer_mode {
-            "Новое сообщение (режим стримера)".to_owned()
+        let body = if passcode_locked {
+            "Новое сообщение (приложение заблокировано)".to_owned()
         } else if is_spoiler_chat {
             "Новое сообщение".to_owned()
         } else {
@@ -411,53 +1066,151 @@ impl UiSink {
                 text
             }
         };
+        let avatar_path = if !redacted {
+            let photo_id = peer
+                .photo_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(listed_photo_id.as_deref());
+            photo_id.and_then(|pid| {
+                let tg = app.try_state::<crate::tg::Telegram>()?;
+                let candidate = tg
+                    .cache_dir_for(&self.account)
+                    .join("avatars")
+                    .join(format!("{}_{}.jpg", message.peer_id, pid));
+                candidate.is_file().then_some(candidate)
+            })
+        } else {
+            None
+        };
+        let can_reply = !redacted && peer.kind != "channel" && peer.kind != "saved";
+        let allow_mark_read = !redacted && !is_ghost_read;
         let title = sanitize_notification_text(&title);
         let body = sanitize_notification_text(&body);
-        let _ = app.notification().builder().title(title).body(body).show();
+        // Only the active account's events reach Web Audio. A tray-only session
+        // and other accounts still need the system sound unless explicitly muted.
+        let web_audio = active_account && main.is_some() && self.transport.channel.lock().is_some();
+        let silent = self
+            .settings
+            .get()
+            .is_some_and(|s| s.silence_native_sound(web_audio));
+        crate::windows_notify::show_chat(
+            app,
+            alert_epoch,
+            crate::windows_notify::ChatNotification {
+                slot: self.account.clone(),
+                peer_id: message.peer_id,
+                topic_id,
+                message_id: message.id,
+                title,
+                body,
+                attribution: sanitize_notification_text(&attribution),
+                avatar_path,
+                can_reply,
+                allow_mark_read,
+                redacted,
+                silent,
+            },
+        );
     }
 
     pub fn attach(&self, channel: Channel<Vec<UiEventEnvelope>>) {
-        if let Ok(mut slot) = self.channel.lock() {
-            *slot = Some(channel);
+        *self.transport.channel.lock() = Some(channel);
+    }
+
+    /// Reports how much of an outgoing file is uploaded, coalescing non-terminal
+    /// updates per token to at most once every 75 ms while keeping the latest byte count.
+    pub fn upload_progress(&self, token: &str, bytes: u64) {
+        let now = std::time::Instant::now();
+        let delay = {
+            let mut map = self.upload_progress.lock();
+            if map.len() > 16 {
+                map.retain(|_, state| {
+                    state.timer_scheduled
+                        || state.pending_bytes.is_some()
+                        || state.last_sent.is_some_and(|t| {
+                            now.saturating_duration_since(t) < UPLOAD_PROGRESS_COALESCE_INTERVAL
+                        })
+                });
+            }
+            let entry = map.entry(token.to_owned()).or_default();
+            let elapsed = entry.last_sent.map(|t| now.saturating_duration_since(t));
+            if elapsed.is_none_or(|d| d >= UPLOAD_PROGRESS_COALESCE_INTERVAL) {
+                entry.last_sent = Some(now);
+                entry.pending_bytes = None;
+                drop(map);
+                self.send(vec![UiEvent::Upload {
+                    token: token.to_owned(),
+                    bytes,
+                }]);
+                return;
+            }
+            entry.pending_bytes = Some(bytes);
+            if entry.timer_scheduled {
+                return;
+            }
+            entry.timer_scheduled = true;
+            UPLOAD_PROGRESS_COALESCE_INTERVAL.saturating_sub(elapsed.unwrap_or(Duration::ZERO))
+        };
+        let transport = Arc::clone(&self.transport);
+        let progress = Arc::clone(&self.upload_progress);
+        let token_owned = token.to_owned();
+        let flush = move || {
+            let bytes = {
+                let mut map = progress.lock();
+                let Some(entry) = map.get_mut(&token_owned) else {
+                    return;
+                };
+                entry.timer_scheduled = false;
+                let Some(bytes) = entry.pending_bytes.take() else {
+                    return;
+                };
+                entry.last_sent = Some(std::time::Instant::now());
+                bytes
+            };
+            transport.send(vec![UiEvent::Upload {
+                token: token_owned,
+                bytes,
+            }]);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(delay).await;
+                flush();
+            });
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                flush();
+            });
         }
     }
 
-    /// Reports how much of an outgoing file is uploaded.
-    pub fn upload_progress(&self, token: &str, bytes: u64) {
-        self.send(vec![UiEvent::Upload {
-            token: token.to_owned(),
-            bytes,
-        }]);
+    /// Immediately flushes a terminal upload state (final/100%, done, error, cancel)
+    /// with zero delay and clears any pending coalesced progress for `token`.
+    pub fn upload_progress_terminal(&self, token: &str, bytes: Option<u64>) {
+        self.upload_progress.lock().remove(token);
+        if let Some(bytes) = bytes {
+            self.send(vec![UiEvent::Upload {
+                token: token.to_owned(),
+                bytes,
+            }]);
+        }
     }
 
     /// Sends one tagged batch; visible to the manager's tests.
     pub(crate) fn send(&self, events: Vec<UiEvent>) {
-        if events.is_empty() {
-            return;
-        }
-        // Filtering happens HERE, after apply() and notify(): every
-        // account's cache and notifications must still see every event.
-        if !self.window_active.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let Ok(mut slot) = self.channel.lock() else {
-            return;
-        };
-        if slot.is_none() {
-            return;
-        }
-        // The account tag travels with every event, so the window can tell
-        // its own chats from another account's.
-        let batch: Vec<UiEventEnvelope> = events
-            .into_iter()
-            .map(|event| UiEventEnvelope {
-                account: self.account.clone(),
-                event,
-            })
-            .collect();
-        // A failed send means the window is gone: stop trying until it returns.
-        if slot.as_ref().is_some_and(|channel| channel.send(batch).is_err()) {
-            *slot = None;
+        self.transport.send(events);
+    }
+
+    fn network_recovered(&self) {
+        use tauri::Manager;
+        if let Some(tg) = self
+            .app
+            .get()
+            .and_then(|app| app.try_state::<crate::tg::Telegram>())
+        {
+            tg.net.proxy_health.reset();
         }
     }
 }
@@ -479,8 +1232,11 @@ pub async fn run(
     downloads: Arc<Semaphore>,
     online: Arc<std::sync::atomic::AtomicBool>,
     generation: u64,
+    slot_generation: crate::tg::SlotGenerationGuard,
+    message_cache: crate::media_cache::Registry,
     on_unread: impl Fn() + Send + 'static,
 ) {
+    let media_epoch = current_media_copy_epoch(&ui.account);
     // Catch up on what arrived while offline: the message box loads the
     // stored update state and replays the difference, so the cache (and the
     // tray counters) stay honest without opening every chat. The batched
@@ -508,9 +1264,19 @@ pub async fn run(
         }
     }
 
+    let _auto_mute = AbortOnDrop(tokio::spawn(run_auto_mute(
+        client.clone(),
+        db.clone(),
+        session.clone(),
+        ui.clone(),
+        settings.clone(),
+        generation,
+    )));
+
     enum ForwardedRaw<T> {
         Batch {
             items: Vec<T>,
+            alert_epoch: Option<u64>,
             atomic: bool,
             final_state: Option<UpdatesState>,
         },
@@ -551,6 +1317,7 @@ pub async fn run(
             };
             match next_res {
                 Ok(first_item) => {
+                    let alert_epoch = crate::tray::notification_epoch();
                     in_error = false;
                     backoff = initial_backoff;
                     // Drain any sync event emitted before this batch yielded so
@@ -594,6 +1361,7 @@ pub async fn run(
                         if raw_tx
                             .send(ForwardedRaw::Batch {
                                 items,
+                                alert_epoch,
                                 atomic,
                                 final_state: safe_final_state,
                             })
@@ -671,23 +1439,39 @@ pub async fn run(
             // channel as `Batch`, preceding updates are guaranteed durable first.
             let db_bg = db.clone();
             let state_bg = UpdateState::All(state);
-            let durable = tokio::task::spawn_blocking(move || match db_bg.lock() {
-                Ok(mut conn) => {
-                    let mut empty_events = Vec::new();
-                    commit_batch(&mut conn, Vec::new(), &[state_bg], &mut empty_events)
-                }
-                Err(err) => {
-                    tracing::warn!("sync state persist could not lock db: {err}");
-                    false
-                }
+            let generation = slot_generation.clone();
+            // Keep the slot generation read-locked while waiting for SQLite
+            // and committing. Checking only before the blocking task starts
+            // lets an old reconnect advance the cursor after logout.
+            let durable = match tokio::task::spawn_blocking(move || {
+                generation.run_if_current(|| match db_bg.lock() {
+                    Ok(mut conn) => {
+                        let mut empty_events = Vec::new();
+                        commit_batch(&mut conn, Vec::new(), &[state_bg], &mut empty_events)
+                    }
+                    Err(err) => {
+                        tracing::warn!("sync state persist could not lock db: {err}");
+                        false
+                    }
+                })
             })
             .await
-            .unwrap_or(false);
+            {
+                Ok(Some(durable)) => durable,
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::warn!(%err, "sync state blocking task failed");
+                    false
+                }
+            };
             if !durable {
                 return;
             }
             let mut evs = Vec::new();
             if first_batch || !online_state {
+                if !online_state {
+                    ui.network_recovered();
+                }
                 first_batch = false;
                 online_state = true;
                 online.store(true, Ordering::Relaxed);
@@ -704,10 +1488,13 @@ pub async fn run(
             continue;
         }
 
-        let (first_items, first_atomic, first_final_state) = match next_item {
-            Some(ForwardedRaw::Batch { items, atomic, final_state }) => {
-                (items, atomic, final_state)
-            }
+        let (first_items, first_atomic, first_final_state, alert_epoch) = match next_item {
+            Some(ForwardedRaw::Batch {
+                items,
+                atomic,
+                final_state,
+                alert_epoch,
+            }) => (items, atomic, final_state, alert_epoch),
             // The network task is gone (sign-out or shutdown): nothing to read.
             Some(ForwardedRaw::Dropped) | None => {
                 online.store(false, Ordering::Relaxed);
@@ -731,6 +1518,9 @@ pub async fn run(
         let mut block_changes = Vec::new();
         let mut batch_updates = first_items.len();
         if first_batch || !online_state {
+            if !online_state {
+                ui.network_recovered();
+            }
             first_batch = false;
             online_state = true;
             online.store(true, Ordering::Relaxed);
@@ -748,7 +1538,7 @@ pub async fn run(
                 &mut events,
                 update,
                 &settings,
-                &ui.account,
+                &ui,
                 self_id,
             );
         }
@@ -756,7 +1546,11 @@ pub async fn run(
         // ALL of its rows together with its exact final state in ONE transaction (#025),
         // never splitting mid-response across `MAX_BATCH`. Non-atomic live socket packets
         // still coalesce within `BATCH_WINDOW` up to `MAX_BATCH`.
-        let mut final_full_state = if first_atomic { first_final_state } else { None };
+        let mut final_full_state = if first_atomic {
+            first_final_state
+        } else {
+            None
+        };
         if !first_atomic {
             let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
             while batch_updates < MAX_BATCH {
@@ -764,8 +1558,9 @@ pub async fn run(
                     Ok(Some(ForwardedRaw::Batch {
                         items,
                         atomic: false,
+                        alert_epoch: next_epoch,
                         ..
-                    })) => {
+                    })) if next_epoch == alert_epoch => {
                         batch_updates += items.len();
                         for (raw, state, peers) in items {
                             watermark.observe(&state);
@@ -777,7 +1572,7 @@ pub async fn run(
                                 &mut events,
                                 update,
                                 &settings,
-                                &ui.account,
+                                &ui,
                                 self_id,
                             );
                         }
@@ -792,8 +1587,10 @@ pub async fn run(
         }
         // Coalesce/dedup the batch's cache ops, preserving arrival order for
         // everything that is not merged (see `coalesce_ops` for the per-type
-        // safety rules: adjacent bumps/disjoint Saves, last Read* per peer).
+        // safety rules: adjacent bumps/disjoint Saves, max ReadOutbox per peer).
         let merged = coalesce_ops(ops);
+        let may_change_auto_mute = auto_mute_may_change(&merged);
+        let mut auto_mute_changed = false;
         // The watermark of EVERY message box the batch touched (F-1: a mixed
         // private+channel batch must not leave a box behind). For an atomic
         // difference response, persist its exact post-response `UpdatesState`
@@ -811,25 +1608,64 @@ pub async fn run(
         // needs the transaction (a box advance can produce no cache op), hence
         // `||` — not `!merged.is_empty()` alone.
         let mut durable = true;
+        let mut edited_media = Vec::new();
         if !merged.is_empty() || !states.is_empty() {
             let db_bg = db.clone();
+            let generation = slot_generation.clone();
+            let auto_mute_enabled = settings.snapshot().auto_mute_new_chats;
             let mut events_bg = std::mem::take(&mut events);
+            // The generation guard must cover the entire SQLite wait and
+            // transaction; otherwise a stale update batch can write after
+            // logout while queued on the DB mutex.
             match tokio::task::spawn_blocking(move || {
-                let ok = match db_bg.lock() {
-                    Ok(mut conn) => commit_batch(&mut conn, merged, &states, &mut events_bg),
-                    Err(err) => {
-                        tracing::warn!("update batch could not lock the database: {err}");
-                        false
-                    }
-                };
-                (ok, events_bg)
+                generation.run_if_current(|| {
+                    let (ok, auto_mute_changed, media_edits) = match db_bg.lock() {
+                        Ok(mut conn) => match auto_mute::sync_policy(&conn, auto_mute_enabled) {
+                            Ok(()) => {
+                                let may_wake = if may_change_auto_mute {
+                                    match auto_mute_wake_needed(&conn, &merged) {
+                                        Ok(may_wake) => may_wake,
+                                        Err(err) => {
+                                            tracing::warn!(%err, "could not check automatic mute queue wake");
+                                            true
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
+                                let (committed, media_edits) = commit_batch_with_media_edits(
+                                    &mut conn,
+                                    merged,
+                                    &states,
+                                    &mut events_bg,
+                                );
+                                if committed {
+                                    enrich_message_peer_flags_conn(&conn, &mut events_bg);
+                                }
+                                (committed, committed && may_wake, media_edits)
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "could not sync automatic mute policy");
+                                (false, false, Vec::new())
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!("update batch could not lock the database: {err}");
+                            (false, false, Vec::new())
+                        }
+                    };
+                    (ok, events_bg, auto_mute_changed, media_edits)
+                })
             })
             .await
             {
-                Ok((ok, evs)) => {
+                Ok(Some((ok, evs, wake_auto_mute, media_edits))) => {
                     durable = ok;
                     events = evs;
+                    auto_mute_changed = wake_auto_mute;
+                    edited_media = media_edits;
                 }
+                Ok(None) => durable = false,
                 Err(err) => {
                     durable = false;
                     tracing::warn!("update batch blocking task failed: {err}");
@@ -847,6 +1683,16 @@ pub async fn run(
             // The new task publishes `online: true` with its first durable batch.
             return;
         }
+        cleanup_edited_message_cache(
+            &cache_dir,
+            &ui.account,
+            &message_cache,
+            &slot_generation,
+            edited_media,
+        );
+        if auto_mute_changed {
+            settings.wake_auto_mute();
+        }
         // Transient indicators (presence/typing) collapse to the last value
         // per peer within the batch window; every other event keeps its place.
         dedup_ephemeral_events(&mut events);
@@ -862,17 +1708,22 @@ pub async fn run(
             &downloads,
             &ui,
             generation,
+            media_epoch,
             media,
         );
         // Notifications also wait for durability: a rolled-back message
         // must not ring as if it had been stored.
         let mut block_snapshot = apply_block_changes(&ui.block_list, block_changes);
-        let privacy = settings.get();
-        if privacy.hide_blocked_messages && refresh_block_list && tokio::time::Instant::now() >= next_block_refresh {
+        let privacy = settings.snapshot();
+        if privacy.hide_blocked_messages
+            && refresh_block_list
+            && tokio::time::Instant::now() >= next_block_refresh
+        {
             next_block_refresh = tokio::time::Instant::now() + Duration::from_secs(30);
-            if let Ok(Ok(snapshot)) = tokio::time::timeout(
-                Duration::from_secs(3), ui.block_list.refresh(&client, true),
-            ).await {
+            if let Ok(Ok(snapshot)) =
+                tokio::time::timeout(Duration::from_secs(3), ui.block_list.refresh(&client, true))
+                    .await
+            {
                 block_snapshot = Some(snapshot);
                 refresh_block_list = false;
             }
@@ -881,10 +1732,49 @@ pub async fn run(
             // The window applies the same list before projecting this batch's messages.
             events.insert(0, snapshot.into());
         }
-        if privacy.hide_blocked_messages {
-            classify_blocked_messages(&ui.block_list, &db, &mut events, privacy.hide_blocked_replies);
+        let notify_epoch = (!privacy.streamer_mode)
+            .then(|| alert_epoch.filter(|_| alert_epoch == crate::tray::notification_epoch()))
+            .flatten();
+        let needs_classify = privacy.hide_blocked_messages;
+        let has_fresh_alerts = notify_epoch.is_some()
+            && !fresh_message_notifications(
+                &events,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            )
+            .is_empty();
+        if needs_classify || has_fresh_alerts {
+            let db_bg = db.clone();
+            let ui_bg = ui.clone();
+            let mut events_bg = std::mem::take(&mut events);
+            let hide_replies = privacy.hide_blocked_replies;
+            if let Ok(evs) = tokio::task::spawn_blocking(move || {
+                if needs_classify {
+                    classify_blocked_messages(
+                        &ui_bg.block_list,
+                        &db_bg,
+                        &mut events_bg,
+                        hide_replies,
+                    );
+                }
+                if let Some(epoch) = notify_epoch {
+                    notify_new(&ui_bg, &db_bg, &events_bg, epoch);
+                }
+                events_bg
+            })
+            .await
+            {
+                events = evs;
+            }
         }
-        notify_new(&ui, &db, &events);
+        if privacy.streamer_mode
+            || alert_epoch.is_none()
+            || alert_epoch != crate::tray::notification_epoch()
+        {
+            silence_delayed_alerts(&mut events);
+        }
         // Messages arriving, being read or deleted move the unread count.
         let unread_moved = events.iter().any(changed_unread);
         ui.send(events);
@@ -900,17 +1790,111 @@ pub async fn run(
 /// or the commit fails: the watermark advances only together with the committed
 /// cache work, never ahead of it. `events` collects the replay-produced refresh
 /// events (poll updates); on failure the caller drops them with the batch.
+fn remove_edited_message_cache_files(
+    root: &Path,
+    slot: &str,
+    registry: &crate::media_cache::Registry,
+    edits: &[(i64, i32)],
+) -> Result<(), crate::error::UiError> {
+    let mut by_peer = HashMap::<i64, Vec<i32>>::new();
+    for &(peer_id, message_id) in edits {
+        by_peer.entry(peer_id).or_default().push(message_id);
+    }
+    for (peer_id, mut message_ids) in by_peer {
+        message_ids.sort_unstable();
+        message_ids.dedup();
+        let lease = registry.evict(slot, peer_id, &message_ids)?;
+        let _lease = lease;
+        let removed = crate::media_cache::remove(root, slot, peer_id, message_ids)?;
+        if removed.failed_paths > 0 {
+            tracing::warn!(
+                slot,
+                peer_id,
+                failed_paths = removed.failed_paths,
+                "some edited message media cache paths could not be removed"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_edited_message_cache(
+    cache_dir: &Path,
+    slot: &str,
+    registry: &crate::media_cache::Registry,
+    generation: &crate::tg::SlotGenerationGuard,
+    edits: Vec<(i64, i32)>,
+) {
+    if edits.is_empty() {
+        return;
+    }
+    let Some(root) = cache_dir.parent().map(Path::to_path_buf) else {
+        tracing::warn!(slot, "edited message cache directory has no media root");
+        return;
+    };
+    let slot = slot.to_owned();
+    let registry = registry.clone();
+    let generation = generation.clone();
+    tokio::spawn(async move {
+        // A media request may have acquired the cache key just before the
+        // remote edit arrived. Retry briefly after its lease drops instead of
+        // serving the old bytes on the next open.
+        for _ in 0..100 {
+            let root = root.clone();
+            let slot = slot.clone();
+            let registry = registry.clone();
+            let generation = generation.clone();
+            let edits = edits.clone();
+            let slot_for_task = slot.clone();
+            match tokio::task::spawn_blocking(move || {
+                generation.run_if_current(|| {
+                    remove_edited_message_cache_files(&root, &slot_for_task, &registry, &edits)
+                })
+            })
+            .await
+            {
+                Ok(Some(Ok(()))) | Ok(None) => return,
+                Ok(Some(Err(error))) if error.code == "MEDIA_CACHE_BUSY" => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(
+                        slot,
+                        code = error.code,
+                        "could not remove edited message media cache"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, slot, "edited message cache cleanup task failed");
+                    return;
+                }
+            }
+        }
+        tracing::warn!(slot, "edited message cache remained busy during cleanup");
+    });
+}
+
 fn commit_batch(
     conn: &mut rusqlite::Connection,
     merged: Vec<CacheOp>,
     states: &[UpdateState],
     events: &mut Vec<UiEvent>,
 ) -> bool {
+    commit_batch_with_media_edits(conn, merged, states, events).0
+}
+
+fn commit_batch_with_media_edits(
+    conn: &mut rusqlite::Connection,
+    merged: Vec<CacheOp>,
+    states: &[UpdateState],
+    events: &mut Vec<UiEvent>,
+) -> (bool, Vec<(i64, i32)>) {
     let tx = match conn.transaction() {
         Ok(tx) => tx,
         Err(err) => {
             tracing::warn!("update batch could not start a transaction: {err}");
-            return false;
+            return (false, Vec::new());
         }
     };
     let mut ctx = ReplayContext::default();
@@ -921,42 +1905,180 @@ fn commit_batch(
             Ok(mut replayed) => events.append(&mut replayed),
             Err(err) => {
                 tracing::warn!("update replay failed; batch rolled back: {err}");
-                return false;
+                return (false, Vec::new());
             }
         }
     }
-    // Drop UI events for rows that the transaction rejected (tombstoned or stale edits) (#002).
-    // When a key had both an accepted save and a rejected stale edit in the same batch,
-    // keep only the event whose edit_date matches the accepted row so stale edits cannot
-    // overwrite newer UI state.
-    if !ctx.rejected.is_empty() {
-        events.retain(|ev| match ev {
-            UiEvent::Message { message, .. } | UiEvent::Edited { message } => {
-                let key = (message.peer_id, message.id);
-                if !ctx.rejected.contains(&key) {
-                    true
-                } else {
-                    ctx.accepted
-                        .get(&key)
-                        .is_some_and(|(ed, text)| *ed == message.edit_date && *text == message.text)
-                }
+    // Incoming receipts are generated one-to-one with ReadInbox ops, before
+    // replay. Skip only the obsolete ones and keep all accepted event positions.
+    if !ctx.stale_inbox.is_empty() {
+        let mut index = 0;
+        events.retain(|ev| {
+            if !matches!(ev, UiEvent::ReadInbox { .. }) {
+                return true;
             }
-            _ => true,
+            let keep = !ctx.stale_inbox.contains(&index);
+            index += 1;
+            keep
         });
+    }
+    // Each Save/Edit row has one Message/Edited event, in arrival order even
+    // after Save coalescing. Poll refreshes are appended after those events.
+    // Match by occurrence, not by message ID or text: a stale edit can come
+    // before or after an accepted version of the very same message.
+    if !ctx.stale_rows.is_empty() {
+        let mut index = 0;
+        events.retain(|ev| {
+            if !matches!(ev, UiEvent::Message { .. } | UiEvent::Edited { .. }) {
+                return true;
+            }
+            let keep = !ctx.stale_rows.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+    if let Err(err) = resolve_deletion_events(&tx, events) {
+        tracing::warn!("local deletion lookup failed; batch rolled back: {err}");
+        return (false, Vec::new());
+    }
+    if let Err(err) = append_deletion_badges(&tx, ctx.deletion_badges, events) {
+        tracing::warn!("update deletion badge lookup failed; batch rolled back: {err}");
+        return (false, Vec::new());
     }
     // The watermark rides the same transaction: a failure here rolls back the
     // ops above too (dropping `tx` without a commit rolls back).
     for state in states {
         if let Err(err) = write_update_state_in_tx(&tx, state) {
             tracing::warn!("update watermark write failed; batch rolled back: {err}");
-            return false;
+            return (false, Vec::new());
         }
     }
     if let Err(err) = tx.commit() {
         tracing::warn!("update batch commit failed: {err}");
-        return false;
+        return (false, Vec::new());
     }
-    true
+    ctx.media_edits.sort_unstable();
+    ctx.media_edits.dedup();
+    (true, ctx.media_edits)
+}
+
+/// Local operations and history reconciliation must publish the same retention
+/// choices and absolute badges. Prepare them before committing any changes.
+pub(crate) fn deletion_events(
+    conn: &rusqlite::Connection,
+    peer_id: i64,
+    ids: Vec<i32>,
+    save: bool,
+    changed: Vec<i64>,
+) -> rusqlite::Result<Vec<UiEvent>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut events = vec![UiEvent::Deleted {
+        peer_id: Some(peer_id),
+        ids,
+        keep_locally: Some(save),
+    }];
+    resolve_deletion_events(conn, &mut events)?;
+    append_deletion_badges(conn, changed, &mut events)?;
+    Ok(events)
+}
+
+/// Consult the final transaction state for replays. The UI holding a stale
+/// history page may have missed the original command entirely.
+fn resolve_deletion_events(
+    conn: &rusqlite::Connection,
+    events: &mut Vec<UiEvent>,
+) -> rusqlite::Result<()> {
+    if !events
+        .iter()
+        .any(|ev| matches!(ev, UiEvent::Deleted { .. }))
+    {
+        return Ok(());
+    }
+    let mut updated = Vec::with_capacity(events.len());
+    let mut deleted = HashSet::new();
+    for event in std::mem::take(events) {
+        let UiEvent::Deleted {
+            peer_id,
+            ids,
+            keep_locally,
+        } = event
+        else {
+            // A duplicate after its deletion can match an earlier accepted
+            // message byte-for-byte. Preserve only the pre-delete event.
+            if let UiEvent::Message { message, .. } | UiEvent::Edited { message } = &event
+                && (deleted.contains(&(Some(message.peer_id), message.id))
+                    || (message.peer_id > cache::CHANNEL_ID_CEILING
+                        && deleted.contains(&(None, message.id))))
+            {
+                continue;
+            }
+            updated.push(event);
+            continue;
+        };
+        let choices = cache::deletion_choices(conn, peer_id, &ids)?;
+        // Group only within this event. Keep all unrelated events, including
+        // edits and receipts for other peers, in their original positions.
+        let mut groups: Vec<(Option<bool>, Vec<i32>)> = Vec::with_capacity(3);
+        for id in ids {
+            deleted.insert((peer_id, id));
+            let keep = choices.get(&id).copied().or(keep_locally);
+            if let Some((_, batch)) = groups.iter_mut().find(|(choice, _)| *choice == keep) {
+                batch.push(id);
+            } else {
+                groups.push((keep, vec![id]));
+            }
+        }
+        updated.extend(
+            groups
+                .into_iter()
+                .map(|(keep_locally, ids)| UiEvent::Deleted {
+                    peer_id,
+                    ids,
+                    keep_locally,
+                }),
+        );
+    }
+    *events = updated;
+    Ok(())
+}
+
+/// A deletion can reduce unread without touching the preview. Publish the
+/// absolute count after all reads and incoming messages in this batch. This
+/// is UI-only and must never advance read_inbox_max_id or clear ghost mode.
+fn append_deletion_badges(
+    conn: &rusqlite::Connection,
+    peers: impl IntoIterator<Item = i64>,
+    events: &mut Vec<UiEvent>,
+) -> rusqlite::Result<()> {
+    let mut peers = peers.into_iter().peekable();
+    if peers.peek().is_none() {
+        return Ok(());
+    }
+    let mut query =
+        conn.prepare_cached("SELECT unread, unread_mark FROM dialogs WHERE peer_id = ?1")?;
+    for peer_id in peers {
+        let badge = query
+            .query_row([peer_id], |row| {
+                Ok((row.get::<_, i32>(0)?, row.get::<_, bool>(1)?))
+            })
+            .optional()?;
+        if let Some((still_unread, marked)) = badge {
+            events.push(UiEvent::ReadInbox {
+                peer_id,
+                still_unread,
+            });
+            // Main clears the manual mark on ReadInbox(0). A deletion keeps it.
+            if still_unread == 0 && marked {
+                events.push(UiEvent::UnreadMark {
+                    peer_id,
+                    unread_mark: true,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Coalesces and deduplicates a batch's cache ops WITHOUT changing the final
@@ -968,11 +2090,11 @@ fn commit_batch(
 ///   the upserts and the per-row preview guards are then independent, so the
 ///   merged op replays identically. Same-id adjacency is kept separate (the
 ///   replay-time `known` set picks a different preview guard), and an edit
-///   series is separated by its `CaptureRevision` ops, so it is NEVER merged —
+///   series is made of distinct edit ops, so it is NEVER merged —
 ///   merging would let a later capture read a stale row and lose a version.
-/// * `ReadInbox` per peer keeps the LAST occurrence in place: it absolutely
-///   sets `unread` and clears the ghost marker, wiping every intermediate bump
-///   between the duplicates, so the final state is identical.
+/// * Inbox receipts stay in order. A stale position must be rejected at its
+///   actual replay point, including its paired event, and an earlier full
+///   read can clear a manual mark before a later partial read.
 /// * `ReadOutbox` per peer keeps the LAST occurrence carrying the MAX of the
 ///   duplicates: the replay is `MAX(read_outbox, ?)`, so the merged value gives
 ///   the same final column even if the pushes arrived out of order.
@@ -980,74 +2102,49 @@ fn commit_batch(
 /// `LastSeen` and `Receipt` are deliberately NOT deduplicated: `note_last_seen`
 /// keeps a precise timestamp against a later fuzzy (at=0) status, so dropping
 /// an intermediate update loses it; `log_read_receipt` is an append-only spy
-/// history. `CaptureRevision`, `PollUpdate`, `MarkDeleted`/`Delete`, `Reactions`
+/// history. `Edit`, `PollUpdate`, `MarkDeleted`/`Delete`, `Reactions`
 /// and `Archive` are never merged (order/identity sensitive).
 fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
-    // Pass 1 — per-peer Read* dedup, last occurrence wins (in place).
-    let mut last_inbox: HashMap<i64, (usize, i32)> = HashMap::new();
+    if ops.len() < 2 {
+        return ops;
+    }
+    // Pass 1 — per-peer outbox dedup, last occurrence carries the maximum.
     let mut last_outbox: HashMap<i64, (usize, i32)> = HashMap::new();
     for (index, op) in ops.iter().enumerate() {
-        match op {
-            CacheOp::ReadInbox { peer_id, max_id, .. } => {
-                let slot = last_inbox.entry(*peer_id).or_insert((index, *max_id));
-                slot.0 = index;
-                slot.1 = slot.1.max(*max_id);
-            }
-            CacheOp::ReadOutbox { peer_id, max_id } => {
-                let slot = last_outbox.entry(*peer_id).or_insert((index, *max_id));
-                slot.0 = index;
-                slot.1 = slot.1.max(*max_id);
-            }
-            _ => {}
+        if let CacheOp::ReadOutbox { peer_id, max_id } = op {
+            let slot = last_outbox.entry(*peer_id).or_insert((index, *max_id));
+            slot.0 = index;
+            slot.1 = slot.1.max(*max_id);
         }
-    }
-    let mut deduped: Vec<CacheOp> = Vec::with_capacity(ops.len());
-    for (index, op) in ops.into_iter().enumerate() {
-        match &op {
-            CacheOp::ReadInbox { peer_id, still_unread, .. } => {
-                if let Some(&(last, max_id)) = last_inbox.get(peer_id) {
-                    if last != index {
-                        continue;
-                    }
-                    deduped.push(CacheOp::ReadInbox {
-                        peer_id: *peer_id,
-                        still_unread: *still_unread,
-                        max_id,
-                    });
-                    continue;
-                }
-            }
-            CacheOp::ReadOutbox { peer_id, .. } => {
-                if let Some(&(last, max)) = last_outbox.get(peer_id) {
-                    if last != index {
-                        continue;
-                    }
-                    deduped.push(CacheOp::ReadOutbox { peer_id: *peer_id, max_id: max });
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        deduped.push(op);
     }
     // Pass 2 — contiguous Save/BumpUnread coalescing.
     // `Save` writes `messages` + `dialogs.last_*` and `BumpUnread` updates only
     // `dialogs.unread`, so they commute across a contiguous Save/BumpUnread run:
     // alternating `[Save, BumpUnread, Save, BumpUnread]` coalesces into one
     // disjoint `Save` plus one summed `BumpUnread` per peer.
-    let mut merged: Vec<CacheOp> = Vec::with_capacity(deduped.len());
+    let mut merged: Vec<CacheOp> = Vec::with_capacity(ops.len());
     // Index and accumulated `(peer_id, id)` keys of the active `Save` op in the
     // current contiguous `Save`/`BumpUnread` run, kept in step as `Save`s merge
     // so a run of N Saves stays O(total rows).
     let mut active_save_idx: Option<usize> = None;
-    let mut save_keys: std::collections::HashSet<(i64, i32)> =
-        std::collections::HashSet::new();
+    let mut save_keys: std::collections::HashSet<(i64, i32)> = std::collections::HashSet::new();
     // Per-peer index of the active `BumpUnread` op in the current contiguous
     // `Save`/`BumpUnread` run.
     let mut bump_indices: HashMap<i64, usize> = HashMap::new();
-    for op in deduped {
+    for (index, mut op) in ops.into_iter().enumerate() {
+        if let CacheOp::ReadOutbox { peer_id, max_id } = &mut op {
+            let (last, max) = last_outbox[peer_id];
+            if last != index {
+                continue;
+            }
+            *max_id = max;
+        }
         match op {
-            CacheOp::BumpUnread { peer_id, delta, msg_ids } => {
+            CacheOp::BumpUnread {
+                peer_id,
+                delta,
+                msg_ids,
+            } => {
                 if let Some(&idx) = bump_indices.get(&peer_id) {
                     if let CacheOp::BumpUnread {
                         delta: sum,
@@ -1063,7 +2160,11 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
                     }
                 }
                 bump_indices.insert(peer_id, merged.len());
-                merged.push(CacheOp::BumpUnread { peer_id, delta, msg_ids });
+                merged.push(CacheOp::BumpUnread {
+                    peer_id,
+                    delta,
+                    msg_ids,
+                });
             }
             CacheOp::Save(rows) => {
                 let merge_idx = active_save_idx.filter(|_| {
@@ -1102,6 +2203,9 @@ fn coalesce_ops(ops: Vec<CacheOp>) -> Vec<CacheOp> {
 /// still be on screen when the batch lands, so the skipped intermediates are
 /// invisible. Message/Edited/Deleted/Read*/poll events are never touched.
 fn dedup_ephemeral_events(events: &mut Vec<UiEvent>) {
+    if events.len() < 2 {
+        return;
+    }
     let mut last_presence: HashMap<i64, usize> = HashMap::new();
     let mut last_typing: HashMap<(i64, Option<i32>, i64), usize> = HashMap::new();
     for (index, event) in events.iter().enumerate() {
@@ -1109,7 +2213,12 @@ fn dedup_ephemeral_events(events: &mut Vec<UiEvent>) {
             UiEvent::Presence { peer_id, .. } => {
                 last_presence.insert(*peer_id, index);
             }
-            UiEvent::Typing { peer_id, user_id, topic_id, .. } => {
+            UiEvent::Typing {
+                peer_id,
+                user_id,
+                topic_id,
+                ..
+            } => {
                 last_typing.insert((*peer_id, *topic_id, *user_id), index);
             }
             _ => {}
@@ -1119,9 +2228,12 @@ fn dedup_ephemeral_events(events: &mut Vec<UiEvent>) {
     events.retain(|event| {
         let keep = match event {
             UiEvent::Presence { peer_id, .. } => last_presence.get(peer_id) == Some(&index),
-            UiEvent::Typing { peer_id, user_id, topic_id, .. } => {
-                last_typing.get(&(*peer_id, *topic_id, *user_id)) == Some(&index)
-            }
+            UiEvent::Typing {
+                peer_id,
+                user_id,
+                topic_id,
+                ..
+            } => last_typing.get(&(*peer_id, *topic_id, *user_id)) == Some(&index),
             _ => true,
         };
         index += 1;
@@ -1142,9 +2254,10 @@ fn update_watermark(state: &State) -> Option<UpdateState> {
             seq: state.seq,
         }),
         Some(MessageBox::Secondary { qts }) => Some(UpdateState::Secondary { qts }),
-        Some(MessageBox::Channel { channel_id, pts }) => {
-            Some(UpdateState::Channel { id: channel_id, pts })
-        }
+        Some(MessageBox::Channel { channel_id, pts }) => Some(UpdateState::Channel {
+            id: channel_id,
+            pts,
+        }),
         None => None,
     }
 }
@@ -1219,6 +2332,22 @@ fn fresh_message_notifications(
     events: &[UiEvent],
     now: i64,
 ) -> Vec<(&MessageRow, &PeerSummary, Option<i32>)> {
+    // A difference may contain creation, edits, a repeated creation and a
+    // deletion in one batch. Only the final visible version should ring.
+    let mut deleted = HashSet::new();
+    let mut latest = HashMap::new();
+    for event in events {
+        match event {
+            UiEvent::Deleted { peer_id, ids, .. } => {
+                deleted.extend(ids.iter().map(|id| (*peer_id, *id)));
+            }
+            UiEvent::Edited { message } => {
+                latest.insert((message.peer_id, message.id), message);
+            }
+            _ => {}
+        }
+    }
+    let mut seen = FxHashSet::default();
     events
         .iter()
         .filter_map(|event| match event {
@@ -1228,18 +2357,47 @@ fn fresh_message_notifications(
                 topic_id,
                 hidden_by_block_list,
                 silent,
+                archived,
+                muted,
             } if silent != &Some(true)
+                && archived != &Some(true)
+                && muted != &Some(true)
                 && hidden_by_block_list != &Some(true)
                 && message_is_fresh(message.date, now) =>
             {
-                Some((message, peer, *topic_id))
+                let key = (message.peer_id, message.id);
+                if !seen.insert(key)
+                    || deleted.contains(&(Some(message.peer_id), message.id))
+                    || (message.peer_id > cache::CHANNEL_ID_CEILING
+                        && deleted.contains(&(None, message.id)))
+                {
+                    return None;
+                }
+                let current = latest
+                    .get(&key)
+                    .copied()
+                    .map(Box::as_ref)
+                    .unwrap_or(message.as_ref());
+                (!current.outgoing && !current.deleted).then_some((
+                    current,
+                    peer.as_ref(),
+                    *topic_id,
+                ))
             }
             _ => None,
         })
         .collect()
 }
 
-fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent]) {
+fn silence_delayed_alerts(events: &mut [UiEvent]) {
+    for event in events {
+        if let UiEvent::Message { silent, .. } = event {
+            *silent = Some(true);
+        }
+    }
+}
+
+fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent], alert_epoch: u64) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1247,20 +2405,73 @@ fn notify_new(ui: &UiSink, db: &Db, events: &[UiEvent]) {
     // Skip stale catch-up replays and silent messages (#042); live fresh
     // messages ring with topic awareness (#041).
     for (message, peer, topic_id) in fresh_message_notifications(events, now) {
-        ui.notify(db, message, peer, topic_id, &message.sender_name);
+        ui.notify(
+            db,
+            message,
+            peer,
+            topic_id,
+            &message.sender_name,
+            alert_epoch,
+        );
     }
 }
 
-fn classify_blocked_messages(list: &BlockList, db: &Db, events: &mut [UiEvent], hide_replies: bool) {
+fn classify_blocked_messages(
+    list: &BlockList,
+    db: &Db,
+    events: &mut [UiEvent],
+    hide_replies: bool,
+) {
     let Ok(conn) = db.lock() else { return };
     for event in events {
-        if let UiEvent::Message { message, hidden_by_block_list, .. } = event {
+        if let UiEvent::Message {
+            message,
+            hidden_by_block_list,
+            ..
+        } = event
+        {
             *hidden_by_block_list = list.hides(&conn, message, hide_replies).then_some(true);
         }
     }
 }
 
-fn apply_block_changes(list: &BlockList, changes: Vec<(i64, bool)>) -> Option<BlockedPeersSnapshot> {
+fn enrich_message_peer_flags_conn(conn: &rusqlite::Connection, events: &mut [UiEvent]) {
+    let mut peer_ids: Vec<i64> = events
+        .iter()
+        .filter_map(|e| match e {
+            UiEvent::Message { message, .. } => Some(message.peer_id),
+            _ => None,
+        })
+        .collect();
+    if peer_ids.is_empty() {
+        return;
+    }
+    peer_ids.sort_unstable();
+    peer_ids.dedup();
+    let Ok(meta) = cache::dialog_message_meta(conn, &peer_ids) else {
+        return;
+    };
+    for event in events {
+        if let UiEvent::Message {
+            message,
+            archived,
+            muted,
+            ..
+        } = event
+        {
+            if let Some(&(is_archived, is_muted)) = meta.get(&message.peer_id) {
+                *archived = Some(is_archived);
+                *muted =
+                    Some(is_muted || auto_mute::pending(conn, message.peer_id).unwrap_or(false));
+            }
+        }
+    }
+}
+
+fn apply_block_changes(
+    list: &BlockList,
+    changes: Vec<(i64, bool)>,
+) -> Option<BlockedPeersSnapshot> {
     let mut snapshot = None;
     for (peer, blocked) in changes {
         if let Some(next) = list.set(peer, blocked) {
@@ -1321,7 +2532,10 @@ pub(crate) fn sanitize_notification_text(raw: &str) -> String {
         }
         if (0x12000..=0x1254F).contains(&cp)
             || (0x13000..=0x1467F).contains(&cp)
-            || matches!(cp, 0xFDFA | 0xFDFB | 0xFDFD | 0xA9C1..=0xA9C5 | 0x0BF5 | 0x0BF8 | 0x0C7F | 0x102A)
+            || matches!(
+                cp,
+                0xFDFA | 0xFDFB | 0xFDFD | 0xA9C1..=0xA9C5 | 0x0BF5 | 0x0BF8 | 0x0C7F | 0x102A
+            )
         {
             mark_run = 0;
             zwj_run = 0;
@@ -1450,9 +2664,10 @@ fn apply(
     events: &mut Vec<UiEvent>,
     update: Update,
     settings: &Settings,
-    account: &str,
+    ui: &UiSink,
     self_id: i64,
 ) {
+    let account = &ui.account;
     match update {
         Update::NewMessage(message) => {
             let message = message.into_inner();
@@ -1460,12 +2675,12 @@ fn apply(
             let row = chats::message_row(&message, peer_id);
             let peer = chats::peer_summary(message.peer());
             let outgoing = message.outgoing();
+            ops.push(CacheOp::Save(vec![row.clone()]));
             ops.push(CacheOp::EnsureDialog {
                 peer_id,
                 peer: peer.clone(),
-                row: Box::new(row.clone()),
+                message_id: row.id,
             });
-            ops.push(CacheOp::Save(vec![row.clone()]));
             // The tray reads the cached counter while the window is
             // closed; an incoming message makes the chat unread again
             // (and ends any ghost-read state). Own sends do not count.
@@ -1482,11 +2697,13 @@ fn apply(
                 _ => None,
             };
             events.push(UiEvent::Message {
-                message: row,
-                peer,
+                message: Box::new(row),
+                peer: Box::new(peer),
                 topic_id,
                 hidden_by_block_list: None,
                 silent,
+                archived: None,
+                muted: None,
             });
         }
         Update::MessageEdited(message) => {
@@ -1497,32 +2714,35 @@ fn apply(
             // order. Reading it here (before the batch commits) would miss
             // versions saved earlier in the same batch: NewMessage+Edit
             // would lose v1, Edit+Edit would duplicate v0 and lose v1.
-            // The noise filter (real text/entities change only) lives in
-            // the replay arm too.
-            ops.push(CacheOp::CaptureRevision {
-                peer_id,
-                message_id: row.id,
-                new_text: row.text.clone(),
-                new_entities: row.entities.clone(),
+            // One edit operation checks freshness before recording a revision.
+            ops.push(CacheOp::Edit(Box::new(row.clone())));
+            events.push(UiEvent::Edited {
+                message: Box::new(row),
             });
-            ops.push(CacheOp::Save(vec![row.clone()]));
-            events.push(UiEvent::Edited { message: row });
         }
         Update::MessageDeleted(deletion) => {
             let peer_id = deletion
                 .channel_id()
                 .and_then(PeerId::channel)
                 .map(chats::dialog_id);
-            let ids = deletion.into_messages();
-            if settings.privacy_for(account).save_deleted {
-                ops.push(CacheOp::MarkDeleted { peer_id, ids: ids.clone() });
-                media.push((peer_id, ids.clone()));
-            } else {
-                ops.push(CacheOp::Delete { peer_id, ids: ids.clone() });
-            }
-            events.push(UiEvent::Deleted { peer_id, ids });
+            ui.buffer_deletion(
+                ops,
+                media,
+                events,
+                peer_id,
+                deletion.into_messages(),
+                settings.privacy_for(account).save_deleted,
+            );
         }
-        Update::Raw(raw) => raw_event(ops, block_changes, events, raw.raw, settings, account, self_id),
+        Update::Raw(raw) => raw_event(
+            ops,
+            block_changes,
+            events,
+            raw.raw,
+            settings,
+            account,
+            self_id,
+        ),
         _ => {}
     }
 }
@@ -1579,7 +2799,10 @@ fn raw_event(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                ops.push(CacheOp::SetMuteUntil { peer_id, mute_until });
+                ops.push(CacheOp::SetMuteUntil {
+                    peer_id,
+                    mute_until,
+                });
                 Some(UiEvent::DialogMuted {
                     peer_id,
                     muted: mute_until > now,
@@ -1623,13 +2846,20 @@ fn raw_event(
         }
         U::ReadHistoryOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::from(read.peer));
-            ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
+            ops.push(CacheOp::ReadOutbox {
+                peer_id,
+                max_id: read.max_id,
+            });
             // AyuMode spy: log WHEN the other side read our messages.
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            ops.push(CacheOp::Receipt { peer_id, max_id: i64::from(read.max_id), at });
+            ops.push(CacheOp::Receipt {
+                peer_id,
+                max_id: i64::from(read.max_id),
+                at,
+            });
             Some(UiEvent::ReadOutbox {
                 peer_id,
                 max_id: read.max_id,
@@ -1647,7 +2877,10 @@ fn raw_event(
                 still_unread,
                 max_id: read.max_id,
             });
-            Some(UiEvent::ReadInbox { peer_id, still_unread })
+            Some(UiEvent::ReadInbox {
+                peer_id,
+                still_unread,
+            })
         }
         U::ReadChannelInbox(read) => {
             // Same for channels read on another device.
@@ -1658,17 +2891,27 @@ fn raw_event(
                 still_unread,
                 max_id: read.max_id,
             });
-            Some(UiEvent::ReadInbox { peer_id, still_unread })
+            Some(UiEvent::ReadInbox {
+                peer_id,
+                still_unread,
+            })
         }
         U::ReadChannelOutbox(read) => {
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
-            ops.push(CacheOp::ReadOutbox { peer_id, max_id: read.max_id });
+            ops.push(CacheOp::ReadOutbox {
+                peer_id,
+                max_id: read.max_id,
+            });
             // AyuMode spy: reads of own-channel posts are worth logging too.
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            ops.push(CacheOp::Receipt { peer_id, max_id: i64::from(read.max_id), at });
+            ops.push(CacheOp::Receipt {
+                peer_id,
+                max_id: i64::from(read.max_id),
+                at,
+            });
             Some(UiEvent::ReadOutbox {
                 peer_id,
                 max_id: read.max_id,
@@ -1682,7 +2925,11 @@ fn raw_event(
             }
             let peer_id = chats::dialog_id(PeerId::from(update.peer));
             let reactions = chats::reactions(Some(&update.reactions));
-            ops.push(CacheOp::Reactions { peer_id, id: update.msg_id, reactions: reactions.clone() });
+            ops.push(CacheOp::Reactions {
+                peer_id,
+                id: update.msg_id,
+                reactions: reactions.clone(),
+            });
             Some(UiEvent::Reactions {
                 peer_id,
                 id: update.msg_id,
@@ -1741,10 +2988,12 @@ fn raw_event(
             peer_id: chats::dialog_id(PeerId::from(topic.peer)),
             topic_ids: vec![topic.topic_id],
         }),
-        U::ReadChannelDiscussionInbox(read) if read.broadcast_id.is_none() => Some(UiEvent::ForumTopicsChanged {
-            peer_id: chats::dialog_id(PeerId::channel(read.channel_id)?),
-            topic_ids: vec![read.top_msg_id],
-        }),
+        U::ReadChannelDiscussionInbox(read) if read.broadcast_id.is_none() => {
+            Some(UiEvent::ForumTopicsChanged {
+                peer_id: chats::dialog_id(PeerId::channel(read.channel_id)?),
+                topic_ids: vec![read.top_msg_id],
+            })
+        }
         U::ReadChannelDiscussionOutbox(read) => Some(UiEvent::ForumTopicsChanged {
             peer_id: chats::dialog_id(PeerId::channel(read.channel_id)?),
             topic_ids: vec![read.top_msg_id],
@@ -1753,17 +3002,27 @@ fn raw_event(
         U::DialogPinned(upd) if upd.folder_id.unwrap_or(0) == 0 => {
             if let tl::enums::DialogPeer::Peer(dp) = upd.peer {
                 let peer_id = chats::dialog_id(PeerId::from(dp.peer));
-                let unlimited = settings.get().unlimited_pins;
-                ops.push(CacheOp::ServerPin { peer_id, pinned: upd.pinned, unlimited });
-                Some(UiEvent::DialogPinned { peer_id, pinned: upd.pinned })
+                let unlimited = settings.snapshot().unlimited_pins;
+                ops.push(CacheOp::ServerPin {
+                    peer_id,
+                    pinned: upd.pinned,
+                    unlimited,
+                });
+                Some(UiEvent::DialogPinned {
+                    peer_id,
+                    pinned: upd.pinned,
+                })
             } else {
                 None
             }
         }
         U::PinnedDialogs(upd) if upd.folder_id.unwrap_or(0) == 0 => {
             let order = pinned_dialog_order(upd.order)?;
-            let unlimited = settings.get().unlimited_pins;
-            ops.push(CacheOp::ServerPinnedOrder { order: order.clone(), unlimited });
+            let unlimited = settings.snapshot().unlimited_pins;
+            ops.push(CacheOp::ServerPinnedOrder {
+                order: order.clone(),
+                unlimited,
+            });
             Some(UiEvent::PinnedDialogs { order })
         }
         U::UserStatus(status) => {
@@ -1784,9 +3043,12 @@ fn raw_event(
             // chat caching on, archive the chat so its history stays readable
             // (the next dialog sync would otherwise drop it from the list).
             if settings.privacy_for(account).cache_removed_chats {
-                if let tl::enums::ChatParticipants::Forbidden(forbidden) = &participants.participants {
+                if let tl::enums::ChatParticipants::Forbidden(forbidden) =
+                    &participants.participants
+                {
                     if forbidden.self_participant.is_none() {
-                        if let Some(peer_id) = PeerId::chat(forbidden.chat_id).map(chats::dialog_id) {
+                        if let Some(peer_id) = PeerId::chat(forbidden.chat_id).map(chats::dialog_id)
+                        {
                             ops.push(CacheOp::Archive { peer_id });
                         }
                     }
@@ -1811,6 +3073,14 @@ fn raw_event(
                 }
                 _ => false,
             };
+            if upd.user_id == self_id && upd.prev_participant.is_none() && !removed {
+                if let Some(peer_id) = PeerId::channel(upd.channel_id).map(chats::dialog_id) {
+                    ops.push(CacheOp::ObservePeer {
+                        peer_id,
+                        kind: "channel",
+                    });
+                }
+            }
             if settings.privacy_for(account).cache_removed_chats
                 && upd.user_id == self_id
                 && upd.prev_participant.is_some()
@@ -1823,6 +3093,17 @@ fn raw_event(
             None
         }
         U::ChatParticipant(upd) => {
+            if upd.user_id == self_id
+                && upd.prev_participant.is_none()
+                && upd.new_participant.is_some()
+            {
+                if let Some(peer_id) = PeerId::chat(upd.chat_id).map(chats::dialog_id) {
+                    ops.push(CacheOp::ObservePeer {
+                        peer_id,
+                        kind: "group",
+                    });
+                }
+            }
             // Same for basic groups: our membership vanished.
             if settings.privacy_for(account).cache_removed_chats
                 && upd.user_id == self_id
@@ -1855,9 +3136,9 @@ fn raw_event(
                 poll_id: update.poll_id,
                 poll: update.poll.map(|poll| {
                     let tl::enums::Poll::Poll(poll) = poll;
-                    poll
+                    Box::new(poll)
                 }),
-                results: Some(*results),
+                results: Some(results),
                 vote: None,
             });
             None
@@ -1907,53 +3188,176 @@ enum CacheOp {
     EnsureDialog {
         peer_id: i64,
         peer: PeerSummary,
-        row: Box<MessageRow>,
+        message_id: i32,
     },
     Save(Vec<MessageRow>),
-    MarkDeleted { peer_id: Option<i64>, ids: Vec<i32> },
-    Delete { peer_id: Option<i64>, ids: Vec<i32> },
-    Reactions { peer_id: i64, id: i32, reactions: Vec<cache::Reaction> },
-    Forwards { peer_id: i64, id: i32, forwards: i32 },
-    ReadOutbox { peer_id: i64, max_id: i32 },
-    BumpUnread { peer_id: i64, delta: i32, msg_ids: Vec<i32> },
-    ReadInbox { peer_id: i64, still_unread: i32, max_id: i32 },
-    UnreadMark { peer_id: i64, marked: bool },
-    SetArchived { peer_id: i64, archived: bool },
-    SetMuteUntil { peer_id: i64, mute_until: i64 },
-    Archive { peer_id: i64 },
-    ServerPin { peer_id: i64, pinned: bool, unlimited: bool },
-    ServerPinnedOrder { order: Vec<i64>, unlimited: bool },
-    Receipt { peer_id: i64, max_id: i64, at: i64 },
-    LastSeen { peer_id: i64, kind: String, at: i64 },
-    /// Captures the previous version of an edited message at replay time
-    /// (inside the batch transaction, in arrival order — see the apply arm).
-    CaptureRevision { peer_id: i64, message_id: i32, new_text: String, new_entities: Vec<cache::Entity> },
+    MarkDeleted {
+        peer_id: Option<i64>,
+        ids: Vec<i32>,
+    },
+    Delete {
+        peer_id: Option<i64>,
+        ids: Vec<i32>,
+    },
+    Reactions {
+        peer_id: i64,
+        id: i32,
+        reactions: Vec<cache::Reaction>,
+    },
+    Forwards {
+        peer_id: i64,
+        id: i32,
+        forwards: i32,
+    },
+    ReadOutbox {
+        peer_id: i64,
+        max_id: i32,
+    },
+    BumpUnread {
+        peer_id: i64,
+        delta: i32,
+        msg_ids: Vec<i32>,
+    },
+    ReadInbox {
+        peer_id: i64,
+        still_unread: i32,
+        max_id: i32,
+    },
+    UnreadMark {
+        peer_id: i64,
+        marked: bool,
+    },
+    SetArchived {
+        peer_id: i64,
+        archived: bool,
+    },
+    SetMuteUntil {
+        peer_id: i64,
+        mute_until: i64,
+    },
+    ObservePeer {
+        peer_id: i64,
+        kind: &'static str,
+    },
+    Archive {
+        peer_id: i64,
+    },
+    ServerPin {
+        peer_id: i64,
+        pinned: bool,
+        unlimited: bool,
+    },
+    ServerPinnedOrder {
+        order: Vec<i64>,
+        unlimited: bool,
+    },
+    Receipt {
+        peer_id: i64,
+        max_id: i64,
+        at: i64,
+    },
+    LastSeen {
+        peer_id: i64,
+        kind: String,
+        at: i64,
+    },
+    /// Check freshness, capture the previous version and write one edit in order.
+    Edit(Box<MessageRow>),
     /// A poll's results changed (updateMessagePoll) or the user voted on
     /// another device (updateMessagePollVote). Applied at replay time like
-    /// CaptureRevision: the row is read, merged and re-read INSIDE the
+    /// an edit: the row is read, merged and re-read INSIDE the
     /// batch transaction, then refreshed through UiEvent::Edited. peer and
     /// msg_id are optional — the poll_id index finds the row without them.
     PollUpdate {
         peer_id: Option<i64>,
         msg_id: Option<i32>,
         poll_id: i64,
-        poll: Option<tl::types::Poll>,
-        results: Option<tl::types::PollResults>,
+        // Keep rare payloads out of every slot in the update batch. The TL
+        // decoder already boxed the results, so this also avoids a move.
+        poll: Option<Box<tl::types::Poll>>,
+        results: Option<Box<tl::types::PollResults>>,
         vote: Option<Vec<Vec<u8>>>,
     },
 }
 
+fn auto_mute_may_change(ops: &[CacheOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            CacheOp::EnsureDialog { .. }
+                | CacheOp::SetMuteUntil { .. }
+                | CacheOp::ObservePeer { .. }
+        )
+    })
+}
+
+/// Checks queue effects while the database's writer lock is held, so regular
+/// messages in already-known chats do not wake every account's mute worker.
+fn auto_mute_wake_needed(conn: &rusqlite::Connection, ops: &[CacheOp]) -> rusqlite::Result<bool> {
+    let active: bool = conn.query_row(
+        "SELECT enabled AND ready FROM auto_mute_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    if !active {
+        return Ok(false);
+    }
+
+    let mut new_peers = HashSet::new();
+    let mut canceled_peers = HashSet::new();
+    for op in ops {
+        match op {
+            CacheOp::EnsureDialog { peer_id, peer, .. }
+                if *peer_id != 0 && peer.kind != "saved" =>
+            {
+                new_peers.insert(*peer_id);
+            }
+            CacheOp::ObservePeer { peer_id, kind } if *peer_id != 0 && *kind != "saved" => {
+                new_peers.insert(*peer_id);
+            }
+            CacheOp::SetMuteUntil { peer_id, .. } => {
+                canceled_peers.insert(*peer_id);
+            }
+            _ => {}
+        }
+    }
+
+    for peer_id in canceled_peers {
+        if auto_mute::pending(conn, peer_id)? {
+            return Ok(true);
+        }
+    }
+
+    let mut observed =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM auto_mute_peers WHERE peer_id = ?1)")?;
+    for peer_id in new_peers {
+        let exists: bool = observed.query_row([peer_id], |row| row.get(0))?;
+        if !exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Default)]
 struct ReplayContext {
-    accepted: HashMap<(i64, i32), (Option<i64>, String)>,
+    saved_rows: usize,
+    stale_rows: HashSet<usize>,
+    // Last outcome per key, used by the following EnsureDialog/BumpUnread.
     rejected: HashSet<(i64, i32)>,
     already_cached_before_save: HashSet<(i64, i32)>,
+    deletion_badges: HashSet<i64>,
+    /// Message caches to remove only after this batch transaction commits.
+    media_edits: Vec<(i64, i32)>,
+    inbox_count: usize,
+    stale_inbox: HashSet<usize>,
 }
 
 /// Replays one buffered operation inside the batch transaction. Any error
 /// aborts the whole surrounding batch. Poll updates return one re-read Edited
 /// event per affected cached copy; every other op's event was produced at
 /// apply time.
+#[cfg(test)]
 fn replay(conn: &rusqlite::Connection, op: CacheOp) -> rusqlite::Result<Vec<UiEvent>> {
     let mut ctx = ReplayContext::default();
     replay_with_ctx(conn, op, &mut ctx)
@@ -1965,9 +3369,22 @@ fn replay_with_ctx(
     ctx: &mut ReplayContext,
 ) -> rusqlite::Result<Vec<UiEvent>> {
     match op {
-        CacheOp::PollUpdate { peer_id, msg_id, poll_id, poll, results, vote } => {
-            poll_update(conn, peer_id, msg_id, poll_id, poll, results, vote)
-        }
+        CacheOp::PollUpdate {
+            peer_id,
+            msg_id,
+            poll_id,
+            poll,
+            results,
+            vote,
+        } => poll_update(
+            conn,
+            peer_id,
+            msg_id,
+            poll_id,
+            poll.as_deref(),
+            results.as_deref(),
+            vote.as_deref(),
+        ),
         op => {
             replay_cache_op(conn, op, ctx)?;
             Ok(Vec::new())
@@ -1985,9 +3402,9 @@ fn poll_update(
     peer_id: Option<i64>,
     msg_id: Option<i32>,
     poll_id: i64,
-    poll: Option<tl::types::Poll>,
-    results: Option<tl::types::PollResults>,
-    vote: Option<Vec<Vec<u8>>>,
+    poll: Option<&tl::types::Poll>,
+    results: Option<&tl::types::PollResults>,
+    vote: Option<&[Vec<u8>]>,
 ) -> rusqlite::Result<Vec<UiEvent>> {
     let targets: Vec<(i64, i32)> = match (peer_id, msg_id) {
         (Some(peer_id), Some(id)) => conn
@@ -2020,14 +3437,7 @@ fn poll_update(
     };
     let mut events = Vec::with_capacity(targets.len());
     for (peer_id, id) in targets {
-        if let Some(event) = poll_update_one(
-            conn,
-            peer_id,
-            id,
-            poll.as_ref(),
-            results.as_ref(),
-            vote.as_deref(),
-        )? {
+        if let Some(event) = poll_update_one(conn, peer_id, id, poll, results, vote)? {
             events.push(event);
         }
     }
@@ -2058,7 +3468,8 @@ fn poll_update_one(
                         let listed = results.results.as_ref().is_some_and(|list| {
                             list.iter().any(|entry| match entry {
                                 tl::enums::PollAnswerVoters::Voters(v) => {
-                                    base64::engine::general_purpose::STANDARD.encode(&v.option) == answer.option
+                                    base64::engine::general_purpose::STANDARD.encode(&v.option)
+                                        == answer.option
                                 }
                             })
                         });
@@ -2086,7 +3497,8 @@ fn poll_update_one(
                 for answer in &mut data.answers {
                     let entry = list.iter().find_map(|entry| match entry {
                         tl::enums::PollAnswerVoters::Voters(entry)
-                            if base64::engine::general_purpose::STANDARD.encode(&entry.option) == answer.option =>
+                            if base64::engine::general_purpose::STANDARD.encode(&entry.option)
+                                == answer.option =>
                         {
                             Some(entry)
                         }
@@ -2148,7 +3560,11 @@ fn poll_update_one(
         }
     }
     cache::set_poll(conn, peer_id, id, &data)?;
-    Ok(cache::get_message(conn, peer_id, id).map(|message| UiEvent::Edited { message }))
+    Ok(
+        cache::get_message(conn, peer_id, id).map(|message| UiEvent::Edited {
+            message: Box::new(message),
+        }),
+    )
 }
 
 /// Replays raw TL updates an action's RPC returned (send_vote) through the
@@ -2166,49 +3582,103 @@ pub(crate) fn apply_raw_updates(
     let mut events = Vec::new();
     let mut block_changes = Vec::new();
     for update in updates {
-        raw_event(&mut ops, &mut block_changes, &mut events, update, settings, &ui.account, self_id);
+        raw_event(
+            &mut ops,
+            &mut block_changes,
+            &mut events,
+            update,
+            settings,
+            &ui.account,
+            self_id,
+        );
     }
+    let may_change_auto_mute = auto_mute_may_change(&ops);
     // The same durability rule as the live stream: if any op or the commit
     // fails, the transaction rolls back and no event is published as saved.
-    let mut durable = true;
-    if !ops.is_empty() {
+    // Commands can return the same stale receipt as the live update stream.
+    // Keep the common transactional filters but preserve every raw operation.
+    let (durable, auto_mute_changed) = if ops.is_empty() {
+        (true, false)
+    } else {
         match db.lock() {
-            Ok(mut conn) => match conn.transaction() {
-                Ok(tx) => {
-                    for op in ops {
-                        match replay(&tx, op) {
-                            Ok(mut replayed) => events.append(&mut replayed),
-                            Err(err) => {
-                                durable = false;
-                                tracing::warn!("raw update replay failed; batch rolled back: {err}");
-                                break;
+            Ok(mut conn) => {
+                match auto_mute::sync_policy(&conn, settings.snapshot().auto_mute_new_chats) {
+                    Ok(()) => {
+                        let may_wake = if may_change_auto_mute {
+                            match auto_mute_wake_needed(&conn, &ops) {
+                                Ok(may_wake) => may_wake,
+                                Err(err) => {
+                                    tracing::warn!(%err, "could not check automatic mute queue wake");
+                                    true
+                                }
                             }
-                        }
+                        } else {
+                            false
+                        };
+                        let committed = commit_batch(&mut conn, ops, &[], &mut events);
+                        (committed, committed && may_wake)
                     }
-                    if durable {
-                        if let Err(err) = tx.commit() {
-                            durable = false;
-                            tracing::warn!("raw update batch commit failed: {err}");
-                        }
+                    Err(err) => {
+                        tracing::warn!(%err, "could not sync automatic mute policy");
+                        (false, false)
                     }
                 }
-                Err(err) => {
-                    durable = false;
-                    tracing::warn!("raw update batch could not start a transaction: {err}");
-                }
-            },
+            }
             Err(err) => {
-                durable = false;
                 tracing::warn!("raw update batch could not lock the database: {err}");
+                (false, false)
             }
         }
-    }
+    };
     if durable {
+        if auto_mute_changed {
+            settings.wake_auto_mute();
+        }
         if let Some(snapshot) = apply_block_changes(&ui.block_list, block_changes) {
             events.insert(0, snapshot.into());
         }
         ui.send(events);
     }
+}
+
+fn message_has_media(row: &MessageRow) -> bool {
+    matches!(
+        row.kind.as_str(),
+        "photo"
+            | "video"
+            | "document"
+            | "animation"
+            | "gif"
+            | "audio"
+            | "voice"
+            | "round"
+            | "sticker"
+    )
+}
+
+/// The edit timestamp and caption can change without replacing the attachment.
+/// Use the Telegram-visible media fields to decide whether a cached file is
+/// still valid; a refreshed stripped thumbnail alone does not invalidate it.
+fn same_media_identity(previous: &MessageRow, next: &MessageRow) -> bool {
+    message_has_media(previous)
+        && message_has_media(next)
+        && previous.kind == next.kind
+        && previous.file_name == next.file_name
+        && previous.file_size == next.file_size
+        && previous.image_w == next.image_w
+        && previous.image_h == next.image_h
+        && previous.playable == next.playable
+        && previous.grouped_id == next.grouped_id
+        && previous.duration == next.duration
+        && previous.ephemeral == next.ephemeral
+}
+
+fn is_deleted_media_path(path: Option<&str>) -> bool {
+    path.is_some_and(|path| {
+        Path::new(path)
+            .components()
+            .any(|component| component.as_os_str() == "deleted_media")
+    })
 }
 
 fn replay_cache_op(
@@ -2217,61 +3687,106 @@ fn replay_cache_op(
     ctx: &mut ReplayContext,
 ) -> rusqlite::Result<()> {
     match op {
+        CacheOp::ObservePeer { peer_id, kind } => auto_mute::observe(conn, peer_id, kind),
         // The replay wrapper routes poll updates to poll_update instead.
         CacheOp::PollUpdate { .. } => unreachable!("poll updates replay through poll_update"),
-        CacheOp::EnsureDialog { peer_id, peer, row } => cache::ensure_live_dialog_inner(
-            conn,
+        CacheOp::EnsureDialog {
             peer_id,
-            &peer.kind,
-            &peer.title,
-            peer.photo_id.as_deref(),
-            &row,
-        ),
+            peer,
+            message_id,
+        } => {
+            if ctx.rejected.contains(&(peer_id, message_id)) {
+                return Ok(());
+            }
+            cache::ensure_live_dialog_inner(
+                conn,
+                peer_id,
+                &peer.kind,
+                &peer.title,
+                peer.photo_id.as_deref(),
+                message_id,
+            )?;
+            auto_mute::observe(conn, peer_id, &peer.kind)
+        }
         CacheOp::Save(rows) => {
-            // Whether this is a NEW row or an edit of a known one changes the
-            // preview guard: a delayed same-id arrival must not move it, but
-            // editing the current last message must refresh its text.
-            // Propagate DB errors (`?`) instead of silently treating them as unknown.
-            let mut known = std::collections::HashSet::with_capacity(rows.len());
-            let mut exists_stmt =
-                conn.prepare_cached("SELECT 1 FROM messages WHERE peer_id = ?1 AND id = ?2")?;
-            for row in &rows {
-                let found = exists_stmt
-                    .query_row(rusqlite::params![row.peer_id, row.id], |_| Ok(()))
-                    .optional()?
-                    .is_some();
-                if found {
-                    known.insert((row.peer_id, row.id));
-                    ctx.already_cached_before_save.insert((row.peer_id, row.id));
+            let outcome = cache::save_messages_live_inner(conn, &rows)?;
+            update_dialog_previews(conn, &rows, outcome, ctx)
+        }
+        CacheOp::Edit(row) => {
+            let previous = cache::get_message_checked(conn, row.peer_id, row.id)?;
+            let has_media =
+                previous.as_ref().is_some_and(message_has_media) || message_has_media(&row);
+            let same_media = previous
+                .as_ref()
+                .is_some_and(|message| same_media_identity(message, &row));
+            // Preserved anti-delete rows and paths remain sacred. The generic
+            // cache remover only targets generated files, but keep the DB
+            // pointer and thumbnail too when this row owns retained media.
+            let retained = row.deleted
+                || previous.as_ref().is_some_and(|message| {
+                    message.deleted || is_deleted_media_path(message.media_path.as_deref())
+                });
+            let outcome = cache::save_live_edit_inner(conn, &row)?;
+            if has_media && !retained && !outcome.accepted.is_empty() {
+                if same_media {
+                    if let Some(previous) = previous.as_ref() {
+                        // The SQL upsert treats a newer edit_date as a possible
+                        // replacement and clears these columns. Restore the
+                        // file for caption-only edits, keeping a new thumbnail
+                        // when Telegram sent one and otherwise retaining the
+                        // previous blur.
+                        conn.execute(
+                            "UPDATE messages SET media_path = ?3, stripped = COALESCE(?4, ?5) WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
+                            rusqlite::params![row.peer_id, row.id, previous.media_path, row.stripped, previous.stripped],
+                        )?;
+                    }
+                } else {
+                    conn.execute(
+                        "UPDATE messages SET media_path = NULL, stripped = ?3 WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
+                        rusqlite::params![row.peer_id, row.id, row.stripped],
+                    )?;
+                    ctx.media_edits.push((row.peer_id, row.id));
+                }
+            } else if retained && !outcome.accepted.is_empty() {
+                if let Some(previous) = previous.as_ref() {
+                    // The generic upsert also invalidates on edit_date. If an
+                    // anti-delete row/path owns this attachment, restore its
+                    // pointer and thumbnail even when the Telegram edit has
+                    // different media metadata.
+                    conn.execute(
+                        "UPDATE messages SET media_path = ?3, stripped = ?4 WHERE peer_id = ?1 AND id = ?2",
+                        rusqlite::params![row.peer_id, row.id, previous.media_path, previous.stripped],
+                    )?;
                 }
             }
-            let outcome = cache::save_messages_live_inner(conn, &rows)?;
-            for accepted in &outcome.accepted {
-                let key = (accepted.peer_id, accepted.id);
-                ctx.accepted
-                    .insert(key, (accepted.edit_date, accepted.text.clone()));
-                ctx.rejected.remove(&key);
-            }
-            ctx.rejected.extend(outcome.rejected);
-            // Update dialog previews ONLY from rows actually accepted by SQLite (#002).
-            update_dialog_previews(conn, &outcome.accepted, &known)
+            update_dialog_previews(conn, std::slice::from_ref(&row), outcome, ctx)
         }
         CacheOp::MarkDeleted { peer_id, ids } => {
-            cache::mark_messages_deleted_inner(conn, peer_id, &ids)?;
-            refresh_deleted_previews(conn, peer_id, &ids)
+            ctx.deletion_badges
+                .extend(cache::apply_deletion_inner(conn, true, peer_id, &ids)?);
+            Ok(())
         }
         CacheOp::Delete { peer_id, ids } => {
-            cache::delete_messages_inner(conn, peer_id, &ids)?;
-            refresh_deleted_previews(conn, peer_id, &ids)
+            ctx.deletion_badges
+                .extend(cache::apply_deletion_inner(conn, false, peer_id, &ids)?);
+            Ok(())
         }
-        CacheOp::Reactions { peer_id, id, reactions } => {
-            cache::set_reactions(conn, peer_id, id, &reactions)
-        }
-        CacheOp::Forwards { peer_id, id, forwards } => {
-            cache::update_message_forwards(conn, peer_id, id, forwards)
-        }
+        CacheOp::Reactions {
+            peer_id,
+            id,
+            reactions,
+        } => cache::set_reactions(conn, peer_id, id, &reactions),
+        CacheOp::Forwards {
+            peer_id,
+            id,
+            forwards,
+        } => cache::update_message_forwards(conn, peer_id, id, forwards),
         CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
-        CacheOp::BumpUnread { peer_id, delta, msg_ids } => {
+        CacheOp::BumpUnread {
+            peer_id,
+            delta,
+            msg_ids,
+        } => {
             if msg_ids.is_empty() {
                 cache::bump_unread(conn, peer_id, delta)
             } else {
@@ -2286,59 +3801,44 @@ fn replay_cache_op(
                 Ok(())
             }
         }
-        CacheOp::ReadInbox { peer_id, still_unread, max_id } => {
-            cache::note_read_inbox_with_max_id(conn, peer_id, still_unread, max_id)
+        CacheOp::ReadInbox {
+            peer_id,
+            still_unread,
+            max_id,
+        } => {
+            if !cache::note_read_inbox_with_max_id(conn, peer_id, still_unread, max_id)? {
+                ctx.stale_inbox.insert(ctx.inbox_count);
+            }
+            ctx.inbox_count += 1;
+            Ok(())
         }
         CacheOp::UnreadMark { peer_id, marked } => cache::set_unread_mark(conn, peer_id, marked),
-        CacheOp::SetArchived { peer_id, archived } => cache::set_dialog_archived(conn, peer_id, archived),
-        CacheOp::SetMuteUntil { peer_id, mute_until } => {
-            cache::set_dialog_mute_until(conn, peer_id, mute_until)
+        CacheOp::SetArchived { peer_id, archived } => {
+            cache::set_dialog_archived(conn, peer_id, archived)
+        }
+        CacheOp::SetMuteUntil {
+            peer_id,
+            mute_until,
+        } => {
+            cache::set_dialog_mute_until(conn, peer_id, mute_until)?;
+            // A choice arriving from another Telegram client wins too.
+            auto_mute::cancel(conn, peer_id)
         }
         CacheOp::Archive { peer_id } => cache::mark_dialog_removed(conn, peer_id),
-        CacheOp::ServerPin { peer_id, pinned, unlimited } => {
-            cache::set_server_pin_with_mode(conn, peer_id, pinned, unlimited)
-        }
+        CacheOp::ServerPin {
+            peer_id,
+            pinned,
+            unlimited,
+        } => cache::set_server_pin_with_mode(conn, peer_id, pinned, unlimited),
         CacheOp::ServerPinnedOrder { order, unlimited } => {
             cache::sync_server_pinned_order_with_mode(conn, &order, unlimited)
         }
-        CacheOp::Receipt { peer_id, max_id, at } => cache::log_read_receipt(conn, peer_id, max_id, at),
+        CacheOp::Receipt {
+            peer_id,
+            max_id,
+            at,
+        } => cache::log_read_receipt(conn, peer_id, max_id, at),
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
-        CacheOp::CaptureRevision { peer_id, message_id, new_text, new_entities } => {
-            // Read-modify-write INSIDE the batch transaction: the row here
-            // already reflects every earlier op of this batch. Only a real
-            // text/entities change is an edit worth keeping (the server
-            // also re-sends rows for link-preview refreshes and the like).
-            // The `?` is deliberate: like every other arm, a read error
-            // aborts the batch (the watermark stays put, catch-up replays
-            // it) instead of silently dropping the edit from history.
-            if let Some((old_text, old_entities, old_date)) =
-                cache::revision_snapshot(conn, peer_id, message_id)?
-            {
-                if old_text != new_text || old_entities != new_entities {
-                    let saved_at = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    // Fast path mirroring chats::to_json: the stored form of
-                    // "no entities" is literally "[]", no serializer needed.
-                    let old_entities_json = if old_entities.is_empty() {
-                        "[]".to_owned()
-                    } else {
-                        serde_json::to_string(&old_entities).unwrap_or_else(|_| "[]".to_owned())
-                    };
-                    cache::save_revision(
-                        conn,
-                        peer_id,
-                        message_id,
-                        &old_text,
-                        &old_entities_json,
-                        old_date,
-                        saved_at,
-                    )?;
-                }
-            }
-            Ok(())
-        }
     }
 }
 
@@ -2349,8 +3849,24 @@ fn replay_cache_op(
 fn update_dialog_previews(
     conn: &rusqlite::Connection,
     rows: &[MessageRow],
-    known: &std::collections::HashSet<(i64, i32)>,
+    outcome: cache::SaveMessagesOutcome,
+    ctx: &mut ReplayContext,
 ) -> rusqlite::Result<()> {
+    if !outcome.rejected.is_empty() {
+        let mut next = 0;
+        for &(index, _) in &outcome.accepted {
+            ctx.stale_rows
+                .extend(ctx.saved_rows + next..ctx.saved_rows + index);
+            next = index + 1;
+        }
+        ctx.stale_rows
+            .extend(ctx.saved_rows + next..ctx.saved_rows + rows.len());
+        ctx.rejected.extend(outcome.rejected);
+    }
+    ctx.saved_rows += rows.len();
+    if outcome.accepted.is_empty() {
+        return Ok(());
+    }
     let mut newer = conn.prepare_cached(
         "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
                             last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
@@ -2361,93 +3877,27 @@ fn update_dialog_previews(
                             last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
          WHERE peer_id = ?1 AND last_id <= ?5",
     )?;
-    for row in rows {
-        let params = rusqlite::params![row.peer_id, row.text, row.date, row.outgoing, row.id, row.sender_id, row.reply_to_id];
-        if known.contains(&(row.peer_id, row.id)) {
+    for (index, known) in outcome.accepted {
+        // The upsert already checked the old row. Reuse its result instead of
+        // another primary-key lookup and a second clone of the message body.
+        let row = &rows[index];
+        let key = (row.peer_id, row.id);
+        ctx.rejected.remove(&key);
+        let params = rusqlite::params![
+            row.peer_id,
+            row.text,
+            row.date,
+            row.outgoing,
+            row.id,
+            row.sender_id,
+            row.reply_to_id
+        ];
+        if known {
+            ctx.already_cached_before_save.insert(key);
             edit.execute(params)?;
         } else {
             newer.execute(params)?;
         }
-    }
-    Ok(())
-}
-
-/// If a deletion removed the current preview, select the newest remaining
-/// live cached row. Preserved anti-delete/burn rows are not live successors.
-/// An empty result is represented by last_id = 0 and an empty preview, the
-/// refetch marker used until the next server dialog sync supplies the truth.
-pub(crate) fn refresh_deleted_previews(
-    conn: &rusqlite::Connection,
-    channel_peer_id: Option<i64>,
-    ids: &[i32],
-) -> rusqlite::Result<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let mut targets = Vec::new();
-    match channel_peer_id {
-        Some(peer_id) => {
-            let last_id = conn
-                .prepare_cached("SELECT last_id FROM dialogs WHERE peer_id = ?1")?
-                .query_row([peer_id], |row| row.get::<_, i32>(0))
-                .optional()?;
-            if last_id.is_some_and(|last_id| ids.contains(&last_id)) {
-                targets.push(peer_id);
-            }
-        }
-        None => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT peer_id FROM dialogs WHERE peer_id > ?1 AND last_id = ?2",
-            )?;
-            let mut seen = std::collections::HashSet::new();
-            for id in ids {
-                let rows = stmt.query_map(rusqlite::params![cache::CHANNEL_ID_CEILING, id], |row| {
-                    row.get::<_, i64>(0)
-                })?;
-                for row in rows {
-                    let peer_id = row?;
-                    if seen.insert(peer_id) {
-                        targets.push(peer_id);
-                    }
-                }
-            }
-        }
-    }
-    for peer_id in targets {
-        let latest = conn
-            .prepare_cached(
-                "SELECT id, text, kind, file_name, date, outgoing, sender_id, reply_to_id FROM messages
-                 WHERE peer_id = ?1 AND deleted = 0
-                 ORDER BY id DESC LIMIT 1",
-            )?
-            .query_row([peer_id], |row| {
-                let id: i32 = row.get(0)?;
-                let text: String = row.get(1)?;
-                let kind: String = row.get(2)?;
-                let file_name: String = row.get(3)?;
-                let date: i64 = row.get(4)?;
-                let outgoing: bool = row.get(5)?;
-                let sender_id: Option<i64> = row.get(6)?;
-                let reply_to_id: Option<i32> = row.get(7)?;
-                Ok((
-                    id,
-                    crate::actions::fallback_deleted_preview_text(&text, &kind, &file_name),
-                    date,
-                    outgoing,
-                    sender_id,
-                    reply_to_id,
-                ))
-            })
-            .optional()?;
-        let (last_id, last_text, last_date, last_outgoing, last_sender, last_reply):
-            (i32, String, i64, bool, Option<i64>, Option<i32>) =
-            latest.unwrap_or((0, String::new(), 0, false, None, None));
-        conn.prepare_cached(
-            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
-                                last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
-             WHERE peer_id = ?1",
-        )?
-        .execute(rusqlite::params![peer_id, last_text, last_date, last_outgoing, last_id, last_sender, last_reply])?;
     }
     Ok(())
 }
@@ -2468,7 +3918,9 @@ fn deletion_targets(conn: &rusqlite::Connection, ids: &[i32]) -> Vec<(i64, Vec<i
     // logged and skipped rather than dropping the whole update's targets.
     for chunk in ids.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!("SELECT id, peer_id FROM messages WHERE id IN ({placeholders}) AND peer_id > ?");
+        let sql = format!(
+            "SELECT id, peer_id FROM messages WHERE id IN ({placeholders}) AND peer_id > ?"
+        );
         let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
         for id in chunk {
             params.push(id);
@@ -2500,22 +3952,29 @@ fn deletion_targets(conn: &rusqlite::Connection, ids: &[i32]) -> Vec<(i64, Vec<i
         .collect()
 }
 
-static IN_FLIGHT_MEDIA_COPIES: OnceLock<Mutex<HashSet<(String, u64, i64, i32)>>> =
+type MediaCopyGroup = (Arc<str>, u64, i64); // account, lifecycle generation, peer
+static IN_FLIGHT_MEDIA_COPIES: OnceLock<Mutex<HashMap<MediaCopyGroup, HashSet<i32>>>> =
     OnceLock::new();
 
 struct MediaCopyInFlightGuard {
-    keys: Vec<(String, u64, i64, i32)>,
+    group: MediaCopyGroup,
+    ids: Vec<i32>,
 }
 
 impl Drop for MediaCopyInFlightGuard {
     fn drop(&mut self) {
-        if self.keys.is_empty() {
-            return;
-        }
-        if let Some(set) = IN_FLIGHT_MEDIA_COPIES.get() {
-            let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for key in &self.keys {
-                guard.remove(key);
+        if let Some(groups) = IN_FLIGHT_MEDIA_COPIES.get() {
+            let mut groups = groups.lock();
+            if let Some(active) = groups.get_mut(&self.group) {
+                for id in &self.ids {
+                    active.remove(id);
+                }
+                if active.is_empty() {
+                    groups.remove(&self.group);
+                    if groups.is_empty() && groups.capacity() > 16 {
+                        groups.shrink_to_fit();
+                    }
+                }
             }
         }
     }
@@ -2525,28 +3984,25 @@ fn claim_media_copy_ids(
     slot: &str,
     generation: u64,
     peer_id: i64,
-    ids: &[i32],
-) -> Option<(Vec<i32>, MediaCopyInFlightGuard)> {
-    let set = IN_FLIGHT_MEDIA_COPIES.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut claimed_ids = Vec::new();
-    let mut keys = Vec::new();
-    for &id in ids {
-        let key = (slot.to_owned(), generation, peer_id, id);
-        if guard.insert(key.clone()) {
-            claimed_ids.push(id);
-            keys.push(key);
-        }
+    mut ids: Vec<i32>,
+) -> Option<MediaCopyInFlightGuard> {
+    if ids.is_empty() {
+        return None;
     }
-    if claimed_ids.is_empty() {
+    let group = (Arc::<str>::from(slot), generation, peer_id);
+    let groups = IN_FLIGHT_MEDIA_COPIES.get_or_init(Default::default);
+    let mut groups = groups.lock();
+    let active = groups.entry(group.clone()).or_default();
+    // Reuse the pending batch for both the download and the cancellation guard.
+    ids.retain(|&id| active.insert(id));
+    if ids.is_empty() {
         None
     } else {
-        Some((claimed_ids, MediaCopyInFlightGuard { keys }))
+        Some(MediaCopyInFlightGuard { group, ids })
     }
 }
 
-type MediaCopyTaskMap =
-    HashMap<String, (u64, HashMap<u64, tauri::async_runtime::JoinHandle<()>>)>;
+type MediaCopyTaskMap = HashMap<String, (u64, HashMap<u64, tauri::async_runtime::JoinHandle<()>>)>;
 
 static MEDIA_COPY_TASKS: std::sync::OnceLock<Mutex<MediaCopyTaskMap>> = std::sync::OnceLock::new();
 static NEXT_MEDIA_COPY_TASK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2577,10 +4033,9 @@ struct MediaCopyTaskGuard {
 
 impl Drop for MediaCopyTaskGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = media_copy_tasks().lock() {
-            if let Some((_, tasks)) = guard.get_mut(&self.slot) {
-                tasks.remove(&self.task_id);
-            }
+        let mut guard = media_copy_tasks().lock();
+        if let Some((_, tasks)) = guard.get_mut(&self.slot) {
+            tasks.remove(&self.task_id);
         }
     }
 }
@@ -2588,7 +4043,6 @@ impl Drop for MediaCopyTaskGuard {
 fn current_media_copy_epoch(slot: &str) -> u64 {
     media_copy_tasks()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
         .get(slot)
         .map(|(epoch, _)| *epoch)
         .unwrap_or(0)
@@ -2598,14 +4052,43 @@ fn current_media_copy_epoch(slot: &str) -> u64 {
 /// so they release their `Db` handle and cannot resurrect erased cache files.
 pub(crate) fn cancel_media_copies(slot: &str) {
     let handles: Vec<tauri::async_runtime::JoinHandle<()>> = {
-        let mut guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.entry(slot.to_owned()).or_insert_with(|| (0, HashMap::new()));
+        let mut guard = media_copy_tasks().lock();
+        let entry = guard
+            .entry(slot.to_owned())
+            .or_insert_with(|| (0, HashMap::new()));
         entry.0 = entry.0.wrapping_add(1);
         entry.1.drain().map(|(_, h)| h).collect()
     };
     for handle in handles {
         handle.abort();
     }
+}
+
+/// A successful local delete might never receive an echo from Telegram.
+/// Reuse the same keyed task registry and download limits as server updates.
+pub(crate) fn preserve_confirmed_media(
+    tg: &crate::tg::Telegram,
+    handles: &crate::tg::Handles,
+    peer_id: i64,
+    ids: &[i32],
+) {
+    // Capture the cancellation epoch before checking the handle. Logout
+    // between this check and registration will invalidate the captured epoch.
+    let epoch = current_media_copy_epoch(&handles.slot);
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return;
+    }
+    spawn_media_copies(
+        &handles.db,
+        handles.media_client(),
+        &handles.session,
+        &tg.cache_dir_for(&handles.slot),
+        &tg.file_downloads,
+        &handles.ui,
+        handles.generation,
+        epoch,
+        vec![(Some(peer_id), ids.to_vec())],
+    );
 }
 
 /// Resolves the chats of deleted messages (outside channels the update
@@ -2621,9 +4104,9 @@ fn spawn_media_copies(
     downloads: &Arc<Semaphore>,
     ui: &Arc<UiSink>,
     generation: u64,
+    slot_epoch: u64,
     pending: Vec<(Option<i64>, Vec<i32>)>,
 ) {
-    let slot_epoch = current_media_copy_epoch(&ui.account);
     for (peer_id, ids) in pending {
         let mut targets = Vec::new();
         if let Some(peer_id) = peer_id {
@@ -2635,8 +4118,8 @@ fn spawn_media_copies(
             }
         }
         for (target_peer, target_ids) in targets {
-            let Some((claimed_ids, in_flight_guard)) =
-                claim_media_copy_ids(&ui.account, generation, target_peer, &target_ids)
+            let Some(in_flight_guard) =
+                claim_media_copy_ids(&ui.account, generation, target_peer, target_ids)
             else {
                 continue;
             };
@@ -2652,7 +4135,7 @@ fn spawn_media_copies(
             // Spawn and register the JoinHandle under the registry mutex so neither
             // cancellation nor a fast-finishing MediaCopyTaskGuard::drop can race
             // with handle registration.
-            let mut guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = media_copy_tasks().lock();
             let entry = guard
                 .entry(slot_key)
                 .or_insert_with(|| (slot_epoch, HashMap::new()));
@@ -2660,7 +4143,7 @@ fn spawn_media_copies(
                 continue;
             }
             let handle = crate::tg::spawn_logged("media-copy", async move {
-                let _in_flight = in_flight_guard;
+                let in_flight = in_flight_guard;
                 let _task_guard = MediaCopyTaskGuard {
                     slot: slot_for_task.clone(),
                     task_id,
@@ -2672,7 +4155,7 @@ fn spawn_media_copies(
                     .settings
                     .get()
                     .map(|s| {
-                        let snap = s.get();
+                        let snap = s.snapshot();
                         (
                             snap.block_dangerous_auto_download,
                             snap.block_archive_auto_download,
@@ -2686,7 +4169,7 @@ fn spawn_media_copies(
                     &session,
                     &downloads,
                     target_peer,
-                    &claimed_ids,
+                    &in_flight.ids,
                     block_dangerous,
                     block_archives,
                 )
@@ -2733,6 +4216,145 @@ mod tests {
     use super::*;
     use crate::store;
 
+    #[test]
+    fn notification_text_bounds_unicode_captions_and_labels_blank_media() {
+        let prefix = "Ж🙂".repeat(80);
+        let mut message = row(1, &format!("{prefix}лишнее"));
+        message.kind = "photo".into();
+        assert_eq!(notification_text(&message), prefix);
+        message.text = " \t\n".into();
+        for (kind, expected) in [
+            ("photo", "Фотография"),
+            ("voice", "Голосовое сообщение"),
+            ("round", "Видеосообщение"),
+            ("document", "Файл"),
+            ("poll", "Опрос"),
+            ("unknown", "Новое сообщение"),
+        ] {
+            message.kind = kind.into();
+            assert_eq!(notification_text(&message), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn typing_action_distinguishes_recording_uploads_and_cancellation() {
+        use tl::enums::SendMessageAction as A;
+        for (action, expected) in [
+            (A::SendMessageTypingAction, "typing"),
+            (A::SendMessageCancelAction, "cancel"),
+            (A::SendMessageRecordAudioAction, "voice"),
+            (A::SendMessageRecordRoundAction, "round"),
+            (A::SendMessageRecordVideoAction, "video"),
+            (A::SendMessageChooseStickerAction, "sticker"),
+            (
+                tl::types::SendMessageUploadPhotoAction { progress: 50 }.into(),
+                "photo",
+            ),
+            (
+                tl::types::SendMessageUploadDocumentAction { progress: 80 }.into(),
+                "file",
+            ),
+        ] {
+            assert_eq!(typing_action(&action), expected);
+        }
+    }
+
+    #[test]
+    fn automatic_mute_observations_follow_committed_updates_and_remote_manual_choices() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        auto_mute::sync_policy(&conn, true).unwrap();
+        auto_mute::finish_baseline(&conn).unwrap();
+        let ops = vec![CacheOp::ObservePeer {
+            peer_id: -1000000000007,
+            kind: "channel",
+        }];
+        assert!(commit_batch(&mut conn, ops, &[], &mut Vec::new()));
+        assert!(auto_mute::pending(&conn, -1000000000007).unwrap());
+        let ops = vec![CacheOp::SetMuteUntil {
+            peer_id: -1000000000007,
+            mute_until: 0,
+        }];
+        assert!(commit_batch(&mut conn, ops, &[], &mut Vec::new()));
+        assert!(!auto_mute::pending(&conn, -1000000000007).unwrap());
+    }
+
+    #[test]
+    fn automatic_mute_wakeup_tracks_queue_mutations() {
+        assert!(auto_mute_may_change(&[CacheOp::ObservePeer {
+            peer_id: 7,
+            kind: "user",
+        }]));
+        assert!(auto_mute_may_change(&[CacheOp::EnsureDialog {
+            peer_id: 8,
+            peer: PeerSummary {
+                kind: "channel".into(),
+                title: "Channel".into(),
+                photo_id: None,
+            },
+            message_id: 1,
+        }]));
+        assert!(auto_mute_may_change(&[CacheOp::SetMuteUntil {
+            peer_id: 7,
+            mute_until: 0,
+        }]));
+        assert!(!auto_mute_may_change(&[CacheOp::ReadOutbox {
+            peer_id: 7,
+            max_id: 1,
+        }]));
+    }
+
+    #[test]
+    fn automatic_mute_does_not_wake_for_already_observed_peers() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        auto_mute::sync_policy(&conn, true).unwrap();
+        auto_mute::finish_baseline(&conn).unwrap();
+        auto_mute::observe(&conn, 7, "user").unwrap();
+
+        let existing_message = [CacheOp::EnsureDialog {
+            peer_id: 7,
+            peer: PeerSummary {
+                kind: "user".into(),
+                title: "User".into(),
+                photo_id: None,
+            },
+            message_id: 1,
+        }];
+        assert!(!auto_mute_wake_needed(&conn, &existing_message).unwrap());
+
+        let first_observation = [CacheOp::ObservePeer {
+            peer_id: 8,
+            kind: "channel",
+        }];
+        assert!(auto_mute_wake_needed(&conn, &first_observation).unwrap());
+
+        let remote_manual_choice = [CacheOp::SetMuteUntil {
+            peer_id: 7,
+            mute_until: 0,
+        }];
+        assert!(auto_mute_wake_needed(&conn, &remote_manual_choice).unwrap());
+        auto_mute::cancel(&conn, 7).unwrap();
+        assert!(!auto_mute_wake_needed(&conn, &remote_manual_choice).unwrap());
+    }
+
+    #[tokio::test]
+    async fn automatic_mute_wait_is_woken_by_events_and_retry_deadlines() {
+        let (sender, mut wake) = tokio::sync::watch::channel(0);
+        sender.send_modify(|revision| *revision += 1);
+        assert!(wait_auto_mute(&mut wake, None).await);
+
+        let (sender, mut wake) = tokio::sync::watch::channel(0);
+        let waiting = tokio::spawn(async move {
+            wait_auto_mute(&mut wake, Some(unix_now_seconds().saturating_add(600))).await
+        });
+        sender.send_modify(|revision| *revision += 1);
+        assert!(waiting.await.unwrap());
+
+        let (_sender, mut wake) = tokio::sync::watch::channel(0);
+        assert!(wait_auto_mute(&mut wake, Some(unix_now_seconds() - 1)).await);
+    }
+
     fn row(id: i32, text: &str) -> MessageRow {
         MessageRow {
             id,
@@ -2770,6 +4392,8 @@ mod tests {
             forwards: 0,
             inline_keyboard: None,
             rich_content: None,
+            service: None,
+            media_spoiler: false,
             export_protected: None,
             topic_id: None,
         }
@@ -2786,49 +4410,172 @@ mod tests {
 
         let ops = vec![
             CacheOp::Save(vec![row(1, "v1")]),
-            CacheOp::CaptureRevision {
-                peer_id: 7,
-                message_id: 1,
-                new_text: "v2".into(),
-                new_entities: Vec::new(),
-            },
-            CacheOp::Save(vec![row(1, "v2")]),
+            CacheOp::Edit(Box::new(row(1, "v2"))),
         ];
         for op in ops {
             replay(&conn, op).unwrap();
         }
         let revs = cache::load_revisions(&conn, 7, 1).unwrap();
-        assert_eq!(revs.len(), 1, "v1 must be captured even though it was saved in this batch");
+        assert_eq!(
+            revs.len(),
+            1,
+            "v1 must be captured even though it was saved in this batch"
+        );
         assert_eq!(revs[0].text, "v1");
 
-        replay(
-            &conn,
-            CacheOp::CaptureRevision {
-                peer_id: 7,
-                message_id: 1,
-                new_text: "v3".into(),
-                new_entities: Vec::new(),
-            },
-        )
-        .unwrap();
-        replay(&conn, CacheOp::Save(vec![row(1, "v3")])).unwrap();
+        replay(&conn, CacheOp::Edit(Box::new(row(1, "v3")))).unwrap();
         let revs = cache::load_revisions(&conn, 7, 1).unwrap();
         assert_eq!(revs.len(), 2);
-        assert_eq!(revs[0].text, "v2", "the second edit captures v2, newest first");
+        assert_eq!(
+            revs[0].text, "v2",
+            "the second edit captures v2, newest first"
+        );
         assert_eq!(revs[1].text, "v1");
 
         // A no-op re-send (link-preview refresh) archives nothing.
-        replay(
-            &conn,
-            CacheOp::CaptureRevision {
-                peer_id: 7,
-                message_id: 1,
-                new_text: "v3".into(),
-                new_entities: Vec::new(),
-            },
-        )
-        .unwrap();
+        replay(&conn, CacheOp::Edit(Box::new(row(1, "v3")))).unwrap();
         assert_eq!(cache::load_revisions(&conn, 7, 1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remote_media_edit_clears_cached_metadata_and_queues_cache_eviction() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let old = MessageRow {
+            kind: "photo".into(),
+            file_name: "old.jpg".into(),
+            file_size: 12,
+            media_path: Some("cache/messages/7_1.jpg".into()),
+            stripped: Some("old-thumbnail".into()),
+            edited: true,
+            edit_date: Some(1),
+            ..row(1, "before")
+        };
+        cache::save_messages(&mut conn, &[old]).unwrap();
+
+        let replacement = MessageRow {
+            kind: "document".into(),
+            file_name: "new.bin".into(),
+            file_size: 24,
+            media_path: None,
+            stripped: None,
+            edited: true,
+            edit_date: Some(2),
+            ..row(1, "after")
+        };
+        let mut ctx = ReplayContext::default();
+        replay_with_ctx(&conn, CacheOp::Edit(Box::new(replacement)), &mut ctx).unwrap();
+
+        let saved = cache::get_message_checked(&conn, 7, 1).unwrap().unwrap();
+        assert_eq!(saved.kind, "document");
+        assert_eq!(saved.media_path, None);
+        assert_eq!(saved.stripped, None);
+        assert_eq!(ctx.media_edits, [(7, 1)]);
+    }
+
+    #[test]
+    fn caption_only_media_edit_keeps_cached_file_and_thumbnail() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let old = MessageRow {
+            kind: "photo".into(),
+            file_name: "photo.jpg".into(),
+            file_size: 120,
+            image_w: 640,
+            image_h: 480,
+            media_path: Some("cache/messages/7_1.jpg".into()),
+            stripped: Some("original-thumbnail".into()),
+            edited: true,
+            edit_date: Some(1),
+            ..row(1, "caption before")
+        };
+        cache::save_messages(&mut conn, std::slice::from_ref(&old)).unwrap();
+
+        let caption_edit = MessageRow {
+            text: "caption after".into(),
+            media_path: None,
+            stripped: None,
+            edit_date: Some(2),
+            ..old.clone()
+        };
+        let mut ctx = ReplayContext::default();
+        replay_with_ctx(&conn, CacheOp::Edit(Box::new(caption_edit)), &mut ctx).unwrap();
+
+        let saved = cache::get_message_checked(&conn, 7, 1).unwrap().unwrap();
+        assert_eq!(saved.text, "caption after");
+        assert_eq!(saved.media_path.as_deref(), Some("cache/messages/7_1.jpg"));
+        assert_eq!(saved.stripped.as_deref(), Some("original-thumbnail"));
+        assert!(ctx.media_edits.is_empty());
+    }
+
+    #[test]
+    fn media_edit_keeps_retained_deleted_media_pointer() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let retained_path = "deleted_media/111/messages/7_1.jpg";
+        let old = MessageRow {
+            kind: "photo".into(),
+            file_name: "photo.jpg".into(),
+            file_size: 120,
+            image_w: 640,
+            image_h: 480,
+            media_path: Some(retained_path.into()),
+            stripped: Some("retained-thumbnail".into()),
+            edited: true,
+            edit_date: Some(1),
+            ..row(1, "caption")
+        };
+        cache::save_messages(&mut conn, std::slice::from_ref(&old)).unwrap();
+
+        let replacement = MessageRow {
+            kind: "document".into(),
+            file_name: "replacement.pdf".into(),
+            file_size: 240,
+            media_path: None,
+            stripped: None,
+            edited: true,
+            edit_date: Some(2),
+            ..old
+        };
+        let mut ctx = ReplayContext::default();
+        replay_with_ctx(&conn, CacheOp::Edit(Box::new(replacement)), &mut ctx).unwrap();
+
+        let saved = cache::get_message_checked(&conn, 7, 1).unwrap().unwrap();
+        assert_eq!(saved.kind, "document");
+        assert_eq!(saved.media_path.as_deref(), Some(retained_path));
+        assert_eq!(saved.stripped.as_deref(), Some("retained-thumbnail"));
+        assert!(ctx.media_edits.is_empty());
+    }
+
+    #[test]
+    fn media_edit_cache_cleanup_removes_only_generated_slot_files() {
+        let root = std::env::temp_dir().join(format!(
+            "project-alpha-edited-media-cache-{}",
+            std::process::id()
+        ));
+        let slot_root = root.join("111");
+        let message_cache = slot_root.join("messages");
+        let file_cache = slot_root.join("files");
+        let preserved = slot_root.join("deleted_media");
+        std::fs::create_dir_all(&message_cache).unwrap();
+        std::fs::create_dir_all(&file_cache).unwrap();
+        std::fs::create_dir_all(&preserved).unwrap();
+        let image = message_cache.join("7_1.jpg");
+        let document = file_cache.join("7_1.mp4");
+        let keep = file_cache.join("7_2.mp4");
+        let retained = preserved.join("7_1.jpg");
+        for path in [&image, &document, &keep, &retained] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+
+        let registry = crate::media_cache::Registry::default();
+        remove_edited_message_cache_files(&root, "111", &registry, &[(7, 1)]).unwrap();
+
+        assert!(!image.exists());
+        assert!(!document.exists());
+        assert!(keep.exists());
+        assert!(retained.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Non-empty entities survive the archive, and a change of ONLY entities
@@ -2837,29 +4584,52 @@ mod tests {
     fn revision_capture_archives_non_empty_entities_and_entities_only_edits() {
         let db = store::open(":memory:").unwrap();
         let conn = db.lock().unwrap();
-        let bold = cache::Entity { kind: "bold".into(), offset: 0, length: 2, target: None };
-        let italic = cache::Entity { kind: "italic".into(), offset: 0, length: 2, target: None };
+        let bold = cache::Entity {
+            kind: "bold".into(),
+            offset: 0,
+            length: 2,
+            target: None,
+        };
+        let italic = cache::Entity {
+            kind: "italic".into(),
+            offset: 0,
+            length: 2,
+            target: None,
+        };
 
         replay(
             &conn,
-            CacheOp::Save(vec![MessageRow { entities: vec![bold.clone()], ..row(1, "v1") }]),
+            CacheOp::Save(vec![MessageRow {
+                entities: vec![bold.clone()],
+                ..row(1, "v1")
+            }]),
         )
         .unwrap();
         replay(
             &conn,
-            CacheOp::CaptureRevision {
-                peer_id: 7,
-                message_id: 1,
-                new_text: "v1".into(),
-                new_entities: vec![italic],
-            },
+            CacheOp::Edit(Box::new(MessageRow {
+                entities: vec![italic],
+                ..row(1, "v1")
+            })),
         )
         .unwrap();
 
         let revs = cache::load_revisions(&conn, 7, 1).unwrap();
         assert_eq!(revs.len(), 1, "entities-only change is a real edit");
         assert_eq!(revs[0].text, "v1");
-        assert_eq!(revs[0].entities, vec![bold], "non-empty entities survive the archive");
+        assert_eq!(
+            revs[0].entities,
+            vec![bold],
+            "non-empty entities survive the archive"
+        );
+    }
+
+    #[test]
+    fn compact_storage_keeps_rare_polls_out_of_every_batch_slot() {
+        let bytes = std::mem::size_of::<CacheOp>();
+        eprintln!("CacheOp={bytes}");
+        // Reserve room for IDs, small peer metadata and owned Vec/String handles.
+        assert!(bytes <= 192, "per-operation storage: {bytes} bytes");
     }
 
     fn poll_payload() -> cache::PollData {
@@ -2867,8 +4637,20 @@ mod tests {
             poll_id: 42,
             question: "Tea or coffee?".into(),
             answers: vec![
-                cache::PollAnswer { text: "Tea".into(), option: "AA==".into(), voters: 3, chosen: false, correct: false },
-                cache::PollAnswer { text: "Coffee".into(), option: "AQ==".into(), voters: 9, chosen: true, correct: false },
+                cache::PollAnswer {
+                    text: "Tea".into(),
+                    option: "AA==".into(),
+                    voters: 3,
+                    chosen: false,
+                    correct: false,
+                },
+                cache::PollAnswer {
+                    text: "Coffee".into(),
+                    option: "AQ==".into(),
+                    voters: 9,
+                    chosen: true,
+                    correct: false,
+                },
             ],
             total_voters: 12,
             closed: false,
@@ -2915,7 +4697,11 @@ mod tests {
         let conn = db.lock().unwrap();
         replay(
             &conn,
-            CacheOp::Save(vec![MessageRow { kind: "poll".into(), poll: Some(poll_payload()), ..row(1, "") }]),
+            CacheOp::Save(vec![MessageRow {
+                kind: "poll".into(),
+                poll: Some(poll_payload()),
+                ..row(1, "")
+            }]),
         )
         .unwrap();
 
@@ -2926,7 +4712,7 @@ mod tests {
                 msg_id: None,
                 poll_id: 42,
                 poll: None,
-                results: Some(results(vec![voters(vec![0], 5, true)], 14)),
+                results: Some(Box::new(results(vec![voters(vec![0], 5, true)], 14))),
                 vote: None,
             },
         )
@@ -2935,14 +4721,23 @@ mod tests {
             panic!("a poll update must emit the Edited refresh with the full row");
         };
         assert_eq!(message.id, 1);
-        let poll = message.poll.as_ref().expect("the refreshed row carries the poll");
+        let poll = message
+            .poll
+            .as_ref()
+            .expect("the refreshed row carries the poll");
         assert_eq!(poll.total_voters, 14);
         assert_eq!(poll.answers[0].voters, 5);
         assert!(poll.answers[0].chosen);
-        assert_eq!(poll.answers[1].voters, 0, "an option absent from a full results list has no votes");
+        assert_eq!(
+            poll.answers[1].voters, 0,
+            "an option absent from a full results list has no votes"
+        );
         assert!(!poll.answers[1].chosen);
         // The DB holds the same payload the event carried.
-        assert_eq!(cache::get_message(&conn, 7, 1).unwrap().poll, Some(poll.clone()));
+        assert_eq!(
+            cache::get_message(&conn, 7, 1).unwrap().poll,
+            Some(poll.clone())
+        );
 
         // A vote echo from another device flips the chosen flags.
         let event = replay(
@@ -2957,7 +4752,9 @@ mod tests {
             },
         )
         .unwrap();
-        let [UiEvent::Edited { message }] = event.as_slice() else { panic!("vote echo refresh") };
+        let [UiEvent::Edited { message }] = event.as_slice() else {
+            panic!("vote echo refresh")
+        };
         let poll = message.poll.as_ref().unwrap();
         assert!(!poll.answers[0].chosen);
         assert!(poll.answers[1].chosen);
@@ -2970,7 +4767,7 @@ mod tests {
                 msg_id: None,
                 poll_id: 99,
                 poll: None,
-                results: Some(results(vec![], 0)),
+                results: Some(Box::new(results(vec![], 0))),
                 vote: None,
             },
         )
@@ -3023,7 +4820,11 @@ mod tests {
         let conn = db.lock().unwrap();
         replay(
             &conn,
-            CacheOp::Save(vec![MessageRow { kind: "poll".into(), poll: Some(poll_payload()), ..row(1, "") }]),
+            CacheOp::Save(vec![MessageRow {
+                kind: "poll".into(),
+                poll: Some(poll_payload()),
+                ..row(1, "")
+            }]),
         )
         .unwrap();
         let mut min_results = results(vec![voters(vec![0], 5, true)], 14);
@@ -3034,16 +4835,21 @@ mod tests {
                 peer_id: Some(7),
                 msg_id: Some(1),
                 poll_id: 42,
-                poll: Some(tl_poll()),
-                results: Some(min_results),
+                poll: Some(Box::new(tl_poll())),
+                results: Some(Box::new(min_results)),
                 vote: None,
             },
         )
         .unwrap();
-        let [UiEvent::Edited { message }] = event.as_slice() else { panic!("refresh") };
+        let [UiEvent::Edited { message }] = event.as_slice() else {
+            panic!("refresh")
+        };
         let poll = message.poll.as_ref().unwrap();
         assert_eq!(poll.answers[0].voters, 5);
-        assert_eq!(poll.answers[1].voters, 9, "a MIN push must not zero the unlisted option");
+        assert_eq!(
+            poll.answers[1].voters, 9,
+            "a MIN push must not zero the unlisted option"
+        );
         assert_eq!(poll.total_voters, 14);
     }
 
@@ -3051,7 +4857,7 @@ mod tests {
         events
             .into_iter()
             .map(|event| match event {
-                UiEvent::Edited { message } => message,
+                UiEvent::Edited { message } => *message,
                 _ => panic!("poll replay must emit Edited events"),
             })
             .collect()
@@ -3068,7 +4874,11 @@ mod tests {
         }
         replay(
             &conn,
-            CacheOp::Save(vec![MessageRow { kind: "poll".into(), poll: Some(payload), ..row(1, "") }]),
+            CacheOp::Save(vec![MessageRow {
+                kind: "poll".into(),
+                poll: Some(payload),
+                ..row(1, "")
+            }]),
         )
         .unwrap();
         let vote = |options| CacheOp::PollUpdate {
@@ -3083,20 +4893,38 @@ mod tests {
         let events = replay(&conn, vote(vec![vec![0], vec![1]])).unwrap();
         let refreshed = edited_messages(events);
         let poll = refreshed[0].poll.as_ref().unwrap();
-        assert_eq!(poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(), [4, 10]);
-        assert_eq!(poll.total_voters, 13, "one voter selecting two options is still one voter");
+        assert_eq!(
+            poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(),
+            [4, 10]
+        );
+        assert_eq!(
+            poll.total_voters, 13,
+            "one voter selecting two options is still one voter"
+        );
 
         let events = replay(&conn, vote(vec![vec![1]])).unwrap();
         let refreshed = edited_messages(events);
         let poll = refreshed[0].poll.as_ref().unwrap();
-        assert_eq!(poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(), [3, 10]);
-        assert_eq!(poll.total_voters, 13, "dropping one of two choices keeps the voter");
+        assert_eq!(
+            poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(),
+            [3, 10]
+        );
+        assert_eq!(
+            poll.total_voters, 13,
+            "dropping one of two choices keeps the voter"
+        );
 
         let events = replay(&conn, vote(vec![])).unwrap();
         let refreshed = edited_messages(events);
         let poll = refreshed[0].poll.as_ref().unwrap();
-        assert_eq!(poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(), [3, 9]);
-        assert_eq!(poll.total_voters, 12, "only the any-chosen transition removes the voter");
+        assert_eq!(
+            poll.answers.iter().map(|a| a.voters).collect::<Vec<_>>(),
+            [3, 9]
+        );
+        assert_eq!(
+            poll.total_voters, 12,
+            "only the any-chosen transition removes the voter"
+        );
     }
 
     #[test]
@@ -3110,7 +4938,11 @@ mod tests {
             poll: Some(poll_payload()),
             ..row(id, "")
         };
-        replay(&conn, CacheOp::Save(vec![poll_row(7, 1), poll_row(7, 2), poll_row(8, 1)])).unwrap();
+        replay(
+            &conn,
+            CacheOp::Save(vec![poll_row(7, 1), poll_row(7, 2), poll_row(8, 1)]),
+        )
+        .unwrap();
 
         let events = replay(
             &conn,
@@ -3119,17 +4951,37 @@ mod tests {
                 msg_id: None,
                 poll_id: 42,
                 poll: None,
-                results: Some(results(vec![voters(vec![0], 5, true)], 14)),
+                results: Some(Box::new(results(vec![voters(vec![0], 5, true)], 14))),
                 vote: None,
             },
         )
         .unwrap();
         let refreshed = edited_messages(events);
-        assert_eq!(refreshed.iter().map(|m| (m.peer_id, m.id)).collect::<Vec<_>>(), [(7, 1), (7, 2)]);
+        assert_eq!(
+            refreshed
+                .iter()
+                .map(|m| (m.peer_id, m.id))
+                .collect::<Vec<_>>(),
+            [(7, 1), (7, 2)]
+        );
         for id in [1, 2] {
-            assert_eq!(cache::get_message(&conn, 7, id).unwrap().poll.unwrap().total_voters, 14);
+            assert_eq!(
+                cache::get_message(&conn, 7, id)
+                    .unwrap()
+                    .poll
+                    .unwrap()
+                    .total_voters,
+                14
+            );
         }
-        assert_eq!(cache::get_message(&conn, 8, 1).unwrap().poll.unwrap().total_voters, 12);
+        assert_eq!(
+            cache::get_message(&conn, 8, 1)
+                .unwrap()
+                .poll
+                .unwrap()
+                .total_voters,
+            12
+        );
 
         let events = replay(
             &conn,
@@ -3138,15 +4990,35 @@ mod tests {
                 msg_id: Some(2),
                 poll_id: 42,
                 poll: None,
-                results: Some(results(vec![voters(vec![0], 6, true)], 20)),
+                results: Some(Box::new(results(vec![voters(vec![0], 6, true)], 20))),
                 vote: None,
             },
         )
         .unwrap();
         let refreshed = edited_messages(events);
-        assert_eq!(refreshed.iter().map(|m| (m.peer_id, m.id)).collect::<Vec<_>>(), [(7, 2)]);
-        assert_eq!(cache::get_message(&conn, 7, 1).unwrap().poll.unwrap().total_voters, 14);
-        assert_eq!(cache::get_message(&conn, 7, 2).unwrap().poll.unwrap().total_voters, 20);
+        assert_eq!(
+            refreshed
+                .iter()
+                .map(|m| (m.peer_id, m.id))
+                .collect::<Vec<_>>(),
+            [(7, 2)]
+        );
+        assert_eq!(
+            cache::get_message(&conn, 7, 1)
+                .unwrap()
+                .poll
+                .unwrap()
+                .total_voters,
+            14
+        );
+        assert_eq!(
+            cache::get_message(&conn, 7, 2)
+                .unwrap()
+                .poll
+                .unwrap()
+                .total_voters,
+            20
+        );
     }
 
     fn dialog(peer_id: i64, last_id: i32) -> cache::DialogRow {
@@ -3190,6 +5062,195 @@ mod tests {
     }
 
     #[test]
+    fn rejected_incoming_message_does_not_create_a_phantom_dialog() {
+        for save in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            cache::delete_messages(&mut conn, save, None, &[12]).unwrap();
+            let incoming = row(12, "already deleted");
+            let ops = vec![
+                CacheOp::Save(vec![incoming]),
+                CacheOp::EnsureDialog {
+                    peer_id: 7,
+                    peer: PeerSummary {
+                        kind: "user".into(),
+                        title: "Ann".into(),
+                        photo_id: None,
+                    },
+                    message_id: 12,
+                },
+                CacheOp::BumpUnread {
+                    peer_id: 7,
+                    delta: 1,
+                    msg_ids: vec![12],
+                },
+            ];
+            assert!(commit_batch(
+                &mut conn,
+                coalesce_ops(ops),
+                &[],
+                &mut Vec::new()
+            ));
+            assert!(cache::load_dialogs(&conn).unwrap().is_empty());
+            assert_eq!(
+                cache::get_message(&conn, 7, 12).map(|m| m.deleted),
+                save.then_some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_edit_before_a_newer_one_is_not_published() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let edit = |date, text| MessageRow {
+            edited: true,
+            edit_date: Some(date),
+            ..row(5, text)
+        };
+        cache::save_messages_live_inner(&conn, &[edit(200, "current")]).unwrap();
+        let edits = [edit(100, "stale"), edit(300, "latest")];
+        let ops = edits
+            .iter()
+            .cloned()
+            .map(|m| CacheOp::Edit(Box::new(m)))
+            .collect();
+        let mut events = edits
+            .into_iter()
+            .map(|message| UiEvent::Edited {
+                message: Box::new(message),
+            })
+            .collect();
+        assert!(commit_batch(&mut conn, coalesce_ops(ops), &[], &mut events));
+        assert_eq!(cache::get_message(&conn, 7, 5).unwrap().text, "latest");
+        assert!(matches!(&events[..], [UiEvent::Edited { message }] if message.text == "latest"));
+    }
+
+    #[test]
+    fn rejected_raw_receipt_does_not_overwrite_the_badge() {
+        let db = store::open(":memory:").unwrap();
+        cache::save_dialogs(&mut db.lock().unwrap(), 0, &[dialog(7, 10)], false).unwrap();
+        let ui = UiSink::with_account("42", "");
+        let (sent, received) = std::sync::mpsc::channel();
+        ui.attach(Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+            sent.send(body.deserialize::<serde_json::Value>().unwrap())
+                .unwrap();
+            Ok(())
+        }));
+        let receipt = |max_id, still_unread_count| {
+            tl::enums::Update::ReadHistoryInbox(tl::types::UpdateReadHistoryInbox {
+                folder_id: None,
+                peer: tl::enums::Peer::User(tl::types::PeerUser { user_id: 7 }),
+                top_msg_id: None,
+                max_id,
+                still_unread_count,
+                pts: max_id,
+                pts_count: 1,
+            })
+        };
+        let settings = Settings::new(std::env::temp_dir());
+        apply_raw_updates(&db, &ui, &settings, 42, vec![receipt(10, 0), receipt(6, 4)]);
+        assert_eq!(
+            cache::load_dialogs(&db.lock().unwrap()).unwrap()[0].unread,
+            0
+        );
+        assert_eq!(
+            received.try_recv().unwrap(),
+            serde_json::json!([{
+                "account": "42",
+                "event": { "type": "readInbox", "peerId": 7, "stillUnread": 0 }
+            }])
+        );
+    }
+
+    #[test]
+    fn rejected_older_edit_does_not_create_a_phantom_revision() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let current = MessageRow {
+            edited: true,
+            edit_date: Some(200),
+            ..row(5, "current")
+        };
+        cache::save_messages_live_inner(&conn, std::slice::from_ref(&current)).unwrap();
+        let incoming = MessageRow {
+            edited: true,
+            edit_date: Some(100),
+            ..row(5, "stale")
+        };
+        let ops = vec![CacheOp::Edit(Box::new(incoming))];
+        assert!(commit_batch(
+            &mut conn,
+            coalesce_ops(ops),
+            &[],
+            &mut Vec::new()
+        ));
+        assert_eq!(cache::get_message(&conn, 7, 5).unwrap().text, current.text);
+        assert!(cache::load_revisions(&conn, 7, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inbox_receipts_ignore_lower_watermarks_without_reverting_new_arrivals_or_manual_marks() {
+        for same_batch in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            cache::save_dialogs(&mut conn, 0, &[dialog(7, 10)], false).unwrap();
+            let mut ops = vec![CacheOp::ReadInbox {
+                peer_id: 7,
+                still_unread: 0,
+                max_id: 10,
+            }];
+            let mut events = vec![UiEvent::ReadInbox {
+                peer_id: 7,
+                still_unread: 0,
+            }];
+            if !same_batch {
+                assert!(commit_batch(
+                    &mut conn,
+                    std::mem::take(&mut ops),
+                    &[],
+                    &mut events
+                ));
+                events.clear();
+            }
+            ops.extend([
+                CacheOp::UnreadMark {
+                    peer_id: 7,
+                    marked: true,
+                },
+                CacheOp::Save(vec![row(11, "new")]),
+                CacheOp::BumpUnread {
+                    peer_id: 7,
+                    delta: 1,
+                    msg_ids: vec![11],
+                },
+                CacheOp::ReadInbox {
+                    peer_id: 7,
+                    still_unread: 5,
+                    max_id: 6,
+                },
+            ]);
+            events.push(UiEvent::ReadInbox {
+                peer_id: 7,
+                still_unread: 5,
+            });
+            assert!(commit_batch(&mut conn, coalesce_ops(ops), &[], &mut events));
+            let dialog = &cache::load_dialogs(&conn).unwrap()[0];
+            assert_eq!(
+                (dialog.read_inbox_max_id, dialog.unread, dialog.unread_mark),
+                (10, 1, true)
+            );
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                UiEvent::ReadInbox {
+                    still_unread: 5,
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
     fn live_message_ops_keep_the_dialog_preview_monotonic() {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
@@ -3197,17 +5258,64 @@ mod tests {
         replay(&conn, CacheOp::Save(vec![row(1, "one"), row(2, "two")])).unwrap();
         assert_eq!(preview(&conn, 7), ("cached".into(), 100, false, 2));
 
-        replay(&conn, CacheOp::Save(vec![MessageRow { text: "two edited".into(), ..row(2, "two") }])).unwrap();
-        assert_eq!(preview(&conn, 7).0, "two edited", "editing the preview message refreshes its text");
-        replay(&conn, CacheOp::Save(vec![MessageRow { text: "late old edit".into(), ..row(1, "one") }])).unwrap();
-        assert_eq!(preview(&conn, 7).0, "two edited", "an older edit cannot move the preview backwards");
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow {
+                text: "two edited".into(),
+                ..row(2, "two")
+            }]),
+        )
+        .unwrap();
+        assert_eq!(
+            preview(&conn, 7).0,
+            "two edited",
+            "editing the preview message refreshes its text"
+        );
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow {
+                text: "late old edit".into(),
+                ..row(1, "one")
+            }]),
+        )
+        .unwrap();
+        assert_eq!(
+            preview(&conn, 7).0,
+            "two edited",
+            "an older edit cannot move the preview backwards"
+        );
 
-        replay(&conn, CacheOp::Save(vec![MessageRow { outgoing: true, ..row(3, "three") }])).unwrap();
+        replay(
+            &conn,
+            CacheOp::Save(vec![MessageRow {
+                outgoing: true,
+                ..row(3, "three")
+            }]),
+        )
+        .unwrap();
         assert_eq!(preview(&conn, 7), ("three".into(), 1003, true, 3));
-        replay(&conn, CacheOp::MarkDeleted { peer_id: Some(7), ids: vec![3] }).unwrap();
+        replay(
+            &conn,
+            CacheOp::MarkDeleted {
+                peer_id: Some(7),
+                ids: vec![3],
+            },
+        )
+        .unwrap();
         assert_eq!(preview(&conn, 7), ("two edited".into(), 1002, false, 2));
-        replay(&conn, CacheOp::Delete { peer_id: Some(7), ids: vec![2, 1] }).unwrap();
-        assert_eq!(preview(&conn, 7), (String::new(), 0, false, 0), "no cached successor means refetch");
+        replay(
+            &conn,
+            CacheOp::Delete {
+                peer_id: Some(7),
+                ids: vec![2, 1],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preview(&conn, 7),
+            (String::new(), 0, false, 0),
+            "no cached successor means refetch"
+        );
     }
 
     fn raw_read_outbox(max_id: i32) -> tl::enums::Update {
@@ -3225,15 +5333,23 @@ mod tests {
         let ui = UiSink::with_account("42", "");
         let (sent, received) = std::sync::mpsc::channel();
         ui.attach(Channel::<Vec<UiEventEnvelope>>::new(move |body| {
-            sent.send(body.deserialize::<serde_json::Value>().unwrap()).unwrap();
+            sent.send(body.deserialize::<serde_json::Value>().unwrap())
+                .unwrap();
             Ok(())
         }));
         let settings = Settings::new(std::env::temp_dir());
-        let channel_read = tl::enums::Update::ReadChannelOutbox(tl::types::UpdateReadChannelOutbox {
-            channel_id: 17,
-            max_id: 6,
-        });
-        apply_raw_updates(&db, &ui, &settings, 42, vec![raw_read_outbox(5), channel_read]);
+        let channel_read =
+            tl::enums::Update::ReadChannelOutbox(tl::types::UpdateReadChannelOutbox {
+                channel_id: 17,
+                max_id: 6,
+            });
+        apply_raw_updates(
+            &db,
+            &ui,
+            &settings,
+            42,
+            vec![raw_read_outbox(5), channel_read],
+        );
 
         assert_eq!(
             received.try_recv().unwrap(),
@@ -3274,16 +5390,19 @@ mod tests {
             let seen = Arc::clone(&seen);
             Channel::<Vec<UiEventEnvelope>>::new(move |body| {
                 if let tauri::ipc::InvokeResponseBody::Json(json) = body {
-                    seen.lock().unwrap().extend(serde_json::from_str::<Vec<serde_json::Value>>(&json).unwrap());
+                    seen.lock()
+                        .extend(serde_json::from_str::<Vec<serde_json::Value>>(&json).unwrap());
                 }
                 Ok(())
             })
         };
         let ui = UiSink::with_account("test", "Test");
         ui.attach(channel);
-        let settings = Settings::new(std::env::temp_dir().join(format!("project_alpha-update-test-{}", std::process::id())));
+        let settings = Settings::new(
+            std::env::temp_dir().join(format!("project_alpha-update-test-{}", std::process::id())),
+        );
 
-        let _ = apply_raw_updates(
+        apply_raw_updates(
             &db,
             &ui,
             &settings,
@@ -3291,12 +5410,22 @@ mod tests {
             vec![raw_read_outbox(1), raw_read_outbox(2)],
         );
 
-        assert!(seen.lock().unwrap().is_empty(), "a rolled-back batch emits no UI events");
+        assert!(
+            seen.lock().is_empty(),
+            "a rolled-back batch emits no UI events"
+        );
         let conn = db.lock().unwrap();
         let read_outbox: i32 = conn
-            .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |row| row.get(0))
+            .query_row(
+                "SELECT read_outbox FROM dialogs WHERE peer_id = 7",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
-        assert_eq!(read_outbox, 0, "the first operation rolls back with the failing second one");
+        assert_eq!(
+            read_outbox, 0,
+            "the first operation rolls back with the failing second one"
+        );
         assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 0);
     }
 
@@ -3331,35 +5460,100 @@ mod tests {
     /// stale messages; only fresh ones (<= 60s old) may ring. Live fresh
     /// messages pass unchanged; non-message events never notify.
     #[test]
-    fn catch_up_notifications_skip_stale_messages() {
-        let now = 1_700_000_000i64;
-        let peer = PeerSummary { kind: "user".into(), title: "Ann".into(), photo_id: None };
-        let msg = |id: i32, date: i64| UiEvent::Message {
-            message: MessageRow { date, ..row(id, "hi") },
-            peer: peer.clone(),
+    fn history_delivery_notifications_respect_edits_deletions_and_duplicates() {
+        let msg = |peer_id, id| UiEvent::Message {
+            message: Box::new(MessageRow {
+                peer_id,
+                ..row(id, "old")
+            }),
+            peer: Box::new(PeerSummary {
+                kind: "group".into(),
+                title: "Group".into(),
+                photo_id: None,
+            }),
             topic_id: None,
             hidden_by_block_list: None,
             silent: None,
+            archived: None,
+            muted: None,
+        };
+        let channel = cache::CHANNEL_ID_CEILING - 23;
+        let events = vec![
+            msg(7, 10),
+            msg(7, 10),
+            msg(7, 11),
+            msg(channel, 11),
+            msg(channel, 12),
+            UiEvent::Edited {
+                message: Box::new(row(10, "latest")),
+            },
+            UiEvent::Deleted {
+                peer_id: None,
+                ids: vec![11],
+                keep_locally: None,
+            },
+            UiEvent::Deleted {
+                peer_id: Some(channel),
+                ids: vec![12],
+                keep_locally: None,
+            },
+        ];
+        let alerts: Vec<_> = fresh_message_notifications(&events, 1015)
+            .into_iter()
+            .map(|(m, _, _)| (m.peer_id, m.id, m.text.as_str()))
+            .collect();
+        assert_eq!(alerts, vec![(7, 10, "latest"), (channel, 11, "old")]);
+    }
+
+    #[test]
+    fn catch_up_notifications_skip_stale_messages() {
+        let now = 1_700_000_000i64;
+        let peer = PeerSummary {
+            kind: "user".into(),
+            title: "Ann".into(),
+            photo_id: None,
+        };
+        let msg = |id: i32, date: i64| UiEvent::Message {
+            message: Box::new(MessageRow {
+                date,
+                ..row(id, "hi")
+            }),
+            peer: Box::new(peer.clone()),
+            topic_id: None,
+            hidden_by_block_list: None,
+            silent: None,
+            archived: None,
+            muted: None,
         };
         let events = vec![
-            msg(1, now - 120),                      // stale catch-up: skip
-            msg(2, now - 5),                        // live fresh: ring
-            msg(3, now - NOTIFY_MAX_AGE_SECS),      // boundary: ring
-            msg(4, now - NOTIFY_MAX_AGE_SECS - 1),  // just over: skip
-            msg(5, now + 10),                       // clock skew ahead: ring
-            UiEvent::Connection { online: true },   // not a message: ignored
+            msg(1, now - 120),                     // stale catch-up: skip
+            msg(2, now - 5),                       // live fresh: ring
+            msg(3, now - NOTIFY_MAX_AGE_SECS),     // boundary: ring
+            msg(4, now - NOTIFY_MAX_AGE_SECS - 1), // just over: skip
+            msg(5, now + 10),                      // clock skew ahead: ring
+            UiEvent::Connection { online: true },  // not a message: ignored
         ];
         let ids: Vec<i32> = fresh_message_notifications(&events, now)
             .iter()
             .map(|(message, _, _)| message.id)
             .collect();
-        assert_eq!(ids, vec![2, 3, 5], "only fresh messages ring; stale catch-up is skipped");
+        assert_eq!(
+            ids,
+            vec![2, 3, 5],
+            "only fresh messages ring; stale catch-up is skipped"
+        );
     }
 
     #[test]
     fn notification_text_sanitizes_oversized_bidi_and_zalgo_floods() {
-        let dirty = format!("User\u{202E} 𒐫𒐫 𒐫𒐫﷽ﷺ A{}\u{E0041}B\u{2800}\u{2800}!", "\u{0301}".repeat(20));
-        assert_eq!(super::sanitize_notification_text(&dirty), "User □□ □□□ A\u{0301}\u{0301}B !");
+        let dirty = format!(
+            "User\u{202E} 𒐫𒐫 𒐫𒐫﷽ﷺ A{}\u{E0041}B\u{2800}\u{2800}!",
+            "\u{0301}".repeat(20)
+        );
+        assert_eq!(
+            super::sanitize_notification_text(&dirty),
+            "User □□ □□□ A\u{0301}\u{0301}B !"
+        );
         assert_eq!(
             super::sanitize_notification_text("Привет 👨‍👩‍👧‍👦 ёжик ❤️"),
             "Привет 👨‍👩‍👧‍👦 ёжик ❤️"
@@ -3369,15 +5563,31 @@ mod tests {
     #[test]
     fn message_freshness_boundary_and_clock_skew() {
         let now = 1_700_000_000i64;
-        assert!(message_is_fresh(now, now), "a just-arrived message is fresh");
-        assert!(message_is_fresh(now - NOTIFY_MAX_AGE_SECS, now), "the 60s boundary still rings");
-        assert!(!message_is_fresh(now - NOTIFY_MAX_AGE_SECS - 1, now), "older than 60s is stale");
-        assert!(message_is_fresh(now + 30, now), "a future date (clock skew) counts as fresh");
+        assert!(
+            message_is_fresh(now, now),
+            "a just-arrived message is fresh"
+        );
+        assert!(
+            message_is_fresh(now - NOTIFY_MAX_AGE_SECS, now),
+            "the 60s boundary still rings"
+        );
+        assert!(
+            !message_is_fresh(now - NOTIFY_MAX_AGE_SECS - 1, now),
+            "older than 60s is stale"
+        );
+        assert!(
+            message_is_fresh(now + 30, now),
+            "a future date (clock skew) counts as fresh"
+        );
     }
 
     #[test]
     fn update_watermark_maps_the_committed_message_box_state() {
-        let common = State { date: 10, seq: 20, message_box: Some(MessageBox::Common { pts: 30 }) };
+        let common = State {
+            date: 10,
+            seq: 20,
+            message_box: Some(MessageBox::Common { pts: 30 }),
+        };
         match update_watermark(&common) {
             Some(UpdateState::Primary { pts, date, seq }) => {
                 assert_eq!((pts, date, seq), (30, 10, 20));
@@ -3385,18 +5595,38 @@ mod tests {
             _ => panic!("expected Primary watermark"),
         }
 
-        let secondary = State { date: 1, seq: 2, message_box: Some(MessageBox::Secondary { qts: 7 }) };
-        assert!(matches!(update_watermark(&secondary), Some(UpdateState::Secondary { qts: 7 })));
+        let secondary = State {
+            date: 1,
+            seq: 2,
+            message_box: Some(MessageBox::Secondary { qts: 7 }),
+        };
+        assert!(matches!(
+            update_watermark(&secondary),
+            Some(UpdateState::Secondary { qts: 7 })
+        ));
 
         let channel = State {
             date: 3,
             seq: 4,
-            message_box: Some(MessageBox::Channel { channel_id: 99, pts: 5 }),
+            message_box: Some(MessageBox::Channel {
+                channel_id: 99,
+                pts: 5,
+            }),
         };
-        assert!(matches!(update_watermark(&channel), Some(UpdateState::Channel { id: 99, pts: 5 })));
+        assert!(matches!(
+            update_watermark(&channel),
+            Some(UpdateState::Channel { id: 99, pts: 5 })
+        ));
 
-        let typing = State { date: 8, seq: 9, message_box: None };
-        assert!(update_watermark(&typing).is_none(), "no message-box advance must not persist a watermark");
+        let typing = State {
+            date: 8,
+            seq: 9,
+            message_box: None,
+        };
+        assert!(
+            update_watermark(&typing).is_none(),
+            "no message-box advance must not persist a watermark"
+        );
     }
 
     #[test]
@@ -3404,14 +5634,45 @@ mod tests {
         // F-1: a batch touching private + channel + secondary state must
         // persist all of them, not just the last update's box.
         let mut watermark = BatchWatermark::default();
-        watermark.observe(&State { date: 1, seq: 2, message_box: Some(MessageBox::Common { pts: 10 }) });
-        watermark.observe(&State { date: 3, seq: 4, message_box: Some(MessageBox::Channel { channel_id: 99, pts: 5 }) });
-        watermark.observe(&State { date: 5, seq: 6, message_box: Some(MessageBox::Secondary { qts: 7 }) });
-        watermark.observe(&State { date: 7, seq: 8, message_box: None });
+        watermark.observe(&State {
+            date: 1,
+            seq: 2,
+            message_box: Some(MessageBox::Common { pts: 10 }),
+        });
+        watermark.observe(&State {
+            date: 3,
+            seq: 4,
+            message_box: Some(MessageBox::Channel {
+                channel_id: 99,
+                pts: 5,
+            }),
+        });
+        watermark.observe(&State {
+            date: 5,
+            seq: 6,
+            message_box: Some(MessageBox::Secondary { qts: 7 }),
+        });
+        watermark.observe(&State {
+            date: 7,
+            seq: 8,
+            message_box: None,
+        });
         let states = watermark.into_states();
-        assert!(states.iter().any(|s| matches!(s, UpdateState::Primary { pts: 10, .. })));
-        assert!(states.iter().any(|s| matches!(s, UpdateState::Secondary { qts: 7 })));
-        assert!(states.iter().any(|s| matches!(s, UpdateState::Channel { id: 99, pts: 5 })));
+        assert!(
+            states
+                .iter()
+                .any(|s| matches!(s, UpdateState::Primary { pts: 10, .. }))
+        );
+        assert!(
+            states
+                .iter()
+                .any(|s| matches!(s, UpdateState::Secondary { qts: 7 }))
+        );
+        assert!(
+            states
+                .iter()
+                .any(|s| matches!(s, UpdateState::Channel { id: 99, pts: 5 }))
+        );
         assert_eq!(states.len(), 3);
     }
 
@@ -3423,7 +5684,11 @@ mod tests {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         let states = vec![
-            UpdateState::Primary { pts: 30, date: 10, seq: 20 },
+            UpdateState::Primary {
+                pts: 30,
+                date: 10,
+                seq: 20,
+            },
             UpdateState::Channel { id: 99, pts: 5 },
         ];
         let mut events = Vec::new();
@@ -3436,7 +5701,11 @@ mod tests {
             .unwrap();
         assert_eq!((pts, date, seq), (30, 10, 20));
         let channel_pts: i64 = conn
-            .query_row("SELECT pts FROM channel_state WHERE peer_id = 99", [], |r| r.get(0))
+            .query_row(
+                "SELECT pts FROM channel_state WHERE peer_id = 99",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(channel_pts, 5);
     }
@@ -3452,8 +5721,15 @@ mod tests {
             cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
             // A durable starting watermark the failed batch must not pass.
             let tx = conn.transaction().unwrap();
-            write_update_state_in_tx(&tx, &UpdateState::Primary { pts: 1, date: 1, seq: 1 })
-                .unwrap();
+            write_update_state_in_tx(
+                &tx,
+                &UpdateState::Primary {
+                    pts: 1,
+                    date: 1,
+                    seq: 1,
+                },
+            )
+            .unwrap();
             tx.commit().unwrap();
             // Failpoint: a receipt inside the batch aborts the transaction.
             conn.execute_batch(
@@ -3464,23 +5740,53 @@ mod tests {
         }
         let mut conn = db.lock().unwrap();
         let ops = coalesce_ops(vec![
-            CacheOp::ReadOutbox { peer_id: 7, max_id: 1 },
-            CacheOp::Receipt { peer_id: 7, max_id: 1, at: 10 },
-            CacheOp::ReadOutbox { peer_id: 7, max_id: 2 },
-            CacheOp::Receipt { peer_id: 7, max_id: 2, at: 11 },
+            CacheOp::ReadOutbox {
+                peer_id: 7,
+                max_id: 1,
+            },
+            CacheOp::Receipt {
+                peer_id: 7,
+                max_id: 1,
+                at: 10,
+            },
+            CacheOp::ReadOutbox {
+                peer_id: 7,
+                max_id: 2,
+            },
+            CacheOp::Receipt {
+                peer_id: 7,
+                max_id: 2,
+                at: 11,
+            },
         ]);
-        let states = vec![UpdateState::Primary { pts: 99, date: 99, seq: 99 }];
+        let states = vec![UpdateState::Primary {
+            pts: 99,
+            date: 99,
+            seq: 99,
+        }];
         let mut events = Vec::new();
         assert!(!commit_batch(&mut conn, ops, &states, &mut events));
         let read_outbox: i32 = conn
-            .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .query_row(
+                "SELECT read_outbox FROM dialogs WHERE peer_id = 7",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         // The two pushes coalesce into ONE ReadOutbox carrying MAX=2; this
         // asserts that the single coalesced op rolled back as well.
-        assert_eq!(read_outbox, 0, "the coalesced ReadOutbox (MAX=2) rolls back too");
+        assert_eq!(
+            read_outbox, 0,
+            "the coalesced ReadOutbox (MAX=2) rolls back too"
+        );
         assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 0);
-        let pts: i64 = conn.query_row("SELECT pts FROM update_state", [], |r| r.get(0)).unwrap();
-        assert_eq!(pts, 1, "the watermark rolls back to the last durable value, not 99");
+        let pts: i64 = conn
+            .query_row("SELECT pts FROM update_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            pts, 1,
+            "the watermark rolls back to the last durable value, not 99"
+        );
     }
 
     /// (b2) The reverse direction: every cache op replays first, then the
@@ -3493,8 +5799,15 @@ mod tests {
             let mut conn = db.lock().unwrap();
             cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
             let tx = conn.transaction().unwrap();
-            write_update_state_in_tx(&tx, &UpdateState::Primary { pts: 1, date: 1, seq: 1 })
-                .unwrap();
+            write_update_state_in_tx(
+                &tx,
+                &UpdateState::Primary {
+                    pts: 1,
+                    date: 1,
+                    seq: 1,
+                },
+            )
+            .unwrap();
             tx.commit().unwrap();
             // Failpoint on the watermark WRITE: by the time it fires, both ops
             // below have already been replayed inside the same transaction.
@@ -3506,21 +5819,45 @@ mod tests {
         }
         let mut conn = db.lock().unwrap();
         let ops = vec![
-            CacheOp::ReadOutbox { peer_id: 7, max_id: 5 },
-            CacheOp::BumpUnread { peer_id: 7, delta: 3, msg_ids: vec![] },
+            CacheOp::ReadOutbox {
+                peer_id: 7,
+                max_id: 5,
+            },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 3,
+                msg_ids: vec![],
+            },
         ];
-        let states = vec![UpdateState::Primary { pts: 99, date: 99, seq: 99 }];
+        let states = vec![UpdateState::Primary {
+            pts: 99,
+            date: 99,
+            seq: 99,
+        }];
         let mut events = Vec::new();
         assert!(!commit_batch(&mut conn, ops, &states, &mut events));
         let (read_outbox, unread): (i32, i32) = conn
-            .query_row("SELECT read_outbox, unread FROM dialogs WHERE peer_id = 7", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(
+                "SELECT read_outbox, unread FROM dialogs WHERE peer_id = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
-        assert_eq!(read_outbox, 0, "the replayed ReadOutbox rolls back with the watermark");
-        assert_eq!(unread, 0, "the replayed BumpUnread rolls back with the watermark");
-        let pts: i64 = conn.query_row("SELECT pts FROM update_state", [], |row| row.get(0)).unwrap();
-        assert_eq!(pts, 1, "the rejected watermark write leaves the durable pts untouched");
+        assert_eq!(
+            read_outbox, 0,
+            "the replayed ReadOutbox rolls back with the watermark"
+        );
+        assert_eq!(
+            unread, 0,
+            "the replayed BumpUnread rolls back with the watermark"
+        );
+        let pts: i64 = conn
+            .query_row("SELECT pts FROM update_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            pts, 1,
+            "the rejected watermark write leaves the durable pts untouched"
+        );
     }
 
     /// (c) Presence/Typing dedup keeps the LAST value per peer (Typing per
@@ -3559,12 +5896,23 @@ mod tests {
         let typings: Vec<(i64, i64, &'static str)> = events
             .iter()
             .filter_map(|e| match e {
-                UiEvent::Typing { peer_id, user_id, action, .. } => Some((*peer_id, *user_id, *action)),
+                UiEvent::Typing {
+                    peer_id,
+                    user_id,
+                    action,
+                    ..
+                } => Some((*peer_id, *user_id, *action)),
                 _ => None,
             })
             .collect();
-        assert_eq!(typings, vec![(9, 100, "typing"), (7, 7, "cancel"), (9, 200, "voice")]);
-        assert!(matches!(events.last(), Some(UiEvent::Connection { online: true })));
+        assert_eq!(
+            typings,
+            vec![(9, 100, "typing"), (7, 7, "cancel"), (9, 200, "voice")]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(UiEvent::Connection { online: true })
+        ));
         assert_eq!(events.len(), 6);
     }
 
@@ -3579,11 +5927,21 @@ mod tests {
         let ops = vec![
             CacheOp::Save(vec![row(1, "v1")]),
             CacheOp::Save(vec![row(2, "two")]),
-            CacheOp::MarkDeleted { peer_id: Some(7), ids: vec![1] },
-            CacheOp::Save(vec![MessageRow { text: "v2".into(), ..row(1, "v1") }]),
+            CacheOp::MarkDeleted {
+                peer_id: Some(7),
+                ids: vec![1],
+            },
+            CacheOp::Save(vec![MessageRow {
+                text: "v2".into(),
+                ..row(1, "v1")
+            }]),
         ];
         let merged = coalesce_ops(ops);
-        assert_eq!(merged.len(), 3, "the two disjoint new Saves merge; the mark keeps its place");
+        assert_eq!(
+            merged.len(),
+            3,
+            "the two disjoint new Saves merge; the mark keeps its place"
+        );
         assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 2));
         assert!(matches!(&merged[1], CacheOp::MarkDeleted { .. }));
         assert!(matches!(&merged[2], CacheOp::Save(rows) if rows.len() == 1));
@@ -3593,26 +5951,26 @@ mod tests {
         }
         tx.commit().unwrap();
         let one = cache::get_message(&conn, 7, 1).unwrap();
-        assert!(one.deleted, "the deleted row stays flagged despite the later Save");
+        assert!(
+            one.deleted,
+            "the deleted row stays flagged despite the later Save"
+        );
         assert_eq!(one.text, "v2", "the later edit's text still lands");
         assert!(!cache::get_message(&conn, 7, 2).unwrap().deleted);
     }
 
-    /// An edit series is separated by CaptureRevision ops, so coalescing never
-    /// merges it — every intermediate version is still captured in order.
+    /// Edits are never merged, so every intermediate version is captured in order.
     #[test]
     fn coalescing_never_merges_an_edit_series_across_capture_revision() {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         let ops = vec![
             CacheOp::Save(vec![row(1, "v1")]),
-            CacheOp::CaptureRevision { peer_id: 7, message_id: 1, new_text: "v2".into(), new_entities: Vec::new() },
-            CacheOp::Save(vec![row(1, "v2")]),
-            CacheOp::CaptureRevision { peer_id: 7, message_id: 1, new_text: "v3".into(), new_entities: Vec::new() },
-            CacheOp::Save(vec![row(1, "v3")]),
+            CacheOp::Edit(Box::new(row(1, "v2"))),
+            CacheOp::Edit(Box::new(row(1, "v3"))),
         ];
         let merged = coalesce_ops(ops);
-        assert_eq!(merged.len(), 5, "an edit series is never coalesced");
+        assert_eq!(merged.len(), 3, "an edit series is never coalesced");
         let tx = conn.transaction().unwrap();
         for op in merged {
             replay(&tx, op).unwrap();
@@ -3624,38 +5982,79 @@ mod tests {
         assert_eq!(revs[1].text, "v1");
     }
 
-    /// ReadInbox keeps the last absolute count; ReadOutbox keeps the MAX even
-    /// when pushes arrive out of order; the bumps around a dropped ReadInbox
-    /// merge — and the final state matches replaying every op in order.
+    /// Receipts retain the boundaries between unread bumps, and the newest
+    /// outbox watermark wins even when pushes arrive out of order.
     #[test]
-    fn read_dedup_keeps_the_last_inbox_and_the_max_outbox() {
+    fn read_dedup_keeps_inbox_boundaries_and_the_max_outbox() {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
         let ops = vec![
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
-            CacheOp::ReadInbox { peer_id: 7, still_unread: 5, max_id: 0 },
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
-            CacheOp::ReadInbox { peer_id: 7, still_unread: 2, max_id: 0 },
-            CacheOp::ReadOutbox { peer_id: 7, max_id: 9 },
-            CacheOp::ReadOutbox { peer_id: 7, max_id: 4 },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![],
+            },
+            CacheOp::ReadInbox {
+                peer_id: 7,
+                still_unread: 5,
+                max_id: 0,
+            },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![],
+            },
+            CacheOp::ReadInbox {
+                peer_id: 7,
+                still_unread: 2,
+                max_id: 0,
+            },
+            CacheOp::ReadOutbox {
+                peer_id: 7,
+                max_id: 9,
+            },
+            CacheOp::ReadOutbox {
+                peer_id: 7,
+                max_id: 4,
+            },
         ];
         let merged = coalesce_ops(ops);
-        assert_eq!(merged.len(), 3);
-        assert!(matches!(&merged[0], CacheOp::BumpUnread { delta: 2, .. }));
-        assert!(matches!(&merged[1], CacheOp::ReadInbox { still_unread: 2, .. }));
-        assert!(matches!(&merged[2], CacheOp::ReadOutbox { max_id: 9, .. }));
+        assert_eq!(merged.len(), 5);
+        assert!(matches!(&merged[0], CacheOp::BumpUnread { delta: 1, .. }));
+        assert!(matches!(
+            &merged[1],
+            CacheOp::ReadInbox {
+                still_unread: 5,
+                ..
+            }
+        ));
+        assert!(matches!(&merged[2], CacheOp::BumpUnread { delta: 1, .. }));
+        assert!(matches!(
+            &merged[3],
+            CacheOp::ReadInbox {
+                still_unread: 2,
+                ..
+            }
+        ));
+        assert!(matches!(&merged[4], CacheOp::ReadOutbox { max_id: 9, .. }));
         let tx = conn.transaction().unwrap();
         for op in merged {
             replay(&tx, op).unwrap();
         }
         tx.commit().unwrap();
         let unread: i32 = conn
-            .query_row("SELECT unread FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .query_row("SELECT unread FROM dialogs WHERE peer_id = 7", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(unread, 2);
         let read_outbox: i32 = conn
-            .query_row("SELECT read_outbox FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .query_row(
+                "SELECT read_outbox FROM dialogs WHERE peer_id = 7",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(read_outbox, 9, "the max wins even though 4 arrived last");
     }
@@ -3673,7 +6072,11 @@ mod tests {
             CacheOp::Save(vec![row(1, "a2")]),
         ];
         let merged = coalesce_ops(ops);
-        assert_eq!(merged.len(), 2, "A+B merge; C overlaps A's key set and stays separate");
+        assert_eq!(
+            merged.len(),
+            2,
+            "A+B merge; C overlaps A's key set and stays separate"
+        );
         assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 2));
         assert!(matches!(&merged[1], CacheOp::Save(rows) if rows.len() == 1));
     }
@@ -3682,53 +6085,119 @@ mod tests {
     fn alternating_save_and_bump_unread_coalesce() {
         let ops = vec![
             CacheOp::Save(vec![row(1, "m1")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![],
+            },
             CacheOp::Save(vec![row(2, "m2")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
-            CacheOp::Save(vec![MessageRow { peer_id: 8, ..row(3, "m3") }]),
-            CacheOp::BumpUnread { peer_id: 8, delta: 1, msg_ids: vec![] },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![],
+            },
+            CacheOp::Save(vec![MessageRow {
+                peer_id: 8,
+                ..row(3, "m3")
+            }]),
+            CacheOp::BumpUnread {
+                peer_id: 8,
+                delta: 1,
+                msg_ids: vec![],
+            },
             CacheOp::Save(vec![row(4, "m4")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![] },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![],
+            },
         ];
         let merged = coalesce_ops(ops);
         assert_eq!(merged.len(), 3);
         assert!(matches!(&merged[0], CacheOp::Save(rows) if rows.len() == 4));
-        assert!(matches!(&merged[1], CacheOp::BumpUnread { peer_id: 7, delta: 3, .. }));
-        assert!(matches!(&merged[2], CacheOp::BumpUnread { peer_id: 8, delta: 1, .. }));
+        assert!(matches!(
+            &merged[1],
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &merged[2],
+            CacheOp::BumpUnread {
+                peer_id: 8,
+                delta: 1,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn media_copy_dedup_releases_on_drop_and_panic() {
         let slot = "dedup-test-slot";
+        assert!(claim_media_copy_ids(slot, 1, 777, vec![]).is_none());
         // Claim [10, 11, 10] -> deduplicates within batch to [10, 11].
-        let (claimed, guard) = super::claim_media_copy_ids(slot, 1, 777, &[10, 11, 10]).unwrap();
-        assert_eq!(claimed, vec![10, 11]);
+        let guard = claim_media_copy_ids(slot, 1, 777, vec![10, 11, 10]).unwrap();
+        assert_eq!(guard.ids, [10, 11]);
 
         // Overlapping claim on the same (slot, gen, peer) filters out in-flight ids.
-        let (claimed2, guard2) = super::claim_media_copy_ids(slot, 1, 777, &[10, 12]).unwrap();
-        assert_eq!(claimed2, vec![12]);
-        assert!(super::claim_media_copy_ids(slot, 1, 777, &[10, 11, 12]).is_none());
+        let guard2 = claim_media_copy_ids(slot, 1, 777, vec![10, 12]).unwrap();
+        assert_eq!(guard2.ids, [12]);
+        assert!(claim_media_copy_ids(slot, 1, 777, vec![10, 11, 12]).is_none());
 
-        // Different generation or slot is independent.
-        let (claimed_other_gen, guard_other) =
-            super::claim_media_copy_ids(slot, 2, 777, &[10]).unwrap();
-        assert_eq!(claimed_other_gen, vec![10]);
+        let other_gen = claim_media_copy_ids(slot, 2, 777, vec![10]).unwrap();
+        let other_peer = claim_media_copy_ids(slot, 1, 778, vec![10]).unwrap();
+        let other_slot = claim_media_copy_ids("dedup-other-slot", 1, 777, vec![10]).unwrap();
 
         drop(guard);
+        assert_eq!(
+            claim_media_copy_ids(slot, 1, 777, vec![12, 10])
+                .unwrap()
+                .ids,
+            [10]
+        );
+        assert!(claim_media_copy_ids(slot, 2, 777, vec![10]).is_none());
+        assert!(claim_media_copy_ids(slot, 1, 778, vec![10]).is_none());
+        assert!(claim_media_copy_ids("dedup-other-slot", 1, 777, vec![10]).is_none());
+        drop((other_gen, other_peer, other_slot));
+        let group = guard2.group.clone();
         drop(guard2);
-        drop(guard_other);
+        assert!(
+            !IN_FLIGHT_MEDIA_COPIES
+                .get()
+                .unwrap()
+                .lock()
+                .contains_key(&group)
+        );
 
         // Keys are released even if a task panics while holding the guard.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_claimed, _panic_guard) =
-                super::claim_media_copy_ids(slot, 1, 777, &[10, 11]).unwrap();
+            let _panic_guard = claim_media_copy_ids(slot, 1, 777, vec![10, 11]).unwrap();
             panic!("simulated task panic");
         }));
         assert!(res.is_err());
 
-        let (reclaimed, _guard3) =
-            super::claim_media_copy_ids(slot, 1, 777, &[10, 11]).unwrap();
-        assert_eq!(reclaimed, vec![10, 11]);
+        let reclaimed = claim_media_copy_ids(slot, 1, 777, vec![10, 11]).unwrap();
+        assert_eq!(reclaimed.ids, [10, 11]);
+    }
+
+    #[tokio::test]
+    async fn media_copy_abort_releases_pending_batch() {
+        let slot = "dedup-aborted-batch";
+        let ids: Vec<_> = (0..1000).collect();
+        let claim = claim_media_copy_ids(slot, 1, 777, ids.clone()).unwrap();
+        let task = tokio::spawn(async move {
+            let _claim = claim;
+            std::future::pending::<()>().await;
+        });
+        assert!(claim_media_copy_ids(slot, 1, 777, vec![1, 3]).is_none());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            claim_media_copy_ids(slot, 1, 777, ids.clone()).unwrap().ids,
+            ids
+        );
     }
 
     #[test]
@@ -3796,27 +6265,48 @@ mod tests {
         // #002: tombstone msg 11, then replay Save(11) + UiEvent::Message(11)
         cache::delete_messages(&mut conn, false, Some(7), &[11]).unwrap();
         let mut events = vec![UiEvent::Message {
-            message: row(11, "ghost deleted"),
-            peer: PeerSummary { kind: "user".into(), title: "Ann".into(), photo_id: None },
+            message: Box::new(row(11, "ghost deleted")),
+            peer: Box::new(PeerSummary {
+                kind: "user".into(),
+                title: "Ann".into(),
+                photo_id: None,
+            }),
             topic_id: None,
             hidden_by_block_list: None,
             silent: None,
+            archived: None,
+            muted: None,
         }];
         let ops = vec![
             CacheOp::Save(vec![row(11, "ghost deleted")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![11] },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![11],
+            },
         ];
         assert!(commit_batch(&mut conn, ops, &[], &mut events));
-        assert!(events.is_empty(), "rejected tombstoned row must drop its UI event");
+        assert!(
+            events.is_empty(),
+            "rejected tombstoned row must drop its UI event"
+        );
         let d = &cache::load_dialogs(&conn).unwrap()[0];
         assert_eq!(d.last_id, 10, "rejected row must not move dialog preview");
         assert_eq!(d.unread, 0, "rejected row must not bump unread");
 
         // #027: ReadHistoryInbox(max_id=50, still_unread=0) before replayed already-read msg 40
         let ops2 = vec![
-            CacheOp::ReadInbox { peer_id: 7, still_unread: 0, max_id: 50 },
+            CacheOp::ReadInbox {
+                peer_id: 7,
+                still_unread: 0,
+                max_id: 50,
+            },
             CacheOp::Save(vec![row(40, "already read")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![40] },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![40],
+            },
         ];
         let mut ev2 = Vec::new();
         assert!(commit_batch(&mut conn, ops2, &[], &mut ev2));
@@ -3825,25 +6315,45 @@ mod tests {
         // Newer message above read_inbox_max_id (51 > 50) DOES bump unread
         let ops3 = vec![
             CacheOp::Save(vec![row(51, "truly unread")]),
-            CacheOp::BumpUnread { peer_id: 7, delta: 1, msg_ids: vec![51] },
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![51],
+            },
         ];
         assert!(commit_batch(&mut conn, ops3, &[], &mut ev2));
         assert_eq!(cache::load_dialogs(&conn).unwrap()[0].unread, 1);
 
         // #029: first message of a brand-new conversation creates a dialog row in the same tx
-        let new_row = MessageRow { peer_id: 99, id: 1, text: "hello new".into(), ..row(1, "hello new") };
+        let new_row = MessageRow {
+            peer_id: 99,
+            id: 1,
+            text: "hello new".into(),
+            ..row(1, "hello new")
+        };
         let ops4 = vec![
+            CacheOp::Save(vec![new_row]),
             CacheOp::EnsureDialog {
                 peer_id: 99,
-                peer: PeerSummary { kind: "user".into(), title: "New User".into(), photo_id: None },
-                row: Box::new(new_row.clone()),
+                peer: PeerSummary {
+                    kind: "user".into(),
+                    title: "New User".into(),
+                    photo_id: None,
+                },
+                message_id: 1,
             },
-            CacheOp::Save(vec![new_row]),
-            CacheOp::BumpUnread { peer_id: 99, delta: 1, msg_ids: vec![1] },
+            CacheOp::BumpUnread {
+                peer_id: 99,
+                delta: 1,
+                msg_ids: vec![1],
+            },
         ];
         assert!(commit_batch(&mut conn, ops4, &[], &mut ev2));
         let all_dialogs = cache::load_dialogs(&conn).unwrap();
-        let created = all_dialogs.iter().find(|d| d.id == 99).expect("new dialog row created");
+        let created = all_dialogs
+            .iter()
+            .find(|d| d.id == 99)
+            .expect("new dialog row created");
         assert_eq!(created.title, "New User");
         assert_eq!(created.last_text, "hello new");
         assert_eq!(created.unread, 1);
@@ -3862,7 +6372,62 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(1), updates.recv())
             .await
             .expect("updates receiver must close promptly when SenderPoolRunner is aborted");
-        assert!(closed.is_none(), "aborted SenderPool must not leak resync_task keeping updates open");
+        assert!(
+            closed.is_none(),
+            "aborted SenderPool must not leak resync_task keeping updates open"
+        );
+    }
+
+    #[test]
+    fn notification_view_split_is_independent_of_the_primary_topic() {
+        let view = ActiveView::new(Some(-100123), Some(12)).with_secondary(Some(7));
+        assert!(view_covers_message(view, 7, None));
+        assert!(view_covers_message(view, 7, Some(11)));
+        assert!(!view_covers_message(view, -100123, Some(11)));
+        assert!(!view_covers_message(view, 9, None));
+        assert!(view_covers_message(
+            ActiveView::default().with_secondary(Some(7)),
+            7,
+            None
+        ));
+        let duplicate = ActiveView::new(Some(7), Some(12)).with_secondary(Some(7));
+        assert!(!view_covers_message(duplicate, 7, Some(11)));
+        assert_eq!(
+            ActiveView::default().with_secondary(Some(0)),
+            ActiveView::default()
+        );
+    }
+
+    #[test]
+    fn streamer_delayed_batch_stays_silent_and_keeps_its_message() {
+        let message = || UiEvent::Message {
+            message: Box::new(row(10, "late")),
+            peer: Box::new(PeerSummary {
+                kind: "group".into(),
+                title: "Group".into(),
+                photo_id: None,
+            }),
+            topic_id: None,
+            hidden_by_block_list: None,
+            silent: None,
+            archived: None,
+            muted: None,
+        };
+        let mut events = [message(), UiEvent::Connection { online: true }];
+        silence_delayed_alerts(&mut events);
+        assert!(fresh_message_notifications(&events, 1015).is_empty());
+        assert!(
+            matches!(&events[0], UiEvent::Message { message, silent: Some(true), .. } if message.id == 10)
+        );
+        assert!(matches!(events[1], UiEvent::Connection { online: true }));
+        assert_eq!(fresh_message_notifications(&[message()], 1015).len(), 1);
+    }
+
+    #[test]
+    fn notification_view_general_accepts_implicit_topic() {
+        let view = ActiveView::new(Some(-100123), Some(crate::forum::GENERAL_TOPIC));
+        assert!(view_covers_message(view, -100123, None));
+        assert!(!view_covers_message(view, -100123, Some(12)));
     }
 
     #[test]
@@ -3882,21 +6447,35 @@ mod tests {
 
         // #042: Fresh silent message must not notify; non-silent fresh message notifies with topic.
         let now = 1_700_000_000i64;
-        let peer = PeerSummary { kind: "channel".into(), title: "News".into(), photo_id: None };
+        let peer = PeerSummary {
+            kind: "channel".into(),
+            title: "News".into(),
+            photo_id: None,
+        };
         let events = vec![
             UiEvent::Message {
-                message: MessageRow { date: now - 2, ..row(1, "quiet") },
-                peer: peer.clone(),
+                message: Box::new(MessageRow {
+                    date: now - 2,
+                    ..row(1, "quiet")
+                }),
+                peer: Box::new(peer.clone()),
                 topic_id: Some(12),
                 hidden_by_block_list: None,
                 silent: Some(true),
+                archived: None,
+                muted: None,
             },
             UiEvent::Message {
-                message: MessageRow { date: now - 2, ..row(2, "loud") },
-                peer,
+                message: Box::new(MessageRow {
+                    date: now - 2,
+                    ..row(2, "loud")
+                }),
+                peer: Box::new(peer),
                 topic_id: Some(13),
                 hidden_by_block_list: None,
                 silent: None,
+                archived: None,
+                muted: None,
             },
         ];
         let notifies = fresh_message_notifications(&events, now);
@@ -3932,6 +6511,815 @@ mod tests {
         assert_eq!(flood_wait_delay(&other), None);
     }
 
+    fn local_deletion_sink() -> (UiSink, std::sync::mpsc::Receiver<serde_json::Value>) {
+        let ui = UiSink::with_account("42", "");
+        let (sent, received) = std::sync::mpsc::channel();
+        ui.attach(Channel::<Vec<UiEventEnvelope>>::new(move |body| {
+            sent.send(body.deserialize::<serde_json::Value>().unwrap())
+                .unwrap();
+            Ok(())
+        }));
+        (ui, received)
+    }
+
+    #[test]
+    fn history_prefetch_commits_deletions_and_badges_without_returning_messages() {
+        use crate::chats::{HistoryRead::Prefetch, commit_history_page};
+        for save in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            let d = cache::DialogRow {
+                unread: 1,
+                ..dialog(7, 9)
+            };
+            cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+            cache::save_messages_live_inner(&conn, &[row(9, "gone")]).unwrap();
+            let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+            let (page, events) = commit_history_page(
+                &mut conn,
+                save,
+                7,
+                Prefetch,
+                5,
+                &[row(8, "cached")],
+                snapshot,
+            )
+            .unwrap();
+            assert!(page.messages.is_empty());
+            assert_eq!(cache::get_message(&conn, 7, 8).unwrap().text, "cached");
+            assert_eq!(
+                cache::get_message(&conn, 7, 9).map(|m| m.deleted),
+                save.then_some(true)
+            );
+            assert_eq!(
+                serde_json::to_value(events).unwrap(),
+                serde_json::json!([
+                    {"type":"deleted", "peerId":7, "ids":[9], "keepLocally":save},
+                    {"type":"readInbox", "peerId":7, "stillUnread":0}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn history_reconcile_spares_delayed_rows_below_the_previous_maximum() {
+        use crate::chats::{HistoryRead::Page, commit_history_page};
+        for save in [false, true] {
+            for before in [None, Some(101)] {
+                let db = store::open(":memory:").unwrap();
+                let mut conn = db.lock().unwrap();
+                cache::save_messages_live_inner(&conn, &[row(100, "head"), row(98, "removed")])
+                    .unwrap();
+                let snapshot = cache::history_snapshot(&conn, 7, before).unwrap();
+                cache::save_messages_live_inner(&conn, &[row(99, "late")]).unwrap();
+                cache::set_local_message_pin(&mut conn, 7, 99, true, 1).unwrap();
+                cache::save_translation(&conn, 7, 99, "ru", "google", "перевод", &[], 1).unwrap();
+                let (_, events) = commit_history_page(
+                    &mut conn,
+                    save,
+                    7,
+                    Page(before),
+                    2,
+                    &[row(100, "head"), row(97, "older")],
+                    snapshot,
+                )
+                .unwrap();
+                assert!(
+                    !cache::get_message(&conn, 7, 99)
+                        .expect("late arrival lost")
+                        .deleted
+                );
+                assert!(cache::get_message(&conn, 7, 98).is_none_or(|message| message.deleted));
+                assert_eq!(cache::list_local_message_pins(&conn, 7).unwrap().len(), 1);
+                assert!(
+                    cache::cached_translation(&conn, 7, 99, "ru", "google")
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(
+                    serde_json::to_value(events).unwrap(),
+                    serde_json::json!([
+                        {"type":"deleted", "peerId":7, "ids":[98], "keepLocally":save}
+                    ])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_reconcile_repairs_a_dialog_before_its_first_message_is_cached() {
+        use crate::chats::{HistoryRead::Page, commit_history_page};
+        for save in [false, true] {
+            for (outgoing, read_max, expected) in [(false, 0, 0), (true, 0, 1), (false, 9, 1)] {
+                let db = store::open(":memory:").unwrap();
+                let mut conn = db.lock().unwrap();
+                let d = cache::DialogRow {
+                    unread: 1,
+                    last_outgoing: outgoing,
+                    read_inbox_max_id: read_max,
+                    ..dialog(7, 9)
+                };
+                cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+                let fresh = [row(8, "successor")];
+                let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+                let (_, events) =
+                    commit_history_page(&mut conn, save, 7, Page(None), 5, &fresh, snapshot)
+                        .unwrap();
+                assert_eq!(preview(&conn, 7).3, 8);
+                let unread = conn
+                    .query_row("SELECT unread FROM dialogs WHERE peer_id = 7", [], |r| {
+                        r.get::<_, i32>(0)
+                    })
+                    .unwrap();
+                assert_eq!(unread, expected);
+                assert!(matches!(&events[0], UiEvent::Deleted { ids, .. } if ids == &[9]));
+                assert_eq!(events.len(), if expected == 0 { 2 } else { 1 });
+                assert_eq!(
+                    cache::deletion_choices(&conn, Some(7), &[9])
+                        .unwrap()
+                        .get(&9),
+                    Some(&save)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_reconcile_only_retires_an_unchanged_preview_within_the_server_page() {
+        use crate::chats::{HistoryRead::Page, commit_history_page};
+        for save in [false, true] {
+            for case in ["live", "newer", "older page", "below range", "returned"] {
+                let db = store::open(":memory:").unwrap();
+                let mut conn = db.lock().unwrap();
+                let d = cache::DialogRow {
+                    unread: 1,
+                    ..dialog(7, 9)
+                };
+                cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+                let before = (case == "older page").then_some(9);
+                let snapshot = cache::history_snapshot(&conn, 7, before).unwrap();
+                let mut rows = vec![row(8, "older")];
+                match case {
+                    "live" => {
+                        cache::save_messages_live_inner(&conn, &[row(9, "live")]).unwrap();
+                    }
+                    "newer" => {
+                        conn.execute("UPDATE dialogs SET last_id=10 WHERE peer_id=7", [])
+                            .unwrap();
+                    }
+                    "below range" => rows = vec![row(12, "newer"), row(11, "page floor")],
+                    "returned" => rows.insert(0, row(9, "original")),
+                    _ => {}
+                }
+                let (_, events) =
+                    commit_history_page(&mut conn, save, 7, Page(before), 2, &rows, snapshot)
+                        .unwrap();
+                assert!(events.is_empty(), "{case}");
+                assert_eq!(
+                    preview(&conn, 7).3,
+                    if case == "newer" { 10 } else { 9 },
+                    "{case}"
+                );
+                assert_eq!(cache::load_dialogs(&conn).unwrap()[0].unread, 1);
+                assert!(
+                    cache::deletion_choices(&conn, Some(7), &[9])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_reconcile_merges_badge_changes_and_ignores_a_replayed_snapshot() {
+        use crate::chats::{HistoryRead::Page, commit_history_page};
+        for save in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            let d = cache::DialogRow {
+                unread: 2,
+                ..dialog(7, 9)
+            };
+            cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+            cache::save_messages_live_inner(&conn, &[row(8, "removed"), row(7, "kept")]).unwrap();
+            let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+            let replay = cache::history_snapshot(&conn, 7, None).unwrap();
+            let fresh = [row(7, "kept")];
+            let (_, events) =
+                commit_history_page(&mut conn, save, 7, Page(None), 5, &fresh, snapshot).unwrap();
+            assert_eq!(preview(&conn, 7).3, 7);
+            assert_eq!(
+                serde_json::to_value(events).unwrap(),
+                serde_json::json!([
+                    {"type":"deleted", "peerId":7, "ids":[8,9], "keepLocally":save},
+                    {"type":"readInbox", "peerId":7, "stillUnread":0}
+                ])
+            );
+            let (_, repeated) =
+                commit_history_page(&mut conn, save, 7, Page(None), 5, &fresh, replay).unwrap();
+            assert!(repeated.is_empty());
+        }
+    }
+
+    #[test]
+    fn history_cursor_follows_hidden_rows_and_keeps_overflow_reachable() {
+        use crate::chats::{HistoryRead::Page, commit_history_page};
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::delete_messages(&mut conn, false, Some(7), &[99, 98, 97]).unwrap();
+        let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+        let (page, events) = commit_history_page(
+            &mut conn,
+            false,
+            7,
+            Page(None),
+            2,
+            &[row(100, "first"), row(99, "hidden")],
+            snapshot,
+        )
+        .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.next_before_id, Some(99));
+        let snapshot = cache::history_snapshot(&conn, 7, page.next_before_id).unwrap();
+        let (hidden, _) = commit_history_page(
+            &mut conn,
+            false,
+            7,
+            Page(page.next_before_id),
+            2,
+            &[row(98, "x"), row(97, "y")],
+            snapshot,
+        )
+        .unwrap();
+        assert!(hidden.messages.is_empty());
+        assert_eq!(
+            serde_json::to_value(&hidden).unwrap(),
+            serde_json::json!({
+                "messages": [], "nextBeforeId": 97, "serverHeadId": 98,
+            })
+        );
+        let snapshot = cache::history_snapshot(&conn, 7, hidden.next_before_id).unwrap();
+        let (last, _) = commit_history_page(
+            &mut conn,
+            false,
+            7,
+            Page(hidden.next_before_id),
+            2,
+            &[row(96, "oldest")],
+            snapshot,
+        )
+        .unwrap();
+        assert_eq!(last.messages[0].id, 96);
+        assert_eq!(last.next_before_id, None);
+
+        // Newer live delivery fills part of a full page. Using the raw server
+        // offset here would lose the last row that didn't fit on screen.
+        let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+        cache::save_messages_live_inner(&conn, &[row(103, "live")]).unwrap();
+        let (head, _) = commit_history_page(
+            &mut conn,
+            false,
+            7,
+            Page(None),
+            2,
+            &[row(102, "a"), row(101, "b")],
+            snapshot,
+        )
+        .unwrap();
+        assert_eq!(
+            head.messages.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [103, 102]
+        );
+        assert_eq!(head.next_before_id, Some(102));
+        assert_eq!(head.server_head_id, Some(102));
+        let snapshot = cache::history_snapshot(&conn, 7, head.next_before_id).unwrap();
+        let (tail, _) = commit_history_page(
+            &mut conn,
+            false,
+            7,
+            Page(head.next_before_id),
+            2,
+            &[row(101, "b"), row(100, "first")],
+            snapshot,
+        )
+        .unwrap();
+        assert_eq!(tail.messages[0].id, 101);
+    }
+
+    #[test]
+    fn history_reconcile_publishes_committed_retention_and_manual_badge_once() {
+        use crate::chats::{HistoryRead::Page, commit_history_page};
+        for save in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            let d = cache::DialogRow {
+                unread: 1,
+                ..dialog(7, 9)
+            };
+            cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+            cache::set_unread_mark(&conn, 7, true).unwrap();
+            cache::save_messages_live_inner(&conn, &[row(9, "gone")]).unwrap();
+            let (ui, received) = local_deletion_sink();
+            let fresh = [row(8, "older")];
+            let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+            let (_, events) =
+                commit_history_page(&mut conn, save, 7, Page(None), 5, &fresh, snapshot).unwrap();
+            assert_eq!(preview(&conn, 7).3, 8);
+            ui.send(events);
+            assert_eq!(
+                received.try_recv().unwrap(),
+                serde_json::json!([
+                    {"account":"42", "event":{"type":"deleted", "peerId":7, "ids":[9], "keepLocally":save}},
+                    {"account":"42", "event":{"type":"readInbox", "peerId":7, "stillUnread":0}},
+                    {"account":"42", "event":{"type":"unreadMark", "peerId":7, "unreadMark":true}},
+                ])
+            );
+            let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+            let (_, events) =
+                commit_history_page(&mut conn, save, 7, Page(None), 5, &fresh, snapshot).unwrap();
+            assert!(events.is_empty());
+            conn.execute_batch(
+                "CREATE TRIGGER reject_preview BEFORE UPDATE OF last_id ON dialogs
+                                BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
+            )
+            .unwrap();
+            let snapshot = cache::history_snapshot(&conn, 7, None).unwrap();
+            assert!(commit_history_page(&mut conn, save, 7, Page(None), 5, &[], snapshot).is_err());
+            assert_eq!(preview(&conn, 7).3, 8);
+            assert!(!cache::get_message(&conn, 7, 8).unwrap().deleted);
+        }
+    }
+
+    #[test]
+    fn local_deletion_publishes_only_the_committed_prefix_and_remaining_badge() {
+        let db = store::open(":memory:").unwrap();
+        let (ui, received) = local_deletion_sink();
+        {
+            let mut conn = db.lock().unwrap();
+            let d = cache::DialogRow {
+                unread: 2,
+                ..dialog(7, 2)
+            };
+            cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+            cache::save_messages_live_inner(&conn, &[row(1, "first"), row(2, "second")]).unwrap();
+        }
+        let _first = ui.track_local_deletion(7, &[1], false);
+        let failed = ui.track_local_deletion(7, &[2], false);
+        drop(failed);
+        ui.commit_local_deletion(&db, 7, &[1], false).unwrap();
+        assert_eq!(
+            received.try_recv().unwrap(),
+            serde_json::json!([
+                {"account":"42", "event":{"type":"deleted", "peerId":7, "ids":[1], "keepLocally":false}},
+                {"account":"42", "event":{"type":"readInbox", "peerId":7, "stillUnread":1}},
+            ])
+        );
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(preview(&conn, 7).3, 2);
+            assert!(cache::get_message(&conn, 7, 1).is_none());
+            assert!(!cache::get_message(&conn, 7, 2).unwrap().deleted);
+            conn.execute_batch(
+                "CREATE TRIGGER reject_preview BEFORE UPDATE OF last_id ON dialogs
+                                BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
+            )
+            .unwrap();
+        }
+        assert!(ui.commit_local_deletion(&db, 7, &[2], false).is_err());
+        assert!(received.try_recv().is_err());
+        let conn = db.lock().unwrap();
+        assert_eq!(cache::load_dialogs(&conn).unwrap()[0].unread, 1);
+        assert!(!cache::get_message(&conn, 7, 2).unwrap().deleted);
+    }
+
+    #[test]
+    fn local_deletion_early_and_late_pushes_respect_both_overrides() {
+        for save in [true, false] {
+            let db = store::open(":memory:").unwrap();
+            let (ui, received) = local_deletion_sink();
+            {
+                let mut conn = db.lock().unwrap();
+                let d = cache::DialogRow {
+                    unread: 2,
+                    ..dialog(7, 2)
+                };
+                cache::save_dialogs(&mut conn, 0, &[d], false).unwrap();
+                cache::save_messages_live_inner(&conn, &[row(1, "older"), row(2, "latest")])
+                    .unwrap();
+            }
+            let guard = ui.track_local_deletion(7, &[2], save);
+            let mut ops = Vec::new();
+            let mut events = Vec::new();
+            let mut media = Vec::new();
+            ui.buffer_deletion(&mut ops, &mut media, &mut events, None, vec![2], !save);
+            assert_eq!(!media.is_empty(), save);
+            assert!(commit_batch(&mut db.lock().unwrap(), ops, &[], &mut events));
+            assert!(matches!(events.as_slice(), [
+                UiEvent::Deleted { peer_id: Some(7), keep_locally: Some(keep), .. },
+                UiEvent::ReadInbox { peer_id: 7, still_unread: 1 },
+            ] if *keep == save));
+            ui.commit_local_deletion(&db, 7, &[2], save).unwrap();
+            drop(guard);
+            assert_eq!(
+                received.try_recv().unwrap(),
+                serde_json::json!([
+                    {"account":"42", "event":{"type":"deleted", "peerId":7, "ids":[2], "keepLocally":save}},
+                ])
+            );
+            let mut ops = Vec::new();
+            events.clear();
+            ui.buffer_deletion(&mut ops, &mut media, &mut events, None, vec![2], !save);
+            let mut conn = db.lock().unwrap();
+            assert!(commit_batch(&mut conn, ops, &[], &mut events));
+            assert_eq!(
+                serde_json::to_value(&events).unwrap(),
+                serde_json::json!([
+                    {"type":"deleted", "peerId":null, "ids":[2], "keepLocally":save},
+                ])
+            );
+            let stale = row(2, "stale");
+            let mut events = vec![UiEvent::Edited {
+                message: Box::new(stale.clone()),
+            }];
+            assert!(commit_batch(
+                &mut conn,
+                vec![CacheOp::Save(vec![stale])],
+                &[],
+                &mut events
+            ));
+            assert!(events.is_empty());
+            assert_eq!(
+                cache::get_message(&conn, 7, 2).map(|m| m.deleted),
+                save.then_some(true)
+            );
+            assert_eq!(preview(&conn, 7).3, 1);
+            assert_eq!(cache::load_dialogs(&conn).unwrap()[0].unread, 1);
+        }
+    }
+
+    #[test]
+    fn same_batch_deletion_filters_late_identical_event_only_in_its_namespace() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let original = row(1, "same");
+        let other = MessageRow {
+            peer_id: cache::CHANNEL_ID_CEILING - 8,
+            ..original.clone()
+        };
+        let mut events = vec![
+            UiEvent::Edited {
+                message: Box::new(original.clone()),
+            },
+            UiEvent::Deleted {
+                peer_id: None,
+                ids: vec![1],
+                keep_locally: None,
+            },
+            UiEvent::Edited {
+                message: Box::new(original.clone()),
+            },
+            UiEvent::Edited {
+                message: Box::new(other.clone()),
+            },
+        ];
+        let ops = vec![
+            CacheOp::Save(vec![original.clone()]),
+            CacheOp::MarkDeleted {
+                peer_id: None,
+                ids: vec![1],
+            },
+            CacheOp::Save(vec![original, other.clone()]),
+        ];
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert!(
+            matches!(events.as_slice(), [UiEvent::Edited { .. }, UiEvent::Deleted { .. },
+            UiEvent::Edited { message }] if message.peer_id == other.peer_id)
+        );
+    }
+
+    #[test]
+    fn cleaner_snapshots_only_restore_missing_confirmed_own_messages() {
+        let db = store::open(":memory:").unwrap();
+        let (ui, _rx) = local_deletion_sink();
+        let own = |id| MessageRow {
+            outgoing: true,
+            ..row(id, "from search")
+        };
+        let rows = vec![
+            own(1),
+            own(2),
+            own(3),
+            own(4),
+            MessageRow {
+                peer_id: 8,
+                ..own(5)
+            },
+            MessageRow {
+                ephemeral: true,
+                ..own(6)
+            },
+            MessageRow {
+                outgoing: false,
+                ..own(7)
+            },
+        ];
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_messages(&mut conn, &[row(2, "newer")]).unwrap();
+            cache::delete_messages(&mut conn, false, Some(7), &[3]).unwrap();
+            // The server may confirm before the cleaner finishes its RPC.
+            cache::mark_messages_deleted(&mut conn, Some(7), &[1]).unwrap();
+        }
+        ui.commit_local_deletion_with_snapshots(&db, 7, &[1, 2, 3, 5, 6, 7], true, &rows)
+            .unwrap();
+        ui.commit_local_deletion_with_snapshots(&db, 7, &[4], false, &rows)
+            .unwrap();
+        let conn = db.lock().unwrap();
+        let copy = cache::get_message(&conn, 7, 1).unwrap();
+        assert!(copy.deleted && copy.deleted_at.is_some());
+        assert_eq!(copy.text, "from search");
+        assert_eq!(cache::get_message(&conn, 7, 2).unwrap().text, "newer");
+        for id in 3..=7 {
+            assert!(cache::get_message(&conn, 7, id).is_none());
+        }
+        assert!(cache::get_message(&conn, 8, 5).is_none());
+    }
+
+    #[test]
+    fn delayed_deletion_splits_retained_and_removed_ids_without_crossing_channels() {
+        let db = store::open(":memory:").unwrap();
+        let ui = UiSink::with_account("42", "");
+        let channel = cache::CHANNEL_ID_CEILING - 7;
+        let mut conn = db.lock().unwrap();
+        let rows = [
+            row(1, "keep"),
+            row(2, "drop"),
+            row(3, "current"),
+            MessageRow {
+                peer_id: channel,
+                ..row(1, "different peer")
+            },
+            MessageRow {
+                peer_id: channel,
+                ..row(2, "different peer")
+            },
+        ];
+        cache::save_messages_live_inner(&conn, &rows).unwrap();
+        cache::delete_messages(&mut conn, true, Some(7), &[1]).unwrap();
+        cache::delete_messages(&mut conn, false, Some(7), &[2]).unwrap();
+        cache::delete_messages(&mut conn, false, Some(channel), &[1]).unwrap();
+        cache::delete_messages(&mut conn, true, Some(channel), &[2]).unwrap();
+        for (scope, expected) in [(None, [true, false]), (Some(channel), [false, true])] {
+            let mut events = Vec::new();
+            let mut ops = Vec::new();
+            ui.buffer_deletion(
+                &mut ops,
+                &mut Vec::new(),
+                &mut events,
+                scope,
+                vec![1, 2],
+                true,
+            );
+            assert!(commit_batch(&mut conn, ops, &[], &mut events));
+            let mut choices = std::collections::BTreeMap::new();
+            for event in events {
+                let UiEvent::Deleted {
+                    peer_id,
+                    ids,
+                    keep_locally,
+                } = event
+                else {
+                    panic!("unexpected event")
+                };
+                assert_eq!(peer_id, scope);
+                for id in ids {
+                    assert!(choices.insert(id, keep_locally).is_none());
+                }
+            }
+            assert_eq!(
+                choices,
+                [(1, Some(expected[0])), (2, Some(expected[1]))].into()
+            );
+        }
+        assert!(!cache::get_message(&conn, 7, 3).unwrap().deleted);
+    }
+
+    #[test]
+    fn local_deletion_groups_only_matching_ids_and_isolates_channels_and_accounts() {
+        let ui = UiSink::with_account("42", "");
+        let other = UiSink::with_account("99", "");
+        let channel = cache::CHANNEL_ID_CEILING - 7;
+        let _channel = ui.track_local_deletion(channel, &[2, 4], false);
+        let group = ui.track_local_deletion(-9, &[1], false);
+        let _private = ui.track_local_deletion(7, &[2, 3], true);
+        let collect = |sink: &UiSink, peer, ids| {
+            let mut events = Vec::new();
+            sink.buffer_deletion(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut events,
+                peer,
+                ids,
+                false,
+            );
+            serde_json::to_value(events).unwrap()
+        };
+        assert_eq!(
+            collect(&ui, None, vec![2, 4, 1, 3]),
+            serde_json::json!([
+                {"type":"deleted", "peerId":7, "ids":[2,3], "keepLocally":true},
+                {"type":"deleted", "peerId":null, "ids":[4]},
+                {"type":"deleted", "peerId":-9, "ids":[1], "keepLocally":false},
+            ])
+        );
+        assert_eq!(
+            collect(&ui, Some(channel), vec![2, 3]),
+            serde_json::json!([
+                {"type":"deleted", "peerId":channel, "ids":[2], "keepLocally":false},
+                {"type":"deleted", "peerId":channel, "ids":[3]},
+            ])
+        );
+        drop(group);
+        assert_eq!(
+            collect(&ui, None, vec![1]),
+            serde_json::json!([
+                {"type":"deleted", "peerId":null, "ids":[1]},
+            ])
+        );
+        assert_eq!(
+            collect(&other, None, vec![2]),
+            serde_json::json!([
+                {"type":"deleted", "peerId":null, "ids":[2]},
+            ])
+        );
+    }
+
+    #[test]
+    fn deletion_badges_report_final_count_for_non_head_and_preserve_manual_mark() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let channel = cache::CHANNEL_ID_CEILING - 42;
+        let dialogs = [
+            cache::DialogRow {
+                unread: 2,
+                read_inbox_max_id: 1,
+                ..dialog(7, 5)
+            },
+            cache::DialogRow {
+                unread: 1,
+                ..dialog(channel, 3)
+            },
+        ];
+        cache::save_dialogs(&mut conn, 0, &dialogs, false).unwrap();
+        cache::set_unread_mark(&conn, 7, true).unwrap();
+        let rows = [
+            row(1, "read"),
+            row(2, "unread"),
+            row(3, "unread"),
+            MessageRow {
+                outgoing: true,
+                ..row(5, "latest")
+            },
+            MessageRow {
+                peer_id: channel,
+                ..row(3, "channel")
+            },
+        ];
+        cache::save_messages_live_inner(&conn, &rows).unwrap();
+        let ops = vec![
+            CacheOp::Delete {
+                peer_id: None,
+                ids: vec![1, 2, 2],
+            },
+            CacheOp::MarkDeleted {
+                peer_id: None,
+                ids: vec![3],
+            },
+        ];
+        let mut events = vec![UiEvent::Deleted {
+            peer_id: None,
+            ids: vec![1, 2, 3],
+            keep_locally: None,
+        }];
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                UiEvent::Deleted {
+                    keep_locally: Some(false),
+                    ..
+                },
+                UiEvent::Deleted {
+                    keep_locally: Some(true),
+                    ..
+                },
+                UiEvent::ReadInbox {
+                    peer_id: 7,
+                    still_unread: 0
+                },
+                UiEvent::UnreadMark {
+                    peer_id: 7,
+                    unread_mark: true
+                },
+            ]
+        ));
+        let dialogs = cache::load_dialogs_by_id(&conn, &[7, channel]).unwrap();
+        assert_eq!(dialogs[0].last_id, 5);
+        assert_eq!(dialogs[0].read_inbox_max_id, 1);
+        assert!(dialogs[0].unread_mark);
+        assert_eq!(dialogs[1].unread, 1);
+        let mut events = Vec::new();
+        let ops = vec![CacheOp::Delete {
+            peer_id: None,
+            ids: vec![1, 2, 3],
+        }];
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn deletion_badges_include_later_incoming_messages_in_same_batch() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let dialog = cache::DialogRow {
+            unread: 1,
+            ..dialog(7, 2)
+        };
+        cache::save_dialogs(&mut conn, 0, &[dialog], false).unwrap();
+        cache::save_messages_live_inner(&conn, &[row(2, "unread")]).unwrap();
+        let ops = vec![
+            CacheOp::Delete {
+                peer_id: Some(7),
+                ids: vec![2],
+            },
+            CacheOp::Save(vec![row(3, "new")]),
+            CacheOp::BumpUnread {
+                peer_id: 7,
+                delta: 1,
+                msg_ids: vec![3],
+            },
+        ];
+        let mut events = Vec::new();
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert!(matches!(
+            events.as_slice(),
+            [UiEvent::ReadInbox {
+                peer_id: 7,
+                still_unread: 1
+            }]
+        ));
+    }
+
+    #[test]
+    fn refresh_deleted_previews_commits_before_delivery_and_isolates_channels() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let channel = cache::CHANNEL_ID_CEILING - 42;
+        let dialogs = [
+            dialog(7, 4),
+            dialog(-3, 5),
+            dialog(channel, 4),
+            dialog(9, 6),
+        ];
+        cache::save_dialogs(&mut conn, 0, &dialogs, false).unwrap();
+        let rows = [
+            row(1, "previous"),
+            row(4, "removed"),
+            MessageRow {
+                peer_id: -3,
+                ..row(5, "group")
+            },
+            MessageRow {
+                peer_id: channel,
+                ..row(4, "channel")
+            },
+        ];
+        cache::save_messages_live_inner(&conn, &rows).unwrap();
+        let ids = vec![4, 5, 4];
+        let ops = vec![CacheOp::MarkDeleted {
+            peer_id: None,
+            ids: ids.clone(),
+        }];
+        let mut events = vec![UiEvent::Deleted {
+            peer_id: None,
+            ids,
+            keep_locally: None,
+        }];
+        assert!(commit_batch(&mut conn, ops, &[], &mut events));
+        assert!(matches!(
+            events.as_slice(),
+            [UiEvent::Deleted { peer_id: None, .. }]
+        ));
+        let rows = cache::load_dialogs_by_id(&conn, &[7, -3, channel, 9]).unwrap();
+        assert_eq!(rows[0].last_id, 1);
+        assert_eq!(rows[0].last_text, "previous");
+        assert_eq!(rows[1].last_id, 0);
+        assert_eq!(rows[2].last_id, 4);
+        assert_eq!(rows[2].last_text, "cached");
+        assert_eq!(rows[3].last_id, 6);
+    }
+
     #[test]
     fn refresh_deleted_previews_keeps_downloaded_non_deleted_media() {
         let db = store::open(":memory:").unwrap();
@@ -3953,7 +7341,6 @@ mod tests {
         .unwrap();
 
         cache::mark_messages_deleted_inner(&conn, Some(peer_id), &[2]).unwrap();
-        refresh_deleted_previews(&conn, Some(peer_id), &[2]).unwrap();
 
         let (last_id, last_text): (i32, String) = conn
             .query_row(
@@ -3973,7 +7360,7 @@ mod tests {
         let task_id = NEXT_MEDIA_COPY_TASK_ID.fetch_add(1, Ordering::Relaxed);
         let slot_for_task = slot.clone();
         {
-            let mut guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = media_copy_tasks().lock();
             let entry = guard
                 .entry(slot.clone())
                 .or_insert_with(|| (epoch, HashMap::new()));
@@ -3989,7 +7376,6 @@ mod tests {
         for _ in 0..50 {
             let present = media_copy_tasks()
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
                 .get(&slot)
                 .is_some_and(|(_, tasks)| tasks.contains_key(&task_id));
             if !present {
@@ -3998,7 +7384,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         {
-            let guard = media_copy_tasks().lock().unwrap_or_else(|p| p.into_inner());
+            let guard = media_copy_tasks().lock();
             let entry = guard.get(&slot).unwrap();
             assert!(
                 !entry.1.contains_key(&task_id),
@@ -4030,14 +7416,16 @@ mod tests {
         };
         let mut events = vec![
             UiEvent::Message {
-                message: newer.clone(),
-                peer,
+                message: Box::new(newer.clone()),
+                peer: Box::new(peer),
                 topic_id: None,
                 hidden_by_block_list: None,
                 silent: None,
+                archived: None,
+                muted: None,
             },
             UiEvent::Edited {
-                message: stale.clone(),
+                message: Box::new(stale.clone()),
             },
         ];
         let ops = vec![CacheOp::Save(vec![newer]), CacheOp::Save(vec![stale])];
@@ -4047,5 +7435,53 @@ mod tests {
             UiEvent::Message { message, .. } => assert_eq!(message.text, "v2 text"),
             _ => panic!("expected accepted v2 Message event"),
         }
+    }
+
+    #[test]
+    fn ui_event_size_is_bounded() {
+        assert!(
+            std::mem::size_of::<UiEvent>() <= 128,
+            "UiEvent grew to {} bytes; keep heavy payloads boxed",
+            std::mem::size_of::<UiEvent>()
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_progress_coalesces_per_token_and_flushes_terminal_immediately() {
+        let (ui, rx) = local_deletion_sink();
+        ui.upload_progress("tok-a", 100);
+        ui.upload_progress("tok-a", 200);
+        ui.upload_progress("tok-a", 300);
+        ui.upload_progress("tok-b", 50);
+
+        // Leading edges for tok-a (100) and tok-b (50) arrive immediately;
+        // intermediate 200/300 for tok-a are coalesced.
+        let mut immediate = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            immediate.push(batch);
+        }
+        assert_eq!(immediate.len(), 2);
+        assert_eq!(immediate[0][0]["event"]["token"], "tok-a");
+        assert_eq!(immediate[0][0]["event"]["bytes"], 100);
+        assert_eq!(immediate[1][0]["event"]["token"], "tok-b");
+        assert_eq!(immediate[1][0]["event"]["bytes"], 50);
+
+        // Terminal flush for tok-b must arrive immediately with zero delay,
+        // and clear any pending coalesced progress.
+        ui.upload_progress("tok-b", 75);
+        ui.upload_progress_terminal("tok-b", Some(500));
+        let terminal = rx.try_recv().expect("terminal flush must be immediate");
+        assert_eq!(terminal[0]["event"]["token"], "tok-b");
+        assert_eq!(terminal[0]["event"]["bytes"], 500);
+
+        // Wait past the 75 ms coalesce window so tok-a's latest (300) flushes.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let mut trailing = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            trailing.push(batch);
+        }
+        assert_eq!(trailing.len(), 1, "only tok-a should flush after window");
+        assert_eq!(trailing[0][0]["event"]["token"], "tok-a");
+        assert_eq!(trailing[0][0]["event"]["bytes"], 300);
     }
 }

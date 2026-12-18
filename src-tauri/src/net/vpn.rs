@@ -1,14 +1,16 @@
 //! Cross-platform active VPN interface detection (no external subprocesses).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 const VPN_CACHE_TTL: Duration = Duration::from_secs(3);
 
 pub fn is_vpn_active() -> bool {
     static CACHE: OnceLock<Mutex<(Option<Instant>, bool)>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new((None, false)));
-    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = lock.lock();
     if guard.0.is_some_and(|t| t.elapsed() < VPN_CACHE_TTL) {
         return guard.1;
     }

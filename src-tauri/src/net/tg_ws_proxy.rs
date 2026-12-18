@@ -7,8 +7,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use aes::Aes256;
 use cipher::{KeyIvInit, StreamCipher};
@@ -20,7 +23,7 @@ use tokio::net::TcpStream;
 
 use crate::net::doh;
 use crate::net::raw_ws::RawWebSocket;
-use crate::net::stall::{EARLY_WINDOW_BYTES, StallWatchdog, record_stall};
+use crate::net::stall::{EARLY_WINDOW_BYTES, StallWatchdog, wait_for_stall};
 use crate::net_log::NetLog;
 
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
@@ -79,8 +82,8 @@ struct DcFailure {
 #[derive(Default)]
 struct WsHealthState {
     epoch: u64,
-    failures: HashMap<DcTarget, DcFailure>,
-    bad_edges: HashMap<(DcTarget, IpAddr), Instant>,
+    failures: FxHashMap<DcTarget, DcFailure>,
+    bad_edges: FxHashMap<(DcTarget, IpAddr), Instant>,
     last_route: String,
     probe_summary: String,
 }
@@ -107,7 +110,7 @@ fn summarize_active_failures(g: &mut WsHealthState, now: Instant) -> String {
 }
 
 pub fn stats_snapshot() -> TgWsProxyStats {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     let last_error = summarize_active_failures(&mut g, Instant::now());
     let last_route = g.last_route.clone();
     let probe_summary = g.probe_summary.clone();
@@ -126,19 +129,16 @@ pub fn stats_snapshot() -> TgWsProxyStats {
 }
 
 pub fn set_probe_summary(summary: String) {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     g.probe_summary = summary;
 }
 
 fn current_config_epoch() -> u64 {
-    health_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .epoch
+    health_state().lock().epoch
 }
 
 pub fn clear_dc_cooldown() {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     g.epoch = g.epoch.wrapping_add(1);
     g.failures.clear();
     g.bad_edges.clear();
@@ -147,7 +147,7 @@ pub fn clear_dc_cooldown() {
 
 /// Clears failure/cooldown ONLY for `target` (#009), never hiding an ongoing failure on another DC.
 fn mark_ws_healthy(target: DcTarget, epoch: u64) {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     if g.epoch != epoch {
         return;
     }
@@ -155,14 +155,14 @@ fn mark_ws_healthy(target: DcTarget, epoch: u64) {
 }
 
 fn record_ws_route(epoch: u64, route: &str) {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     if g.epoch == epoch {
         g.last_route = route.to_owned();
     }
 }
 
 fn penalize_ws_edge(target: DcTarget, ip: IpAddr, epoch: u64) {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     if g.epoch == epoch {
         g.bad_edges
             .insert((target, ip), Instant::now() + EDGE_PENALTY_TTL);
@@ -170,7 +170,7 @@ fn penalize_ws_edge(target: DcTarget, ip: IpAddr, epoch: u64) {
 }
 
 fn edge_is_penalized(target: DcTarget, ip: IpAddr) -> bool {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     if let Some(until) = g.bad_edges.get(&(target, ip)).copied() {
         if Instant::now() < until {
             return true;
@@ -181,7 +181,7 @@ fn edge_is_penalized(target: DcTarget, ip: IpAddr) -> bool {
 }
 
 fn is_dc_cooled_down(target: DcTarget) -> bool {
-    let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = health_state().lock();
     if let Some(failure) = g.failures.get(&target) {
         if let Some(until) = failure.cooldown_until {
             if Instant::now() < until {
@@ -488,8 +488,8 @@ pub fn ws_candidates_for_strategy(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BridgeEnd {
-    ClientEof,
     ClientIo(String),
+    ClientEof,
     WsRead(String),
     WsWrite(String),
     PingFailed(String),
@@ -531,7 +531,7 @@ fn record_ws_failure(target: DcTarget, epoch: u64, detail: String, zero_response
         if target.is_media { " media" } else { "" }
     );
     {
-        let mut g = health_state().lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = health_state().lock();
         if g.epoch == epoch {
             let now = Instant::now();
             let existing_cooldown = g
@@ -613,52 +613,70 @@ impl MsgSplitter {
         }
     }
 
-    fn split(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+    fn split_ranges(&mut self, chunk: &[u8], ranges: &mut Vec<std::ops::Range<usize>>) -> usize {
         const MAX_SPLITTER_BUF_BYTES: usize = 2 * 1024 * 1024;
+        ranges.clear();
         if chunk.is_empty() {
-            return Vec::new();
+            return 0;
         }
         if self.disabled {
-            return vec![chunk.to_vec()];
+            self.cipher_buf.clear();
+            self.cipher_buf.extend_from_slice(chunk);
+            ranges.push(0..chunk.len());
+            return chunk.len();
         }
         if self.cipher_buf.len().saturating_add(chunk.len()) > MAX_SPLITTER_BUF_BYTES {
             self.disabled = true;
             self.plain_buf.clear();
-            let mut out = Vec::new();
-            if !self.cipher_buf.is_empty() {
-                out.push(std::mem::take(&mut self.cipher_buf));
+            let prev = self.cipher_buf.len();
+            self.cipher_buf.extend_from_slice(chunk);
+            if prev > 0 {
+                ranges.push(0..prev);
             }
-            out.push(chunk.to_vec());
-            return out;
+            ranges.push(prev..self.cipher_buf.len());
+            return self.cipher_buf.len();
         }
         self.cipher_buf.extend_from_slice(chunk);
-        let mut dec = chunk.to_vec();
-        self.stream.apply_keystream(&mut dec);
-        self.plain_buf.extend_from_slice(&dec);
+        let plain_start = self.plain_buf.len();
+        self.plain_buf.extend_from_slice(chunk);
+        self.stream.apply_keystream(&mut self.plain_buf[plain_start..]);
 
-        let mut parts = Vec::new();
         let mut offset = 0usize;
         let len = self.cipher_buf.len();
         while offset < len {
             match self.next_len(offset, len - offset) {
                 None => break,
                 Some(0) => {
-                    parts.push(self.cipher_buf[offset..].to_vec());
+                    ranges.push(offset..len);
                     offset = len;
                     self.disabled = true;
                     break;
                 }
                 Some(n) => {
-                    parts.push(self.cipher_buf[offset..offset + n].to_vec());
+                    ranges.push(offset..offset + n);
                     offset += n;
                 }
             }
         }
-        if offset > 0 {
-            self.cipher_buf.drain(..offset);
-            self.plain_buf.drain(..offset);
+        offset
+    }
+
+    fn consume(&mut self, used: usize) {
+        if used == 0 {
+            return;
         }
-        parts
+        self.cipher_buf.drain(..used);
+        if !self.disabled && used <= self.plain_buf.len() {
+            self.plain_buf.drain(..used);
+        } else if self.disabled {
+            self.plain_buf.clear();
+        }
+        if self.cipher_buf.is_empty() && self.cipher_buf.capacity() > 64 * 1024 {
+            self.cipher_buf.shrink_to(64 * 1024);
+        }
+        if self.plain_buf.is_empty() && self.plain_buf.capacity() > 64 * 1024 {
+            self.plain_buf.shrink_to(64 * 1024);
+        }
     }
 
     fn flush(&mut self) -> Vec<Vec<u8>> {
@@ -1491,8 +1509,8 @@ async fn bridge_ws(
     epoch: u64,
 ) -> BridgeOutcome {
     let (mut c_read, mut c_write) = client.split();
-    let last_active = std::sync::Mutex::new(Instant::now());
-    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let last_active = parking_lot::Mutex::new(Instant::now());
+    let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
     let session_bytes_up = AtomicU64::new(0);
     let session_bytes_down = AtomicU64::new(0);
 
@@ -1501,10 +1519,7 @@ async fn bridge_ws(
         interval.tick().await;
         loop {
             interval.tick().await;
-            let elapsed = last_active
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .elapsed();
+            let elapsed = last_active.lock().elapsed();
             if elapsed >= PING_INTERVAL {
                 if let Err(err) = ws.send_ping().await {
                     return BridgeEnd::PingFailed(err);
@@ -1514,9 +1529,11 @@ async fn bridge_ws(
     };
 
     let progress = tokio::sync::Notify::new();
+    let stall_notify = tokio::sync::Notify::new();
     let idle = bridge_idle(&progress);
     let up = async {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut ranges = Vec::with_capacity(8);
         loop {
             let n = match c_read.read(&mut buf).await {
                 Ok(0) => {
@@ -1526,6 +1543,11 @@ async fn bridge_ws(
                             return BridgeEnd::WsWrite(err);
                         }
                         progress.notify_one();
+                    }
+                    if session_bytes_up.load(Ordering::Relaxed) == 0 {
+                        // An empty TCP connect has no request whose response
+                        // could still be draining; close the WebSocket now.
+                        return BridgeEnd::ClientEof;
                     }
                     // Client half-closed its write side; keep downstream open so
                     // pending Telegram responses finish draining (bounded by idle/stall).
@@ -1537,30 +1559,30 @@ async fn bridge_ws(
             progress.notify_one();
             session_bytes_up.fetch_add(n as u64, Ordering::Relaxed);
             BYTES_UP.fetch_add(n as u64, Ordering::Relaxed);
-            *last_active.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_up(n, Instant::now());
+            *last_active.lock() = Instant::now();
+            if watchdog.lock().record_up_armed(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
             let chunk = &mut buf[..n];
             clt_dec.apply_keystream(chunk);
             tg_enc.apply_keystream(chunk);
-            let parts = splitter.split(chunk);
-            if !parts.is_empty() {
-                if let Err(err) = ws.send_batch_binary(&parts).await {
+            let used = splitter.split_ranges(chunk, &mut ranges);
+            if !ranges.is_empty() {
+                if let Err(err) = ws.send_batch_ranges(&splitter.cipher_buf, &ranges).await {
                     return BridgeEnd::WsWrite(err);
                 }
+                splitter.consume(used);
                 progress.notify_one();
             }
         }
     };
 
     let down = async {
+        let mut data = Vec::new();
         loop {
-            let mut data = match ws.recv(Duration::from_secs(86_400)).await {
-                Ok(data) => data,
-                Err(err) => return BridgeEnd::WsRead(err),
-            };
+            if let Err(err) = ws.recv_into(Duration::from_secs(86_400), &mut data).await {
+                return BridgeEnd::WsRead(err);
+            }
             if data.is_empty() {
                 continue;
             }
@@ -1570,39 +1592,34 @@ async fn bridge_ws(
                 mark_ws_healthy(target, epoch);
             }
             BYTES_DOWN.fetch_add(data.len() as u64, Ordering::Relaxed);
-            *last_active.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_down(data.len(), Instant::now());
+            *last_active.lock() = Instant::now();
+            if watchdog.lock().record_down_cleared(data.len(), Instant::now()) {
+                stall_notify.notify_one();
+            }
             tg_dec.apply_keystream(&mut data);
             clt_enc.apply_keystream(&mut data);
             if let Err(err) = write_all_notifying(&mut c_write, &data, &progress).await {
                 return BridgeEnd::ClientIo(err.to_string());
             }
+            if data.capacity() > 64 * 1024 {
+                data.clear();
+                data.shrink_to(64 * 1024);
+            }
         }
     };
 
     let stall_guard = async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let (stalled, down_bytes) = {
-                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
-                (g.is_stalled(now), g.bytes_down)
-            };
-            if down_bytes > 0 {
-                // Telegram already replied on this WS tunnel; disarm early-stall
-                // guard so fire-and-forget msgs_ack / long-poll frames never trip it.
-                std::future::pending::<()>().await;
-            }
-            if stalled {
-                record_stall("tg-ws-proxy", "kws.web.telegram.org", down_bytes);
-                return BridgeEnd::EarlyStall;
-            }
-        }
+        // Disarm after first downstream byte (disarm_bytes = 1) so fire-and-forget
+        // msgs_ack / long-poll frames never trip the early-stall guard.
+        wait_for_stall(
+            &watchdog,
+            &stall_notify,
+            1,
+            "tg-ws-proxy",
+            "kws.web.telegram.org",
+        )
+        .await;
+        BridgeEnd::EarlyStall
     };
 
     let end = tokio::select! {
@@ -1656,12 +1673,13 @@ async fn bridge_tcp(
 ) {
     let (mut c_read, mut c_write) = tokio::io::split(client);
     let (mut r_read, mut r_write) = tokio::io::split(remote);
-    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
 
     let progress = tokio::sync::Notify::new();
+    let stall_notify = tokio::sync::Notify::new();
     let idle = bridge_idle(&progress);
     let up = async {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
             let n = c_read.read(&mut buf).await?;
             if n == 0 {
@@ -1671,10 +1689,9 @@ async fn bridge_tcp(
             progress.notify_one();
             let chunk = &mut buf[..n];
             BYTES_UP.fetch_add(n as u64, Ordering::Relaxed);
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_up(n, Instant::now());
+            if watchdog.lock().record_up_armed(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
             clt_dec.apply_keystream(chunk);
             tg_enc.apply_keystream(chunk);
             write_all_notifying(&mut r_write, chunk, &progress).await?;
@@ -1682,7 +1699,7 @@ async fn bridge_tcp(
     };
 
     let down = async {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
             let n = r_read.read(&mut buf).await?;
             if n == 0 {
@@ -1692,35 +1709,22 @@ async fn bridge_tcp(
             progress.notify_one();
             let chunk = &mut buf[..n];
             BYTES_DOWN.fetch_add(n as u64, Ordering::Relaxed);
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_down(n, Instant::now());
+            if watchdog.lock().record_down_cleared(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
             tg_dec.apply_keystream(chunk);
             clt_enc.apply_keystream(chunk);
             write_all_notifying(&mut c_write, chunk, &progress).await?;
         }
     };
 
-    let stall_guard = async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let (stalled, down_bytes) = {
-                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
-                (g.is_stalled(now), g.bytes_down)
-            };
-            if stalled {
-                record_stall("tg-tcp-fallback", "telegram-dc", down_bytes);
-                break;
-            }
-            if down_bytes >= EARLY_WINDOW_BYTES {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+    let stall_guard = wait_for_stall(
+        &watchdog,
+        &stall_notify,
+        EARLY_WINDOW_BYTES,
+        "tg-tcp-fallback",
+        "telegram-dc",
+    );
 
     let relay = async {
         let _ = tokio::try_join!(up, down);
@@ -1940,10 +1944,18 @@ mod tests {
         let client_close = BridgeOutcome {
             client_bytes_read: 0,
             server_bytes_read: 0,
-            end: BridgeEnd::ClientEof,
+            end: BridgeEnd::ClientIo("connection reset".into()),
         };
         assert!(!client_close.upstream_failed());
         assert!(!client_close.safe_for_fresh_tcp_fallback());
+
+        let empty_client_eof = BridgeOutcome {
+            client_bytes_read: 0,
+            server_bytes_read: 0,
+            end: BridgeEnd::ClientEof,
+        };
+        assert!(!empty_client_eof.upstream_failed());
+        assert!(!empty_client_eof.safe_for_fresh_tcp_fallback());
     }
 
     #[test]
@@ -2057,11 +2069,7 @@ mod tests {
             is_dc_cooled_down(target),
             "late non-zero failure must not erase active cooldown"
         );
-        health_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .failures
-            .remove(&target);
+        health_state().lock().failures.remove(&target);
     }
 
     #[test]

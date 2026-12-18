@@ -43,7 +43,8 @@ impl<T: Copy + Default> DequeBuffer<T> {
         self.head = self.default_head;
         const SHRINK_THRESHOLD: usize = 64 * 1024;
         if self.buffer.capacity() > self.default_head.saturating_add(SHRINK_THRESHOLD) {
-            self.buffer.shrink_to(self.default_head.saturating_add(16 * 1024));
+            self.buffer
+                .shrink_to(self.default_head.saturating_add(16 * 1024));
         }
     }
 

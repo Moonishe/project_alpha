@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 12;
 const MAX_NODES: usize = 1024;
+const MAX_ROW_BUTTONS: usize = 16;
 const MAX_TEXT: usize = 32_768;
 
 pub(crate) fn prepare_markdown(
@@ -103,36 +104,33 @@ pub(crate) struct RichDocument {
 
 pub(crate) fn decode(raw: &tl::enums::RichMessage) -> RichMessage {
     let tl::enums::RichMessage::Message(raw) = raw;
-    let mut decoder = Decoder {
-        nodes: MAX_NODES,
-        text_units: MAX_TEXT,
-        documents: &raw.documents,
-        interactive: true,
-        truncated: false,
-    };
-    let blocks = decoder.blocks(&raw.blocks, 0);
-    RichMessage {
-        rtl: raw.rtl,
-        partial: (raw.part || decoder.truncated).then_some(true),
-        blocks,
-    }
+    decode_content(&raw.blocks, &raw.documents, raw.rtl, raw.part)
 }
 
 /// Decodes a Telegram Instant View `Page` (`tl::types::Page`) through the exact
 /// same bounded block/text decoder used for rich messages (`MAX_DEPTH`, `MAX_NODES`,
 /// `MAX_TEXT`, `truncated` partial flag, `is_safe_rich_url`, spoiler safety).
 pub(crate) fn decode_page(raw: &tl::types::Page) -> RichMessage {
+    decode_content(&raw.blocks, &raw.documents, raw.rtl, raw.part)
+}
+
+fn decode_content(
+    blocks: &[tl::enums::PageBlock],
+    documents: &[tl::enums::Document],
+    rtl: bool,
+    part: bool,
+) -> RichMessage {
     let mut decoder = Decoder {
         nodes: MAX_NODES,
         text_units: MAX_TEXT,
-        documents: &raw.documents,
+        documents,
         interactive: true,
         truncated: false,
     };
-    let blocks = decoder.blocks(&raw.blocks, 0);
+    let blocks = decoder.blocks(blocks, 0);
     RichMessage {
-        rtl: raw.rtl,
-        partial: (raw.part || decoder.truncated).then_some(true),
+        rtl,
+        partial: (part || decoder.truncated).then_some(true),
         blocks,
     }
 }
@@ -172,7 +170,7 @@ impl Decoder<'_> {
     }
 
     fn block(&mut self, raw: &tl::enums::PageBlock, depth: usize) -> Option<RichMessageBlock> {
-        use RichBlockStyle::{Code, Heading, Paragraph, Quote};
+        use RichBlockStyle::{Code, Heading, Paragraph};
         use tl::enums::{PageBlock as B, PageListItem, PageListOrderedItem};
         let next = depth + 1;
         let result = match raw {
@@ -192,8 +190,8 @@ impl Decoder<'_> {
             B::Thinking(block) => self.text_block(&block.text, Paragraph, next),
             B::Kicker(block) => self.text_block(&block.text, Paragraph, next),
             B::Preformatted(block) => self.text_block(&block.text, Code, next),
-            B::Blockquote(block) => self.text_block(&block.text, Quote, next),
-            B::Pullquote(block) => self.text_block(&block.text, Quote, next),
+            B::Blockquote(block) => self.quote(&block.text, &block.caption, next),
+            B::Pullquote(block) => self.quote(&block.text, &block.caption, next),
             B::Math(block) => RichMessageBlock::Text {
                 style: Code,
                 content: self
@@ -203,11 +201,12 @@ impl Decoder<'_> {
             },
             B::Divider => RichMessageBlock::Divider,
             B::Anchor(_) => return None,
-            B::ButtonRow(block) => RichMessageBlock::Buttons {
-                buttons: block
+            B::ButtonRow(block) => {
+                self.truncated |= block.buttons.len() > MAX_ROW_BUTTONS;
+                let buttons = block
                     .buttons
                     .iter()
-                    .take(16)
+                    .take(MAX_ROW_BUTTONS)
                     .filter_map(|raw| {
                         if !self.admit(next) {
                             return None;
@@ -215,8 +214,9 @@ impl Decoder<'_> {
                         let tl::enums::PageButton::Button(raw) = raw;
                         self.button(&raw.text, &raw.r#type, next + 1)
                     })
-                    .collect(),
-            },
+                    .collect();
+                RichMessageBlock::Buttons { buttons }
+            }
             B::Document(block) => self.document(block.document_id, &block.caption, next),
             B::Audio(block) => self.document(block.audio_id, &block.caption, next),
             B::Video(block) if !block.spoiler => {
@@ -301,12 +301,7 @@ impl Decoder<'_> {
             .unwrap_or("Документ");
         let name = name.chars().take(255).collect();
         let size = document.size.max(0);
-        let mut caption = self.inlines(&raw.text, depth);
-        let credit = self.inlines(&raw.credit, depth);
-        if !caption.is_empty() && !credit.is_empty() {
-            caption.extend(self.text_inline("\n", &[]));
-        }
-        caption.extend(credit);
+        let caption = self.captioned(&raw.text, &raw.credit, depth);
         RichMessageBlock::Document {
             document: RichDocument {
                 id: id.to_string(),
@@ -315,6 +310,36 @@ impl Decoder<'_> {
                 caption,
             },
         }
+    }
+
+    fn quote(
+        &mut self,
+        text: &tl::enums::RichText,
+        caption: &tl::enums::RichText,
+        depth: usize,
+    ) -> RichMessageBlock {
+        RichMessageBlock::Text {
+            style: RichBlockStyle::Quote,
+            content: self.captioned(text, caption, depth),
+        }
+    }
+
+    fn captioned(
+        &mut self,
+        text: &tl::enums::RichText,
+        caption: &tl::enums::RichText,
+        depth: usize,
+    ) -> Vec<RichInline> {
+        let mut content = self.inlines(text, depth);
+        if matches!(caption, tl::enums::RichText::TextEmpty) {
+            return content;
+        }
+        let extra = self.inlines(caption, depth);
+        if !content.is_empty() && !extra.is_empty() {
+            content.extend(self.text_inline("\n", &[]));
+        }
+        content.extend(extra);
+        content
     }
 
     fn text_block(
@@ -481,6 +506,7 @@ impl Decoder<'_> {
     ) -> Option<InlineButton> {
         use tl::enums::InlineButtonType as B;
         if depth > MAX_DEPTH || self.nodes == 0 || self.text_units == 0 {
+            self.truncated = true;
             return None;
         }
         let nodes = self.nodes.min(64);
@@ -533,7 +559,7 @@ impl Decoder<'_> {
     }
 }
 
-fn is_safe_rich_url(url: &str) -> bool {
+pub(crate) fn is_safe_rich_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed.len() > 2048
@@ -580,6 +606,77 @@ mod tests {
         tl::enums::RichText::TextPlain(tl::types::TextPlain {
             text: text.to_owned(),
         })
+    }
+
+    fn decode_blocks(blocks: Vec<tl::enums::PageBlock>) -> RichMessage {
+        decode(&tl::enums::RichMessage::Message(tl::types::RichMessage {
+            rtl: false,
+            part: false,
+            photos: vec![],
+            documents: vec![],
+            blocks,
+        }))
+    }
+
+    #[test]
+    fn quotes_preserve_caption_formatting_and_skip_empty_separators() {
+        use tl::enums::{PageBlock as B, RichText as R};
+        let caption = R::TextItalic(Box::new(tl::types::TextItalic { text: plain("🟢 A") }));
+        let decoded = decode_blocks(vec![
+            B::Blockquote(tl::types::PageBlockBlockquote {
+                collapsed: false,
+                text: plain("quote"),
+                caption: caption.clone(),
+            }),
+            B::Pullquote(tl::types::PageBlockPullquote {
+                text: plain("quote"),
+                caption,
+            }),
+            B::Pullquote(tl::types::PageBlockPullquote {
+                text: plain("alone"),
+                caption: R::TextEmpty,
+            }),
+        ]);
+        let blocks = serde_json::to_value(decoded.blocks).unwrap();
+        for i in [0usize, 1] {
+            let content = &blocks[i]["content"];
+            assert_eq!(content[0]["text"], "quote");
+            assert_eq!(content[1]["text"], "\n");
+            assert_eq!(content[2]["text"], "🟢 A");
+            assert_eq!(content[2]["entities"][0]["kind"], "italic");
+            assert_eq!(content[2]["entities"][0]["length"], 4);
+        }
+        assert_eq!(blocks[2]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(decoded.partial, None);
+    }
+
+    #[test]
+    fn clipped_button_rows_report_partial_only_when_truncated() {
+        let row = |count| {
+            let button = tl::enums::PageButton::Button(tl::types::PageButton {
+                text: plain("Open"),
+                style: None,
+                r#type: tl::enums::InlineButtonType::Callback(tl::types::InlineButtonTypeCallback {
+                    requires_password: false,
+                    data: vec![1],
+                }),
+            });
+            tl::enums::PageBlock::ButtonRow(tl::types::PageBlockButtonRow {
+                align_left: false,
+                align_right: false,
+                align_center: false,
+                buttons: vec![button; count],
+            })
+        };
+        assert_eq!(decode_blocks(vec![row(16)]).partial, None);
+        let clipped = decode_blocks(vec![row(17)]);
+        assert_eq!(clipped.partial, Some(true));
+        let RichMessageBlock::Buttons { buttons } = &clipped.blocks[0] else { panic!() };
+        assert_eq!(buttons.len(), 16);
+        let full_text = tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+            text: plain(&"x".repeat(MAX_TEXT)),
+        });
+        assert_eq!(decode_blocks(vec![full_text, row(1)]).partial, Some(true));
     }
 
     #[test]

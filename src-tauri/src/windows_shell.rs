@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM},
@@ -186,10 +186,7 @@ pub fn set_taskbar_icon_rgba(hwnd: HWND, rgba: &[u8], side: u32) -> Result<()> {
             Some(LPARAM(hicon.0 as isize)),
         );
     }
-    let prev = MAIN_WINDOW_HICON
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .replace(hicon.0 as usize);
+    let prev = MAIN_WINDOW_HICON.lock().replace(hicon.0 as usize);
     if let Some(old_raw) = prev {
         unsafe {
             let _ = DestroyIcon(HICON(old_raw as *mut std::ffi::c_void));
@@ -202,10 +199,7 @@ pub fn clear(hwnd: HWND) {
     if let Ok(store) = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) } {
         clear_properties(&store);
     }
-    let prev = MAIN_WINDOW_HICON
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    let prev = MAIN_WINDOW_HICON.lock().take();
     if let Some(old_raw) = prev {
         unsafe {
             SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(0)));
@@ -342,9 +336,7 @@ pub(crate) fn compute_mute_transition(
 }
 
 pub fn set_recording_system_mute(muted: bool) {
-    let Ok(mut recording) = RECORDING_MUTE_LOCK.lock() else {
-        return;
-    };
+    let mut recording = RECORDING_MUTE_LOCK.lock();
     if muted == recording.is_some() {
         return;
     }

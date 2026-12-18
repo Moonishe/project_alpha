@@ -6,20 +6,22 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{io, thread};
 
+use bytes::Bytes;
 use grammers_mtproto::transport::Transport;
 use grammers_mtproto::{MAX_REQUEST_SIZE, mtp};
 use grammers_mtproto::{MsgId, authentication, connection};
 use grammers_session::updates::UpdatesLike;
-use grammers_tl_types::{self as tl, Deserializable, RemoteCall};
+use grammers_tl_types::{self as tl, Deserializable, Identifiable, RemoteCall};
 use tl::Serializable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, Sleep, sleep_until};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::RpcError;
@@ -66,11 +68,12 @@ pub struct Sender<T: Transport, M: mtp::Mtp> {
     state: connection::State<T, M>,
     requests: Vec<Request>,
     next_ping: Instant,
+    ping_sleep: Pin<Box<Sleep>>,
     pending_ping: Option<(i64, oneshot::Receiver<Result<Vec<u8>, InvocationError>>)>,
 }
 
 struct Request {
-    body: Vec<u8>,
+    body: Bytes,
     state: RequestState,
     result: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
 }
@@ -103,12 +106,14 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     /// It will simply open a new socket connection to the provided address.
     pub async fn connect(transport: T, mtp: M, addr: ServerAddr) -> Result<Self, io::Error> {
         let stream = NetStream::connect(&addr).await?;
+        let next_ping = Instant::now() + PING_DELAY;
         Ok(Self {
             stream,
             addr,
             state: connection::State::new(transport, mtp),
             requests: vec![],
-            next_ping: Instant::now() + PING_DELAY,
+            next_ping,
+            ping_sleep: Box::pin(sleep_until(next_ping)),
             pending_ping: None,
         })
     }
@@ -137,7 +142,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         }
 
         let (tx, rx) = oneshot::channel();
-        self.enqueue_body(body, tx);
+        self.enqueue_body(body.into(), tx);
         self.step_until_receive(rx)
             .await
             .and_then(|vec| R::Return::from_bytes(&vec).map_err(|err| err.into()))
@@ -145,7 +150,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
 
     pub(crate) fn enqueue_body(
         &mut self,
-        body: Vec<u8>,
+        body: Bytes,
         tx: oneshot::Sender<Result<Vec<u8>, InvocationError>>,
     ) {
         assert!(body.len() >= 4);
@@ -188,7 +193,9 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         self.try_fill_write();
 
         let (mut reader, mut writer) = self.stream.split();
-        let sleep = sleep_until(self.next_ping);
+        if self.ping_sleep.deadline() != self.next_ping {
+            self.ping_sleep.as_mut().reset(self.next_ping);
+        }
         let (read, write) = self.state.io_buffers();
 
         trace!(
@@ -205,7 +212,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                     Vec::new()
                 })
             }
-            _ = sleep => {
+            _ = &mut self.ping_sleep => {
                 self.on_ping_timeout().map(|()| Vec::new())
             }
         };
@@ -307,7 +314,8 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                 ping_id,
                 disconnect_delay: NO_PING_DISCONNECT,
             }
-            .to_bytes(),
+            .to_bytes()
+            .into(),
             tx,
         );
         self.next_ping = Instant::now() + PING_DELAY;
@@ -353,28 +361,44 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         msg_id: MsgId,
         update: Vec<u8>,
     ) {
-        match (
-            UpdatesLike::from_bytes(&update),
-            self.peek_request(msg_id).and_then(|request| {
-                tl::functions::messages::SendMessage::from_boxed_bytes(&request.body).ok()
-            }),
-        ) {
-            (
-                Ok(UpdatesLike::Updates(tl::enums::Updates::UpdateShortSentMessage(u))),
-                Some(request),
-            ) => {
-                // As far as I know, UpdateShortSentMessage can only occur from SendMessage.
-                // If that's not the case, new variants with additional requests should be added.
-                updates.push(UpdatesLike::ShortSentMessage { request, update: u })
+        match UpdatesLike::from_bytes(&update) {
+            Ok(UpdatesLike::Updates(tl::enums::Updates::UpdateShortSentMessage(u))) => {
+                let send_req = self.peek_request(msg_id).and_then(|request| {
+                    if request.body.get(..4)
+                        == Some(&tl::functions::messages::SendMessage::CONSTRUCTOR_ID.to_le_bytes())
+                    {
+                        tl::functions::messages::SendMessage::from_boxed_bytes(&request.body).ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(request) = send_req {
+                    // As far as I know, UpdateShortSentMessage can only occur from SendMessage.
+                    // If that's not the case, new variants with additional requests should be added.
+                    updates.push(UpdatesLike::ShortSentMessage { request, update: u });
+                } else {
+                    updates.push(UpdatesLike::Updates(
+                        tl::enums::Updates::UpdateShortSentMessage(u),
+                    ));
+                }
             }
-            (Ok(UpdatesLike::AffectedMessages(affected)), _) => {
+            Ok(UpdatesLike::AffectedMessages(affected)) => {
                 // Check if the original request targeted a channel (e.g. channels.deleteMessages).
                 // If so, the pts belongs to that channel, not the common/user pts sequence.
                 let channel_id = self
                     .peek_request(msg_id)
                     .and_then(|request| {
-                        tl::functions::channels::DeleteMessages::from_boxed_bytes(&request.body)
-                            .ok()
+                        if request.body.get(..4)
+                            == Some(
+                                &tl::functions::channels::DeleteMessages::CONSTRUCTOR_ID
+                                    .to_le_bytes(),
+                            )
+                        {
+                            tl::functions::channels::DeleteMessages::from_boxed_bytes(&request.body)
+                                .ok()
+                        } else {
+                            None
+                        }
                     })
                     .and_then(|request| match request.channel {
                         tl::enums::InputChannel::Channel(c) => Some((c.channel_id, request.id)),
@@ -390,12 +414,12 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                     updates.push(UpdatesLike::AffectedMessages(affected));
                 }
             }
-            (Ok(u), _) => {
+            Ok(u) => {
                 // In the future, we might want to flag "updates produced by the client" somehow.
                 // This would be the starting place to do it.
                 updates.push(u);
             }
-            (Err(e), _) => {
+            Err(e) => {
                 // This shouldn't happen. We just made the request, so they shouldn't be stale.
                 // If the request failed with a failed-to-deserialize error, callers will handle it.
                 warn!("telegram responded with updates that failed to be deserialized: {e}")
@@ -439,7 +463,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     fn process_error(&mut self, error: mtp::RpcResultError) {
         if let Some(req) = self.pop_request(error.msg_id) {
             debug!(error = ?error.error, "got rpc error");
-            let x = req.body.as_slice();
+            let x: &[u8] = &req.body;
             drop(
                 req.result.send(Err(InvocationError::Rpc(
                     RpcError::from(error.error)
@@ -516,7 +540,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
         }
     }
 
-    fn peek_request(&mut self, msg_id: MsgId) -> Option<&Request> {
+    fn peek_request(&self, msg_id: MsgId) -> Option<&Request> {
         self.requests.iter().find(|request| match request.state {
             RequestState::NotSerialized => false,
             RequestState::Serialized(MsgIdPair { msg_id: m, .. }) => m == msg_id,
@@ -593,6 +617,7 @@ pub async fn generate_auth_key<T: Transport>(
         state: sender.state.into_encrypted(auth),
         requests: sender.requests,
         next_ping: sender.next_ping,
+        ping_sleep: sender.ping_sleep,
         pending_ping: sender.pending_ping,
     })
 }

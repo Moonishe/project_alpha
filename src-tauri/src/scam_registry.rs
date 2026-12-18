@@ -6,10 +6,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::error::UiError;
@@ -70,7 +71,7 @@ impl ScamRegistry {
 
     pub fn import_snapshot(&self, raw_json: &str, now_sec: i64) -> Result<ScamRegistryStatus, UiError> {
         let entries = parse_and_validate_snapshot(raw_json)?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         for entry in &entries {
             if !seen.insert(entry.user_id.as_str()) {
                 return Err(UiError::new("SCAM_REGISTRY_DUPLICATE_ID", "Duplicate userId"));
@@ -82,7 +83,7 @@ impl ScamRegistry {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM entries", [])?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO entries (user_id, source_id, evidence_url, expires_at)
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
@@ -167,19 +168,15 @@ impl ScamRegistry {
     /// Releases clean SQLite page-cache pages on the registry connection if open,
     /// then drops the idle connection so it reopens lazily on next access.
     pub fn shrink_memory(&self) {
-        let Ok(mut guard) = self.conn.lock() else {
-            return;
-        };
+        let mut guard = self.conn.lock();
         if let Some(conn) = guard.as_mut() {
             let _ = conn.execute_batch("PRAGMA shrink_memory");
         }
         *guard = None;
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
-        self.conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Option<Connection>> {
+        self.conn.lock()
     }
 
     fn ensure_conn_locked<'a>(
@@ -210,7 +207,7 @@ fn open_and_init(path: &Path) -> Result<Connection, UiError> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -256)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
-    conn.set_prepared_statement_cache_capacity(4);
+    conn.set_prepared_statement_cache_capacity(8);
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
              user_id TEXT PRIMARY KEY,

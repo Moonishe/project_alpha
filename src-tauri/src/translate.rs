@@ -2,17 +2,22 @@
 //! and BYOK LLM providers with multi-key rotation, `<CONTEXT>`, SQLite cache,
 //! and `TranslationEntities` HTML tag preservation).
 
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use grammers_client::tl;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::chats::{entities as tl_to_cache_entities, resolve_peer, with_db};
+#[cfg(test)]
+use crate::chats::with_db;
+use crate::chats::{entities as tl_to_cache_entities, resolve_peer, with_db_async};
 use crate::error::UiError;
 use crate::net::http_client::{client_for_url, log_http_result};
+use crate::rich_message::is_safe_rich_url as is_safe_link_url;
 use crate::settings::{AppSettings, Settings};
 use crate::store::chats::{self as cache, Entity};
 use crate::tg::Telegram;
@@ -113,28 +118,27 @@ fn supported_tag(entity: &Entity) -> Option<(&'static str, Option<String>)> {
         "strike" => Some(("s", None)),
         "code" => Some(("code", None)),
         "pre" => Some(("pre", None)),
+        "quote" => Some(("blockquote", None)),
         "spoiler" => Some(("tg-spoiler", None)),
         "textUrl" => Some(("a", entity.target.clone())),
         _ => None,
     }
 }
 
-fn push_escaped_html(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
+fn push_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        _ => out.push(ch),
     }
 }
 
-fn escape_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    push_escaped_html(&mut out, value);
-    out
+fn push_escaped_html(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        push_escaped_char(out, ch);
+    }
 }
 
 fn snap_utf16_boundary(units: &[u16], idx: usize) -> usize {
@@ -231,7 +235,7 @@ fn entities_to_html_flagged(text: &str, entities: &[Entity]) -> (String, bool) {
                 if ev.tag == "a" {
                     let href = ev.href.as_deref().unwrap_or("");
                     out.push_str("<a href=\"");
-                    out.push_str(&escape_attr(href));
+                    push_escaped_html(&mut out, href);
                     out.push_str("\">");
                 } else {
                     out.push('<');
@@ -254,8 +258,9 @@ fn entities_to_html_flagged(text: &str, entities: &[Entity]) -> (String, bool) {
             .unwrap_or(total)
             .min(total);
         if next_pos > cursor {
-            let slice = String::from_utf16_lossy(&units[cursor..next_pos]);
-            push_escaped_html(&mut out, &slice);
+            for ch in char::decode_utf16(units[cursor..next_pos].iter().copied()) {
+                push_escaped_char(&mut out, ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
             cursor = next_pos;
         } else {
             cursor += 1;
@@ -264,14 +269,14 @@ fn entities_to_html_flagged(text: &str, entities: &[Entity]) -> (String, bool) {
     (out, true)
 }
 
-fn decode_html_entity(token: &str) -> Option<String> {
+fn decode_html_entity(token: &str) -> Option<Cow<'static, str>> {
     match token {
-        "amp" => Some("&".to_owned()),
-        "lt" => Some("<".to_owned()),
-        "gt" => Some(">".to_owned()),
-        "quot" => Some("\"".to_owned()),
-        "apos" => Some("'".to_owned()),
-        "nbsp" => Some(" ".to_owned()),
+        "amp" => Some(Cow::Borrowed("&")),
+        "lt" => Some(Cow::Borrowed("<")),
+        "gt" => Some(Cow::Borrowed(">")),
+        "quot" => Some(Cow::Borrowed("\"")),
+        "apos" => Some(Cow::Borrowed("'")),
+        "nbsp" => Some(Cow::Borrowed(" ")),
         _ => {
             let cp = if let Some(hex) = token.strip_prefix("#x").or_else(|| token.strip_prefix("#X")) {
                 (!hex.is_empty() && hex.len() <= 6)
@@ -284,7 +289,7 @@ fn decode_html_entity(token: &str) -> Option<String> {
             } else {
                 None
             }?;
-            char::from_u32(cp).map(|c| c.to_string())
+            char::from_u32(cp).map(|c| Cow::Owned(c.to_string()))
         }
     }
 }
@@ -318,13 +323,13 @@ fn unescape_html(raw: &str) -> String {
 /// Parses HTML tags emitted by translation engines back into plain text + UTF-16 `Entity` spans.
 pub fn html_to_entities(html: &str) -> (String, Vec<Entity>) {
     struct OpenTag {
-        kind: String,
+        kind: &'static str,
         target: Option<String>,
         utf16_start: usize,
     }
 
     let mut plain = String::with_capacity(html.len());
-    let mut stack = std::collections::HashMap::<&'static str, Vec<OpenTag>>::new();
+    let mut stack = FxHashMap::<&'static str, Vec<OpenTag>>::default();
     let mut out_entities: Vec<Entity> = Vec::new();
     let mut utf16_len = 0usize;
     let mut i = 0usize;
@@ -359,7 +364,7 @@ pub fn html_to_entities(html: &str) -> (String, Vec<Entity>) {
                 if let Some((is_close, kind, target)) = parse_tag(tag_body) {
                     if !is_close {
                         stack.entry(kind).or_default().push(OpenTag {
-                            kind: kind.to_owned(),
+                            kind,
                             target,
                             utf16_start: utf16_len,
                         });
@@ -367,7 +372,7 @@ pub fn html_to_entities(html: &str) -> (String, Vec<Entity>) {
                         let len = utf16_len.saturating_sub(open.utf16_start);
                         if len > 0 {
                             out_entities.push(Entity {
-                                kind: open.kind,
+                                kind: open.kind.to_owned(),
                                 offset: open.utf16_start as i32,
                                 length: len as i32,
                                 target: open.target,
@@ -409,74 +414,61 @@ pub fn html_to_entities(html: &str) -> (String, Vec<Entity>) {
     (plain, out_entities)
 }
 
-fn parse_tag(body: &str) -> Option<(bool, &'static str, Option<String>)> {
-    let trimmed = body.trim();
-    if let Some(close_name) = trimmed.strip_prefix('/') {
-        let name = close_name.trim().to_ascii_lowercase();
-        let kind = match name.as_str() {
-            "b" | "strong" => "bold",
-            "i" | "em" => "italic",
-            "u" => "underline",
-            "s" | "del" | "strike" => "strike",
-            "code" => "code",
-            "pre" => "pre",
-            "tg-spoiler" | "spoiler" => "spoiler",
-            "a" => "textUrl",
-            _ => return None,
-        };
-        return Some((true, kind, None));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let tag_name = lower.split_whitespace().next()?;
-    match tag_name {
-        "b" | "strong" => Some((false, "bold", None)),
-        "i" | "em" => Some((false, "italic", None)),
-        "u" => Some((false, "underline", None)),
-        "s" | "del" | "strike" => Some((false, "strike", None)),
-        "code" => Some((false, "code", None)),
-        "pre" => Some((false, "pre", None)),
-        "tg-spoiler" | "spoiler" => Some((false, "spoiler", None)),
-        "a" => {
-            let href = extract_href(trimmed)
-                .map(|v| unescape_html(&v))
-                .filter(|url| is_safe_link_url(url));
-            Some((false, "textUrl", href))
-        }
-        _ => None,
+fn html_tag_kind(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("b") || name.eq_ignore_ascii_case("strong") {
+        Some("bold")
+    } else if name.eq_ignore_ascii_case("i") || name.eq_ignore_ascii_case("em") {
+        Some("italic")
+    } else if name.eq_ignore_ascii_case("u") {
+        Some("underline")
+    } else if name.eq_ignore_ascii_case("s")
+        || name.eq_ignore_ascii_case("del")
+        || name.eq_ignore_ascii_case("strike")
+    {
+        Some("strike")
+    } else if name.eq_ignore_ascii_case("code") {
+        Some("code")
+    } else if name.eq_ignore_ascii_case("pre") {
+        Some("pre")
+    } else if name.eq_ignore_ascii_case("blockquote") {
+        Some("quote")
+    } else if name.eq_ignore_ascii_case("tg-spoiler") || name.eq_ignore_ascii_case("spoiler") {
+        Some("spoiler")
+    } else if name.eq_ignore_ascii_case("a") {
+        Some("textUrl")
+    } else {
+        None
     }
 }
 
-fn is_safe_link_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
+fn parse_tag(body: &str) -> Option<(bool, &'static str, Option<String>)> {
+    let trimmed = body.trim();
+    if let Some(close_name) = trimmed.strip_prefix('/') {
+        let kind = html_tag_kind(close_name.trim())?;
+        return Some((true, kind, None));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        if trimmed.contains('\\') {
-            return false;
-        }
-        return url::Url::parse(trimmed)
-            .ok()
-            .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
-    }
-    if let Some(rest) = lower.strip_prefix("tg://") {
-        return !rest.is_empty() && rest.chars().any(|c| c.is_ascii_alphanumeric());
-    }
-    if let Some(rest) = lower.strip_prefix("mailto:").or_else(|| lower.strip_prefix("tel:")) {
-        return !rest.is_empty();
-    }
-    false
+    let tag_name = trimmed.split_whitespace().next()?;
+    let kind = html_tag_kind(tag_name)?;
+    let target = if kind == "textUrl" {
+        extract_href(trimmed)
+            .map(|v| unescape_html(&v))
+            .filter(|url| is_safe_link_url(url))
+    } else {
+        None
+    };
+    Some((false, kind, target))
 }
 
 fn extract_href(tag: &str) -> Option<String> {
     let bytes = tag.as_bytes();
-    let lower = tag.to_ascii_lowercase();
     let mut from = 0usize;
-    while let Some(rel) = lower[from..].find("href") {
+    while from + 4 <= bytes.len() {
+        let Some(rel) = bytes[from..]
+            .windows(4)
+            .position(|w| w.eq_ignore_ascii_case(b"href"))
+        else {
+            break;
+        };
         let idx = from + rel;
         let prev_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
         let after = tag[idx + 4..].trim_start();
@@ -537,8 +529,135 @@ fn resolve_source_and_cached(
     } else {
         cache::cached_translation(conn, peer_id, message_id, lang, provider)
             .map_err(UiError::internal)?
+            .filter(|hit| !hit.text.trim().is_empty())
     };
     Ok((msg, hit))
+}
+
+fn finalize_message_translation_in_conn(
+    conn: &mut rusqlite::Connection,
+    peer_id: i64,
+    message_id: i32,
+    original_text: &str,
+    original_entities: &[Entity],
+    lang: &str,
+    cache_provider: &str,
+    cacheable: bool,
+    translated_text: &str,
+    translated_entities: &[Entity],
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let current = cache::get_message_checked(&tx, peer_id, message_id)?;
+    let matches = current
+        .is_some_and(|row| row.text == original_text && row.entities == original_entities);
+    if matches && cacheable {
+        let _ = cache::save_translation(
+            &tx,
+            peer_id,
+            message_id,
+            lang,
+            cache_provider,
+            translated_text,
+            translated_entities,
+            now,
+        );
+    }
+    tx.commit()?;
+    Ok(matches)
+}
+
+fn finish_message_translation(matches: bool) -> Result<(), UiError> {
+    if !matches {
+        return Err(UiError::new(
+            "TRANSLATE_STALE",
+            "сообщение изменилось во время перевода",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn finalize_message_translation(
+    db: &crate::store::Db,
+    peer_id: i64,
+    message_id: i32,
+    original_text: &str,
+    original_entities: &[Entity],
+    lang: &str,
+    cache_provider: &str,
+    cacheable: bool,
+    translated_text: &str,
+    translated_entities: &[Entity],
+    now: i64,
+) -> Result<(), UiError> {
+    let matches = with_db(db, |conn| {
+        finalize_message_translation_in_conn(
+            conn,
+            peer_id,
+            message_id,
+            original_text,
+            original_entities,
+            lang,
+            cache_provider,
+            cacheable,
+            translated_text,
+            translated_entities,
+            now,
+        )
+    })?;
+    finish_message_translation(matches)
+}
+
+async fn finalize_message_translation_async(
+    db: &crate::store::Db,
+    peer_id: i64,
+    message_id: i32,
+    original_text: String,
+    original_entities: Vec<Entity>,
+    lang: String,
+    cache_provider: &'static str,
+    cacheable: bool,
+    translated_text: String,
+    translated_entities: Vec<Entity>,
+    now: i64,
+) -> Result<(), UiError> {
+    let matches = with_db_async(db, move |conn| {
+        finalize_message_translation_in_conn(
+            conn,
+            peer_id,
+            message_id,
+            &original_text,
+            &original_entities,
+            &lang,
+            cache_provider,
+            cacheable,
+            &translated_text,
+            &translated_entities,
+            now,
+        )
+    })
+    .await?;
+    finish_message_translation(matches)
+}
+
+fn cache_provider_key(provider: &str, keep_markdown: bool) -> &'static str {
+    match (provider, keep_markdown) {
+        ("telegram", true) => "v2:telegram:html=true",
+        ("telegram", false) => "v2:telegram:html=false",
+        ("google", true) => "v2:google:html=true",
+        ("google", false) => "v2:google:html=false",
+        ("yandex", true) => "v2:yandex:html=true",
+        ("yandex", false) => "v2:yandex:html=false",
+        ("microsoft", true) => "v2:microsoft:html=true",
+        ("microsoft", false) => "v2:microsoft:html=false",
+        ("deepl", true) => "v2:deepl:html=true",
+        ("deepl", false) => "v2:deepl:html=false",
+        ("llm", true) => "v2:llm:html=true",
+        ("llm", false) => "v2:llm:html=false",
+        _ if keep_markdown => "v2:unknown:html=true",
+        _ => "v2:unknown:html=false",
+    }
 }
 
 pub async fn translate_message(
@@ -551,19 +670,25 @@ pub async fn translate_message(
     force: bool,
 ) -> Result<TranslatedMessage, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let settings = tg.settings.get();
+    let settings = tg.settings.snapshot();
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings)?;
 
-    let cache_provider = format!("v2:{provider}:html={}", settings.translation_keep_markdown);
+    let cache_provider = cache_provider_key(&provider, settings.translation_keep_markdown);
     let cacheable = provider != "llm";
-    let (msg, cached_hit) = {
-        let guard = handles
-            .db
-            .lock()
-            .map_err(|_| UiError::internal("db lock poisoned"))?;
-        resolve_source_and_cached(&guard, peer_id, message_id, &lang, &cache_provider, force || !cacheable)?
-    };
+    let lookup_lang = lang.clone();
+    let should_force = force || !cacheable;
+    let (msg, cached_hit) = with_db_async(&handles.db, move |conn| {
+        Ok(resolve_source_and_cached(
+            conn,
+            peer_id,
+            message_id,
+            &lookup_lang,
+            cache_provider,
+            should_force,
+        ))
+    })
+    .await??;
 
     if let Some(hit) = cached_hit {
         return Ok(TranslatedMessage {
@@ -592,26 +717,20 @@ pub async fn translate_message(
         .await?
     };
 
-    if cacheable {
-        let _ = with_db(&handles.db, |conn| {
-            let tx = conn.unchecked_transaction()?;
-            let current = cache::get_message_checked(&tx, peer_id, message_id)?;
-            if current.is_some_and(|row| row.text == msg.text && row.entities == msg.entities) {
-                cache::save_translation(
-                    &tx,
-                    peer_id,
-                    message_id,
-                    &lang,
-                    &cache_provider,
-                    &translated_text,
-                    &translated_entities,
-                    now_unix(),
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        });
-    }
+    finalize_message_translation_async(
+        &handles.db,
+        peer_id,
+        message_id,
+        msg.text.clone(),
+        msg.entities.clone(),
+        lang.clone(),
+        cache_provider,
+        cacheable,
+        translated_text.clone(),
+        translated_entities.clone(),
+        now_unix(),
+    )
+    .await?;
 
     Ok(TranslatedMessage {
         text: translated_text,
@@ -630,13 +749,14 @@ pub async fn translate_poll(
     target_lang: Option<&str>,
 ) -> Result<TranslatedPoll, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let settings = tg.settings.get();
+    let settings = tg.settings.snapshot();
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(None, &settings)?;
 
-    let msg = with_db(&handles.db, |conn| {
+    let msg = crate::chats::with_db_async(&handles.db, move |conn| {
         cache::get_message_checked(conn, peer_id, message_id)
-    })?
+    })
+    .await?
     .ok_or_else(|| UiError::new("MESSAGE_NOT_FOUND", "опрос не найден в кэше"))?;
     let poll = msg
         .poll
@@ -683,7 +803,7 @@ pub async fn translate_text(
     target_lang: Option<&str>,
     provider_override: Option<&str>,
 ) -> Result<TranslatedMessage, UiError> {
-    let settings = tg.settings.get();
+    let settings = tg.settings.snapshot();
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings)?;
     if text.trim().is_empty() {
@@ -765,7 +885,7 @@ async fn translate_batch_via_telegram(
 ) -> Result<Vec<String>, UiError> {
     let mut non_empty_idx = Vec::new();
     let mut items = Vec::new();
-    let mut results: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
+    let results: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
     for (idx, text) in texts.iter().enumerate() {
         if !text.trim().is_empty() {
             non_empty_idx.push(idx);
@@ -793,8 +913,24 @@ async fn translate_batch_via_telegram(
         .await
         .map_err(|e| UiError::new("TRANSLATE_FAILED", format!("Telegram translate: {e}")))?;
     let tl::enums::messages::TranslatedText::TranslateResult(res) = response;
-    for (idx, item) in non_empty_idx.into_iter().zip(res.result.into_iter()) {
+    assemble_telegram_batch(results, non_empty_idx, res.result)
+}
+
+fn assemble_telegram_batch(
+    mut results: Vec<String>,
+    non_empty_idx: Vec<usize>,
+    items: Vec<tl::enums::TextWithEntities>,
+) -> Result<Vec<String>, UiError> {
+    // Only non-blank fields were sent. Mixing the originals with a short
+    // response would make a partially translated poll look complete.
+    if items.len() != non_empty_idx.len() {
+        return Err(UiError::new("TRANSLATE_PARSE", "Telegram вернул неверное число переводов"));
+    }
+    for (idx, item) in non_empty_idx.into_iter().zip(items) {
         let tl::enums::TextWithEntities::Entities(t) = item;
+        if t.text.trim().is_empty() {
+            return Err(UiError::new("TRANSLATE_EMPTY_RESULT", "Telegram вернул пустой перевод"));
+        }
         results[idx] = t.text;
     }
     Ok(results)
@@ -836,12 +972,15 @@ async fn translate_via_telegram(
         .await
         .map_err(|e| UiError::new("TRANSLATE_FAILED", format!("Telegram translate: {e}")))?;
     let tl::enums::messages::TranslatedText::TranslateResult(res) = response;
-    let first = res
-        .result
-        .into_iter()
-        .next()
-        .ok_or_else(|| UiError::new("TRANSLATE_FAILED", "Telegram вернул пустой перевод"))?;
-    let tl::enums::TextWithEntities::Entities(item) = first;
+    telegram_single(res.result)
+}
+
+fn telegram_single(items: Vec<tl::enums::TextWithEntities>) -> Result<(String, Vec<Entity>), UiError> {
+    let [tl::enums::TextWithEntities::Entities(item)] = items.try_into()
+        .map_err(|_| UiError::new("TRANSLATE_PARSE", "Telegram вернул неверное число переводов"))?;
+    if item.text.trim().is_empty() {
+        return Err(UiError::new("TRANSLATE_EMPTY_RESULT", "Telegram вернул пустой перевод"));
+    }
     let mapped_entities = tl_to_cache_entities(&item.entities);
     Ok((item.text, mapped_entities))
 }
@@ -881,7 +1020,8 @@ async fn translate_external(
         key: Vec<u8>,
         result: tokio::sync::OnceCell<Result<String, UiError>>,
     }
-    use std::sync::{Arc, Mutex, Weak};
+    use parking_lot::Mutex;
+    use std::sync::{Arc, Weak};
     static FLIGHTS: Mutex<Vec<Weak<Flight>>> = Mutex::new(Vec::new());
 
     let key = serde_json::to_vec(&(
@@ -901,7 +1041,7 @@ async fn translate_external(
     ))
     .map_err(UiError::internal)?;
     let flight = {
-        let mut flights = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flights = FLIGHTS.lock();
         flights.retain(|f| f.strong_count() != 0);
         if let Some(f) = flights.iter().filter_map(Weak::upgrade).find(|f| f.key == key) {
             f
@@ -928,7 +1068,7 @@ async fn translate_external(
         raw_out
     };
     let (out_text, out_entities) = if use_html {
-        let allowed: std::collections::HashSet<&str> = entities.iter()
+        let allowed: FxHashSet<&str> = entities.iter()
             .filter(|e| e.kind == "textUrl" && e.offset >= 0 && e.length > 0)
             .filter_map(|e| e.target.as_deref())
             .filter(|url| is_safe_link_url(url))
@@ -947,6 +1087,27 @@ async fn translate_external(
         ));
     }
     Ok((out_text, out_entities))
+}
+
+fn google_segments(val: &serde_json::Value) -> Result<String, UiError> {
+    let Some(arr) = val.get(0).and_then(|v| v.as_array()) else {
+        return Err(UiError::new("TRANSLATE_PARSE", "неожиданный ответ Google"));
+    };
+    let mut joined = String::new();
+    for chunk in arr {
+        let part = chunk.get(0).and_then(|s| s.as_str())
+            .ok_or_else(|| UiError::new("TRANSLATE_PARSE", "Google вернул неполный перевод"))?;
+        if part.trim().is_empty()
+            && chunk.get(1).and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(UiError::new("TRANSLATE_PARSE", "Google пропустил фрагмент перевода"));
+        }
+        joined.push_str(part);
+    }
+    if joined.trim().is_empty() {
+        return Err(UiError::new("TRANSLATE_EMPTY_RESULT", "Google вернул пустой перевод"));
+    }
+    Ok(joined)
 }
 
 async fn translate_google(
@@ -978,16 +1139,7 @@ async fn translate_google(
                 return Err(UiError::new("TRANSLATE_HTTP", format!("Google HTTP {status}")));
             }
             let val = bounded_json(r).await?;
-            let Some(arr) = val.get(0).and_then(|v| v.as_array()) else {
-                return Err(UiError::new("TRANSLATE_PARSE", "неожиданный ответ Google"));
-            };
-            let mut joined = String::new();
-            for chunk in arr {
-                if let Some(part) = chunk.get(0).and_then(|s| s.as_str()) {
-                    joined.push_str(part);
-                }
-            }
-            Ok(joined)
+            google_segments(&val)
         }
         Err(e) => {
             log_http_result(
@@ -1400,21 +1552,6 @@ async fn translate_llm(
     html: bool,
     context_lines: &[(String, String)],
 ) -> Result<String, UiError> {
-    let keys = split_api_keys(&settings.llm_api_keys);
-    let ordered = pick_rotated_order(&keys, &LLM_KEY_CURSOR);
-    let (endpoint_or_base, model, is_gemini) = resolve_llm_endpoint_and_model(settings)?;
-    if ordered.is_empty() && !settings.llm_provider.trim().eq_ignore_ascii_case("custom") {
-        return Err(UiError::new(
-            "TRANSLATE_KEY_MISSING",
-            "укажите хотя бы один API-ключ LLM в настройках переводчика",
-        ));
-    }
-    let key_candidates: Vec<Option<String>> = if ordered.is_empty() {
-        vec![None]
-    } else {
-        ordered.into_iter().map(Some).collect()
-    };
-
     let sys = if settings.llm_system_prompt.trim().is_empty() {
         format!(
             "You are a concise translator. Translate the user message cleanly into `{lang}`. Preserve all HTML formatting tags (<b>, <i>, <u>, <s>, <code>, <pre>, <tg-spoiler>, <a href=...>) verbatim without adding commentary."
@@ -1440,6 +1577,34 @@ async fn translate_llm(
         user_prompt.push_str("Translate (preserve HTML tags):\n");
     }
     user_prompt.push_str(text);
+
+    llm_text_request(settings_store, settings, &sys, &user_prompt, || Ok(())).await
+}
+
+/// Shared transport for explicitly requested text operations. Keeps URL/DNS
+/// pinning, proxy routing, response bounds and key rotation in one place.
+pub(crate) async fn llm_text_request(
+    settings_store: &Settings,
+    settings: &AppSettings,
+    sys: &str,
+    user_prompt: &str,
+    guard: impl Fn() -> Result<(), UiError> + Send + Sync,
+) -> Result<String, UiError> {
+    if !settings_store.network_allowed() {
+        return Err(UiError::new("SETTINGS_UNAVAILABLE", "Сетевые запросы отключены"));
+    }
+    guard()?;
+    let keys = split_api_keys(&settings.llm_api_keys);
+    let ordered = pick_rotated_order(&keys, &LLM_KEY_CURSOR);
+    let (endpoint_or_base, model, is_gemini) = resolve_llm_endpoint_and_model(settings)?;
+    if ordered.is_empty() && !settings.llm_provider.trim().eq_ignore_ascii_case("custom") {
+        return Err(UiError::new("TRANSLATE_KEY_MISSING", "Укажите API-ключ LLM в настройках переводчика"));
+    }
+    let key_candidates: Vec<Option<String>> = if ordered.is_empty() {
+        vec![None]
+    } else {
+        ordered.into_iter().map(Some).collect()
+    };
 
     let temp = (settings.llm_temperature_tenths.min(20) as f32) / 10.0;
     let url = if is_gemini {
@@ -1504,6 +1669,12 @@ async fn translate_llm(
 
     let mut last_err = UiError::new("TRANSLATE_FAILED", "LLM не вернул перевод");
     for key in key_candidates {
+        // DNS/client setup and prior attempts can yield. Recheck immediately
+        // before sending any user text, including key-rotation retries.
+        if !settings_store.network_allowed() {
+            return Err(UiError::new("SETTINGS_UNAVAILABLE", "Сетевые запросы отключены"));
+        }
+        guard()?;
         let started = Instant::now();
         let req = if is_gemini {
             let body = serde_json::json!({
@@ -1625,6 +1796,22 @@ mod tests {
     }
 
     #[test]
+    fn translation_preserves_quotes_across_utf16_spans_and_nested_formatting() {
+        let input = "🌐 Привет";
+        let entities = vec![
+            Entity { kind: "quote".into(), offset: 0, length: 9, target: None },
+            Entity { kind: "bold".into(), offset: 3, length: 6, target: None },
+        ];
+        let html = entities_to_html(input, &entities);
+        assert_eq!(html, "<blockquote>🌐 <b>Привет</b></blockquote>");
+        assert_eq!(html_to_entities(&html), (input.to_owned(), entities));
+        let (text, translated) = html_to_entities("<BLOCKQUOTE>🌐 Hi</BLOCKQUOTE>");
+        assert_eq!(text, "🌐 Hi");
+        assert_eq!(translated[0].kind, "quote");
+        assert_eq!(translated[0].length, 5);
+    }
+
+    #[test]
     fn key_rotation_cycles_round_robin() {
         let cursor = AtomicUsize::new(0);
         let keys = vec!["k1".into(), "k2".into(), "k3".into()];
@@ -1669,6 +1856,61 @@ mod tests {
         assert_eq!(strip_llm_code_fences("```html\n<b>Ok</b>\n```"), "<b>Ok</b>");
     }
 
+    fn translated_parts(parts: &[&str]) -> Vec<tl::enums::TextWithEntities> {
+        parts.iter().map(|s| tl::enums::TextWithEntities::Entities(
+            tl::types::TextWithEntities { text: s.to_string(), entities: Vec::new() },
+        )).collect()
+    }
+
+    #[test]
+    fn telegram_poll_requires_every_nonempty_input_in_original_order() {
+        let translate = |values: &[&str]| assemble_telegram_batch(
+            vec!["Question".into(), " ".into(), "Answer".into(), "Solution".into()],
+            vec![0, 2, 3],
+            translated_parts(values),
+        );
+        assert_eq!(translate(&["Вопрос", "Ответ", "Решение"]).unwrap(), ["Вопрос", " ", "Ответ", "Решение"]);
+        for invalid in [vec!["Вопрос"], vec!["Вопрос", "  ", "Ответ"], vec!["Вопрос", "Ответ", "Решение", "Лишнее"]] {
+            assert!(translate(&invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn telegram_single_rejects_blank_or_extra_results() {
+        assert_eq!(telegram_single(translated_parts(&["Ответ"])).unwrap().0, "Ответ");
+        for invalid in [vec![], vec!["   "], vec!["Один", "Два"]] {
+            assert!(telegram_single(translated_parts(&invalid)).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn google_does_not_silently_drop_a_missing_segment() {
+        let good = serde_json::json!([[["Про", "For"], ["верка", "mat"]]]);
+        assert_eq!(google_segments(&good).unwrap(), "Проверка");
+        let bad = serde_json::json!([[["Начало.", "Start."], [null, "Body."], ["Конец.", "End."]]]);
+        assert!(google_segments(&bad).is_err());
+        assert!(google_segments(&serde_json::json!([[]])).is_err());
+        assert!(google_segments(&serde_json::json!([[["А"], [" ", "B"]]])).is_err());
+        let multiline = serde_json::json!([[["А"], ["\n", "\n"], ["Б"]]]);
+        assert_eq!(google_segments(&multiline).unwrap(), "А\nБ");
+    }
+
+    #[test]
+    fn blank_cached_translation_is_a_miss() {
+        let db = crate::store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted)
+             VALUES (42, 7, 42, 'Alice', 100, 'Hello', 'text', 0, 0, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0)",
+            [],
+        ).unwrap();
+        let lookup = || resolve_source_and_cached(&conn, 42, 7, "ru", "telegram", false).unwrap().1;
+        cache::save_translation(&conn, 42, 7, "ru", "telegram", "   ", &[], 123).unwrap();
+        assert!(lookup().is_none());
+        cache::save_translation(&conn, 42, 7, "ru", "telegram", "Привет", &[], 124).unwrap();
+        assert_eq!(lookup().unwrap().text, "Привет");
+    }
+
     #[test]
     fn orphan_translation_cache_is_never_served_for_missing_message() {
         let db = crate::store::open(":memory:").unwrap();
@@ -1677,6 +1919,56 @@ mod tests {
         cache::save_translation(&conn, 7, 99, "ru", "google", "сиротский перевод", &[], 123).unwrap();
         let err = resolve_source_and_cached(&conn, 7, 99, "ru", "google", false).unwrap_err();
         assert_eq!(err.code, "MESSAGE_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn llm_guard_rechecks_permission_before_first_send_and_key_retry() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for allowed_checks in [1, 2] {
+            let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let port = listener.local_addr().unwrap().port();
+            let server_listener = Arc::clone(&listener);
+            let server = tokio::spawn(async move {
+                if allowed_checks == 1 { return; }
+                let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), server_listener.accept()).await.unwrap().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let header_end = loop {
+                    let size = socket.read(&mut buffer).await.unwrap();
+                    assert!(size > 0);
+                    request.extend_from_slice(&buffer[..size]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") { break end + 4; }
+                };
+                let content_length = String::from_utf8_lossy(&request[..header_end]).lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                }).unwrap_or(0);
+                while request.len() < header_end + content_length {
+                    let size = socket.read(&mut buffer).await.unwrap();
+                    assert!(size > 0);
+                    request.extend_from_slice(&buffer[..size]);
+                }
+                socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+            });
+            let path = std::env::temp_dir().join(format!("alpha-llm-guard-{}-{port}", std::process::id()));
+            let settings_store = Settings::new(path);
+            let mut app = AppSettings::default();
+            app.llm_provider = "custom".into();
+            app.llm_base_url = format!("http://127.0.0.1:{port}/v1");
+            app.llm_model = "local-test".into();
+            app.llm_api_keys = "local-test-a,local-test-b".into();
+            let checks = AtomicUsize::new(0);
+            let result = llm_text_request(&settings_store, &app, "Edit text", "Draft", || {
+                if checks.fetch_add(1, Ordering::SeqCst) < allowed_checks { Ok(()) }
+                else { Err(UiError::new("AI_DISABLED", "disabled while preparing request")) }
+            }).await;
+            assert_eq!(result.unwrap_err().code, "AI_DISABLED");
+            assert_eq!(checks.load(Ordering::SeqCst), allowed_checks + 1);
+            server.await.unwrap();
+            // No first request after setup revocation; no second request after a 429.
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -1797,5 +2089,78 @@ mod tests {
         assert!(!is_safe_link_url("tg://"));
         assert!(!is_safe_link_url("mailto:"));
         assert!(!is_safe_link_url("tel:"));
+    }
+
+    #[test]
+    fn finalize_message_translation_rejects_edited_source_for_both_cacheable_and_llm() {
+        let db = crate::store::open(":memory:").unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO messages (peer_id, id, sender_id, sender_name, date, text, kind, outgoing, edited, image_w, image_h, file_name, file_size, playable, reactions, entities, duration, ephemeral, deleted)
+                 VALUES (42, 7, 42, 'Alice', 100, 'After edit', 'text', 0, 1, 0, 0, '', 0, 0, '[]', '[]', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Cacheable provider: edited text -> TRANSLATE_STALE and no cache write.
+        let err = finalize_message_translation(
+            &db,
+            42,
+            7,
+            "Before edit",
+            &[],
+            "ru",
+            "v2:google:html=true",
+            true,
+            "До правки",
+            &[],
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "TRANSLATE_STALE");
+        {
+            let conn = db.lock().unwrap();
+            assert!(cache::cached_translation(&conn, 42, 7, "ru", "v2:google:html=true").unwrap().is_none());
+        }
+
+        // Uncached LLM provider: entity-only edit still returns TRANSLATE_STALE.
+        let orig_ent = vec![Entity { kind: "bold".into(), offset: 0, length: 5, target: None }];
+        let llm_err = finalize_message_translation(
+            &db,
+            42,
+            7,
+            "After edit",
+            &orig_ent,
+            "ru",
+            "v2:llm:html=true",
+            false,
+            "После правки",
+            &[],
+            201,
+        )
+        .unwrap_err();
+        assert_eq!(llm_err.code, "TRANSLATE_STALE");
+
+        // Unchanged source succeeds and caches only when cacheable=true.
+        finalize_message_translation(
+            &db,
+            42,
+            7,
+            "After edit",
+            &[],
+            "ru",
+            "v2:llm:html=true",
+            false,
+            "После правки",
+            &[],
+            202,
+        )
+        .unwrap();
+        {
+            let conn = db.lock().unwrap();
+            assert!(cache::cached_translation(&conn, 42, 7, "ru", "v2:llm:html=true").unwrap().is_none());
+        }
     }
 }

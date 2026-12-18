@@ -1,45 +1,215 @@
 //! The single local SQLite database: the Telegram session and the cache of
 //! dialogs and messages share one connection.
 
+pub mod auto_mute;
 pub mod chats;
 pub mod session;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError, TryLockResult};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-/// One connection shared by everything that touches the database. SQLite
-/// serializes writers anyway, and one connection keeps one page cache.
-pub type Db = Arc<Mutex<Connection>>;
+/// One account-local SQLite handle: one serialized writer/session connection
+/// plus two read-only connections for long scans and independent cache reads.
+/// The writer remains exposed through `lock`/`try_lock` for existing mutation
+/// and transaction paths. Readers must opt in through `with_read` so a write
+/// can never accidentally run against a read-only handle.
+pub type Db = Arc<Database>;
 
-const SCHEMA_VERSION: i64 = 42;
+const READER_COUNT: usize = 2;
+const OPTIMIZE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+pub struct Database {
+    writer: Mutex<Connection>,
+    readers: Option<[Mutex<Connection>; READER_COUNT]>,
+    next_reader: AtomicUsize,
+    last_optimize: AtomicU64,
+}
+
+impl Database {
+    /// Backward-compatible access to the serialized write/session connection.
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, Connection>> {
+        self.writer.lock()
+    }
+
+    /// Backward-compatible non-blocking access to the write/session connection.
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, Connection>> {
+        self.writer.try_lock()
+    }
+
+    /// A comparable revision for the account database. `data_version` is
+    /// meaningful only on the same connection, so sample it from the single
+    /// writer connection every time. `total_changes` catches commits made on
+    /// that writer; `data_version` catches commits made through any other
+    /// SQLite connection (such as a short-lived maintenance handle).
+    pub(crate) fn change_revision(&self) -> rusqlite::Result<(i64, u64)> {
+        let conn = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let external = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok((external, conn.total_changes()))
+    }
+
+    /// Run a query on one of the read-only WAL connections. Concurrent calls
+    /// are distributed round-robin and may use both connections at once. If
+    /// both are busy, wait for the next slot; memory databases and `open_light`
+    /// intentionally have no pool and use their single connection instead.
+    /// Each closure runs in one read transaction so multiple SELECTs observe
+    /// the same WAL snapshot while a writer commits concurrently.
+    pub fn with_read<T>(
+        &self,
+        run: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, crate::error::UiError> {
+        let Some(readers) = &self.readers else {
+            let conn = self
+                .writer
+                .lock()
+                .map_err(crate::error::UiError::internal)?;
+            let tx = conn.unchecked_transaction()?;
+            let result = run(&tx)?;
+            tx.commit()?;
+            return Ok(result);
+        };
+
+        let first = self.next_reader.fetch_add(1, Ordering::Relaxed) % READER_COUNT;
+        let mut poisoned = None;
+        for offset in 0..READER_COUNT {
+            match readers[(first + offset) % READER_COUNT].try_lock() {
+                Ok(conn) => {
+                    let tx = conn.unchecked_transaction()?;
+                    let result = run(&tx)?;
+                    tx.commit()?;
+                    return Ok(result);
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(err)) => poisoned = Some(err),
+            }
+        }
+        if let Some(err) = poisoned {
+            return Err(crate::error::UiError::internal(err));
+        }
+        let conn = readers[first]
+            .lock()
+            .map_err(crate::error::UiError::internal)?;
+        let tx = conn.unchecked_transaction()?;
+        let result = run(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// `shrink_dbs` runs from the blocking pool after the periodic WAL
+    /// checkpoint. Refresh planner statistics at most once a day, and skip if
+    /// foreground work owns the writer connection.
+    fn maybe_optimize_writer(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let last = self.last_optimize.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < OPTIMIZE_INTERVAL_SECS {
+            return;
+        }
+        let Ok(conn) = self.writer.try_lock() else {
+            return;
+        };
+        if self
+            .last_optimize
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Err(err) = conn.execute_batch("PRAGMA optimize") {
+            let _ = self.last_optimize.compare_exchange(
+                now,
+                last,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            tracing::debug!("SQLite periodic PRAGMA optimize skipped: {err}");
+        }
+    }
+
+    fn shrink_idle_connections(&self) {
+        self.maybe_optimize_writer();
+        if let Ok(conn) = self.writer.try_lock() {
+            conn.flush_prepared_statement_cache();
+            if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
+                tracing::debug!("shrink_dbs: writer shrink_memory failed: {err}");
+            }
+        }
+        if let Some(readers) = &self.readers {
+            for reader in readers {
+                if let Ok(conn) = reader.try_lock() {
+                    conn.flush_prepared_statement_cache();
+                    if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
+                        tracing::debug!("shrink_dbs: reader shrink_memory failed: {err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wrap_db(writer: Connection, readers: Option<[Connection; READER_COUNT]>) -> Db {
+    Arc::new(Database {
+        writer: Mutex::new(writer),
+        readers: readers.map(|[first, second]| [Mutex::new(first), Mutex::new(second)]),
+        next_reader: AtomicUsize::new(0),
+        last_optimize: AtomicU64::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        ),
+    })
+}
+
+/// `SELECT`-only counterpart to `chats::with_db_async`. It routes the closure
+/// to the account's independent read-only WAL connections.
+pub async fn with_db_read_async<T, F>(db: &Db, run: F) -> Result<T, crate::error::UiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+{
+    let db = Arc::clone(db);
+    tokio::task::spawn_blocking(move || db.with_read(run))
+        .await
+        .map_err(crate::error::UiError::internal)?
+}
+
+const SCHEMA_VERSION: i64 = 49;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
     let mut conn = match connect(path) {
         Ok(conn) => match health(&conn) {
             Ok(Health::Healthy) => conn,
-            Ok(Health::Corrupt) => return recover_with_fs(path, Some(conn), &NativeFs).map(wrap_db),
-            Err(err) if confirmed_corruption(&err) => {
-                return recover_with_fs(path, Some(conn), &NativeFs).map(wrap_db);
-            }
+            Ok(Health::Corrupt) => recover_with_fs(path, Some(conn), &NativeFs)?,
+            Err(err) if confirmed_corruption(&err) => recover_with_fs(path, Some(conn), &NativeFs)?,
             Err(err) => return Err(err),
         },
-        Err(err) if confirmed_corruption(&err) => {
-            return recover_with_fs(path, None, &NativeFs).map(wrap_db);
-        }
+        Err(err) if confirmed_corruption(&err) => recover_with_fs(path, None, &NativeFs)?,
         // Busy/locked/I/O errors are not evidence of corruption. In
         // particular, never turn a transient failure into destructive repair.
         Err(err) => return Err(err),
     };
     migrate(&mut conn)?;
-    Ok(wrap_db(conn))
-}
-
-fn wrap_db(conn: Connection) -> Db {
-    Arc::new(Mutex::new(conn))
+    // On a fresh connection, 0x10002 asks SQLite to consider all tables even
+    // before query history has accumulated on this connection.
+    if let Err(error) = conn.execute_batch("PRAGMA optimize=0x10002") {
+        // Planner statistics maintenance is opportunistic and should never
+        // prevent an otherwise healthy account database from opening.
+        tracing::debug!("SQLite PRAGMA optimize=0x10002 skipped: {error}");
+    }
+    // SQLite :memory: databases are scoped to one connection, so duplicate
+    // readers would see an empty database. Keep them on the writer instead.
+    let readers = if path == Path::new(":memory:") || conn.path().unwrap_or_default().is_empty() {
+        None
+    } else {
+        Some([connect_reader(path)?, connect_reader(path)?])
+    };
+    Ok(wrap_db(conn, readers))
 }
 
 /// Opens a database for read-only counters. No CREATE flag, no WAL/journal
@@ -49,8 +219,19 @@ pub fn open_light(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let conn = Connection::open_with_flags(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.pragma_update(None, "cache_size", -128)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.set_prepared_statement_cache_capacity(4);
-    Ok(wrap_db(conn))
+    Ok(wrap_db(conn, None))
+}
+
+fn connect_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "cache_size", -512)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.set_prepared_statement_cache_capacity(128);
+    Ok(conn)
 }
 
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
@@ -67,9 +248,9 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // checkpoint/truncation, and mmap stays disabled at its default 0.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "journal_size_limit", 4194304)?;
-    // The hot statement set outgrew rusqlite's default 16-entry cache;
-    // a bigger cache avoids LRU churn and re-preparation on every call.
-    conn.set_prepared_statement_cache_capacity(64);
+    // The hot statement set (~196 sites) outgrew rusqlite's 64-entry cache;
+    // 256 avoids LRU churn and re-preparation on every call.
+    conn.set_prepared_statement_cache_capacity(256);
     Ok(conn)
 }
 
@@ -82,18 +263,7 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
 /// runs (lock order inner -> Db, never inverted).
 pub fn shrink_dbs(dbs: &[Db]) {
     for db in dbs {
-        let conn = match db.try_lock() {
-            Ok(conn) => conn,
-            Err(std::sync::TryLockError::WouldBlock) => continue,
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                tracing::debug!("shrink_dbs: connection mutex poisoned, skipped");
-                continue;
-            }
-        };
-        conn.flush_prepared_statement_cache();
-        if let Err(err) = conn.execute_batch("PRAGMA shrink_memory") {
-            tracing::debug!("shrink_dbs: shrink_memory failed: {err}");
-        }
+        db.shrink_idle_connections();
     }
 }
 
@@ -126,10 +296,16 @@ fn is_healthy(conn: &Connection) -> bool {
 fn confirmed_corruption(error: &rusqlite::Error) -> bool {
     match error {
         rusqlite::Error::SqliteFailure(error, _) => {
-            matches!(error.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            matches!(
+                error.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            )
         }
         rusqlite::Error::SqlInputError { error, .. } => {
-            matches!(error.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            matches!(
+                error.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            )
         }
         _ => false,
     }
@@ -222,7 +398,10 @@ fn unique_sidecar(path: &Path, label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    sidecar(path, &format!(".{label}-{}-{nanos}-{sequence}", std::process::id()))
+    sidecar(
+        path,
+        &format!(".{label}-{}-{nanos}-{sequence}", std::process::id()),
+    )
 }
 
 struct DurableBackup {
@@ -239,7 +418,10 @@ fn durable_backup(path: &Path, fs: &dyn RecoveryFs) -> rusqlite::Result<DurableB
         if main.is_dir() {
             return Err(io_error(
                 "database backup destination is a directory",
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, main.display().to_string()),
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    main.display().to_string(),
+                ),
             ));
         }
         if !main.exists() {
@@ -283,7 +465,7 @@ fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
 /// Session/auth state plus every durable local-only capability. Live messages
 /// are refetchable, but deleted/preserved rows are not; dialogs are retained
 /// because older schemas carry removed/ghost/local-pin state only in that row.
-const SALVAGE_QUERIES: [(&str, &str); 20] = [
+const SALVAGE_QUERIES: [(&str, &str); 22] = [
     ("dc_home", "SELECT * FROM dc_home"),
     ("dc_option", "SELECT * FROM dc_option"),
     ("peer_info", "SELECT * FROM peer_info"),
@@ -303,11 +485,16 @@ const SALVAGE_QUERIES: [(&str, &str); 20] = [
     ("read_receipts", "SELECT * FROM read_receipts"),
     ("last_seen", "SELECT * FROM last_seen"),
     ("ghost_exceptions", "SELECT * FROM ghost_exceptions"),
-    ("ghost_typing_exceptions", "SELECT * FROM ghost_typing_exceptions"),
+    (
+        "ghost_typing_exceptions",
+        "SELECT * FROM ghost_typing_exceptions",
+    ),
     ("ghost_read_peers", "SELECT * FROM ghost_read_peers"),
     ("local_pins", "SELECT * FROM local_pins"),
     ("local_message_pins", "SELECT * FROM local_message_pins"),
     ("local_channels", "SELECT * FROM local_channels"),
+    ("local_channel_unread", "SELECT * FROM local_channel_unread"),
+    ("peer_purge_holds", "SELECT * FROM peer_purge_holds"),
     ("outgoing_queue", "SELECT * FROM outgoing_queue"),
     ("peer_export_policy", "SELECT * FROM peer_export_policy"),
 ];
@@ -331,6 +518,17 @@ fn missing_schema_item(error: &rusqlite::Error, prefix: &str) -> bool {
     }
 }
 
+const FILL_DIALOG_ORIGIN: &str = "UPDATE dialogs SET (last_sender_id, last_reply_to_id) = (
+    SELECT sender_id, reply_to_id FROM messages
+    WHERE peer_id = dialogs.peer_id AND id = dialogs.last_id
+) WHERE last_id > 0;";
+const FILL_MUTE_UNTIL: &str =
+    "UPDATE dialogs SET mute_until = 2147483647 WHERE muted = 1 AND mute_until = 0;";
+const FILL_SERVER_PIN: &str =
+    "UPDATE dialogs SET server_pinned = 1 WHERE pinned = 1 AND local_pin_order = 0;";
+const FILL_CHANNEL_SYNCED: &str =
+    "UPDATE local_channels SET initial_synced = 1 WHERE last_msg_id > 0;";
+
 fn quoted_columns(columns: &[String]) -> String {
     columns
         .iter()
@@ -346,6 +544,9 @@ fn quoted_columns(columns: &[String]) -> String {
 /// fatal and rolls back the entire staged generation.
 fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Result<()> {
     let tx = target.transaction()?;
+    // Recovery creates the current schema before copying rows. Repeat the
+    // data portions of older migrations only for absent source columns.
+    let mut backfills = Vec::new();
     let mut row_buf: Vec<rusqlite::types::Value> = Vec::new();
     for (table, query) in SALVAGE_QUERIES {
         let mut read_stmt = match source.prepare(query) {
@@ -363,16 +564,27 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
         if column_count == 0 {
             continue;
         }
-        let columns: Vec<String> = read_stmt
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let columns: Vec<String> = read_stmt.column_names().map(str::to_owned).collect();
         let mut rows = match read_stmt.query([]) {
             Ok(rows) => rows,
             Err(error) if corrupt_source(&error) => continue,
             Err(error) => return Err(error),
         };
+        let missing = |name: &str| !columns.iter().any(|col| col == name);
+        if table == "dialogs" {
+            if !missing("last_id") && missing("last_sender_id") && missing("last_reply_to_id") {
+                backfills.push(FILL_DIALOG_ORIGIN);
+            }
+            if !missing("muted") && missing("mute_until") {
+                backfills.push(FILL_MUTE_UNTIL);
+            }
+            if !missing("pinned") && missing("server_pinned") {
+                backfills.push(FILL_SERVER_PIN);
+            }
+        } else if table == "local_channels" && !missing("last_msg_id") && missing("initial_synced")
+        {
+            backfills.push(FILL_CHANNEL_SYNCED);
+        }
         let quoted = quoted_columns(&columns);
         let marks = vec!["?"; column_count].join(", ");
         let sql = format!("INSERT OR REPLACE INTO {table} ({quoted}) VALUES ({marks})");
@@ -404,7 +616,7 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
                             rusqlite::types::ValueRef::Text(bytes) => {
                                 let Ok(text) = std::str::from_utf8(bytes) else {
                                     tracing::warn!(
-                                        "salvage of {table} stopped after {count} readable rows: invalid UTF-8"
+                                        "skipping one {table} row during salvage: invalid UTF-8"
                                     );
                                     row_ok = false;
                                     break;
@@ -414,7 +626,9 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
                         }
                     }
                     if !row_ok {
-                        break;
+                        // A bad text value is local to this row. SQLite still
+                        // has a valid cursor for the rest of the table.
+                        continue;
                     }
                     let stmt = match insert_stmt.as_mut() {
                         Some(stmt) => stmt,
@@ -426,13 +640,15 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
                 Ok(None) => break,
                 Err(err) if !corrupt_source(&err) => return Err(err),
                 Err(err) => {
-                    tracing::warn!(
-                        "salvage of {table} stopped after {count} readable rows: {err}"
-                    );
+                    tracing::warn!("salvage of {table} stopped after {count} readable rows: {err}");
                     break;
                 }
             }
         }
+    }
+    // Dialog origins depend on messages, which are copied after dialogs.
+    for sql in backfills {
+        tx.execute_batch(sql)?;
     }
     tx.commit()
 }
@@ -564,7 +780,13 @@ fn recover_with_fs(
             "replacement database failed its health check",
         ));
     }
-    log(path, &format!("rebuilt from staged recovery; backup: {}", backup.main.display()));
+    log(
+        path,
+        &format!(
+            "rebuilt from staged recovery; backup: {}",
+            backup.main.display()
+        ),
+    );
     Ok(conn)
 }
 
@@ -636,9 +858,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // user deleted the chat on the server, so a full dialog resync
         // (`save_dialogs` with `preserve_removed`) can spare them while
         // still replacing every normal row.
-        tx.execute_batch(
-            "ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;",
-        )?;
+        tx.execute_batch("ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;")?;
     }
     if version < 17 {
         // Account-wide deletion lookups (`WHERE id = ? AND peer_id > ceiling`)
@@ -653,9 +873,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         // Ghost mode: the server never learns the chat was read, so its
         // dialog pages keep reporting unread. `ghost_read` marks the chats
         // whose local zero is the truth, until a new message arrives.
-        tx.execute_batch(
-            "ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0;",
-        )?;
+        tx.execute_batch("ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0;")?;
     }
     if version < 19 {
         // AyuMode spy suite: when the other side read our messages
@@ -789,9 +1007,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             )?;
         }
         if !columns.iter().any(|name| name == "reply_markup_json") {
-            tx.execute_batch(
-                "ALTER TABLE messages ADD COLUMN reply_markup_json TEXT;",
-            )?;
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN reply_markup_json TEXT;")?;
         }
     }
     if version < 27 {
@@ -865,12 +1081,9 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         if needs_origin {
             tx.execute_batch(
                 "ALTER TABLE dialogs ADD COLUMN last_sender_id INTEGER;
-                 ALTER TABLE dialogs ADD COLUMN last_reply_to_id INTEGER;
-                 UPDATE dialogs SET (last_sender_id, last_reply_to_id) = (
-                     SELECT sender_id, reply_to_id FROM messages
-                     WHERE peer_id = dialogs.peer_id AND id = dialogs.last_id
-                 ) WHERE last_id > 0;",
+                 ALTER TABLE dialogs ADD COLUMN last_reply_to_id INTEGER;",
             )?;
+            tx.execute_batch(FILL_DIALOG_ORIGIN)?;
         }
     }
     if version < 35 {
@@ -1011,15 +1224,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             }
             if !dialog_cols.iter().any(|c| c == "mute_until") {
                 tx.execute_batch(
-                    "ALTER TABLE dialogs ADD COLUMN mute_until INTEGER NOT NULL DEFAULT 0;
-                     UPDATE dialogs SET mute_until = 2147483647 WHERE muted = 1 AND mute_until = 0;",
+                    "ALTER TABLE dialogs ADD COLUMN mute_until INTEGER NOT NULL DEFAULT 0;",
                 )?;
+                tx.execute_batch(FILL_MUTE_UNTIL)?;
             }
             if !dialog_cols.iter().any(|c| c == "server_pinned") {
                 tx.execute_batch(
-                    "ALTER TABLE dialogs ADD COLUMN server_pinned INTEGER NOT NULL DEFAULT 0;
-                     UPDATE dialogs SET server_pinned = 1 WHERE pinned = 1 AND local_pin_order = 0;",
+                    "ALTER TABLE dialogs ADD COLUMN server_pinned INTEGER NOT NULL DEFAULT 0;",
                 )?;
+                tx.execute_batch(FILL_SERVER_PIN)?;
             }
             if !dialog_cols.iter().any(|c| c == "server_pin_order") {
                 tx.execute_batch(
@@ -1040,9 +1253,9 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             )?;
             if !has_initial_synced {
                 tx.execute_batch(
-                    "ALTER TABLE local_channels ADD COLUMN initial_synced INTEGER NOT NULL DEFAULT 0;
-                     UPDATE local_channels SET initial_synced = 1 WHERE last_msg_id > 0;",
+                    "ALTER TABLE local_channels ADD COLUMN initial_synced INTEGER NOT NULL DEFAULT 0;",
                 )?;
+                tx.execute_batch(FILL_CHANNEL_SYNCED)?;
             }
         }
     }
@@ -1054,6 +1267,92 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
              ) WITHOUT ROWID;",
         )?;
     }
+    if version < 43 {
+        // An account-wide Telegram delete has no peer. The composite primary
+        // key starts with peer_id and would scan the full tombstone history.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tombstones_by_message_id ON message_tombstones(message_id);",
+        )?;
+    }
+    if version < 44 {
+        let has_choice: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_tombstones') WHERE name = 'keep_locally')",
+            [], |row| row.get(0),
+        )?;
+        if !has_choice {
+            // All pre-v44 tombstones are hard deletes. Never turn them into copies.
+            tx.execute_batch("ALTER TABLE message_tombstones ADD COLUMN keep_locally INTEGER NOT NULL DEFAULT 0;")?;
+        }
+    }
+    if version < 45 {
+        // A partial refresh can deliver older posts after the head is read.
+        // Do not invent IDs for pre-v45 counts, which had no per-post data.
+        // Index both outbox probes. The expression must match the scheduler's
+        // normalization of NULL and the explicit General topic exactly.
+        use crate::forum::GENERAL_TOPIC;
+        tx.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS local_channel_unread (
+                 peer_id INTEGER NOT NULL,
+                 message_id INTEGER NOT NULL,
+                 PRIMARY KEY (peer_id, message_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS outgoing_queue_holds
+                 ON outgoing_queue(peer_id, error) WHERE error IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS outgoing_queue_heads
+                 ON outgoing_queue(peer_id, COALESCE(topic_id, {GENERAL_TOPIC}), id) WHERE error IS NULL;",
+        ))?;
+    }
+    if version < 46 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS auto_mute_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 ready INTEGER NOT NULL DEFAULT 0,
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 retry_at INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT OR IGNORE INTO auto_mute_state(id) VALUES (1);
+             CREATE TABLE IF NOT EXISTS auto_mute_peers (
+                 peer_id INTEGER PRIMARY KEY,
+                 pending INTEGER NOT NULL DEFAULT 0,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 retry_at INTEGER NOT NULL DEFAULT 0
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS auto_mute_pending
+                 ON auto_mute_peers(retry_at, peer_id) WHERE pending = 1;",
+        )?;
+    }
+    if version < 47 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS translations_cache_created_at
+                 ON translations_cache(created_at);
+             CREATE INDEX IF NOT EXISTS messages_live_by_peer_date
+                 ON messages(peer_id, date DESC, id DESC) WHERE deleted = 0;",
+        )?;
+    }
+    if version < 48 {
+        for (column, definition) in [
+            ("service_json", "service_json TEXT"),
+            ("media_spoiler", "media_spoiler INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {definition};"))?;
+            }
+        }
+    }
+    if version < 49 {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('edited_message') WHERE name = 'media_json')",
+            [], |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch("ALTER TABLE edited_message ADD COLUMN media_json TEXT;")?;
+        }
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1062,6 +1361,357 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_pool_uses_read_only_wal_snapshots_without_blocking_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-read-pool-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project_alpha.db");
+        let db = open(&path).unwrap();
+        {
+            let writer = db.lock().unwrap();
+            writer
+                .execute_batch("CREATE TABLE read_pool_probe (value INTEGER);")
+                .unwrap();
+            writer
+                .execute("INSERT INTO read_pool_probe VALUES (1)", [])
+                .unwrap();
+        }
+
+        assert_eq!(db.readers.as_ref().unwrap().len(), READER_COUNT);
+        let (query_only, temp_store, write_rejected) = db
+            .with_read(|conn| {
+                let query_only: i64 = conn.query_row("PRAGMA query_only", [], |row| row.get(0))?;
+                let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+                let write_rejected = conn
+                    .execute("INSERT INTO read_pool_probe VALUES (99)", [])
+                    .is_err();
+                Ok((query_only, temp_store, write_rejected))
+            })
+            .unwrap();
+        assert_eq!(query_only, 1, "readers must enforce query_only");
+        assert_eq!(temp_store, 2, "readers should keep temporary tables in memory");
+        assert!(write_rejected, "readers must reject accidental writes");
+
+        let (snapshot_started_tx, snapshot_started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let read_db = Arc::clone(&db);
+        let read_task = std::thread::spawn(move || {
+            read_db.with_read(|conn| {
+                let before: i64 =
+                    conn.query_row("SELECT count(*) FROM read_pool_probe", [], |row| row.get(0))?;
+                snapshot_started_tx
+                    .send(())
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                resume_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                let after: i64 =
+                    conn.query_row("SELECT count(*) FROM read_pool_probe", [], |row| row.get(0))?;
+                Ok((before, after))
+            })
+        });
+
+        snapshot_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reader must establish its snapshot");
+        {
+            let writer = db.lock().unwrap();
+            writer
+                .execute("INSERT INTO read_pool_probe VALUES (2)", [])
+                .expect("WAL writer must commit while a read snapshot is active");
+        }
+        resume_tx.send(()).unwrap();
+        let (before, after) = read_task.join().unwrap().unwrap();
+        assert_eq!(
+            (before, after),
+            (1, 1),
+            "one read closure keeps one snapshot"
+        );
+        let latest: i64 = db
+            .with_read(|conn| {
+                conn.query_row("SELECT count(*) FROM read_pool_probe", [], |row| row.get(0))
+            })
+            .unwrap();
+        assert_eq!(latest, 2, "a new read sees the committed writer change");
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+
+    #[test]
+    fn read_pool_runs_two_readers_concurrently() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-read-pool-concurrent-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project_alpha.db");
+        let db = open(&path).unwrap();
+        {
+            let writer = db.lock().unwrap();
+            writer
+                .execute_batch("CREATE TABLE read_pool_probe (value INTEGER);")
+                .unwrap();
+            writer
+                .execute("INSERT INTO read_pool_probe VALUES (1)", [])
+                .unwrap();
+        }
+
+        let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
+        let (second_entered_tx, second_entered_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let (release_second_tx, release_second_rx) = std::sync::mpsc::channel();
+
+        let first_db = Arc::clone(&db);
+        let first = std::thread::spawn(move || {
+            first_db.with_read(|conn| {
+                let value = conn.query_row("SELECT value FROM read_pool_probe", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+                first_entered_tx
+                    .send(())
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                release_first_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                Ok(value)
+            })
+        });
+
+        let second_db = Arc::clone(&db);
+        let second = std::thread::spawn(move || {
+            second_db.with_read(|conn| {
+                let value = conn.query_row("SELECT value FROM read_pool_probe", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+                second_entered_tx
+                    .send(())
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                release_second_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                Ok(value)
+            })
+        });
+
+        let first_entered = first_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let second_entered = second_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        release_first_tx.send(()).unwrap();
+        release_second_tx.send(()).unwrap();
+
+        assert!(first_entered, "first reader must acquire a connection");
+        assert!(
+            second_entered,
+            "second reader must enter while the first read is still active"
+        );
+        assert_eq!(first.join().unwrap().unwrap(), 1);
+        assert_eq!(second.join().unwrap().unwrap(), 1);
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn memory_database_read_falls_back_to_its_writer_connection() {
+        let db = open(":memory:").unwrap();
+        assert!(db.readers.is_none());
+        db.lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE memory_read_probe (value INTEGER); INSERT INTO memory_read_probe VALUES (7);")
+            .unwrap();
+        let value = db
+            .with_read(|conn| {
+                conn.query_row("SELECT value FROM memory_read_probe", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn v47_service_and_spoiler_migration_preserves_existing_messages_and_reopens() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages DROP COLUMN service_json;
+             ALTER TABLE messages DROP COLUMN media_spoiler;
+             INSERT INTO messages
+                (peer_id,id,sender_name,date,text,kind,outgoing,edited,image_w,image_h,file_name,file_size,playable,reactions,entities,duration)
+             VALUES (7,900,'Ann',123,'legacy service','service',0,0,0,0,'',0,0,'[]','[]',0);
+             PRAGMA user_version = 47;",
+        ).unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        let row = chats::get_message(&conn, 7, 900).unwrap();
+        assert_eq!(row.text, "legacy service");
+        assert_eq!(row.service, None);
+        assert!(!row.media_spoiler);
+    }
+
+    #[test]
+    fn v42_tombstone_index_upgrade_preserves_rows_and_reopens() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "DROP INDEX tombstones_by_message_id;
+             ALTER TABLE message_tombstones DROP COLUMN keep_locally;
+             INSERT INTO message_tombstones VALUES (7, 3, 123), (0, 5, 456);
+             PRAGMA user_version = 42;",
+        )
+        .unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        let keys = conn
+            .prepare("SELECT * FROM message_tombstones ORDER BY message_id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i32>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(keys, [(7, 3, 123), (0, 5, 456)]);
+        assert_eq!(
+            chats::deletion_choices(&conn, Some(7), &[3, 5]).unwrap(),
+            std::collections::HashMap::from([(3, false), (5, false)])
+        );
+        let column: String = conn
+            .query_row(
+                "SELECT name FROM pragma_index_info('tombstones_by_message_id') WHERE seqno = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(column, "message_id");
+    }
+
+    #[test]
+    fn v44_migration_preserves_unread_totals_and_tracks_new_ids_on_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "project-alpha-v44-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>(),
+        ));
+        let peer_id = chats::CHANNEL_ID_CEILING - 21;
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE local_channel_unread;
+                 PRAGMA user_version = 44;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_channels
+                    (peer_id, access_hash, title, username, added_at, unread_count, last_msg_id)
+                 VALUES (?1, 11, 'Test', 'test', 100, 3, 10)",
+                [peer_id],
+            )
+            .unwrap();
+        }
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            assert_eq!(
+                chats::list_local_channels(&conn).unwrap()[0].unread_count,
+                3
+            );
+            assert_eq!(
+                chats::update_local_channel_sync_in_tx(
+                    &conn,
+                    peer_id,
+                    None,
+                    None,
+                    &[11, 11],
+                    "post",
+                    200,
+                    false,
+                )
+                .unwrap(),
+                1
+            );
+        }
+        {
+            let db = open(&path).unwrap();
+            let conn = db.lock().unwrap();
+            assert_eq!(
+                chats::update_local_channel_sync_in_tx(
+                    &conn,
+                    peer_id,
+                    None,
+                    None,
+                    &[11],
+                    "post",
+                    200,
+                    false,
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                chats::list_local_channels(&conn).unwrap()[0].unread_count,
+                4
+            );
+            chats::apply_deletion_inner(&conn, false, Some(peer_id), &[11]).unwrap();
+            assert_eq!(
+                chats::list_local_channels(&conn).unwrap()[0].unread_count,
+                3
+            );
+            chats::mark_local_channel_read(&conn, peer_id).unwrap();
+            assert_eq!(
+                chats::list_local_channels(&conn).unwrap()[0].unread_count,
+                0
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v43_migration_keeps_hard_deletes_and_preserves_new_choices_on_reopen() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "ALTER TABLE message_tombstones DROP COLUMN keep_locally;
+             INSERT INTO message_tombstones VALUES (0, 17, 100);
+             PRAGMA user_version = 43;",
+        )
+        .unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO message_tombstones (peer_id, message_id, deleted_at, keep_locally)
+             VALUES (7, 18, 200, 1);",
+        )
+        .unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(
+            chats::deletion_choices(&conn, Some(7), &[17, 18]).unwrap(),
+            std::collections::HashMap::from([(17, false), (18, true)])
+        );
+    }
 
     #[test]
     fn page_cache_is_capped_at_one_mib() {
@@ -1097,6 +1747,23 @@ mod tests {
         assert_eq!(mmap.unwrap_or(0), 0, "mmap must stay off");
     }
 
+    #[test]
+    fn periodic_optimize_uses_only_an_idle_writer_and_runs_at_most_daily() {
+        let db = open(":memory:").unwrap();
+        db.last_optimize.store(0, Ordering::Relaxed);
+
+        let writer = db.lock().unwrap();
+        shrink_dbs(std::slice::from_ref(&db));
+        assert_eq!(db.last_optimize.load(Ordering::Relaxed), 0);
+        drop(writer);
+
+        shrink_dbs(std::slice::from_ref(&db));
+        let optimized_at = db.last_optimize.load(Ordering::Relaxed);
+        assert!(optimized_at > 0);
+        shrink_dbs(std::slice::from_ref(&db));
+        assert_eq!(db.last_optimize.load(Ordering::Relaxed), optimized_at);
+    }
+
     /// RAM wave 1 (live pass): shrink_dbs runs PRAGMA shrink_memory on the
     /// LIVE connections themselves — an :memory: one and a file-backed one —
     /// and both stay fully writable afterwards. An empty slice is a no-op.
@@ -1104,14 +1771,16 @@ mod tests {
     fn shrink_dbs_shrinks_live_connections_and_keeps_them_writable() {
         shrink_dbs(&[]);
         let mem = open(":memory:").unwrap();
-        let dir = std::env::temp_dir().join(format!("project_alpha-shrink-dbs-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-shrink-dbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = open(dir.join("project_alpha.db")).unwrap();
         // Put a few pages into both caches so the shrink has something to do.
         for db in [&mem, &file] {
             let conn = db.lock().unwrap();
-            conn.execute("INSERT INTO dc_home (dc_id) VALUES (1)", []).unwrap();
+            conn.execute("INSERT INTO dc_home (dc_id) VALUES (1)", [])
+                .unwrap();
         }
         shrink_dbs(&[mem.clone(), file.clone()]);
         // The very same live connections must still accept writes afterwards.
@@ -1130,15 +1799,18 @@ mod tests {
 
     #[test]
     fn a_damaged_file_is_replaced_and_still_opens() {
-        let dir = std::env::temp_dir().join(format!("project_alpha-damaged-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-damaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
-            conn.execute("INSERT INTO dc_home (dc_id) VALUES (4)", []).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute("INSERT INTO dc_home (dc_id) VALUES (4)", [])
+                .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
         }
         // Scribble over everything after the first page (the schema stays).
         let mut bytes = std::fs::read(&path).unwrap();
@@ -1150,7 +1822,9 @@ mod tests {
         let db = open(&path).unwrap();
         let conn = db.lock().unwrap();
         assert!(is_healthy(&conn));
-        let count: i64 = conn.query_row("SELECT count(*) FROM messages", [], |row| row.get(0)).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(count, 0);
         assert!(dir.join("project_alpha.db.damaged").exists());
         drop(conn);
@@ -1170,8 +1844,13 @@ mod tests {
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
-            conn.execute("INSERT INTO update_state (pts, qts, date, seq) VALUES (1, 2, 3, 4)", []).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute(
+                "INSERT INTO update_state (pts, qts, date, seq) VALUES (1, 2, 3, 4)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
         }
         let mut bytes = std::fs::read(&path).unwrap();
         for byte in bytes.iter_mut().skip(8192) {
@@ -1182,32 +1861,46 @@ mod tests {
         let holder = Connection::open(&path).unwrap();
 
         let result = open(&path);
-        assert!(result.is_err(), "an occupied source cannot be atomically replaced");
-        assert_eq!(std::fs::read(&path).unwrap(), damaged, "failed recovery leaves the source untouched");
+        assert!(
+            result.is_err(),
+            "an occupied source cannot be atomically replaced"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            damaged,
+            "failed recovery leaves the source untouched"
+        );
         drop(holder);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn transient_lock_is_not_classified_as_corruption() {
-        let dir = std::env::temp_dir().join(format!("project_alpha-health-lock-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-health-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
         {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
         }
         let holder = Connection::open(&path).unwrap();
         holder
-            .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;",
+            )
             .unwrap();
         let reader = Connection::open(&path).unwrap();
         reader.pragma_update(None, "busy_timeout", 0).unwrap();
 
         let error = health(&reader).expect_err("the exclusive holder blocks quick_check");
-        assert!(!confirmed_corruption(&error), "SQLITE_BUSY/LOCKED must not enter recovery");
+        assert!(
+            !confirmed_corruption(&error),
+            "SQLITE_BUSY/LOCKED must not enter recovery"
+        );
         drop(reader);
         drop(holder);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1215,7 +1908,8 @@ mod tests {
 
     #[test]
     fn backup_failure_aborts_before_touching_the_original() {
-        let dir = std::env::temp_dir().join(format!("project_alpha-backup-fail-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-backup-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
@@ -1227,7 +1921,10 @@ mod tests {
 
         let result = open(&path);
 
-        assert!(result.is_err(), "recovery without a durable backup is forbidden");
+        assert!(
+            result.is_err(),
+            "recovery without a durable backup is forbidden"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1244,16 +1941,35 @@ mod tests {
         assert!(!path.exists(), "a light open must not create the file");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE counter (value INTEGER);").unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE counter (value INTEGER);",
+            )
+            .unwrap();
         }
         {
             let db = open_light(&path).unwrap();
             let conn = db.lock().unwrap();
-            let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
-            assert_eq!(journal, "delete", "the light open must not switch the file to WAL");
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                journal, "delete",
+                "the light open must not switch the file to WAL"
+            );
+            let temp_store: i64 = conn
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                temp_store, 2,
+                "light read-only connections should keep temp data in memory"
+            );
             assert!(conn.execute("INSERT INTO counter VALUES (1)", []).is_err());
             let tables: i64 = conn
-                .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'dialogs'", [], |row| row.get(0))
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name = 'dialogs'",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
             assert_eq!(tables, 0, "the light open still skips migrations");
         }
@@ -1261,14 +1977,123 @@ mod tests {
     }
 
     #[test]
+    fn persistence_salvage_skips_bad_text_without_losing_later_revisions() {
+        let db = open(":memory:").unwrap();
+        let source = db.lock().unwrap();
+        source
+            .execute_batch(
+                "INSERT INTO edited_message (peer_id, message_id, text, entities, date, saved_at) VALUES
+                (7, 1, 'first', '[]', 1, 10),
+                (7, 2, CAST(X'FF' AS TEXT), '[]', 2, 20),
+                (7, 3, 'последнее', '[]', 3, 30);",
+            )
+            .unwrap();
+        let mut target = Connection::open_in_memory().unwrap();
+        migrate(&mut target).unwrap();
+        salvage_into(&source, &mut target).unwrap();
+        let texts = target
+            .prepare("SELECT text FROM edited_message ORDER BY message_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(texts, ["first", "последнее"]);
+    }
+
+    #[test]
+    fn persistence_salvage_keeps_explicit_modern_values_even_if_legacy_hints_differ() {
+        let source = open(":memory:").unwrap();
+        let conn = source.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing,
+                 unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot,
+                 server_pinned, mute_until, last_sender_id, last_reply_to_id)
+             VALUES (0, 7, 'user', 'Test', '', 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 24, 12);
+             INSERT INTO local_channels (peer_id, access_hash, username, title, added_at, last_msg_id, initial_synced)
+             VALUES (9001, 123, 'test', 'Test', 1, 123, 0);",
+        ).unwrap();
+        let mut target = Connection::open_in_memory().unwrap();
+        migrate(&mut target).unwrap();
+        salvage_into(&conn, &mut target).unwrap();
+        let unmodified: bool = target.query_row(
+            "SELECT server_pinned = 0 AND mute_until = 0 AND last_sender_id = 24 AND last_reply_to_id = 12
+                AND (SELECT initial_synced = 0 FROM local_channels WHERE peer_id = 9001)
+             FROM dialogs WHERE peer_id = 7", [], |row| row.get(0),
+        ).unwrap();
+        assert!(unmodified);
+    }
+
+    #[test]
+    fn persistence_recovery_matches_legacy_dialog_and_channel_migrations() {
+        let dir = std::env::temp_dir().join(format!(
+            "project-alpha-recovery-migration-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.db");
+        versioned_binary_fixture(&path, 23);
+        let source = connect(&path).unwrap();
+        // The current base fixture already has several v41 fields. Remove them
+        // so the source really has the old layout for these columns.
+        source.execute_batch(
+            "ALTER TABLE dialogs DROP COLUMN mute_until;
+             ALTER TABLE dialogs DROP COLUMN server_pinned;
+             ALTER TABLE local_channels DROP COLUMN initial_synced;
+             UPDATE dialogs SET removed = 0, archived = 0, muted = 1, pinned = 1, local_pin_order = 0;
+             UPDATE messages SET sender_id = 17, reply_to_id = 12;
+             INSERT INTO local_channels (peer_id, access_hash, title, username, added_at, last_msg_id)
+                 VALUES (9001, 123, 'Test', 'test', 1, 123);",
+        ).unwrap();
+        drop(source);
+        let normal = dir.join("normal.db");
+        std::fs::copy(&path, &normal).unwrap();
+        let snapshot = |conn: &Connection| {
+            conn.query_row(
+                "SELECT server_pinned, mute_until, last_sender_id, last_reply_to_id,
+                        (SELECT initial_synced FROM local_channels WHERE peer_id = 9001)
+                 FROM dialogs WHERE peer_id = 7",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i32>>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let expected = snapshot(&open(&normal).unwrap().lock().unwrap());
+        assert_eq!(expected, (true, 2_147_483_647, Some(17), Some(12), true));
+        let source = connect(&path).unwrap();
+        let recovered = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
+        let actual = snapshot(&recovered);
+        drop(recovered);
+        assert_eq!(snapshot(&open(&path).unwrap().lock().unwrap()), actual);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn salvage_covers_session_and_every_local_only_table() {
         let db = open(":memory:").unwrap();
         let conn = db.lock().unwrap();
         conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
-        conn.execute("INSERT INTO dc_option VALUES (2, '127.0.0.1', '', X'01')", []).unwrap();
-        conn.execute("INSERT INTO peer_info VALUES (7, 123, 1)", []).unwrap();
-        conn.execute("INSERT INTO update_state VALUES (1, 2, 3, 4)", []).unwrap();
-        conn.execute("INSERT INTO channel_state VALUES (9, 10)", []).unwrap();
+        conn.execute(
+            "INSERT INTO dc_option VALUES (2, '127.0.0.1', '', X'01')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO peer_info VALUES (7, 123, 1)", [])
+            .unwrap();
+        conn.execute("INSERT INTO update_state VALUES (1, 2, 3, 4)", [])
+            .unwrap();
+        conn.execute("INSERT INTO channel_state VALUES (9, 10)", [])
+            .unwrap();
         conn.execute(
             "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
                 image_w, image_h, file_name, file_size, playable, reactions, entities, duration,
@@ -1284,14 +2109,26 @@ mod tests {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO edited_message VALUES (7, 1, 'old', '[]', 1, 2)", []).unwrap();
-        conn.execute("INSERT INTO read_receipts VALUES (7, 1, 2)", []).unwrap();
-        conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 2)", []).unwrap();
-        conn.execute("INSERT INTO ghost_exceptions VALUES (7)", []).unwrap();
-        conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", []).unwrap();
-        conn.execute("INSERT INTO ghost_read_peers VALUES (7)", []).unwrap();
-        conn.execute("INSERT INTO local_pins VALUES (7, 1)", []).unwrap();
-        conn.execute("INSERT INTO local_message_pins VALUES (7, 1, 100)", []).unwrap();
+        conn.execute(
+            "INSERT INTO edited_message (peer_id, message_id, text, entities, date, saved_at)
+             VALUES (7, 1, 'old', '[]', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO read_receipts VALUES (7, 1, 2)", [])
+            .unwrap();
+        conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 2)", [])
+            .unwrap();
+        conn.execute("INSERT INTO ghost_exceptions VALUES (7)", [])
+            .unwrap();
+        conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", [])
+            .unwrap();
+        conn.execute("INSERT INTO ghost_read_peers VALUES (7)", [])
+            .unwrap();
+        conn.execute("INSERT INTO local_pins VALUES (7, 1)", [])
+            .unwrap();
+        conn.execute("INSERT INTO local_message_pins VALUES (7, 1, 100)", [])
+            .unwrap();
 
         let mut target = Connection::open_in_memory().unwrap();
         migrate(&mut target).unwrap();
@@ -1315,7 +2152,9 @@ mod tests {
             "local_message_pins",
         ] {
             let count: i64 = target
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
                 .unwrap();
             assert_eq!(count, 1, "{table} was not salvaged");
         }
@@ -1341,30 +2180,41 @@ mod tests {
     fn restore_row_and_commit_errors_are_fatal_and_atomic() {
         for commit_failure in [false, true] {
             let source = open(":memory:").unwrap();
-            source.lock().unwrap().execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
+            source
+                .lock()
+                .unwrap()
+                .execute("INSERT INTO dc_home VALUES (2)", [])
+                .unwrap();
             let mut target = Connection::open_in_memory().unwrap();
             migrate(&mut target).unwrap();
             if commit_failure {
-                target.execute_batch(
-                    "PRAGMA foreign_keys = ON;
+                target
+                    .execute_batch(
+                        "PRAGMA foreign_keys = ON;
                      CREATE TABLE recovery_parent (id INTEGER PRIMARY KEY);
                      CREATE TABLE recovery_child (
                         id INTEGER REFERENCES recovery_parent(id) DEFERRABLE INITIALLY DEFERRED);
                      CREATE TRIGGER fail_recovery_commit AFTER INSERT ON dc_home
                      BEGIN INSERT INTO recovery_child VALUES (1); END;",
-                )
-                .unwrap();
+                    )
+                    .unwrap();
             } else {
-                target.execute_batch(
-                    "CREATE TRIGGER fail_recovery_row BEFORE INSERT ON dc_home
+                target
+                    .execute_batch(
+                        "CREATE TRIGGER fail_recovery_row BEFORE INSERT ON dc_home
                      BEGIN SELECT RAISE(ABORT, 'restore failpoint'); END;",
-                )
-                .unwrap();
+                    )
+                    .unwrap();
             }
 
             salvage_into(&source.lock().unwrap(), &mut target).must_be_fatal();
-            let restored: i64 = target.query_row("SELECT count(*) FROM dc_home", [], |row| row.get(0)).unwrap();
-            assert_eq!(restored, 0, "a failed restore cannot expose a partial generation");
+            let restored: i64 = target
+                .query_row("SELECT count(*) FROM dc_home", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                restored, 0,
+                "a failed restore cannot expose a partial generation"
+            );
         }
     }
 
@@ -1376,7 +2226,10 @@ mod tests {
     impl RecoveryFs for FailFs {
         fn copy_durable(&self, source: &Path, destination: &Path) -> std::io::Result<()> {
             if self.backup {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup failpoint"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "backup failpoint",
+                ));
             }
             NativeFs.copy_durable(source, destination)
         }
@@ -1387,7 +2240,10 @@ mod tests {
 
         fn replace(&self, staged: &Path, target: &Path) -> std::io::Result<()> {
             if self.replace {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "replace failpoint"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "replace failpoint",
+                ));
             }
             NativeFs.replace(staged, target)
         }
@@ -1409,16 +2265,32 @@ mod tests {
             let path = dir.join("project_alpha.db");
             let mut source = connect(&path).unwrap();
             migrate(&mut source).unwrap();
-            source.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
-            source.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            source
+                .execute("INSERT INTO dc_home VALUES (2)", [])
+                .unwrap();
+            source
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
             let original = std::fs::read(&path).unwrap();
 
             let result = recover_with_fs(&path, Some(source), &FailFs { backup, replace });
 
-            assert!(result.is_err(), "backup={backup} replace={replace} must abort recovery");
-            assert_eq!(std::fs::read(&path).unwrap(), original, "source bytes are unchanged");
+            assert!(
+                result.is_err(),
+                "backup={backup} replace={replace} must abort recovery"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                original,
+                "source bytes are unchanged"
+            );
             let check = Connection::open(&path).unwrap();
-            assert_eq!(check.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+            assert_eq!(
+                check
+                    .query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
             drop(check);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1438,7 +2310,8 @@ mod tests {
         .unwrap();
         conn.execute_batch(chats::SCHEMA).unwrap();
         if version == 14 {
-            conn.execute_batch("ALTER TABLE messages DROP COLUMN ephemeral").unwrap();
+            conn.execute_batch("ALTER TABLE messages DROP COLUMN ephemeral")
+                .unwrap();
         }
         if version >= 15 {
             conn.execute_batch(
@@ -1450,13 +2323,18 @@ mod tests {
             .unwrap();
         }
         if version >= 16 {
-            conn.execute_batch("ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0").unwrap();
+            conn.execute_batch("ALTER TABLE dialogs ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
+                .unwrap();
         }
         if version >= 17 {
-            conn.execute_batch("CREATE INDEX messages_by_id ON messages(id)").unwrap();
+            conn.execute_batch("CREATE INDEX messages_by_id ON messages(id)")
+                .unwrap();
         }
         if version >= 18 {
-            conn.execute_batch("ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0").unwrap();
+            conn.execute_batch(
+                "ALTER TABLE dialogs ADD COLUMN ghost_read INTEGER NOT NULL DEFAULT 0",
+            )
+            .unwrap();
         }
         if version >= 19 {
             conn.execute_batch(
@@ -1473,7 +2351,8 @@ mod tests {
             .unwrap();
         }
         if version >= 21 {
-            conn.execute_batch("ALTER TABLE messages ADD COLUMN stripped TEXT").unwrap();
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN stripped TEXT")
+                .unwrap();
         }
         if version >= 22 {
             conn.execute_batch(
@@ -1503,7 +2382,11 @@ mod tests {
             .unwrap();
         }
         conn.execute("INSERT INTO dc_home VALUES (4)", []).unwrap();
-        conn.execute("INSERT INTO dc_option VALUES (4, '127.0.0.1', '', X'0102')", []).unwrap();
+        conn.execute(
+            "INSERT INTO dc_option VALUES (4, '127.0.0.1', '', X'0102')",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing,
                 unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
@@ -1528,38 +2411,58 @@ mod tests {
                 [],
             )
             .unwrap();
-            conn.execute("INSERT INTO ghost_exceptions VALUES (7)", []).unwrap();
+            conn.execute("INSERT INTO ghost_exceptions VALUES (7)", [])
+                .unwrap();
         }
         if version >= 16 {
-            conn.execute("UPDATE dialogs SET removed = 1 WHERE peer_id = 7", []).unwrap();
+            conn.execute("UPDATE dialogs SET removed = 1 WHERE peer_id = 7", [])
+                .unwrap();
         }
         if version >= 18 {
-            conn.execute("UPDATE dialogs SET ghost_read = 1 WHERE peer_id = 7", []).unwrap();
+            conn.execute("UPDATE dialogs SET ghost_read = 1 WHERE peer_id = 7", [])
+                .unwrap();
         }
         if version >= 19 {
-            conn.execute("INSERT INTO read_receipts VALUES (7, 1, 3)", []).unwrap();
-            conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 3)", []).unwrap();
+            conn.execute("INSERT INTO read_receipts VALUES (7, 1, 3)", [])
+                .unwrap();
+            conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 3)", [])
+                .unwrap();
         }
         if version >= 20 {
-            conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", []).unwrap();
+            conn.execute("INSERT INTO ghost_typing_exceptions VALUES (7)", [])
+                .unwrap();
         }
         if version >= 22 {
-            conn.execute("INSERT INTO edited_message VALUES (7, 1, 'v1', '[]', 1, 3)", []).unwrap();
+            conn.execute(
+                "INSERT INTO edited_message VALUES (7, 1, 'v1', '[]', 1, 3)",
+                [],
+            )
+            .unwrap();
         }
         if version >= 23 {
-            conn.execute("UPDATE dialogs SET local_pin_order = 7 WHERE peer_id = 7", []).unwrap();
+            conn.execute(
+                "UPDATE dialogs SET local_pin_order = 7 WHERE peer_id = 7",
+                [],
+            )
+            .unwrap();
         }
         if version >= 24 {
-            conn.execute("INSERT INTO ghost_read_peers VALUES (7)", []).unwrap();
-            conn.execute("INSERT INTO local_pins VALUES (7, 7)", []).unwrap();
+            conn.execute("INSERT INTO ghost_read_peers VALUES (7)", [])
+                .unwrap();
+            conn.execute("INSERT INTO local_pins VALUES (7, 7)", [])
+                .unwrap();
         }
-        conn.execute_batch(&format!("PRAGMA user_version = {version}")).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {version}"))
+            .unwrap();
     }
 
     #[test]
     fn real_versioned_binary_fixtures_survive_staged_recovery() {
         for version in [14, 16, 23, 24] {
-            let dir = std::env::temp_dir().join(format!("project_alpha-recovery-v{version}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "project_alpha-recovery-v{version}-{}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("project_alpha.db");
@@ -1569,37 +2472,100 @@ mod tests {
             let conn = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
 
             assert!(is_healthy(&conn));
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
-            assert_eq!(conn.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
-            let auth: Vec<u8> = conn.query_row("SELECT auth_key FROM dc_option", [], |row| row.get(0)).unwrap();
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                SCHEMA_VERSION
+            );
+            assert_eq!(
+                conn.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                4
+            );
+            let auth: Vec<u8> = conn
+                .query_row("SELECT auth_key FROM dc_option", [], |row| row.get(0))
+                .unwrap();
             assert_eq!(auth, [1, 2]);
-            assert_eq!(conn.query_row("SELECT count(*) FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM dialogs", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
             if version >= 16 {
-                assert_eq!(conn.query_row("SELECT removed FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(
+                    conn.query_row("SELECT removed FROM dialogs", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
                 let kept: (i64, String) = conn
-                    .query_row("SELECT deleted, media_path FROM messages", [], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .query_row("SELECT deleted, media_path FROM messages", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
                     .unwrap();
                 assert_eq!(kept, (1, "/kept".into()));
             }
             if version >= 18 {
-                assert_eq!(conn.query_row("SELECT ghost_read FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(
+                    conn.query_row("SELECT ghost_read FROM dialogs", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
             }
             if version >= 19 {
-                assert_eq!(conn.query_row("SELECT count(*) FROM read_receipts", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-                assert_eq!(conn.query_row("SELECT count(*) FROM last_seen", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM read_receipts", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM last_seen", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
             }
             if version >= 20 {
-                assert_eq!(conn.query_row("SELECT count(*) FROM ghost_typing_exceptions", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM ghost_typing_exceptions", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap(),
+                    1
+                );
             }
             if version >= 22 {
-                assert_eq!(conn.query_row("SELECT count(*) FROM edited_message", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM edited_message", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
             }
             if version >= 23 {
-                assert_eq!(conn.query_row("SELECT local_pin_order FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 7);
+                assert_eq!(
+                    conn.query_row("SELECT local_pin_order FROM dialogs", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    7
+                );
             }
             if version >= 24 {
-                assert_eq!(conn.query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-                assert_eq!(conn.query_row("SELECT count(*) FROM local_pins", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM local_pins", [], |row| row
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
             }
             drop(conn);
             let _ = std::fs::remove_dir_all(&dir);
@@ -1646,31 +2612,71 @@ mod tests {
                     .unwrap(),
                 4
             );
-            assert!(raw
-                .query_row(
+            assert!(
+                raw.query_row(
                     "SELECT text FROM messages WHERE peer_id = 7 AND id = 1",
                     [],
                     |row| row.get::<_, String>(0),
                 )
-                .is_err());
+                .is_err()
+            );
         }
 
         // None is open()'s connection-setup failpoint: a WAL pragma returned
         // confirmed corruption, so no configured Connection reached recovery.
         let conn = recover_with_fs(&path, None, &NativeFs).unwrap();
 
-        assert_eq!(conn.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
+        assert_eq!(
+            conn.query_row("SELECT dc_id FROM dc_home", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
         let auth: Vec<u8> = conn
             .query_row("SELECT auth_key FROM dc_option", [], |row| row.get(0))
             .unwrap();
         assert_eq!(auth, [1, 2]);
-        assert_eq!(conn.query_row("SELECT count(*) FROM dialogs", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        assert_eq!(conn.query_row("SELECT count(*) FROM edited_message", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        assert_eq!(conn.query_row("SELECT count(*) FROM read_receipts", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        assert_eq!(conn.query_row("SELECT count(*) FROM last_seen", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        assert_eq!(conn.query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        assert_eq!(conn.query_row("SELECT count(*) FROM local_pins", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-        assert_eq!(conn.query_row("SELECT count(*) FROM messages", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM dialogs", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM edited_message", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM read_receipts", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM last_seen", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM ghost_read_peers", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM local_pins", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM messages", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1761,12 +2767,22 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         // The whole message surface works again: write and read the TTL column.
-        conn.execute("UPDATE messages SET ephemeral = 1 WHERE peer_id = 7 AND id = 1", []).unwrap();
+        conn.execute(
+            "UPDATE messages SET ephemeral = 1 WHERE peer_id = 7 AND id = 1",
+            [],
+        )
+        .unwrap();
         let ephemeral: i32 = conn
-            .query_row("SELECT ephemeral FROM messages WHERE peer_id = 7 AND id = 1", [], |r| r.get(0))
+            .query_row(
+                "SELECT ephemeral FROM messages WHERE peer_id = 7 AND id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(ephemeral, 1);
         // The v24 side tables exist and the ghost sync writes them.
@@ -1794,7 +2810,9 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            let page_size: i64 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .unwrap();
             (root as usize, page_size as usize)
         };
         let mut bytes = std::fs::read(path).unwrap();
@@ -1815,7 +2833,10 @@ mod tests {
                         bytes[off + 10],
                         bytes[off + 11],
                     ]) as usize;
-                    assert!(rightmost >= 2 && rightmost <= max_pages, "bad right-most child {rightmost}");
+                    assert!(
+                        rightmost >= 2 && rightmost <= max_pages,
+                        "bad right-most child {rightmost}"
+                    );
                     page = rightmost;
                     depth += 1;
                     assert!(depth <= max_pages, "the B-tree walk did not terminate");
@@ -1825,7 +2846,10 @@ mod tests {
                 other => panic!("unexpected messages B-tree flag {other:#x} on page {page}"),
             }
         }
-        assert!(depth >= 1, "the messages table must span multiple pages (a non-root leaf)");
+        assert!(
+            depth >= 1,
+            "the messages table must span multiple pages (a non-root leaf)"
+        );
         let leaf_off = page_off(page);
         bytes[leaf_off..leaf_off + page_size].fill(0xA5);
         std::fs::write(path, bytes).unwrap();
@@ -1833,8 +2857,10 @@ mod tests {
 
     #[test]
     fn salvage_keeps_the_readable_prefix_of_a_damaged_multi_page_table() {
-        let dir = std::env::temp_dir()
-            .join(format!("project_alpha-salvage-prefix-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-salvage-prefix-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
@@ -1864,8 +2890,7 @@ mod tests {
 
         // Premise: a raw scan reads the early rows and then dies on the bad leaf.
         {
-            let raw =
-                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let raw = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
             let mut stmt = raw
                 .prepare("SELECT * FROM messages WHERE deleted = 1 OR media_path IS NOT NULL")
                 .unwrap();
@@ -1979,11 +3004,22 @@ mod tests {
                 poll_json TEXT,
                 poll_id INTEGER,
                 PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
+             CREATE TABLE edited_message (
+                peer_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                entities TEXT NOT NULL,
+                date INTEGER NOT NULL,
+                saved_at INTEGER NOT NULL);
+             CREATE INDEX revisions_by_message
+                ON edited_message(peer_id, message_id, saved_at);
              PRAGMA user_version = 25;",
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         let cols: Vec<String> = conn
             .prepare("PRAGMA table_info(messages)")
@@ -2002,7 +3038,9 @@ mod tests {
         let fresh = open(":memory:").unwrap();
         {
             let conn = fresh.lock().unwrap();
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(version, SCHEMA_VERSION);
             let indexes: Vec<String> = conn
                 .prepare("PRAGMA index_list(local_message_pins)")
@@ -2011,10 +3049,15 @@ mod tests {
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
-            assert!(indexes.iter().any(|name| name == "local_message_pins_order"));
+            assert!(
+                indexes
+                    .iter()
+                    .any(|name| name == "local_message_pins_order")
+            );
         }
 
-        let dir = std::env::temp_dir().join(format!("project_alpha-v27-to-v28-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-v27-to-v28-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
@@ -2030,9 +3073,12 @@ mod tests {
         {
             let mut conn = Connection::open(&path).unwrap();
             migrate(&mut conn).unwrap();
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(version, SCHEMA_VERSION);
-            conn.execute("INSERT INTO local_message_pins VALUES (7, 42, 12345)", []).unwrap();
+            conn.execute("INSERT INTO local_message_pins VALUES (7, 42, 12345)", [])
+                .unwrap();
             assert!(
                 conn.execute("INSERT INTO local_message_pins VALUES (7, 0, 12345)", [])
                     .is_err(),
@@ -2044,7 +3090,10 @@ mod tests {
 
     #[test]
     fn local_message_pin_salvage_and_recovery_preserves_pins() {
-        let dir = std::env::temp_dir().join(format!("project_alpha-salvage-msg-pins-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-salvage-msg-pins-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
@@ -2052,8 +3101,10 @@ mod tests {
             let db = open(&path).unwrap();
             let conn = db.lock().unwrap();
             conn.execute("INSERT INTO dc_home VALUES (2)", []).unwrap();
-            conn.execute("INSERT INTO local_message_pins VALUES (7, 10, 500)", []).unwrap();
-            conn.execute("INSERT INTO local_message_pins VALUES (7, 11, 600)", []).unwrap();
+            conn.execute("INSERT INTO local_message_pins VALUES (7, 10, 500)", [])
+                .unwrap();
+            conn.execute("INSERT INTO local_message_pins VALUES (7, 11, 600)", [])
+                .unwrap();
         }
         let source = connect(&path).unwrap();
         let conn = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
@@ -2071,7 +3122,10 @@ mod tests {
 
     #[test]
     fn local_channels_salvage_and_recovery_preserves_channels() {
-        let dir = std::env::temp_dir().join(format!("project_alpha-salvage-local-ch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-salvage-local-ch-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
@@ -2083,9 +3137,25 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.execute(
+                "UPDATE local_channels SET unread_count = 1 WHERE peer_id = 9001",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO local_channel_unread VALUES (9001, 12)", [])
+                .unwrap();
         }
         let source = connect(&path).unwrap();
         let conn = recover_with_fs(&path, Some(source), &NativeFs).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT message_id FROM local_channel_unread WHERE peer_id = 9001",
+                [],
+                |r| r.get::<_, i32>(0),
+            )
+            .unwrap(),
+            12
+        );
         let rows: Vec<(i64, String, String)> = conn
             .prepare("SELECT peer_id, title, username FROM local_channels")
             .unwrap()
@@ -2093,14 +3163,18 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(rows, vec![(9001, "Test Ch".to_owned(), "testch".to_owned())]);
+        assert_eq!(
+            rows,
+            vec![(9001, "Test Ch".to_owned(), "testch".to_owned())]
+        );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn v29_partial_and_covering_indexes_are_used_by_query_plans() {
-        let dir = std::env::temp_dir().join(format!("project_alpha-v29-indexes-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-v29-indexes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");
@@ -2118,7 +3192,8 @@ mod tests {
         let db = open(&path).unwrap();
         let conn = db.lock().unwrap();
         assert_eq!(
-            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
             SCHEMA_VERSION
         );
         let has_reply_markup: bool = conn
@@ -2192,7 +3267,8 @@ mod tests {
             [],
         )
         .unwrap();
-        let target_dir = std::env::temp_dir().join(format!("project_alpha-salvage-v30-{}", std::process::id()));
+        let target_dir =
+            std::env::temp_dir().join(format!("project_alpha-salvage-v30-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&target_dir);
         std::fs::create_dir_all(&target_dir).unwrap();
         let target_path = target_dir.join("cache.sqlite3");
@@ -2209,7 +3285,11 @@ mod tests {
                 .unwrap();
             assert!(salvaged.as_deref().unwrap_or("").contains("Tap"));
             let salvaged_q: i64 = target_conn
-                .query_row("SELECT COUNT(*) FROM outgoing_queue WHERE peer_id = 7", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM outgoing_queue WHERE peer_id = 7",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(salvaged_q, 1);
         }
@@ -2219,6 +3299,26 @@ mod tests {
         drop(conn);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_preserves_peer_hold_without_a_matching_queue_entry() -> rusqlite::Result<()> {
+        let source = open(":memory:")?;
+        let target = open(":memory:")?;
+        let source = source.lock().unwrap();
+        let mut target = target.lock().unwrap();
+        source.execute(
+            "INSERT INTO peer_purge_holds VALUES (7, 'PEER_PURGE_PRE_RPC')",
+            [],
+        )?;
+        salvage_into(&source, &mut target)?;
+        let count: i64 = target.query_row(
+            "SELECT COUNT(*) FROM peer_purge_holds WHERE peer_id = 7 AND state = 'PEER_PURGE_PRE_RPC'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
     }
 
     #[test]
@@ -2487,10 +3587,8 @@ mod tests {
 
     #[test]
     fn rolled_back_transaction_leaves_no_partial_state_after_reopen() {
-        let dir = std::env::temp_dir().join(format!(
-            "project_alpha-tx-rollback-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("project_alpha-tx-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project_alpha.db");

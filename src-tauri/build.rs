@@ -37,8 +37,7 @@ fn main() {
         // are doubled: \t \f and friends are escapes in .rc.
         let rc_file = std::path::Path::new(&out_dir).join("manifest.rc");
         let quoted = manifest.display().to_string().replace('\\', "\\\\");
-        std::fs::write(&rc_file, format!("1 24 \"{quoted}\"\n"))
-            .expect("write manifest.rc");
+        std::fs::write(&rc_file, format!("1 24 \"{quoted}\"\n")).expect("write manifest.rc");
         let rc = std::process::Command::new("windres")
             .arg("--input")
             .arg(&rc_file)
@@ -54,11 +53,6 @@ fn main() {
         // (lib, bin, test): each gets exactly one manifest, so no merge
         // conflict, and the test binaries start too.
         println!("cargo:rustc-link-arg={}", object.display());
-        // MinGW's ld dies on cdylib exports above 65535 ordinals (symphonia's
-        // many formats push us past that). Exclude all symbols from automatic
-        // export only for the DLL: its public surface is the Tauri entry
-        // point, so Rust internals stay private.
-        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
     }
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
         .expect("tauri build step failed");

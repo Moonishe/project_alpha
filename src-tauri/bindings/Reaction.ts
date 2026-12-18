@@ -4,11 +4,11 @@ import type { ReactionPeer } from "./ReactionPeer";
 /**
  * One reaction under a message, as Telegram counts it.
  */
-export type Reaction = { 
+export type Reaction = {
 /**
  * The emoji, or "" for a custom (premium) emoji the client cannot draw.
  */
-emoji: string, count: number, 
+emoji: string, count: number,
 /**
  * The user's own reaction.
  */

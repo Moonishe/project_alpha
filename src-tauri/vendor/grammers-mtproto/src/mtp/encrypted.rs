@@ -226,6 +226,19 @@ impl Encrypted {
         }
     }
 
+    fn can_serialize_msg(&self, buffer: &DequeBuffer<u8>, body_len: usize) -> bool {
+        if self.msg_count == manual_tl::MessageContainer::MAXIMUM_LENGTH {
+            return false;
+        }
+        let container_overhead = if self.msg_count == 0 {
+            0
+        } else {
+            manual_tl::MessageContainer::SIZE_OVERHEAD
+        };
+        buffer.len() + body_len + manual_tl::Message::SIZE_OVERHEAD + container_overhead
+            <= manual_tl::MAX_ENCRYPTED_DATA_SIZE
+    }
+
     fn try_serialize_msg(
         &mut self,
         buffer: &mut DequeBuffer<u8>,
@@ -233,17 +246,7 @@ impl Encrypted {
         content_related: bool,
     ) -> Option<MsgId> {
         // Make sure it's within bounds both in message count and buffer size.
-        if self.msg_count == manual_tl::MessageContainer::MAXIMUM_LENGTH {
-            return None;
-        }
-        let container_overhead = if self.msg_count == 0 {
-            0
-        } else {
-            manual_tl::MessageContainer::SIZE_OVERHEAD
-        };
-        if buffer.len() + body.len() + manual_tl::Message::SIZE_OVERHEAD + container_overhead
-            > manual_tl::MAX_ENCRYPTED_DATA_SIZE
-        {
+        if !self.can_serialize_msg(buffer, body.len()) {
             return None;
         }
 
@@ -465,15 +468,23 @@ impl Encrypted {
     /// [Response to an RPC query]: https://core.telegram.org/mtproto/service_messages#response-to-an-rpc-query
     /// [RPC Error]: https://core.telegram.org/mtproto/service_messages#rpc-error
     /// [Cancellation of an RPC Query]: https://core.telegram.org/mtproto/service_messages#cancellation-of-an-rpc-query
-    fn handle_rpc_result(&mut self, message: manual_tl::Message) -> Result<(), DeserializeError> {
-        let rpc_result = manual_tl::RpcResult::from_bytes(&message.body)?;
-        let inner_constructor = rpc_result.inner_constructor();
-        let manual_tl::RpcResult { req_msg_id, result } = rpc_result;
+    fn handle_rpc_result(
+        &mut self,
+        mut message: manual_tl::Message,
+    ) -> Result<(), DeserializeError> {
+        if message.body.len() < 12 {
+            return Err(DeserializeError::MessageBufferTooSmall);
+        }
+        let constructor_id = u32::from_le_bytes(message.body[0..4].try_into().unwrap());
+        if constructor_id != manual_tl::RpcResult::CONSTRUCTOR_ID {
+            return Err(DeserializeError::UnexpectedConstructor { id: constructor_id });
+        }
+        let req_msg_id = i64::from_le_bytes(message.body[4..12].try_into().unwrap());
         let msg_id = MsgId(req_msg_id);
 
         // Any error during a RPC result will be given to the user,
         // which means this method itself is doing its job `Ok`.
-        let inner_constructor = match inner_constructor {
+        let inner_constructor = match u32::from_bytes(&message.body[12..]) {
             Ok(x) => x,
             Err(e) => {
                 self.deserialization
@@ -487,18 +498,19 @@ impl Encrypted {
 
         match inner_constructor {
             // RPC Error
-            tl::types::RpcError::CONSTRUCTOR_ID => match tl::enums::RpcError::from_bytes(&result) {
-                Ok(tl::enums::RpcError::Error(error)) => self
-                    .deserialization
-                    .push(Deserialization::RpcError(RpcResultError { msg_id, error })),
-                Err(e) => {
-                    self.deserialization
-                        .push(Deserialization::Failure(DeserializationFailure {
+            tl::types::RpcError::CONSTRUCTOR_ID => {
+                match tl::enums::RpcError::from_bytes(&message.body[12..]) {
+                    Ok(tl::enums::RpcError::Error(error)) => self
+                        .deserialization
+                        .push(Deserialization::RpcError(RpcResultError { msg_id, error })),
+                    Err(e) => self.deserialization.push(Deserialization::Failure(
+                        DeserializationFailure {
                             msg_id,
                             error: e.into(),
-                        }))
+                        },
+                    )),
                 }
-            },
+            }
 
             // Cancellation of an RPC Query
             tl::types::RpcAnswerUnknown::CONSTRUCTOR_ID => {
@@ -519,32 +531,24 @@ impl Encrypted {
             // would probably outweight the benefits) so we don't check
             // that the decompressed payload is an error or answer drop.
             manual_tl::GzipPacked::CONSTRUCTOR_ID => {
-                let body = match manual_tl::GzipPacked::from_bytes(&result) {
-                    Ok(gzip) => match gzip.decompress() {
-                        Ok(x) => {
-                            self.store_own_updates(msg_id, &x);
-                            Ok(x)
-                        }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(DeserializeError::from(e)),
-                };
-
-                match body {
-                    Ok(body) => self
-                        .deserialization
-                        .push(Deserialization::RpcResult(RpcResult { msg_id, body })),
+                match manual_tl::GzipPacked::decompress_bytes(&message.body[12..]) {
+                    Ok(body) => {
+                        self.store_own_updates(msg_id, &body);
+                        self.deserialization
+                            .push(Deserialization::RpcResult(RpcResult { msg_id, body }));
+                    }
                     Err(e) => self.deserialization.push(Deserialization::Failure(
                         DeserializationFailure { msg_id, error: e },
                     )),
                 }
             }
             _ => {
-                self.store_own_updates(msg_id, &result);
+                self.store_own_updates(msg_id, &message.body[12..]);
+                message.body.drain(..12);
                 self.deserialization
                     .push(Deserialization::RpcResult(RpcResult {
                         msg_id,
-                        body: result,
+                        body: message.body,
                     }));
             }
         }
@@ -1271,14 +1275,49 @@ impl Mtp for Encrypted {
         // so that we can also include it. It has priority over user requests because these should
         // be sent out as soon as possible.
         if !self.pending_ack.is_empty() {
-            // TODO avoid to_bytes here, serialize it in-place
-            let body = tl::enums::MsgsAck::Ack(tl::types::MsgsAck {
-                msg_ids: mem::take(&mut self.pending_ack),
-            })
-            .to_bytes();
+            if self.msg_count == manual_tl::MessageContainer::MAXIMUM_LENGTH {
+                return None;
+            }
 
-            // This should take priority during the next packet.
-            self.try_serialize_msg(buffer, &body, false)?;
+            // A busy session can accumulate more ACK IDs than fit in one
+            // encrypted message. Send the largest prefix that fits, keeping
+            // the rest queued for the next packet. Returning after a partial
+            // batch also keeps later RPCs behind the outstanding ACKs.
+            let container_overhead = if self.msg_count == 0 {
+                0
+            } else {
+                manual_tl::MessageContainer::SIZE_OVERHEAD
+            };
+            let ack_ids_capacity = manual_tl::MAX_ENCRYPTED_DATA_SIZE
+                .saturating_sub(buffer.len())
+                .saturating_sub(manual_tl::Message::SIZE_OVERHEAD)
+                .saturating_sub(container_overhead)
+                .saturating_sub(12)
+                / 8;
+            let pending_ack_count = self.pending_ack.len();
+            let ack_count = pending_ack_count.min(ack_ids_capacity);
+            if ack_count == 0 {
+                return None;
+            }
+            let ack_body_len = 12 + ack_count * 8;
+            debug_assert!(self.can_serialize_msg(buffer, ack_body_len));
+
+            let msg_id = self.get_new_msg_id();
+            let seq_no = self.get_seq_no(false);
+            let sink = &mut |bytes: &[u8]| buffer.extend_back(bytes);
+            msg_id.serialize(sink);
+            seq_no.serialize(sink);
+            (ack_body_len as i32).serialize(sink);
+            tl::types::MsgsAck::CONSTRUCTOR_ID.serialize(sink);
+            0x1cb5c415_u32.serialize(sink);
+            (ack_count as i32).serialize(sink);
+            for id in self.pending_ack.drain(..ack_count) {
+                id.serialize(sink);
+            }
+            self.msg_count += 1;
+            if ack_count < pending_ack_count {
+                return None;
+            }
             // Don't allow other requests through until ^ can be sent.
         }
 
@@ -1298,7 +1337,7 @@ impl Mtp for Encrypted {
         if let Some(threshold) = self.compression_threshold
             && request.len() >= threshold
         {
-            compressed = manual_tl::GzipPacked::new(request).to_bytes();
+            compressed = manual_tl::GzipPacked::compress_to_bytes(request);
             if compressed.len() < request.len() {
                 body = &compressed;
             }
@@ -1634,14 +1673,163 @@ mod tests {
     fn payment_result_feeds_inner_updates_to_the_update_stream() {
         let mut mtproto = Encrypted::build().finish(auth_key());
         let updates = tl::enums::Updates::TooLong;
-        let body = tl::enums::payments::PaymentResult::Result(
-            tl::types::payments::PaymentResult { updates: updates.clone() },
-        )
+        let body = tl::enums::payments::PaymentResult::Result(tl::types::payments::PaymentResult {
+            updates: updates.clone(),
+        })
         .to_bytes();
         let msg_id = MsgId(4);
         mtproto.store_own_updates(msg_id, &body);
         assert!(matches!(&mtproto.deserialization[..], [
             Deserialization::OwnUpdate { msg_id: seen, update }
         ] if *seen == msg_id && *update == updates.to_bytes()));
+    }
+
+    #[test]
+    fn handle_rpc_result_uncompressed_and_gzip_preserve_own_update_order() {
+        let updates_bytes = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: Vec::new(),
+            users: Vec::new(),
+            chats: Vec::new(),
+            date: 1,
+            seq: 0,
+        })
+        .to_bytes();
+        let req_msg_id = 0x1000_0000_0000_0004i64;
+
+        // Uncompressed RpcResult
+        {
+            let mut mtproto = Encrypted::build().finish(auth_key());
+            let mut body = Vec::new();
+            manual_tl::RpcResult::CONSTRUCTOR_ID.serialize(&mut |b| body.extend_from_slice(b));
+            req_msg_id.serialize(&mut |b| body.extend_from_slice(b));
+            body.extend_from_slice(&updates_bytes);
+            mtproto
+                .handle_rpc_result(manual_tl::Message {
+                    msg_id: 1,
+                    seq_no: 1,
+                    body,
+                })
+                .unwrap();
+            assert!(matches!(
+                &mtproto.deserialization[..],
+                [
+                    Deserialization::OwnUpdate { msg_id: m1, update },
+                    Deserialization::RpcResult(RpcResult { msg_id: m2, body }),
+                ] if *m1 == MsgId(req_msg_id)
+                    && *m2 == MsgId(req_msg_id)
+                    && *update == updates_bytes
+                    && *body == updates_bytes
+            ));
+        }
+
+        // GzipPacked RpcResult
+        {
+            let mut mtproto = Encrypted::build().finish(auth_key());
+            let mut body = Vec::new();
+            manual_tl::RpcResult::CONSTRUCTOR_ID.serialize(&mut |b| body.extend_from_slice(b));
+            req_msg_id.serialize(&mut |b| body.extend_from_slice(b));
+            body.extend_from_slice(&manual_tl::GzipPacked::compress_to_bytes(&updates_bytes));
+            mtproto
+                .handle_rpc_result(manual_tl::Message {
+                    msg_id: 2,
+                    seq_no: 1,
+                    body,
+                })
+                .unwrap();
+            assert!(matches!(
+                &mtproto.deserialization[..],
+                [
+                    Deserialization::OwnUpdate { msg_id: m1, update },
+                    Deserialization::RpcResult(RpcResult { msg_id: m2, body }),
+                ] if *m1 == MsgId(req_msg_id)
+                    && *m2 == MsgId(req_msg_id)
+                    && *update == updates_bytes
+                    && *body == updates_bytes
+            ));
+        }
+    }
+
+    #[test]
+    fn msgs_ack_direct_serialization_and_capacity_check() {
+        let mut mtproto = Encrypted::build().finish(auth_key());
+        let ack_ids = vec![101i64, 202i64, 303i64];
+        mtproto.pending_ack = ack_ids.clone();
+
+        // When buffer is full, push returns None without draining pending_ack.
+        let mut full_buffer = DequeBuffer::with_capacity(0, 0);
+        full_buffer.extend_back(&vec![0u8; manual_tl::MAX_ENCRYPTED_DATA_SIZE]);
+        assert!(mtproto.push(&mut full_buffer, REQUEST).is_none());
+        assert_eq!(mtproto.pending_ack, ack_ids);
+
+        // When buffer has room, MsgsAck is serialized directly and matches tl::enums::MsgsAck.
+        let mut buffer = DequeBuffer::with_capacity(0, 0);
+        assert!(mtproto.push(&mut buffer, REQUEST).is_some());
+        assert!(mtproto.pending_ack.is_empty());
+
+        let expected_ack =
+            tl::enums::MsgsAck::Ack(tl::types::MsgsAck { msg_ids: ack_ids }).to_bytes();
+        // First message in buffer: 8-byte msg_id, 4-byte seq_no, 4-byte len, then ack body.
+        let len = i32::from_le_bytes(buffer[12..16].try_into().unwrap()) as usize;
+        assert_eq!(len, expected_ack.len());
+        assert_eq!(&buffer[16..16 + len], &expected_ack[..]);
+    }
+
+    #[test]
+    fn oversized_pending_ack_is_sent_in_bounded_batches() {
+        let mut mtproto = Encrypted::build().finish(auth_key());
+        let total = manual_tl::MAX_ENCRYPTED_DATA_SIZE / 8 + 1;
+        mtproto.pending_ack = (0..total as i64).collect();
+
+        let mut first = DequeBuffer::with_capacity(0, 0);
+        // The RPC must wait while any ACK IDs remain queued, but the fitting
+        // prefix is still emitted instead of leaving the connection stuck.
+        assert!(mtproto.push(&mut first, REQUEST).is_none());
+        assert!(!first.is_empty());
+        assert!(!mtproto.pending_ack.is_empty());
+
+        let first_body_len = i32::from_le_bytes(first[12..16].try_into().unwrap()) as usize;
+        let first_count = i32::from_le_bytes(first[24..28].try_into().unwrap()) as usize;
+        assert_eq!(first_body_len, 12 + first_count * 8);
+        assert_eq!(first_count + mtproto.pending_ack.len(), total);
+        let first_ids: Vec<i64> = first[28..16 + first_body_len]
+            .chunks_exact(8)
+            .map(|id| i64::from_le_bytes(id.try_into().unwrap()))
+            .collect();
+        assert_eq!(first_ids, (0..first_count as i64).collect::<Vec<_>>());
+        assert_eq!(
+            mtproto.pending_ack,
+            (first_count as i64..total as i64).collect::<Vec<_>>()
+        );
+        assert!(first.len() <= manual_tl::MAX_ENCRYPTED_DATA_SIZE);
+
+        mtproto.finalize_plain(&mut first);
+        let mut second = DequeBuffer::with_capacity(0, 0);
+        assert!(mtproto.push(&mut second, REQUEST).is_some());
+        assert!(mtproto.pending_ack.is_empty());
+        let second_body_len = i32::from_le_bytes(second[12..16].try_into().unwrap()) as usize;
+        let second_count = i32::from_le_bytes(second[24..28].try_into().unwrap()) as usize;
+        let second_ids: Vec<i64> = second[28..16 + second_body_len]
+            .chunks_exact(8)
+            .map(|id| i64::from_le_bytes(id.try_into().unwrap()))
+            .collect();
+        assert_eq!(second_body_len, 12 + second_count * 8);
+        assert_eq!(second_ids, (first_count as i64..total as i64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn gzip_packed_single_vec_matches_two_step_serialization() {
+        let short = b"hello world";
+        assert_eq!(
+            manual_tl::GzipPacked::compress_to_bytes(short),
+            manual_tl::GzipPacked::new(short).to_bytes()
+        );
+
+        let long: Vec<u8> = (0..1024).map(|i| ((i * 37) ^ (i >> 3)) as u8).collect();
+        let compressed = manual_tl::GzipPacked::compress_to_bytes(&long);
+        assert_eq!(compressed, manual_tl::GzipPacked::new(&long).to_bytes());
+        assert_eq!(
+            manual_tl::GzipPacked::decompress_bytes(&compressed).unwrap(),
+            long
+        );
     }
 }

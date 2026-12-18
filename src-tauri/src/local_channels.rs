@@ -2,13 +2,14 @@
 //! Telegram. Channels are stored in SQLite (`local_channels`) and polled with
 //! an 800 ms stagger + FLOOD_WAIT abort.
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use grammers_client::{InvocationError, tl};
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerInfo};
+use parking_lot::Mutex as SyncMutex;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::actions::handles_for_action;
@@ -22,15 +23,15 @@ const STAGGER_MS: u64 = 800;
 const LOCAL_CHANNEL_LIVE_CAP: usize = 5000;
 const LOCAL_HISTORY_LIMIT: usize = 20;
 
-static REFRESH_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+static REFRESH_LOCKS: OnceLock<SyncMutex<FxHashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-static FLOOD_DEADLINES: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static FLOOD_DEADLINES: OnceLock<SyncMutex<FxHashMap<String, Instant>>> = OnceLock::new();
 
 async fn acquire_refresh_lock(slot: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let locks = REFRESH_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let locks = REFRESH_LOCKS.get_or_init(|| SyncMutex::new(FxHashMap::default()));
     let mutex = {
-        let mut guard = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = locks.lock();
         Arc::clone(
             guard
                 .entry(slot.to_owned())
@@ -44,9 +45,25 @@ pub fn prune_idle_refresh_locks() {
     let Some(locks) = REFRESH_LOCKS.get() else {
         return;
     };
-    if let Ok(mut guard) = locks.lock() {
-        guard.retain(|_, arc| Arc::strong_count(arc) > 1);
-        guard.shrink_to_fit();
+    let mut guard = locks.lock();
+    guard.retain(|_, arc| Arc::strong_count(arc) > 1);
+    guard.shrink_to_fit();
+}
+
+/// Clears per-slot cooldown state on logout or account replacement. Idle lock
+/// entries can also be discarded immediately; active requests keep their Arc
+/// and are left for the normal idle-lock pruning pass.
+pub(crate) fn forget_slot(slot: &str) {
+    if let Some(deadlines) = FLOOD_DEADLINES.get() {
+        deadlines
+            .lock()
+            .retain(|key, _| !key.rsplit_once(':').is_some_and(|(key_slot, _)| key_slot == slot));
+    }
+    if let Some(locks) = REFRESH_LOCKS.get() {
+        locks.lock().retain(|key, lock| {
+            !key.rsplit_once(':').is_some_and(|(key_slot, _)| key_slot == slot)
+                || Arc::strong_count(lock) > 1
+        });
     }
 }
 
@@ -129,7 +146,7 @@ pub async fn list_local_channels(
     slot: Option<&str>,
 ) -> Result<Vec<LocalChannelRow>, UiError> {
     let handles = handles_for_action(tg, slot).await?;
-    chats::with_db(&handles.db, |conn| cache::list_local_channels(conn))
+    chats::with_db_async(&handles.db, |conn| cache::list_local_channels(conn)).await
 }
 
 async fn resolve_public_channel(
@@ -214,7 +231,7 @@ pub async fn add_local_channel(
         added_at: now_unix(),
     };
 
-    let (channel, count) = chats::with_db(&handles.db, |conn| {
+    let (channel, count) = chats::with_db_async(&handles.db, move |conn| {
         cache::upsert_local_channel(conn, &row)?;
         let list = cache::list_local_channels(conn)?;
         let count = list.len();
@@ -223,7 +240,8 @@ pub async fn add_local_channel(
             .find(|c| c.peer_id == peer_id)
             .unwrap_or(row.clone());
         Ok((saved, count))
-    })?;
+    })
+    .await?;
 
     Ok(AddLocalChannelResult {
         channel,
@@ -237,7 +255,7 @@ pub async fn remove_local_channel(
     peer_id: i64,
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
-    chats::with_db(&handles.db, |conn| cache::remove_local_channel(conn, peer_id))
+    chats::with_db_async(&handles.db, move |conn| cache::remove_local_channel(conn, peer_id)).await
 }
 
 pub async fn mark_local_channel_read(
@@ -246,7 +264,7 @@ pub async fn mark_local_channel_read(
     peer_id: i64,
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
-    chats::with_db(&handles.db, |conn| cache::mark_local_channel_read(conn, peer_id))
+    chats::with_db_async(&handles.db, move |conn| cache::mark_local_channel_read(conn, peer_id)).await
 }
 
 fn flood_wait_seconds(err: &InvocationError) -> Option<u32> {
@@ -300,6 +318,20 @@ fn account_refresh_key(slot: &str, self_id: i64) -> String {
     format!("{slot}:{self_id}")
 }
 
+// Save the newly traversed range even if it did not yet reach the old range.
+// Otherwise the same busy head consumes every pass without advancing the floor.
+fn next_catchup_cursor(
+    head: Option<i32>,
+    floor: Option<i32>,
+    watermark: i32,
+    previous_head: i32,
+) -> (i32, i32) {
+    match (head, floor) {
+        (Some(h), Some(f)) if watermark > 0 && f > watermark => (h.max(previous_head), f),
+        _ => (0, 0),
+    }
+}
+
 pub async fn refresh_local_channels(
     tg: &Telegram,
     slot: Option<&str>,
@@ -307,9 +339,9 @@ pub async fn refresh_local_channels(
     let handles = handles_for_action(tg, slot).await?;
     let account_key = account_refresh_key(&handles.slot, handles.self_id);
     let _refresh_guard = acquire_refresh_lock(&account_key).await;
-    let deadlines = FLOOD_DEADLINES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let deadlines = FLOOD_DEADLINES.get_or_init(|| SyncMutex::new(FxHashMap::default()));
     {
-        let mut deadlines = deadlines.lock().unwrap_or_else(|p| p.into_inner());
+        let mut deadlines = deadlines.lock();
         let now = Instant::now();
         deadlines.retain(|_, until| *until > now);
         if let Some(until) = deadlines.get(account_key.as_str()) {
@@ -322,11 +354,26 @@ pub async fn refresh_local_channels(
             });
         }
     }
-    let channels = chats::with_db(&handles.db, |conn| cache::list_local_channels(conn))?;
+    let channels = chats::with_db_async(&handles.db, |conn| cache::list_local_channels(conn)).await?;
 
     let mut refreshed = 0i32;
     let mut new_messages = 0i32;
     let mut flood_wait_sec = None;
+    let current = || tg.slot_is_current(&handles.slot, handles.generation);
+    let remember_wait = |wait: u32| {
+        if current() {
+            deadlines.lock().insert(
+                account_key.clone(),
+                Instant::now() + Duration::from_secs(u64::from(wait)),
+            );
+            // If lifecycle changed between the first check and insertion,
+            // don't leave a cooldown attached to the logged-out slot.
+            if !current() {
+                deadlines.lock().remove(&account_key);
+            }
+        }
+        Some(wait)
+    };
 
     'channels: for (idx, row) in channels.iter().enumerate() {
         if !tg.slot_is_current(&handles.slot, handles.generation) {
@@ -342,6 +389,15 @@ pub async fn refresh_local_channels(
             continue;
         };
 
+        let current_channel = (*row).clone();
+        let snapshot_row = current_channel.clone();
+        let Some(snapshot) = chats::with_db_async(&handles.db, move |conn| {
+            cache::local_channel_snapshot(conn, &snapshot_row)
+        })
+        .await?
+        else {
+            continue;
+        };
         let mut active_hash = row.access_hash;
         let mut updated_hash = None;
         let mut resolved_meta: Option<(String, Option<i64>)> = None;
@@ -349,12 +405,18 @@ pub async fn refresh_local_channels(
         let res = match fetch_channel_history(&handles, bare, active_hash, 0).await {
             Ok(m) => Ok(m),
             Err(err) if is_stale_channel_err(&err) => {
+                if !current() {
+                    break 'channels;
+                }
                 match resolve_public_channel(&handles, &row.username).await {
                     Ok((resolved_id, _, _, _, _)) if resolved_id != row.peer_id => {
                         tracing::warn!(peer_id = row.peer_id, resolved_id, "channel username reassigned");
                         continue;
                     }
                     Ok((_, new_hash, _, new_title, new_photo_id)) => {
+                        if !current() {
+                            break 'channels;
+                        }
                         active_hash = new_hash;
                         updated_hash = Some(new_hash);
                         resolved_meta = Some((new_title, new_photo_id));
@@ -362,7 +424,7 @@ pub async fn refresh_local_channels(
                     }
                     Err(e) => {
                         if let Some(wait) = e.wait_seconds {
-                            flood_wait_sec = Some(wait);
+                            flood_wait_sec = remember_wait(wait);
                             break;
                         }
                         continue;
@@ -376,7 +438,7 @@ pub async fn refresh_local_channels(
             Ok(m) => m,
             Err(err) => {
                 if let Some(wait) = flood_wait_seconds(&err) {
-                    flood_wait_sec = Some(wait);
+                    flood_wait_sec = remember_wait(wait);
                     break;
                 }
                 tracing::warn!(peer_id = row.peer_id, "local channel refresh failed: {err}");
@@ -384,6 +446,9 @@ pub async fn refresh_local_channels(
             }
         };
 
+        if !current() {
+            break 'channels;
+        }
         let (users, raw_chats, raw_messages) = match messages_enum {
             tl::enums::messages::Messages::Messages(m) => (m.users, m.chats, m.messages),
             tl::enums::messages::Messages::Slice(m) => (m.users, m.chats, m.messages),
@@ -427,18 +492,54 @@ pub async fn refresh_local_channels(
             oldest
         };
         let mut jumped_gap = false;
-        let (prev_head, prev_floor) = if row.last_msg_id > 0 {
-            let (h, f) = chats::with_db(&handles.db, |conn| {
-                cache::get_local_channel_catchup(conn, row.peer_id)
-            })?;
-            if h > 0 && f > row.last_msg_id && f <= h {
-                (h, f)
-            } else {
-                (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
+        let catchup_peer_id = row.peer_id;
+        let last_msg_id = row.last_msg_id;
+        let initial_oldest = oldest;
+        let (prev_head, prev_floor, min_above_watermark, span_cached) =
+            chats::with_db_async(&handles.db, move |conn| {
+                let (prev_head, prev_floor) = if last_msg_id > 0 {
+                    let (h, f) = cache::get_local_channel_catchup(conn, catchup_peer_id)?;
+                    if h > 0 && f > last_msg_id && f <= h {
+                        (h, f)
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                };
+                let mut next_oldest = initial_oldest;
+                if last_msg_id > 0 && next_oldest.is_some_and(|id| id > last_msg_id) {
+                    if prev_head != 0
+                        && next_oldest.is_some_and(|id| id <= prev_head)
+                        && next_oldest.is_some_and(|id| prev_floor < id)
+                    {
+                        next_oldest = Some(prev_floor);
+                    }
+                    let min_above_watermark: Option<i32> = conn
+                        .prepare_cached(
+                            "SELECT MIN(id) FROM messages WHERE peer_id = ?1 AND id > ?2",
+                        )?
+                        .query_row(rusqlite::params![catchup_peer_id, last_msg_id], |r| r.get(0))?;
+                    let span_cached = if let (Some(m), Some(cur_oldest)) = (min_above_watermark, next_oldest) {
+                        if m > last_msg_id && m < cur_oldest {
+                            let cached_span: i64 = conn
+                                .prepare_cached(
+                                    "SELECT COUNT(*) FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
+                                )?
+                                .query_row(rusqlite::params![catchup_peer_id, m, cur_oldest], |r| r.get(0))?;
+                            cached_span == i64::from(cur_oldest - m)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    Ok((prev_head, prev_floor, min_above_watermark, span_cached))
+                } else {
+                    Ok((prev_head, prev_floor, None, false))
+                }
+            })
+            .await?;
         let mut bridged_prev = prev_head == 0;
         if row.last_msg_id > 0 && oldest.is_some_and(|id| id > row.last_msg_id) {
             if !bridged_prev && oldest.is_some_and(|id| id <= prev_head) {
@@ -448,32 +549,14 @@ pub async fn refresh_local_channels(
                     jumped_gap = true;
                 }
             }
-            let min_above_watermark: Option<i32> = chats::with_db(&handles.db, |conn| {
-                conn.prepare_cached(
-                    "SELECT MIN(id) FROM messages WHERE peer_id = ?1 AND id > ?2",
-                )?
-                .query_row(rusqlite::params![row.peer_id, row.last_msg_id], |r| r.get(0))
-            })?;
             if let Some(m) = min_above_watermark {
-                let cur_oldest = oldest.unwrap();
-                if m > row.last_msg_id && m < cur_oldest {
-                    // Only jump over [m, cur_oldest) when every message ID in that
-                    // span is provably already cached; sparse rows from replies/around
-                    // fetches must not skip unfetched posts and corrupt the watermark.
-                    let cached_span: i64 = chats::with_db(&handles.db, |conn| {
-                        conn.prepare_cached(
-                            "SELECT COUNT(*) FROM messages WHERE peer_id = ?1 AND id >= ?2 AND id < ?3",
-                        )?
-                        .query_row(rusqlite::params![row.peer_id, m, cur_oldest], |r| r.get(0))
-                    })?;
-                    if cached_span == i64::from(cur_oldest - m) {
-                        oldest = Some(m);
-                        jumped_gap = true;
-                        if !bridged_prev && m <= prev_head {
-                            bridged_prev = true;
-                            if prev_floor < m {
-                                oldest = Some(prev_floor);
-                            }
+                if span_cached {
+                    oldest = Some(m);
+                    jumped_gap = true;
+                    if !bridged_prev && m <= prev_head {
+                        bridged_prev = true;
+                        if prev_floor < m {
+                            oldest = Some(prev_floor);
                         }
                     }
                 }
@@ -487,11 +570,14 @@ pub async fn refresh_local_channels(
             };
             pages += 1;
             tokio::time::sleep(Duration::from_millis(STAGGER_MS)).await;
+            if !current() {
+                break 'channels;
+            }
             let page = match fetch_channel_history(&handles, bare, active_hash, offset).await {
                 Ok(page) => page,
                 Err(err) => {
                     if let Some(wait) = flood_wait_seconds(&err) {
-                        flood_wait_sec = Some(wait);
+                        flood_wait_sec = remember_wait(wait);
                     } else {
                         tracing::warn!(peer_id = row.peer_id, "local channel catch-up failed: {err}");
                     }
@@ -499,6 +585,9 @@ pub async fn refresh_local_channels(
                     break;
                 }
             };
+            if !current() {
+                break 'channels;
+            }
             let (users, chats, messages) = match page {
                 tl::enums::messages::Messages::Messages(m) => (m.users, m.chats, m.messages),
                 tl::enums::messages::Messages::Slice(m) => (m.users, m.chats, m.messages),
@@ -533,88 +622,69 @@ pub async fn refresh_local_channels(
                 .filter_map(|m| chats::raw_message_row(m, row.peer_id, &peers)));
         }
 
-        let msg_ids: Vec<i32> = rows.iter().map(|m| m.id).collect();
-        let newest = rows.iter().max_by_key(|m| m.id);
-        let last_text = newest
-            .map(|m| {
-                if m.text.is_empty() {
-                    m.kind.clone()
-                } else {
-                    m.text.clone()
-                }
-            })
-            .unwrap_or_default();
-        let last_date = newest.map_or(row.last_date, |m| m.date);
-
         let gap_closed = row.last_msg_id == 0 || oldest.is_none_or(|id| id <= row.last_msg_id);
-        let next_catchup = if gap_closed {
-            Some((0, 0))
-        } else if bridged_prev {
-            match (head_max, oldest) {
-                (Some(h), Some(f)) if f > row.last_msg_id => Some((h.max(prev_head), f)),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let (ch_head, ch_floor) =
+            next_catchup_cursor(head_max, oldest, row.last_msg_id, prev_head);
 
         if !tg.slot_is_current(&handles.slot, handles.generation) {
             break 'channels;
         }
         let save_deleted = tg.settings.privacy_for(&handles.slot).save_deleted;
         let reconcile_ts = now_unix();
-        let unread_delta = chats::with_db(&handles.db, |conn| {
-            let tx = conn.transaction()?;
-            let delta = cache::update_local_channel_sync_in_tx(
-                &tx,
-                row.peer_id,
-                updated_hash,
-                channel_meta
-                    .as_ref()
-                    .map(|(title, photo_id)| (title.as_str(), *photo_id)),
-                &msg_ids,
-                &last_text,
-                last_date,
-                gap_closed,
-            )?;
-            if let Some((ch_head, ch_floor)) = next_catchup {
-                cache::set_local_channel_catchup(&tx, row.peer_id, ch_head, ch_floor)?;
-            }
-            cache::save_messages_inner(&tx, &rows)?;
-            if let Some(min_confirmed) = contiguous_floor {
-                cache::reconcile_local_channel_deleted_in_tx(
-                    &tx,
-                    row.peer_id,
-                    min_confirmed,
-                    &raw_seen_ids,
-                    save_deleted,
-                    reconcile_ts,
-                )?;
-            }
-            if gap_closed {
-                cache::trim_live_messages(&tx, row.peer_id, LOCAL_CHANNEL_LIVE_CAP)?;
-            } else {
-                // Bound live cache even when catch-up did not close the gap so hot channels
-                // cannot grow the messages table without limit; watermark stays unchanged.
-                cache::trim_live_messages(&tx, row.peer_id, LOCAL_CHANNEL_LIVE_CAP * 4)?;
-            }
-            tx.commit()?;
-            Ok(delta)
-        })?;
+        let peer_id = row.peer_id;
+        let generation_guard = tg.slot_generation_guard(&handles.slot, handles.generation);
+        let unread_delta = chats::with_db_async(&handles.db, move |conn| {
+            generation_guard
+                .run_if_current(|| {
+                    let tx = conn.transaction()?;
+                    if !cache::local_channel_is_current(&tx, &current_channel)? {
+                        return Ok(None);
+                    }
+                    let delta = cache::save_local_channel_page_in_tx(
+                        &tx,
+                        peer_id,
+                        updated_hash,
+                        channel_meta
+                            .as_ref()
+                            .map(|(title, photo_id)| (title.as_str(), *photo_id)),
+                        &rows,
+                        gap_closed,
+                    )?;
+                    cache::set_local_channel_catchup(&tx, peer_id, ch_head, ch_floor)?;
+                    if let Some(min_confirmed) = contiguous_floor {
+                        cache::reconcile_local_channel_deleted_in_tx(
+                            &tx,
+                            peer_id,
+                            min_confirmed,
+                            &snapshot,
+                            &raw_seen_ids,
+                            save_deleted,
+                            reconcile_ts,
+                        )?;
+                    }
+                    if gap_closed {
+                        cache::trim_live_messages(&tx, peer_id, LOCAL_CHANNEL_LIVE_CAP)?;
+                    } else {
+                        // Bound live cache even when catch-up did not close the gap so hot channels
+                        // cannot grow the messages table without limit; watermark stays unchanged.
+                        cache::trim_live_messages(&tx, peer_id, LOCAL_CHANNEL_LIVE_CAP * 4)?;
+                    }
+                    tx.commit()?;
+                    Ok(Some(delta))
+                })
+                .unwrap_or(Ok(None))
+        })
+        .await?;
 
-        refreshed += 1;
-        new_messages += unread_delta;
+        if let Some(delta) = unread_delta {
+            refreshed += 1;
+            new_messages += delta;
+        }
         if flood_wait_sec.is_some() {
             break 'channels;
         }
     }
 
-    if let Some(wait) = flood_wait_sec {
-        deadlines.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            account_key,
-            Instant::now() + Duration::from_secs(u64::from(wait)),
-        );
-    }
     Ok(RefreshLocalChannelsResult {
         refreshed,
         new_messages,
@@ -635,11 +705,12 @@ async fn channel_status_with_handles(
     handles: &Handles,
     peer_id: i64,
 ) -> Result<ChannelStatus, UiError> {
-    let is_local = chats::with_db(&handles.db, |conn| {
+    let is_local = chats::with_db_async(&handles.db, move |conn| {
         Ok(cache::list_local_channels(conn)?
             .into_iter()
             .any(|c| c.peer_id == peer_id))
-    })?;
+    })
+    .await?;
 
     let peer_ref = chats::resolve_peer(handles, peer_id).await?;
     let peer = handles.client.resolve_peer(peer_ref).await?;
@@ -702,7 +773,7 @@ pub async fn join_channel(
         channel: (&peer_ref).into(),
     };
     let _ = handles.client.invoke(&request).await?;
-    if let Err(err) = chats::with_db(&handles.db, |conn| cache::remove_local_channel(conn, peer_id)) {
+    if let Err(err) = chats::with_db_async(&handles.db, move |conn| cache::remove_local_channel(conn, peer_id)).await {
         tracing::warn!(
             slot = %handles.slot,
             peer_id,
@@ -715,7 +786,7 @@ pub async fn join_channel(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_public_username;
+    use super::{parse_public_username, Arc, Duration, FxHashMap, Instant, SyncMutex};
 
     #[test]
     fn parses_public_usernames_and_links() {
@@ -804,6 +875,22 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_head_advances_instead_of_repeating_the_first_pages() {
+        let mut saved = (1000, 681);
+        for pass in 0..7 {
+            let offset = if 1981 <= saved.0 { saved.1 } else { 1981 };
+            let floor = (offset - 300).max(1);
+            saved = super::next_catchup_cursor(Some(2000), Some(floor), 1, saved.0);
+            if pass == 0 {
+                assert_eq!(saved, (2000, 1681));
+            }
+        }
+        assert_eq!(saved, (0, 0));
+        assert_eq!(super::next_catchup_cursor(Some(20), None, 1, 0), (0, 0));
+        assert_eq!(super::next_catchup_cursor(Some(20), Some(5), 0, 0), (0, 0));
+    }
+
+    #[test]
     fn local_channel_catchup_cursor_persists_and_resets() {
         use crate::store;
         use crate::store::chats::{self as cache, LocalChannelRow};
@@ -840,5 +927,46 @@ mod tests {
         let k2 = super::account_refresh_key("slot-1", 2002);
         assert_ne!(k1, k2);
         assert_eq!(k1, super::account_refresh_key("slot-1", 1001));
+    }
+
+    #[test]
+    fn forget_slot_clears_cooldowns_and_idle_locks_without_splitting_active_lock() {
+        let slot = format!("forget-slot-{}", rand::random::<u64>());
+        let other_slot = format!("{slot}:nested");
+        let key = super::account_refresh_key(&slot, 1001);
+        let other_key = super::account_refresh_key(&other_slot, 1001);
+
+        let deadlines = super::FLOOD_DEADLINES
+            .get_or_init(|| SyncMutex::new(FxHashMap::default()));
+        deadlines.lock().insert(key.clone(), Instant::now() + Duration::from_secs(60));
+        deadlines.lock().insert(other_key.clone(), Instant::now() + Duration::from_secs(60));
+
+        let locks = super::REFRESH_LOCKS
+            .get_or_init(|| SyncMutex::new(FxHashMap::default()));
+        let active = Arc::new(tokio::sync::Mutex::new(()));
+        let idle = Arc::new(tokio::sync::Mutex::new(()));
+        {
+            let mut guard = locks.lock();
+            guard.insert(key.clone(), Arc::clone(&active));
+            guard.insert(super::account_refresh_key(&slot, 1002), Arc::clone(&idle));
+            guard.insert(other_key.clone(), Arc::new(tokio::sync::Mutex::new(())));
+        }
+        drop(idle);
+
+        super::forget_slot(&slot);
+
+        let deadlines = deadlines.lock();
+        assert!(!deadlines.contains_key(&key));
+        assert!(deadlines.contains_key(&other_key));
+        drop(deadlines);
+
+        let locks = locks.lock();
+        assert!(locks.contains_key(&key), "active refresh lock must remain canonical");
+        assert!(!locks.contains_key(&super::account_refresh_key(&slot, 1002)));
+        assert!(locks.contains_key(&other_key));
+        drop(locks);
+
+        drop(active);
+        super::prune_idle_refresh_locks();
     }
 }

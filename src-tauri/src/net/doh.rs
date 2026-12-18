@@ -1,11 +1,12 @@
 //! DNS-over-HTTPS (JSON DoH) resolver + IPv4/IPv6 ordering with 5-min TTL cache.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
 use crate::error::UiError;
@@ -176,7 +177,13 @@ async fn resolve_host_inner(
     }
 
     let local_host = is_local_hostname(host);
-    let key = format!("{host}|{provider}|{custom_url}|{ip_strategy}|{}", u8::from(prefer_doh));
+    let mut key = String::with_capacity(host.len() + custom_url.len() + 10);
+    use std::fmt::Write as _;
+    let _ = write!(
+        key,
+        "{host}|{provider}|{custom_url}|{ip_strategy}|{}",
+        u8::from(prefer_doh)
+    );
     if let Some(cached) = cache_get(&key) {
         return Ok(cached);
     }
@@ -245,26 +252,31 @@ async fn resolve_host_inner(
 }
 
 pub fn clear_cache() {
-    cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clear();
+    cache().write().clear();
 }
 
-static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+static CACHE: OnceLock<RwLock<FxHashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
 
-fn cache() -> &'static Mutex<HashMap<String, (Instant, Vec<IpAddr>)>> {
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache() -> &'static RwLock<FxHashMap<String, (Instant, Vec<IpAddr>)>> {
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 fn cache_get(key: &str) -> Option<Vec<IpAddr>> {
-    let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
-    let (expires_at, ips) = guard.get(key)?.clone();
-    if Instant::now() >= expires_at {
-        guard.remove(key);
-        return None;
+    let now = Instant::now();
+    {
+        let guard = cache().read();
+        let (expires_at, ips) = guard.get(key)?;
+        if now < *expires_at {
+            return Some(ips.clone());
+        }
     }
-    Some(ips)
+    let mut guard = cache().write();
+    if let Some((expires_at, _)) = guard.get(key) {
+        if now >= *expires_at {
+            guard.remove(key);
+        }
+    }
+    None
 }
 
 fn cache_put(key: String, ips: Vec<IpAddr>, ttl: Duration) {
@@ -273,7 +285,7 @@ fn cache_put(key: String, ips: Vec<IpAddr>, ttl: Duration) {
         return;
     }
     let now = Instant::now();
-    let mut guard = cache().lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = cache().write();
     if guard.len() > 256 {
         guard.retain(|_, (expires_at, _)| now < *expires_at);
         if guard.len() >= 256 {

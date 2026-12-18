@@ -33,9 +33,10 @@ pub async fn inspect_round_video(
     message_id: i32,
 ) -> Result<RoundVideoReport, String> {
     let cached = match crate::actions::handles_for_action(tg, slot).await {
-        Ok(handles) => chats::with_db(&handles.db, |conn| {
+        Ok(handles) => chats::with_db_async(&handles.db, move |conn| {
             cache::get_message_checked(conn, peer_id, message_id)
         })
+        .await
         .ok()
         .flatten(),
         Err(_) => None,

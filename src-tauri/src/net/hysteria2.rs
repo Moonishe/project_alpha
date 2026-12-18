@@ -1,10 +1,12 @@
 //! Pure-Rust Hysteria2 QUIC + HTTP/3 auth client with pooled connections and early-stall guard.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use quinn::crypto::rustls::QuicClientConfig;
 use sha2::{Digest, Sha256};
@@ -13,7 +15,7 @@ use tokio::net::TcpStream;
 
 use crate::net::doh;
 use crate::net::proxy_store::ProxyEntry;
-use crate::net::stall::{EARLY_WINDOW_BYTES, IDLE_TIMEOUT, StallWatchdog, record_stall};
+use crate::net::stall::{EARLY_WINDOW_BYTES, IDLE_TIMEOUT, StallWatchdog, wait_for_stall};
 use crate::net::vless;
 use crate::net_log::NetLog;
 
@@ -36,25 +38,24 @@ impl std::ops::Deref for PooledConnection {
     }
 }
 
-static HY2_POOL: OnceLock<Mutex<HashMap<PoolKey, Arc<PooledConnection>>>> = OnceLock::new();
+static HY2_POOL: OnceLock<Mutex<FxHashMap<PoolKey, Arc<PooledConnection>>>> = OnceLock::new();
 static HY2_POOL_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn pool() -> &'static Mutex<HashMap<PoolKey, Arc<PooledConnection>>> {
-    HY2_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+fn pool() -> &'static Mutex<FxHashMap<PoolKey, Arc<PooledConnection>>> {
+    HY2_POOL.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 pub fn prune_closed_connections() {
     let Some(pool) = HY2_POOL.get() else {
         return;
     };
-    if let Ok(mut guard) = pool.lock() {
-        guard.retain(|_, conn| conn.close_reason().is_none());
-        guard.shrink_to_fit();
-    }
+    let mut guard = pool.lock();
+    guard.retain(|_, conn| conn.close_reason().is_none());
+    guard.shrink_to_fit();
 }
 
 pub fn clear_connection_pool() {
-    let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = pool().lock();
     HY2_POOL_GEN.fetch_add(1, Ordering::SeqCst);
     for (_, conn) in guard.drain() {
         conn.close(0u32.into(), b"reset");
@@ -319,7 +320,7 @@ async fn get_or_connect(
         ip_strategy,
     );
     let pool_gen = {
-        let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = pool().lock();
         guard.retain(|_, conn| conn.close_reason().is_none());
         if let Some(conn) = guard.get(&key) {
             return Ok(conn.clone());
@@ -403,7 +404,7 @@ async fn get_or_connect(
         _ctrl: ctrl,
         _endpoint: endpoint,
     });
-    let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = pool().lock();
     if HY2_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
         session.conn.close(0u32.into(), b"reset");
         return Err("connection pool reset during handshake".to_owned());
@@ -521,20 +522,18 @@ pub async fn handle_tunnel(
     };
 
     let (mut cr, mut cw) = tokio::io::split(client);
-    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
 
     if consumed < hdr_buf.len() {
         let tail = &hdr_buf[consumed..];
-        watchdog
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_down(tail.len(), Instant::now());
+        watchdog.lock().record_down(tail.len(), Instant::now());
         if cw.write_all(tail).await.is_err() {
             return;
         }
     }
 
     let progress = tokio::sync::Notify::new();
+    let stall_notify = tokio::sync::Notify::new();
     let idle = async {
         while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
             .await
@@ -566,10 +565,9 @@ pub async fn handle_tunnel(
                 return remote_send.finish().map_err(|_| ());
             }
             write_payload(&mut remote_send, &buf[..n], &progress).await?;
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_up(n, Instant::now());
+            if watchdog.lock().record_up_armed(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
         }
     };
 
@@ -582,33 +580,20 @@ pub async fn handle_tunnel(
             if n == 0 {
                 continue;
             }
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_down(n, Instant::now());
+            if watchdog.lock().record_down_cleared(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
             write_payload(&mut cw, &buf[..n], &progress).await?;
         }
     };
 
-    let guard = async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let (stalled, down_bytes) = {
-                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
-                (g.is_stalled(now), g.bytes_down)
-            };
-            if stalled {
-                record_stall("hysteria2", &target_label, down_bytes);
-                break;
-            }
-            if down_bytes >= EARLY_WINDOW_BYTES {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+    let guard = wait_for_stall(
+        &watchdog,
+        &stall_notify,
+        EARLY_WINDOW_BYTES,
+        "hysteria2",
+        &target_label,
+    );
 
     tokio::select! {
         _ = async { tokio::try_join!(up, down) } => {},

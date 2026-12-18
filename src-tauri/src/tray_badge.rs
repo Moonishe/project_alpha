@@ -168,6 +168,10 @@ impl TrayStatus {
         true
     }
 
+    pub fn stop_pulse(&mut self) -> bool {
+        std::mem::replace(&mut self.frame, PulseFrame::Idle) != PulseFrame::Idle
+    }
+
     pub fn advance_pulse(&mut self) -> bool {
         self.frame = match self.frame {
             PulseFrame::Idle => return false,
@@ -530,6 +534,9 @@ mod tests {
         assert_eq!(status.frame, PulseFrame::Idle);
         assert!(!status.begin_pulse(now + PULSE_COOLDOWN - Duration::from_millis(1)));
         assert!(status.begin_pulse(now + PULSE_COOLDOWN));
+        assert!(status.stop_pulse());
+        assert!(!status.advance_pulse());
+        assert!(!status.stop_pulse());
     }
 
     #[test]

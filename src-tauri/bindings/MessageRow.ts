@@ -4,78 +4,79 @@ import type { InlineButton } from "./InlineButton";
 import type { PollData } from "./PollData";
 import type { Reaction } from "./Reaction";
 import type { RichMessage } from "./RichMessage";
+import type { ServiceAction } from "./ServiceAction";
 import type { WebPreview } from "./WebPreview";
 
-export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string, 
+export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string,
 /**
  * "text", or what stands in for content the client does not render yet.
  */
-kind: string, outgoing: boolean, edited: boolean, 
+kind: string, outgoing: boolean, edited: boolean,
 /**
  * Size of the picture `message_image` can fetch; 0 when there is none.
  */
-imageW: number, imageH: number, fileName: string, fileSize: number, 
+imageW: number, imageH: number, fileName: string, fileSize: number,
 /**
  * The full file can be fetched with `message_file` and played or shown.
  */
-playable: boolean, 
+playable: boolean,
 /**
  * Seconds of audio or video; 0 when not known.
  */
-duration: number, 
+duration: number,
 /**
  * Messages sharing this value form one album.
  */
-groupedId: string | null, reactions: Array<Reaction>, 
+groupedId: string | null, reactions: Array<Reaction>,
 /**
  * The message this one answers, in the same chat.
  */
-replyToId: number | null, 
+replyToId: number | null,
 /**
  * Formatting and links inside `text` (offsets in UTF-16 units, as in
  * JavaScript strings).
  */
-entities: Array<Entity>, 
+entities: Array<Entity>,
 /**
  * The link preview under the text.
  */
-web: WebPreview | null, 
+web: WebPreview | null,
 /**
  * True when Telegram deleted this message but anti-delete kept it.
  * Default so old IPC payloads without the field still deserialize.
  */
-deleted: boolean, 
+deleted: boolean,
 /**
  * Unix time when the deletion was observed locally.
  */
-deletedAt: number | null, 
+deletedAt: number | null,
 /**
  * Path the media file was preserved to before the message was deleted.
  */
-mediaPath: string | null, 
+mediaPath: string | null,
 /**
  * Self-destructing (TTL / view-once) media. Default so older IPC payloads
  * without the field still deserialize.
  */
-ephemeral?: boolean, 
+ephemeral?: boolean,
 /**
  * Base64 of Telegram's stripped thumbnail (instant blurry placeholder).
  */
-stripped?: string | null, 
+stripped?: string | null,
 /**
  * Whose message this one forwards ("Переслано от …"); "" when not
  * forwarded or the source hid its name (the UI shows a generic header).
  */
-fwdName?: string, 
+fwdName?: string,
 /**
  * Original date of the forwarded message; 0 when unknown.
  */
-fwdDate?: number, 
+fwdDate?: number,
 /**
  * Poll/quiz payload when `kind` is "poll"; stored as poll_json.
  */
-poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, forwards?: number, 
+poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?: boolean, forwards?: number,
 /**
  * Inline bot keyboard rows attached to the message, stored as reply_markup_json.
  */
-inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, };
+inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, service?: ServiceAction | null, mediaSpoiler?: boolean, };

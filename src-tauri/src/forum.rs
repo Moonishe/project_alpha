@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::actions::handles_for_action;
+#[cfg(test)]
+use crate::chats::with_db;
 use crate::chats::{
-    cache_raw_peers, message_row, peer_lookup_maps, raw_message_row, resolve_peer, with_db,
+    cache_raw_peers, message_row, peer_lookup_maps, raw_message_row, resolve_peer, with_db_async,
 };
 use crate::error::UiError;
 use crate::store::chats::{self as cache, MessageRow};
@@ -382,14 +384,15 @@ fn topic_request(
     before_id: Option<i32>,
     around_id: Option<i32>,
     limit: i32,
+    offset_date: Option<i32>,
 ) -> tl::functions::messages::GetReplies {
     let limit = limit.clamp(1, 100);
     tl::functions::messages::GetReplies {
         peer: peer.into(),
         msg_id: topic_id,
         offset_id: around_id.or(before_id).unwrap_or_default(),
-        offset_date: 0,
-        add_offset: around_id.map_or(0, |_| -(limit / 2).max(1)),
+        offset_date: offset_date.unwrap_or_default(),
+        add_offset: around_id.or(offset_date).map_or(0, |_| -(limit / 2).max(1)),
         limit,
         max_id: 0,
         min_id: 0,
@@ -401,25 +404,58 @@ fn merge_topic_page_with_deleted(
     conn: &rusqlite::Connection,
     peer_id: i64,
     topic_id: i32,
-    mut rows: Vec<MessageRow>,
+    fetched: Vec<MessageRow>,
     before_id: Option<i32>,
     around_id: Option<i32>,
     fetched_range: Option<(i32, i32)>,
     limit: usize,
 ) -> rusqlite::Result<Vec<MessageRow>> {
-    let (min_id, upper) = match (around_id, fetched_range) {
-        (Some(_), Some((lo, hi))) => (lo, hi.checked_add(1)),
-        (Some(_), None) => return Ok(rows),
-        (None, range) => (range.map_or(1, |(lo, _)| lo), before_id),
-    };
-    let deleted = cache::load_deleted_topic_messages(conn, peer_id, topic_id, min_id, upper)?;
+    let limit = limit.clamp(1, 100);
+    if let Some(anchor) = around_id {
+        let Some((lo, hi)) = fetched_range else {
+            // An empty response cannot establish a range. Only the exact
+            // retained anchor may be returned, never unrelated cached rows.
+            return cache::load_deleted_topic_messages(
+                conn,
+                peer_id,
+                topic_id,
+                anchor,
+                anchor.checked_add(1),
+            );
+        };
+        return cache::load_topic_window(
+            conn,
+            peer_id,
+            topic_id,
+            anchor,
+            limit,
+            Some((&fetched, lo, hi)),
+        );
+    }
+    let mut rows = crate::chats::stored_history_rows(conn, &fetched)?;
+    rows.retain(|row| row.peer_id == peer_id && row.topic_id.unwrap_or(GENERAL_TOPIC) == topic_id);
+    let min_id = fetched_range.map_or(1, |(lo, _)| lo);
+    let deleted = cache::load_deleted_topic_messages(conn, peer_id, topic_id, min_id, before_id)?;
     let mut seen: std::collections::HashSet<i32> = rows.iter().map(|row| row.id).collect();
     rows.extend(deleted.into_iter().filter(|row| seen.insert(row.id)));
     rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
-    if fetched_range.is_none() {
-        rows.truncate(limit);
-    }
+    rows.truncate(limit);
     Ok(rows)
+}
+
+fn topic_history_cursor(
+    rows: &[MessageRow],
+    server_floor: Option<i32>,
+    limit: usize,
+) -> Option<i32> {
+    // A dense retained archive can push the server's oldest message off the
+    // visible page. Resume from what was shown, or from the raw server floor
+    // when filtering suppressed some (or all) of the page.
+    if rows.len() >= limit {
+        rows.last().map(|row| row.id)
+    } else {
+        server_floor.or_else(|| rows.last().map(|row| row.id))
+    }
 }
 
 fn load_cached_topic_page(
@@ -435,32 +471,7 @@ fn load_cached_topic_page(
         return cache::load_topic_messages(conn, peer_id, topic_id, before_id, limit);
     };
 
-    let mut older =
-        cache::load_topic_messages(conn, peer_id, topic_id, anchor.checked_add(1), limit)?;
-    if older.first().map(|row| row.id) != Some(anchor) {
-        return Ok(Vec::new());
-    }
-
-    let keep_newer = limit / 2;
-    let mut newer = std::collections::VecDeque::with_capacity(keep_newer);
-    let mut before = None;
-    while keep_newer != 0 {
-        let batch = cache::load_topic_messages(conn, peer_id, topic_id, before, 100)?;
-        let Some(last) = batch.last() else { break };
-        before = Some(last.id);
-        let reached_anchor = last.id <= anchor;
-        for row in batch.into_iter().take_while(|row| row.id > anchor) {
-            if newer.len() == keep_newer {
-                newer.pop_front();
-            }
-            newer.push_back(row);
-        }
-        if reached_anchor {
-            break;
-        }
-    }
-    older.truncate(limit - newer.len());
-    Ok(newer.into_iter().chain(older).collect())
+    cache::load_topic_window(conn, peer_id, topic_id, anchor, limit, None)
 }
 
 #[tauri::command]
@@ -473,23 +484,23 @@ pub async fn forum_topic_history(
     before_id: Option<i32>,
     around_id: Option<i32>,
     limit: i32,
+    offset_date: Option<i32>,
 ) -> Result<ForumHistoryPage, UiError> {
     crate::commands::ensure_main_window(&window)?;
     validate_topic(peer_id, topic_id)?;
+    crate::chats::validate_history_date(offset_date, before_id.is_some() || around_id.is_some())?;
     let handles = handles_for_action(&tg, Some(&slot)).await?;
     let peer = match resolve_peer(&handles, peer_id).await {
         Ok(peer) => peer,
+        // Date jumps need a date-specific cache lookup in the caller. A head
+        // page here would hide the error and report a false empty day.
+        Err(err) if offset_date.is_some() => return Err(err),
         Err(err) => {
-            let cached = with_db(&handles.db, |conn| {
-                load_cached_topic_page(
-                    conn,
-                    peer_id,
-                    topic_id,
-                    before_id,
-                    around_id,
-                    limit.clamp(1, 100) as usize,
-                )
-            })?;
+            let max_rows = limit.clamp(1, 100) as usize;
+            let cached = with_db_async(&handles.db, move |conn| {
+                load_cached_topic_page(conn, peer_id, topic_id, before_id, around_id, max_rows)
+            })
+            .await?;
             if !cached.is_empty() {
                 let next_before_id = cached.last().map(|r| r.id);
                 return Ok(ForumHistoryPage {
@@ -502,7 +513,7 @@ pub async fn forum_topic_history(
     };
     // Telegram Desktop requests GetReplies for every forum topic, including
     // General. GetHistory would include peers' other topics as well.
-    let request = topic_request(&peer, topic_id, before_id, around_id, limit);
+    let request = topic_request(&peer, topic_id, before_id, around_id, limit, offset_date);
     let (users, chats, messages) = match handles.client.invoke(&request).await {
         Ok(tl::enums::messages::Messages::Messages(m)) => (m.users, m.chats, m.messages),
         Ok(tl::enums::messages::Messages::Slice(m)) => (m.users, m.chats, m.messages),
@@ -513,17 +524,13 @@ pub async fn forum_topic_history(
                 next_before_id: None,
             });
         }
+        Err(err) if offset_date.is_some() => return Err(err.into()),
         Err(err) => {
-            let cached = with_db(&handles.db, |conn| {
-                load_cached_topic_page(
-                    conn,
-                    peer_id,
-                    topic_id,
-                    before_id,
-                    around_id,
-                    limit.clamp(1, 100) as usize,
-                )
-            })?;
+            let max_rows = limit.clamp(1, 100) as usize;
+            let cached = with_db_async(&handles.db, move |conn| {
+                load_cached_topic_page(conn, peer_id, topic_id, before_id, around_id, max_rows)
+            })
+            .await?;
             if !cached.is_empty() {
                 let next_before_id = cached.last().map(|r| r.id);
                 return Ok(ForumHistoryPage {
@@ -542,10 +549,19 @@ pub async fn forum_topic_history(
     let mut fetched_range = None::<(i32, i32)>;
     for message in &messages {
         let id = message.id();
-        if id > 0 && (around_id.is_some() || before_id.is_none_or(|before| id < before)) {
-            next_before_id = Some(next_before_id.map_or(id, |next| next.min(id)));
-            fetched_range = Some(fetched_range.map_or((id, id), |(lo, hi)| (lo.min(id), hi.max(id))));
+        if id <= 0 || (around_id.is_none() && before_id.is_some_and(|before| id >= before)) {
+            continue;
         }
+        let source = match message {
+            tl::enums::Message::Message(m) => Some(&m.peer_id),
+            tl::enums::Message::Service(m) => Some(&m.peer_id),
+            tl::enums::Message::Empty(m) => m.peer_id.as_ref(),
+        };
+        if source.is_some_and(|source| crate::chats::raw_peer_dialog_id(source) != peer_id) {
+            continue;
+        }
+        next_before_id = Some(next_before_id.map_or(id, |next| next.min(id)));
+        fetched_range = Some(fetched_range.map_or((id, id), |(lo, hi)| (lo.min(id), hi.max(id))));
         if message_topic_id(message).unwrap_or(GENERAL_TOPIC) != topic_id {
             continue;
         }
@@ -571,10 +587,19 @@ pub async fn forum_topic_history(
     // Topic pages are sparse in peer message-ID order. Save fetched rows
     // without inferring any whole-chat deletions from the gaps between them,
     // and merge any locally preserved deleted topic messages back into the view.
-    let rows = with_db(&handles.db, |conn| {
+    let max_rows = limit.clamp(1, 100) as usize;
+    let rows = with_db_async(&handles.db, move |conn| {
         if !rows.is_empty() {
             cache::save_messages(conn, &rows)?;
         }
+        let around_id = if let Some(start) = offset_date {
+            let Some(anchor) = crate::chats::date_window_anchor(&rows, start) else {
+                return Ok(Vec::new());
+            };
+            Some(anchor)
+        } else {
+            around_id
+        };
         merge_topic_page_with_deleted(
             conn,
             peer_id,
@@ -583,16 +608,75 @@ pub async fn forum_topic_history(
             before_id,
             around_id,
             fetched_range,
-            limit.clamp(1, 100) as usize,
+            max_rows,
         )
-    })?;
-    if next_before_id.is_none() {
-        next_before_id = rows.last().map(|row| row.id);
-    }
+    })
+    .await?;
+    next_before_id = topic_history_cursor(&rows, next_before_id, limit.clamp(1, 100) as usize);
     Ok(ForumHistoryPage {
         messages: rows,
         next_before_id,
     })
+}
+
+/// Resolve only for an allowed receipt. A lookup may yield to a privacy
+/// change, removal of an exception, or logout before the RPC is sent.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn topic_read_peer<P>(
+    allowed: impl Fn() -> Result<bool, UiError>,
+    resolve: impl std::future::Future<Output = Result<P, UiError>>,
+) -> Result<Option<P>, UiError> {
+    if !allowed()? {
+        return Ok(None);
+    }
+    let peer = resolve.await?;
+    Ok(allowed()?.then_some(peer))
+}
+
+pub async fn mark_topic_read(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    topic_id: i32,
+    max_id: i32,
+) -> Result<(), UiError> {
+    validate_topic(peer_id, topic_id)?;
+    if max_id < topic_id {
+        return Ok(());
+    }
+    let handles = handles_for_action(tg, slot).await?;
+    let allow_now = |exception: bool| -> Result<bool, UiError> {
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        let profile = tg.settings.privacy_for(&handles.slot);
+        Ok(crate::chats::send_read_profile(
+            &profile, peer_id, exception,
+        ))
+    };
+    let exception = with_db_async(&handles.db, move |conn| {
+        cache::ghost_exception(conn, peer_id)
+    })
+    .await?;
+    if !allow_now(exception)? {
+        return Ok(());
+    }
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let exception_after = with_db_async(&handles.db, move |conn| {
+        cache::ghost_exception(conn, peer_id)
+    })
+    .await?;
+    if allow_now(exception_after)? {
+        handles
+            .client
+            .invoke(&tl::functions::messages::ReadDiscussion {
+                peer: (&peer).into(),
+                msg_id: topic_id,
+                read_max_id: max_id,
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -605,23 +689,8 @@ pub async fn forum_topic_mark_read(
     max_id: i32,
 ) -> Result<(), UiError> {
     crate::commands::ensure_main_window(&window)?;
-    validate_topic(peer_id, topic_id)?;
-    if max_id < topic_id {
-        return Ok(());
-    }
-    let handles = handles_for_action(&tg, Some(&slot)).await?;
-    let exception = with_db(&handles.db, |conn| cache::ghost_exception(conn, peer_id))?;
-    if crate::chats::send_read_profile(&tg.settings.privacy_for(&handles.slot), peer_id, exception) {
-        let peer = resolve_peer(&handles, peer_id).await?;
-        handles
-            .client
-            .invoke(&tl::functions::messages::ReadDiscussion {
-                peer: (&peer).into(),
-                msg_id: topic_id,
-                read_max_id: max_id,
-            })
-            .await?;
-    }
+    mark_topic_read(&tg, Some(&slot), peer_id, topic_id, max_id).await?;
+    crate::windows_notify::clear_chat_up_to(&slot, peer_id, Some(topic_id), max_id);
     Ok(())
 }
 
@@ -672,6 +741,74 @@ pub(crate) fn topic_reply_to(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn topic_reads_recheck_privacy_and_exceptions_after_resolution() {
+        use crate::settings::AccountPrivacyProfile;
+        use std::cell::Cell;
+
+        let db = crate::store::open(":memory:").unwrap();
+        let peer_id = -1_000_000_000_012;
+        let ghost = Cell::new(false);
+        let allowed = || {
+            let exception = with_db(&db, |conn| cache::ghost_exception(conn, peer_id))?;
+            let profile = AccountPrivacyProfile {
+                ghost_read: ghost.get(),
+                ..Default::default()
+            };
+            Ok(crate::chats::send_read_profile(
+                &profile, peer_id, exception,
+            ))
+        };
+        let result = topic_read_peer(allowed, async {
+            ghost.set(true);
+            Ok(peer_id)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        let result = topic_read_peer::<i64>(allowed, async {
+            panic!("hidden reads should skip peer lookup")
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+
+        cache::set_ghost_exception(&mut db.lock().unwrap(), peer_id, true).unwrap();
+        assert_eq!(
+            topic_read_peer(allowed, async { Ok(peer_id) })
+                .await
+                .unwrap(),
+            Some(peer_id)
+        );
+        let result = topic_read_peer(allowed, async {
+            cache::set_ghost_exception(&mut db.lock().unwrap(), peer_id, false).unwrap();
+            Ok(peer_id)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn topic_reads_fail_closed_when_recheck_fails() {
+        let current = std::cell::Cell::new(true);
+        let result = topic_read_peer(
+            || {
+                current
+                    .get()
+                    .then_some(true)
+                    .ok_or_else(|| UiError::new("ACCOUNT_GONE", "gone"))
+            },
+            async {
+                current.set(false);
+                Ok(1)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(result.code, "ACCOUNT_GONE");
+    }
+
     #[test]
     fn sends_new_topic_posts_and_replies_with_distinct_thread_headers() {
         let addressing = |topic, target| match topic_reply_to(topic, target) {
@@ -692,16 +829,27 @@ mod tests {
     #[test]
     fn general_history_and_around_queries_stay_in_the_topic() {
         let peer = PeerId::channel(10).unwrap().to_ambient_ref();
-        let request = topic_request(&peer, GENERAL_TOPIC, Some(100), None, 50);
+        let request = topic_request(&peer, GENERAL_TOPIC, Some(100), None, 50, None);
         assert_eq!(
             (request.msg_id, request.offset_id, request.add_offset),
             (1, 100, 0)
         );
-        let request = topic_request(&peer, 22, None, Some(75), 50);
+        let request = topic_request(&peer, 22, None, Some(75), 50, None);
         assert_eq!(
             (request.msg_id, request.offset_id, request.add_offset),
             (22, 75, -25)
         );
+    }
+
+    #[test]
+    fn jump_date_requests_stay_in_general_and_named_topics() {
+        let peer = PeerId::channel(10).unwrap().to_ambient_ref();
+        for topic in [GENERAL_TOPIC, 22] {
+            let request = topic_request(&peer, topic, None, None, 50, Some(1_700_000_000));
+            assert_eq!(request.msg_id, topic);
+            assert_eq!((request.offset_id, request.offset_date), (0, 1_700_000_000));
+            assert_eq!((request.add_offset, request.limit), (-25, 50));
+        }
     }
 
     #[test]
@@ -750,7 +898,8 @@ mod tests {
         let db = crate::store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         let peer_id = -100555;
-        let mut t10 = crate::actions::accepted_pending_row(peer_id, 100, "in topic 10".into(), None);
+        let mut t10 =
+            crate::actions::accepted_pending_row(peer_id, 100, "in topic 10".into(), None);
         t10.id = 100;
         t10.sender_id = Some(1);
         t10.date = 1000;
@@ -761,7 +910,8 @@ mod tests {
         t10_deleted.sender_id = Some(1);
         t10_deleted.date = 1001;
         t10_deleted.topic_id = Some(10);
-        let mut t20 = crate::actions::accepted_pending_row(peer_id, 102, "in topic 20".into(), None);
+        let mut t20 =
+            crate::actions::accepted_pending_row(peer_id, 102, "in topic 20".into(), None);
         t20.id = 102;
         t20.sender_id = Some(1);
         t20.date = 1002;
@@ -774,7 +924,10 @@ mod tests {
         .unwrap();
 
         let offline = cache::load_topic_messages(&conn, peer_id, 10, None, 50).unwrap();
-        assert_eq!(offline.iter().map(|r| r.id).collect::<Vec<_>>(), vec![101, 100]);
+        assert_eq!(
+            offline.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![101, 100]
+        );
 
         let merged = merge_topic_page_with_deleted(
             &conn,
@@ -787,17 +940,142 @@ mod tests {
             50,
         )
         .unwrap();
-        assert_eq!(merged.iter().map(|r| r.id).collect::<Vec<_>>(), vec![101, 100]);
+        assert_eq!(
+            merged.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![101, 100]
+        );
+    }
+
+    #[test]
+    fn history_delivery_topic_returns_canonical_rows_only_once() {
+        let db = crate::store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer = cache::CHANNEL_ID_CEILING - 12;
+        let make = |id, text: &str| {
+            let mut row =
+                crate::actions::accepted_pending_row(peer, i64::from(id), text.into(), None);
+            row.id = id;
+            row.topic_id = Some(10);
+            row
+        };
+        let mut newest = make(5, "latest");
+        newest.edit_date = Some(200);
+        newest.edited = true;
+        let mut kept = make(3, "kept");
+        kept.deleted = true;
+        kept.deleted_at = Some(100);
+        cache::save_messages(&mut conn, &[newest, kept]).unwrap();
+        cache::delete_messages(&mut conn, false, Some(peer), &[4]).unwrap();
+        let stale = vec![
+            make(5, "old"),
+            make(5, "old"),
+            make(4, "gone"),
+            make(3, "old"),
+        ];
+        cache::save_messages(&mut conn, &stale).unwrap();
+        let rows =
+            merge_topic_page_with_deleted(&conn, peer, 10, stale, None, None, Some((3, 5)), 50)
+                .unwrap();
+        assert_eq!(rows.iter().map(|m| m.id).collect::<Vec<_>>(), vec![5, 3]);
+        assert_eq!(rows[0].text, "latest");
+        assert!(rows[1].deleted);
+        assert_eq!(rows[1].text, "kept");
+    }
+
+    fn topic_archive(conn: &mut rusqlite::Connection) -> Vec<MessageRow> {
+        let peer = cache::CHANNEL_ID_CEILING - 21;
+        let rows: Vec<_> = (10..=220)
+            .map(|id| {
+                let mut row =
+                    crate::actions::accepted_pending_row(peer, i64::from(id), id.to_string(), None);
+                row.id = id;
+                row.topic_id = Some(10);
+                row.deleted = (11..220).contains(&id);
+                row.deleted_at = row.deleted.then_some(100);
+                row
+            })
+            .collect();
+        cache::save_messages(conn, &rows).unwrap();
+        vec![rows.last().unwrap().clone(), rows[0].clone()]
+    }
+
+    #[test]
+    fn delivery_topic_page_keeps_large_retained_ranges_reachable() {
+        let db = crate::store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let live = topic_archive(&mut conn);
+        let mut before = None;
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let fetched: Vec<_> = live
+                .iter()
+                .filter(|m| before.is_none_or(|b| m.id < b))
+                .cloned()
+                .collect();
+            let range = fetched
+                .first()
+                .map(|hi| (fetched.last().unwrap().id, hi.id));
+            let rows = merge_topic_page_with_deleted(
+                &conn,
+                live[0].peer_id,
+                10,
+                fetched,
+                before,
+                None,
+                range,
+                17,
+            )
+            .unwrap();
+            assert!(rows.len() <= 17, "page returned {} messages", rows.len());
+            seen.extend(rows.iter().map(|m| m.id));
+            before = topic_history_cursor(&rows, range.map(|(lo, _)| lo), 17);
+            if before.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, (10..=220).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn delivery_topic_quote_centers_the_retained_anchor_in_a_large_gap() {
+        let db = crate::store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let live = topic_archive(&mut conn);
+        let peer = live[0].peer_id;
+        let rows = merge_topic_page_with_deleted(
+            &conn,
+            peer,
+            10,
+            live,
+            None,
+            Some(90),
+            Some((10, 220)),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [92, 91, 90, 89, 88]
+        );
+        let offline = load_cached_topic_page(&conn, peer, 10, None, Some(90), 5).unwrap();
+        assert_eq!(
+            offline.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [92, 91, 90, 89, 88]
+        );
+        assert!(
+            load_cached_topic_page(&conn, peer, 20, None, Some(90), 5)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn empty_around_page_does_not_import_unrelated_deletions() {
         let db = crate::store::open(":memory:").unwrap();
         let conn = db.lock().unwrap();
-        let rows = merge_topic_page_with_deleted(
-            &conn, 42, 7, Vec::new(), Some(900), Some(50), None, 20,
-        )
-        .unwrap();
+        let rows =
+            merge_topic_page_with_deleted(&conn, 42, 7, Vec::new(), Some(900), Some(50), None, 20)
+                .unwrap();
         assert!(rows.is_empty());
     }
 }

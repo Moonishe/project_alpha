@@ -92,6 +92,24 @@ fn update_touches_channel(update: &tl::enums::Update, channel_id: i64) -> bool {
     }
 }
 
+fn updates_touches_channel(u: &tl::enums::Updates, channel_id: i64) -> bool {
+    match u {
+        tl::enums::Updates::TooLong => true,
+        tl::enums::Updates::UpdateShortMessage(_)
+        | tl::enums::Updates::UpdateShortChatMessage(_)
+        | tl::enums::Updates::UpdateShortSentMessage(_) => false,
+        tl::enums::Updates::UpdateShort(s) => update_touches_channel(&s.update, channel_id),
+        tl::enums::Updates::Updates(u) => u
+            .updates
+            .iter()
+            .any(|item| update_touches_channel(item, channel_id)),
+        tl::enums::Updates::Combined(u) => u
+            .updates
+            .iter()
+            .any(|item| update_touches_channel(item, channel_id)),
+    }
+}
+
 fn updates_like_touches_channel(updates: &UpdatesLike, channel_id: i64) -> bool {
     match updates {
         UpdatesLike::ConnectionClosed => true,
@@ -100,24 +118,8 @@ fn updates_like_touches_channel(updates: &UpdatesLike, channel_id: i64) -> bool 
         | UpdatesLike::ShortSentMessage { .. }
         | UpdatesLike::MalformedUpdates => false,
         UpdatesLike::AffectedChannelMessages { channel_id: cid, .. } => *cid == channel_id,
-        UpdatesLike::InvitedUsers(u) => {
-            updates_like_touches_channel(&UpdatesLike::Updates(u.updates.clone()), channel_id)
-        }
-        UpdatesLike::Updates(u) => match u {
-            tl::enums::Updates::TooLong => true,
-            tl::enums::Updates::UpdateShortMessage(_)
-            | tl::enums::Updates::UpdateShortChatMessage(_)
-            | tl::enums::Updates::UpdateShortSentMessage(_) => false,
-            tl::enums::Updates::UpdateShort(s) => update_touches_channel(&s.update, channel_id),
-            tl::enums::Updates::Updates(u) => u
-                .updates
-                .iter()
-                .any(|item| update_touches_channel(item, channel_id)),
-            tl::enums::Updates::Combined(u) => u
-                .updates
-                .iter()
-                .any(|item| update_touches_channel(item, channel_id)),
-        },
+        UpdatesLike::InvitedUsers(u) => updates_touches_channel(&u.updates, channel_id),
+        UpdatesLike::Updates(u) => updates_touches_channel(u, channel_id),
     }
 }
 
@@ -345,15 +347,12 @@ impl UpdatesReceiver {
         ),
         InvocationError,
     > {
-        let session = self.session.clone();
-
         if self.should_get_state {
             match self.invoke(&tl::functions::updates::GetState {}).await {
                 Ok(tl::enums::updates::State::State(state)) => {
                     self.should_get_state = false;
                     let merged = self.apply_fresh_account_state(state);
-                    session
-                        .clone()
+                    self.session
                         .set_update_state(UpdateState::All(merged.clone()))
                         .await?;
                     self.emit_sync(UpdatesSyncEvent::SyncAlive { state: merged });
@@ -369,6 +368,9 @@ impl UpdatesReceiver {
                 }
             }
         }
+
+        let channel_diff_sleep = sleep_until(Instant::now());
+        tokio::pin!(channel_diff_sleep);
 
         loop {
             if let Some(batch) = self.buffer.pop_front() {
@@ -423,8 +425,8 @@ impl UpdatesReceiver {
                         self.invoke(&tl::functions::updates::GetState {}).await
                     {
                         let merged = self.apply_fresh_account_state(fresh);
-                        let _ = session
-                            .clone()
+                        let _ = self
+                            .session
                             .set_update_state(UpdateState::All(merged.clone()))
                             .await;
                         self.emit_sync(UpdatesSyncEvent::DifferenceTooLong { state: merged });
@@ -447,8 +449,12 @@ impl UpdatesReceiver {
             if self.in_flight_channel_diff.is_none() {
                 let prepared = match self.message_box.get_channel_difference() {
                     Some(gd) => {
-                        prepare_channel_difference(gd, session.clone(), &mut self.message_box)
-                            .await?
+                        prepare_channel_difference(
+                            gd,
+                            Arc::clone(&self.session),
+                            &mut self.message_box,
+                        )
+                        .await?
                     }
                     None => None,
                 };
@@ -458,7 +464,7 @@ impl UpdatesReceiver {
                         _ => unreachable!(),
                     };
                     let handle = self.handle.clone();
-                    let dc_id = self.session.clone().home_dc_id()?;
+                    let dc_id = self.session.home_dc_id()?;
                     let body = tl::Serializable::to_bytes(&request);
                     let task = tokio::spawn(async move {
                         handle.do_invoke_in_dc(dc_id, body).await.and_then(|resp| {
@@ -477,6 +483,9 @@ impl UpdatesReceiver {
 
             if let Some(in_flight) = self.in_flight_channel_diff.as_mut() {
                 let channel_deadline = in_flight.deadline;
+                if channel_diff_sleep.deadline() != channel_deadline {
+                    channel_diff_sleep.as_mut().reset(channel_deadline);
+                }
                 enum SelectOutcome {
                     RpcDone(Result<Result<tl::enums::updates::ChannelDifference, InvocationError>, tokio::task::JoinError>),
                     TimedOut,
@@ -485,7 +494,7 @@ impl UpdatesReceiver {
                 let outcome = tokio::select! {
                     pkt = self.updates.recv() => SelectOutcome::Socket(pkt),
                     res = &mut in_flight.task => SelectOutcome::RpcDone(res),
-                    _ = sleep_until(channel_deadline) => SelectOutcome::TimedOut,
+                    _ = &mut channel_diff_sleep => SelectOutcome::TimedOut,
                 };
                 match outcome {
                     SelectOutcome::Socket(Some(pkt)) => {
@@ -544,14 +553,13 @@ impl UpdatesReceiver {
             return Ok(());
         }
         self.session
-            .clone()
             .set_update_state(UpdateState::All(self.message_box.session_state()))
             .await?;
         Ok(())
     }
 
     async fn invoke<R: tl::RemoteCall>(&self, request: &R) -> Result<R::Return, InvocationError> {
-        let dc_id = self.session.clone().home_dc_id()?;
+        let dc_id = self.session.home_dc_id()?;
         self.handle
             .do_invoke_in_dc(dc_id, request.to_bytes())
             .await

@@ -9,24 +9,22 @@ use tauri::ipc::Channel;
 
 use crate::actions;
 use crate::chats::{
-    self, BirthdayEntry, DialogPage, GroupMemberRow, MessageDetailsExport,
-    MessageTechnicalDetails, PeerInfo, PinnedSummary, SessionDeviceInfo,
+    self, BirthdayEntry, DialogPage, GroupMemberRow, MessageDetailsExport, MessageTechnicalDetails,
+    PeerInfo, PinnedSummary, SessionDeviceInfo,
 };
 use crate::cleaner::{self, CleanerProgress};
 use crate::error::UiError;
 use crate::local_channels::{
     self, AddLocalChannelResult, ChannelStatus, RefreshLocalChannelsResult,
 };
-use crate::plugins::{
-    PluginInstallInput, PluginRecord, PluginRegistrySnapshot, PluginStore,
-};
+use crate::notify_window::{self, CustomNotificationSnapshot};
+use crate::plugins::{PluginInstallInput, PluginRecord, PluginRegistrySnapshot, PluginStore};
 use crate::round_inspect::{self, RoundVideoReport};
 use crate::round_window::{self, RoundWindowCommand, RoundWindowSession};
 use crate::scam_registry::{self, ScamRegistry, ScamRegistryMatch, ScamRegistryStatus};
 use crate::settings::AppSettings;
 use crate::store::chats::{
-    ApproxActivity, DialogRow, LocalChannelRow, LocalMessagePin, MessageRow, Presence,
-    QuotePreview,
+    ApproxActivity, DialogRow, LocalChannelRow, LocalMessagePin, MessageRow, Presence, QuotePreview,
 };
 use crate::tg::{AccountInfo, Telegram, UiState};
 use crate::transcribe;
@@ -79,7 +77,10 @@ pub async fn accounts_add(window: tauri::Window, tg: State<'_, Telegram>) -> Rep
 
 /// Reports whether an `accounts_add` flow is active and cancellable.
 #[tauri::command]
-pub async fn accounts_adding(window: tauri::Window, tg: State<'_, Telegram>) -> Result<bool, UiError> {
+pub async fn accounts_adding(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+) -> Result<bool, UiError> {
     ensure_main_window(&window)?;
     Ok(tg.accounts_adding().await)
 }
@@ -126,21 +127,13 @@ pub async fn clear_keys(window: tauri::Window, tg: State<'_, Telegram>) -> Reply
 }
 
 #[tauri::command]
-pub async fn request_code(
-    window: tauri::Window,
-    tg: State<'_, Telegram>,
-    phone: String,
-) -> Reply {
+pub async fn request_code(window: tauri::Window, tg: State<'_, Telegram>, phone: String) -> Reply {
     ensure_main_window(&window)?;
     tg.request_code(&phone).await
 }
 
 #[tauri::command]
-pub async fn submit_code(
-    window: tauri::Window,
-    tg: State<'_, Telegram>,
-    code: String,
-) -> Reply {
+pub async fn submit_code(window: tauri::Window, tg: State<'_, Telegram>, code: String) -> Reply {
     ensure_main_window(&window)?;
     tg.submit_code(&code).await
 }
@@ -195,9 +188,10 @@ pub async fn cached_dialogs(
     slot: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
+    peer_ids: Option<Vec<i64>>,
 ) -> Result<Vec<DialogRow>, UiError> {
     ensure_main_window(&window)?;
-    chats::cached_dialogs(&tg, slot.as_deref(), offset, limit).await
+    chats::cached_dialogs(&tg, slot.as_deref(), offset, limit, peer_ids).await
 }
 
 #[tauri::command]
@@ -220,7 +214,11 @@ pub async fn load_dialogs(
     reset: bool,
 ) -> Result<DialogPage, UiError> {
     ensure_main_window(&window)?;
-    chats::load_dialogs(&tg, slot.as_deref(), reset).await
+    let page = chats::load_dialogs(&tg, slot.as_deref(), reset).await?;
+    if tg.settings.snapshot().auto_mute_new_chats {
+        tg.settings.wake_auto_mute();
+    }
+    Ok(page)
 }
 
 #[tauri::command]
@@ -235,6 +233,36 @@ pub async fn cached_history(
 ) -> Result<Vec<MessageRow>, UiError> {
     ensure_main_window(&window)?;
     chats::cached_history(&tg, slot.as_deref(), peer_id, before_id, limit, topic_id).await
+}
+
+#[tauri::command]
+pub async fn chat_activity(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+    peer_id: i64,
+    filters: Option<crate::chat_activity::ActivityFilters>,
+) -> Result<Vec<crate::chat_activity::ChatActivityDay>, UiError> {
+    ensure_main_window(&window)?;
+    crate::chat_activity::load(&tg, &slot, peer_id, filters).await
+}
+
+#[tauri::command]
+pub async fn warm_chat_preview(window: tauri::Window, tg: State<'_, Telegram>, slot: String, peer_id: i64) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    tg.warm_chat_preview(&slot, peer_id).await
+}
+
+#[tauri::command]
+pub async fn preload_message_thumb(window: tauri::Window, tg: State<'_, Telegram>, slot: String, peer_id: i64, message_id: i32, request_id: String) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    tg.preload_message_thumb(&slot, peer_id, message_id, &request_id).await
+}
+
+#[tauri::command]
+pub fn cancel_thumb_preload(window: tauri::Window, tg: State<'_, Telegram>, slot: String, request_id: String) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    tg.cancel_thumb_preload(&slot, &request_id)
 }
 
 #[tauri::command]
@@ -257,7 +285,7 @@ pub async fn history(
     peer_id: i64,
     before_id: Option<i32>,
     limit: usize,
-) -> Result<Vec<MessageRow>, UiError> {
+) -> Result<chats::HistoryPage, UiError> {
     ensure_main_window(&window)?;
     chats::history(&tg, slot.as_deref(), peer_id, before_id, limit).await
 }
@@ -282,9 +310,18 @@ pub async fn messages_around(
     peer_id: i64,
     message_id: i32,
     limit: usize,
+    offset_date: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
     ensure_main_window(&window)?;
-    chats::messages_around(&tg, slot.as_deref(), peer_id, message_id, limit).await
+    chats::messages_around(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        message_id,
+        limit,
+        offset_date,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -299,9 +336,10 @@ pub async fn send_message(
     schedule_date: Option<i32>,
     topic_id: Option<i32>,
     plain: Option<bool>,
+    link_preview: Option<crate::link_preview::LinkPreviewOptions>,
 ) -> Result<MessageRow, UiError> {
     ensure_main_window(&window)?;
-    chats::send_message_with_options(
+    chats::send_message_with_preview(
         &tg,
         slot.as_deref(),
         peer_id,
@@ -311,6 +349,7 @@ pub async fn send_message(
         schedule_date,
         topic_id,
         plain.unwrap_or(false),
+        link_preview,
     )
     .await
 }
@@ -368,7 +407,9 @@ pub async fn send_file(
             .unwrap_or_default()
     };
     let file = actions::OutgoingFile {
-        peer_id: header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?,
+        peer_id: header("x-peer")
+            .parse()
+            .map_err(|_| UiError::new("BAD_REQUEST", "peer"))?,
         name: header("x-name"),
         caption: header("x-caption"),
         reply_to: parse_optional_header(&header("x-reply-to"), "invalid reply id")?,
@@ -382,13 +423,19 @@ pub async fn send_file(
     let slot = header("x-slot");
     let token = file.token.clone();
     if header("x-staged") == "1" {
+        let generation = header("x-generation")
+            .parse::<u64>()
+            .map_err(|_| UiError::new("BAD_REQUEST", "missing upload generation"))?;
+        if tg.lifecycle_gen(&slot) != generation {
+            return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed before sending staged media"));
+        }
         // Chunk-staged: the bytes are on disk; upload_stream reads them back in
         // chunks, so a large file never sits whole in memory.
-        let path = actions::staging_path(&slot, &token)?;
+        let path = actions::staging_path_for_generation(&slot, &token, generation)?;
         let size = tokio::fs::metadata(&path).await?.len();
-        let result = actions::send_file_staged(&tg, &slot, file, &path, size).await;
+        let result = actions::send_file_staged(&tg, &slot, file, &path, size, generation).await;
         if result.is_ok() {
-            actions::discard_staged(&slot, &token);
+            actions::discard_staged_for_generation(&slot, &token, generation).await;
         }
         result
     } else {
@@ -426,10 +473,20 @@ pub async fn send_voice(
             .map(decode_header)
             .unwrap_or_default()
     };
-    let peer: i64 = header("x-peer").parse().map_err(|_| UiError::new("BAD_REQUEST", "peer"))?;
+    let peer: i64 = header("x-peer")
+        .parse()
+        .map_err(|_| UiError::new("BAD_REQUEST", "peer"))?;
     let reply_to = parse_optional_header(&header("x-reply-to"), "invalid reply id")?;
     let slot = header("x-slot");
-    actions::send_voice(&tg, &slot, peer, reply_to, bytes, parse_topic_header(&header("x-topic-id"))?).await
+    actions::send_voice(
+        &tg,
+        &slot,
+        peer,
+        reply_to,
+        bytes,
+        parse_topic_header(&header("x-topic-id"))?,
+    )
+    .await
 }
 
 fn parse_optional_header<T: std::str::FromStr>(
@@ -469,11 +526,17 @@ pub async fn upload_file(
     let name = header("x-name");
     let token = header("x-token");
     if header("x-staged") == "1" {
-        let path = actions::staging_path(&slot, &token)?;
+        let generation = header("x-generation")
+            .parse::<u64>()
+            .map_err(|_| UiError::new("BAD_REQUEST", "missing upload generation"))?;
+        if tg.lifecycle_gen(&slot) != generation {
+            return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed before sending staged media"));
+        }
+        let path = actions::staging_path_for_generation(&slot, &token, generation)?;
         let size = tokio::fs::metadata(&path).await?.len();
-        let result = actions::upload_file_staged(&tg, &slot, &name, &token, &path, size).await;
+        let result = actions::upload_file_staged(&tg, &slot, &name, &token, &path, size, generation).await;
         if result.is_ok() {
-            actions::discard_staged(&slot, &token);
+            actions::discard_staged_for_generation(&slot, &token, generation).await;
         }
         result
     } else {
@@ -490,6 +553,7 @@ pub async fn upload_file(
 #[tauri::command]
 pub async fn stage_file(
     window: tauri::Window,
+    tg: State<'_, Telegram>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<u64, UiError> {
     ensure_main_window(&window)?;
@@ -502,8 +566,25 @@ pub async fn stage_file(
             .unwrap_or_default()
     };
     let slot = header("x-slot");
+    let offset: u64 = header("x-offset")
+        .parse()
+        .map_err(|_| UiError::new("BAD_REQUEST", "offset"))?;
+    let generation = header("x-generation")
+        .parse::<u64>()
+        .map_err(|_| UiError::new("BAD_REQUEST", "missing upload generation"))?;
+    if offset == 0 {
+        // The frontend captures this before reading or staging any chunks.
+        // Check it against the connected account so a delayed first chunk
+        // cannot bind itself to a replacement login in the same slot.
+        let handles = tg.connected_handles(&slot).await?;
+        if handles.generation != generation {
+            return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed before staging media"));
+        }
+    }
+    if tg.lifecycle_gen(&slot) != generation {
+        return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed while staging media"));
+    }
     let token = header("x-token");
-    let offset: u64 = header("x-offset").parse().map_err(|_| UiError::new("BAD_REQUEST", "offset"))?;
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err(UiError::new("BAD_REQUEST", "expected chunk bytes"));
     };
@@ -512,9 +593,26 @@ pub async fn stage_file(
     actions::raw_body_within_cap(bytes)?;
     // The append is blocking disk I/O; keep it off the async workers.
     let bytes = bytes.to_vec();
-    tauri::async_runtime::spawn_blocking(move || actions::stage_chunk(&slot, &token, &bytes, offset))
-        .await
-        .map_err(UiError::internal)?
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        actions::stage_chunk_for_generation(&slot, &token, &bytes, offset, generation)
+    })
+    .await
+    .map_err(UiError::internal)??;
+    if offset == 0 { Ok(generation) } else { Ok(result) }
+}
+
+/// Captures the active backend lifecycle before the frontend starts staging a
+/// file, so a delayed first chunk cannot attach itself to a later login.
+#[tauri::command]
+pub async fn staging_generation(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+) -> Result<u64, UiError> {
+    ensure_main_window(&window)?;
+    let handles = tg.connected_handles(&slot).await?;
+    tg.ensure_send_current(&handles)?;
+    Ok(handles.generation)
 }
 
 #[tauri::command]
@@ -522,6 +620,7 @@ pub async fn send_album(
     window: tauri::Window,
     tg: State<'_, Telegram>,
     slot: String,
+    generation: u64,
     peer_id: i64,
     items: Vec<actions::AlbumItem>,
     caption: String,
@@ -529,7 +628,10 @@ pub async fn send_album(
     topic_id: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
     ensure_main_window(&window)?;
-    actions::send_album(&tg, &slot, peer_id, items, &caption, reply_to, topic_id).await
+    if tg.lifecycle_gen(&slot) != generation {
+        return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed before sending the album"));
+    }
+    actions::send_album(&tg, &slot, generation, peer_id, items, &caption, reply_to, topic_id).await
 }
 
 /// Undoes JavaScript's `encodeURIComponent` (headers must stay ASCII).
@@ -558,7 +660,10 @@ mod tests {
 
     #[test]
     fn headers_decode_like_encode_uri_component() {
-        assert_eq!(decode_header("%D0%A4%D0%BE%D1%82%D0%BE%20.jpg"), "Фото .jpg");
+        assert_eq!(
+            decode_header("%D0%A4%D0%BE%D1%82%D0%BE%20.jpg"),
+            "Фото .jpg"
+        );
         assert_eq!(decode_header("plain"), "plain");
         assert_eq!(decode_header("50%"), "50%");
         assert_eq!(decode_header("%zz"), "%zz");
@@ -567,7 +672,10 @@ mod tests {
     #[test]
     fn last_seen_sql_errors_are_not_masked_as_missing() {
         let db = crate::store::open(":memory:").unwrap();
-        db.lock().unwrap().execute_batch("DROP TABLE last_seen").unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE last_seen")
+            .unwrap();
 
         let result = contact_last_seen_from(&db, 7);
 
@@ -667,8 +775,16 @@ mod tests {
         let masked = super::redact_settings_with_security(&security, base.clone());
         assert!(!masked.account_privacy.contains_key("secret-slot"));
         assert!(masked.account_privacy.contains_key("public-slot"));
-        assert!(!masked.auto_translate_chats_by_slot.contains_key("secret-slot"));
-        assert!(masked.auto_translate_chats_by_slot.contains_key("public-slot"));
+        assert!(
+            !masked
+                .auto_translate_chats_by_slot
+                .contains_key("secret-slot")
+        );
+        assert!(
+            masked
+                .auto_translate_chats_by_slot
+                .contains_key("public-slot")
+        );
         assert!(!masked.spoiler_chats_by_slot.contains_key("secret-slot"));
         assert!(masked.spoiler_chats_by_slot.contains_key("public-slot"));
 
@@ -676,7 +792,11 @@ mod tests {
         security.verify_pin("2468").unwrap();
         let revealed = super::redact_settings_with_security(&security, base.clone());
         assert!(revealed.account_privacy.contains_key("secret-slot"));
-        assert!(revealed.auto_translate_chats_by_slot.contains_key("secret-slot"));
+        assert!(
+            revealed
+                .auto_translate_chats_by_slot
+                .contains_key("secret-slot")
+        );
         assert!(revealed.spoiler_chats_by_slot.contains_key("secret-slot"));
 
         // Corrupt security.json fails closed: all per-slot entries stripped.
@@ -697,20 +817,15 @@ mod tests {
 /// light opens, no quick_check). The backend's own recompute (`on_unread`)
 /// covers tray-only mode, when no window is attached to send its total.
 #[tauri::command]
-pub async fn set_unread(window: tauri::Window, app: tauri::AppHandle, unread: u32) -> Done {
+pub async fn set_unread(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    unread: u32,
+    expected_slot: Option<String>,
+) -> Done {
     ensure_main_window(&window)?;
-    let handle = app.clone();
-    let total = tauri::async_runtime::spawn_blocking(move || {
-        use tauri::Manager;
-        match handle.try_state::<Telegram>() {
-            Some(tg) => unread.saturating_add(tg.other_slots_unread()),
-            None => unread,
-        }
-    })
-    .await
-    .unwrap_or(unread);
-    crate::mem::UNREAD.store(total, std::sync::atomic::Ordering::Relaxed);
-    crate::tray::refresh_unread(&app);
+    tg.publish_window_unread(unread, expected_slot.as_deref())
+        .await;
     Ok(())
 }
 
@@ -721,11 +836,13 @@ pub fn get_system_theme(window: tauri::Window) -> Result<&'static str, UiError> 
     ensure_main_window(&window)?;
     #[cfg(windows)]
     {
-        Ok(if crate::windows_shell::windows_apps_use_light_theme() == Some(true) {
-            "light"
-        } else {
-            "dark"
-        })
+        Ok(
+            if crate::windows_shell::windows_apps_use_light_theme() == Some(true) {
+                "light"
+            } else {
+                "dark"
+            },
+        )
     }
     #[cfg(not(windows))]
     {
@@ -770,7 +887,8 @@ pub async fn set_desktop_appearance(
     gradient: Option<[String; 2]>,
 ) -> Done {
     ensure_main_window(&window)?;
-    let appearance = parse_desktop_appearance(&accent, light, &icon, tint.as_deref(), gradient.as_ref())?;
+    let appearance =
+        parse_desktop_appearance(&accent, light, &icon, tint.as_deref(), gradient.as_ref())?;
     #[cfg(windows)]
     {
         tauri::async_runtime::spawn_blocking(move || crate::tray::set_appearance(&app, appearance))
@@ -797,7 +915,7 @@ fn parse_desktop_appearance(
 }
 
 #[tauri::command]
-pub fn render_tray_preview(
+pub async fn render_tray_preview(
     window: tauri::Window,
     accent: String,
     light: bool,
@@ -806,11 +924,22 @@ pub fn render_tray_preview(
     gradient: Option<[String; 2]>,
 ) -> Result<tauri::ipc::Response, UiError> {
     ensure_main_window(&window)?;
-    let appearance = parse_desktop_appearance(&accent, light, &icon, tint.as_deref(), gradient.as_ref())?;
-    let pixels: Vec<u8> = [0, 9, 11]
-        .into_iter()
-        .flat_map(|unread| crate::tray_badge::tray_pixels(unread, crate::tray_badge::PulseFrame::Idle, appearance))
-        .collect();
+    let appearance =
+        parse_desktop_appearance(&accent, light, &icon, tint.as_deref(), gradient.as_ref())?;
+    let pixels = tokio::task::spawn_blocking(move || -> Vec<u8> {
+        [0, 9, 11]
+            .into_iter()
+            .flat_map(|unread| {
+                crate::tray_badge::tray_pixels(
+                    unread,
+                    crate::tray_badge::PulseFrame::Idle,
+                    appearance,
+                )
+            })
+            .collect()
+    })
+    .await
+    .map_err(UiError::internal)?;
     Ok(tauri::ipc::Response::new(pixels))
 }
 
@@ -821,11 +950,22 @@ pub async fn set_active_chat(
     tg: State<'_, Telegram>,
     peer_id: Option<i64>,
     topic_id: Option<i32>,
+    secondary_peer_id: Option<i64>,
     expected_slot: Option<String>,
 ) -> Done {
     ensure_main_window(&window)?;
-    tg.set_active_chat_async(peer_id, topic_id, expected_slot.as_deref())
-        .await;
+    let view = crate::updates::ActiveView::new(peer_id, topic_id).with_secondary(secondary_peer_id);
+    if let Some(slot) = tg
+        .set_active_chat_async(view, expected_slot.as_deref())
+        .await
+    {
+        if let Some(pid) = view.peer_id {
+            crate::windows_notify::clear_chat(&slot, pid, view.topic_id);
+        }
+        if let Some(pid) = view.secondary_peer_id {
+            crate::windows_notify::clear_chat(&slot, pid, None);
+        }
+    }
     Ok(())
 }
 
@@ -894,6 +1034,27 @@ pub async fn cache_size(window: tauri::Window, app: tauri::AppHandle) -> Result<
 }
 
 #[tauri::command]
+pub async fn cache_breakdown(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+) -> Result<crate::media_cache::CacheBreakdown, UiError> {
+    ensure_main_window(&window)?;
+    tg.cache_breakdown(slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn clear_cache_categories(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    categories: Vec<crate::media_cache::CacheCategory>,
+) -> Result<crate::media_cache::CacheBreakdown, UiError> {
+    ensure_main_window(&window)?;
+    tg.clear_cache_categories(slot.as_deref(), categories).await
+}
+
+#[tauri::command]
 pub async fn clear_cache(
     window: tauri::Window,
     app: tauri::AppHandle,
@@ -908,7 +1069,7 @@ pub async fn clear_cache(
     }
     // Deleting thousands of cached files is slow disk IO; the method keeps
     // it on the blocking pool and returns the fresh size.
-    Ok(tg.clear_cache(slot.as_deref()).await)
+    tg.clear_cache(slot.as_deref()).await
 }
 
 #[tauri::command]
@@ -921,7 +1082,8 @@ pub async fn evict_message_media_cache(
     album: bool,
 ) -> Result<crate::media_cache::MediaCacheEviction, UiError> {
     ensure_main_window(&window)?;
-    tg.evict_message_media_cache(&slot, peer_id, message_id, album).await
+    tg.evict_message_media_cache(&slot, peer_id, message_id, album)
+        .await
 }
 
 #[tauri::command]
@@ -1008,13 +1170,14 @@ pub async fn ghost_exceptions(
 ) -> Result<Vec<i64>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    chats::with_db(&handles.db, |conn| {
+    chats::with_db_async(&handles.db, |conn| {
         let mut stmt = conn.prepare("SELECT peer_id FROM ghost_exceptions")?;
         let ids = stmt
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         Ok(ids)
     })
+    .await
 }
 
 /// Adds or removes this chat's ghost-mode exception for typing notices.
@@ -1039,13 +1202,14 @@ pub async fn ghost_typing_exceptions(
 ) -> Result<Vec<i64>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    chats::with_db(&handles.db, |conn| {
+    chats::with_db_async(&handles.db, |conn| {
         let mut stmt = conn.prepare("SELECT peer_id FROM ghost_typing_exceptions")?;
         let ids = stmt
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         Ok(ids)
     })
+    .await
 }
 
 #[tauri::command]
@@ -1212,9 +1376,30 @@ pub async fn edit_message(
     peer_id: i64,
     message_id: i32,
     text: String,
+    link_preview: Option<crate::link_preview::LinkPreviewOptions>,
 ) -> Result<crate::actions::EditedText, UiError> {
     ensure_main_window(&window)?;
-    actions::edit_message(&tg, slot.as_deref(), peer_id, message_id, &text).await
+    actions::edit_message_with_preview(&tg, slot.as_deref(), peer_id, message_id, &text, link_preview).await
+}
+
+#[tauri::command]
+pub async fn edit_message_media(
+    window: tauri::Window, tg: State<'_, Telegram>, slot: String, peer_id: i64, message_id: i32,
+    token: String, name: String, as_file: bool, spoiler: bool, caption: String, video: String,
+    link_preview: Option<crate::link_preview::LinkPreviewOptions>, generation: u64,
+) -> Result<Option<MessageRow>, UiError> {
+    ensure_main_window(&window)?;
+    if tg.lifecycle_gen(&slot) != generation {
+        return Err(UiError::new("ACCOUNT_GONE", "account lifecycle changed before editing staged media"));
+    }
+    // A token can name only this account's bounded IPC staging file. Arbitrary
+    // caller-supplied filesystem paths never reach the uploader.
+    actions::staging_path_for_generation(&slot, &token, generation)?;
+    let file = actions::OutgoingFile { peer_id, name, caption, reply_to: None, topic_id: None,
+        as_photo: !as_file, token: token.clone(), video: actions::parse_video(&video), silent: false, schedule_date: None };
+    let result = actions::edit_message_media(&tg, &slot, message_id, file, spoiler, link_preview, generation).await;
+    actions::discard_staged_for_generation(&slot, &token, generation).await;
+    result
 }
 
 #[tauri::command]
@@ -1265,7 +1450,7 @@ pub async fn forward_messages(
     topic_id: Option<i32>,
 ) -> Result<crate::actions::ForwardResult, UiError> {
     ensure_main_window(&window)?;
-    actions::forward(
+    Box::pin(actions::forward(
         &tg,
         slot.as_deref(),
         from_peer_id,
@@ -1274,7 +1459,7 @@ pub async fn forward_messages(
         drop_author,
         drop_caption.unwrap_or(false),
         topic_id,
-    )
+    ))
     .await
 }
 
@@ -1291,7 +1476,7 @@ pub async fn cross_account_forward(
     topic_id: Option<i32>,
 ) -> Result<crate::actions::ForwardResult, UiError> {
     ensure_main_window(&window)?;
-    actions::cross_account_forward(
+    Box::pin(actions::cross_account_forward(
         &tg,
         from_slot.as_deref(),
         from_peer_id,
@@ -1300,7 +1485,7 @@ pub async fn cross_account_forward(
         to_peer_id,
         drop_author,
         topic_id,
-    )
+    ))
     .await
 }
 
@@ -1338,7 +1523,18 @@ pub async fn mark_read(
     peer_id: i64,
 ) -> Result<(), UiError> {
     ensure_main_window(&window)?;
-    chats::mark_read(&tg, slot.as_deref(), peer_id).await
+    let resolved_slot = match slot {
+        Some(s) if !s.is_empty() => s,
+        _ => tg.active_slot_name().await,
+    };
+    let slot_ref = (!resolved_slot.is_empty()).then_some(resolved_slot.as_str());
+    let max_read_id = chats::mark_read_with_watermark(&tg, slot_ref, peer_id).await?;
+    if let (Some(s), Some(max_id)) = (slot_ref, max_read_id) {
+        if max_id > 0 {
+            crate::windows_notify::clear_chat_up_to(s, peer_id, None, max_id);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1393,6 +1589,7 @@ pub async fn message_file(
         peer_id,
         message_id,
         auto.unwrap_or(false),
+        Some(on_progress.id()),
         |bytes| {
             let _ = on_progress.send(bytes);
         },
@@ -1411,13 +1608,17 @@ pub async fn cancel_download(
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
+    channel_id: Option<u32>,
 ) -> Result<bool, UiError> {
     ensure_main_window(&window)?;
     let slot = match slot {
         Some(slot) => slot,
         None => tg.active_slot_name().await,
     };
-    Ok(tg.cancel_download(&slot, peer_id, message_id))
+    Ok(match channel_id {
+        Some(id) => tg.cancel_file_viewer(&slot, peer_id, message_id, id),
+        None => tg.cancel_download(&slot, peer_id, message_id),
+    })
 }
 
 #[tauri::command]
@@ -1451,7 +1652,14 @@ pub async fn save_file(
     message_id: i32,
 ) -> Result<String, UiError> {
     ensure_main_window(&window)?;
-    chats::save_file(&tg, slot.as_deref(), peer_id, message_id, media_export_folders(&app, false)).await
+    chats::save_file(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        message_id,
+        media_export_folders(&app, false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1465,9 +1673,18 @@ pub async fn save_rich_document(
     document_id: String,
 ) -> Result<String, UiError> {
     ensure_main_window(&window)?;
-    let id = document_id.parse::<i64>()
+    let id = document_id
+        .parse::<i64>()
         .map_err(|_| UiError::new("RICH_DOCUMENT_ID", "Некорректный ID документа"))?;
-    chats::save_rich_document(&tg, slot.as_deref(), peer_id, message_id, id, media_export_folders(&app, false)).await
+    chats::save_rich_document(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        message_id,
+        id,
+        media_export_folders(&app, false),
+    )
+    .await
 }
 
 /// Saves a self-destructing (View-Once / TTL) attachment into `Downloads/project_alpha/View Once`.
@@ -1489,7 +1706,14 @@ pub async fn save_ttl_to_downloads(
             "сохранение исчезающих медиа отключено в настройках приватности",
         ));
     }
-    chats::save_file(&tg, Some(&handles.slot), peer_id, message_id, media_export_folders(&app, true)).await
+    chats::save_file(
+        &tg,
+        Some(&handles.slot),
+        peer_id,
+        message_id,
+        media_export_folders(&app, true),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1544,11 +1768,12 @@ pub async fn peer_presence(
 pub async fn peer_info(
     window: tauri::Window,
     tg: State<'_, Telegram>,
+    profile_media: State<'_, crate::profile_media::ProfileMedia>,
     slot: Option<String>,
     peer_id: i64,
 ) -> Result<PeerInfo, UiError> {
     ensure_main_window(&window)?;
-    chats::peer_info(&tg, slot.as_deref(), peer_id).await
+    chats::peer_info(&tg, &profile_media, slot.as_deref(), peer_id).await
 }
 
 /// Points the live event stream at this window. Called once per page load.
@@ -1616,24 +1841,43 @@ pub async fn set_setting(
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
     let is_lazy_accounts = matches!(key.as_str(), "lazyAccounts" | "lazy_accounts");
+    let is_auto_mute = matches!(key.as_str(), "autoMuteNewChats" | "auto_mute_new_chats");
     let is_streamer_mode = matches!(key.as_str(), "streamerMode" | "streamer_mode");
+    let is_bypass_vpn = matches!(key.as_str(), "bypassProxyOnVpn" | "bypass_proxy_on_vpn");
     let settings = std::sync::Arc::clone(&tg.settings);
     let updated = tokio::task::spawn_blocking(move || settings.set(&key, value))
         .await
         .map_err(UiError::internal)??;
+    if is_bypass_vpn {
+        crate::notify_vpn_watch(updated.bypass_proxy_on_vpn);
+    }
     if is_lazy_accounts {
         tg.apply_lazy_accounts_setting(value).await;
+    }
+    if is_auto_mute {
+        // Establish the opt-in boundary before returning the new setting.
+        // Sleeping accounts are opened locally and never connected for this.
+        for slot in tg.visible_slots() {
+            tg.with_slot_db_local(Some(&slot), move |conn| {
+                crate::store::auto_mute::sync_policy(conn, value)?;
+                Ok(())
+            })
+            .await?;
+        }
     }
     if is_streamer_mode {
         crate::tray::set_streamer_mode(&app, value);
         if value {
             if let Some(state) = tauri::Manager::try_state::<round_window::RoundWindowState>(&app) {
-                state.bump_close_epoch();
+                state.bump_lifecycle_epoch();
             }
             let app_clone = app.clone();
             let _ = app.run_on_main_thread(move || {
                 let _ = crate::round_window::close_and_clear_session(&app_clone);
             });
+            crate::windows_notify::clear_all_async()
+                .await
+                .map_err(|err| UiError::new("NOTIFICATION_CLEAR_FAILED", err))?;
         }
     }
     Ok(redact_settings_for_ui(&tg, updated))
@@ -1686,6 +1930,7 @@ pub async fn set_capture_protection(
                             let _ = crate::windows_shell::set_capture_protection(r_hwnd, cap_mode);
                         }
                     }
+                    crate::notify_window::update_capture_protection(&app, cap_mode);
                     Ok(())
                 })();
                 let _ = tx.send(res);
@@ -1725,17 +1970,21 @@ pub async fn chat_receipts(
 ) -> Result<Vec<crate::store::chats::ReadReceipt>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    chats::with_db(&handles.db, |conn| {
+    chats::with_db_async(&handles.db, move |conn| {
         crate::store::chats::read_receipts(conn, peer_id, limit.clamp(1, 500))
     })
+    .await
 }
 
 /// AyuMode last-seen: the last recorded online status of a peer.
+#[cfg(test)]
 fn contact_last_seen_from(
     db: &crate::store::Db,
     peer_id: i64,
 ) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
-    chats::with_db(db, |conn| crate::store::chats::last_seen_checked(conn, peer_id))
+    chats::with_db(db, |conn| {
+        crate::store::chats::last_seen_checked(conn, peer_id)
+    })
 }
 
 #[tauri::command]
@@ -1747,7 +1996,10 @@ pub async fn contact_last_seen(
 ) -> Result<Option<crate::store::chats::LastSeen>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    contact_last_seen_from(&handles.db, peer_id)
+    chats::with_db_async(&handles.db, move |conn| {
+        crate::store::chats::last_seen_checked(conn, peer_id)
+    })
+    .await
 }
 
 /// AyuMode edit history: the archived previous versions of a message,
@@ -1762,9 +2014,10 @@ pub async fn message_revisions(
 ) -> Result<Vec<crate::store::chats::Revision>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    chats::with_db(&handles.db, |conn| {
+    chats::with_db_async(&handles.db, move |conn| {
         crate::store::chats::load_revisions(conn, peer_id, message_id)
     })
+    .await
 }
 
 /// One cached message by its primary key, DELETED rows included. A reply quote
@@ -1781,7 +2034,7 @@ pub async fn cached_message(
 ) -> Result<Option<crate::store::chats::MessageRow>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    chats::with_db(&handles.db, |conn| {
+    chats::with_db_async(&handles.db, move |conn| {
         let mut row = crate::store::chats::get_message_checked(conn, peer_id, message_id)?;
         // A reply quote draws only the snippet: drop the fat base64 placeholder
         // before the row is serialized into the IPC payload. The message list
@@ -1791,6 +2044,7 @@ pub async fn cached_message(
         }
         Ok(row)
     })
+    .await
 }
 
 /// Burns a self-destructing message (irreversible; the UI confirms first).
@@ -1965,7 +2219,7 @@ pub async fn cleaner_purge_own(
     peer_id: i64,
     revoke: bool,
     on_progress: Channel<CleanerProgress>,
-) -> Done {
+) -> Result<CleanerProgress, UiError> {
     ensure_main_window(&window)?;
     cleaner::cleaner_purge_own(&tg, slot.as_deref(), peer_id, revoke, on_progress).await
 }
@@ -2078,9 +2332,10 @@ pub async fn user_approx_activity(
 ) -> Result<Option<ApproxActivity>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
-    chats::with_db(&handles.db, |conn| {
+    chats::with_db_async(&handles.db, move |conn| {
         crate::store::chats::approximate_user_activity(conn, user_id)
     })
+    .await
 }
 
 /// Live device/app metadata for the currently active Telegram session.
@@ -2102,9 +2357,17 @@ pub async fn group_members(
     slot: Option<String>,
     peer_id: i64,
     limit: Option<usize>,
+    verified_only: Option<bool>,
 ) -> Result<Vec<GroupMemberRow>, UiError> {
     ensure_main_window(&window)?;
-    chats::group_members(&tg, slot.as_deref(), peer_id, limit).await
+    chats::group_members(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        limit,
+        verified_only.unwrap_or(false),
+    )
+    .await
 }
 
 /// Returns sanitized technical metadata for JSON export strictly from the local cache.
@@ -2183,7 +2446,98 @@ pub async fn read_text_preview(
     background: Option<bool>,
 ) -> Result<chats::TextFilePreview, UiError> {
     ensure_main_window(&window)?;
-    chats::read_text_preview(&tg, slot.as_deref(), peer_id, message_id, background.unwrap_or(false)).await
+    chats::read_text_preview(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        message_id,
+        background.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_notification_sound(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    muted: bool,
+    custom: bool,
+) -> Done {
+    ensure_main_window(&window)?;
+    let settings = std::sync::Arc::clone(&tg.settings);
+    tokio::task::spawn_blocking(move || settings.sync_notification_sound(muted, custom))
+        .await
+        .map_err(UiError::internal)?
+}
+
+#[tauri::command]
+pub async fn sync_custom_notifications(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    enabled: bool,
+) -> Done {
+    ensure_main_window(&window)?;
+    let settings = std::sync::Arc::clone(&tg.settings);
+    let res = tokio::task::spawn_blocking(move || settings.set_custom_notifications(enabled))
+        .await
+        .map_err(UiError::internal)?;
+    if !enabled {
+        notify_window::dismiss_all_and_hide();
+    }
+    res
+}
+
+fn ensure_notify_popup_window(window: &tauri::Window) -> Result<(), UiError> {
+    if matches!(window.label(), "main" | notify_window::NOTIFY_WINDOW_LABEL) {
+        Ok(())
+    } else {
+        Err(UiError::new(
+            "FORBIDDEN_WINDOW",
+            "command not allowed from this window",
+        ))
+    }
+}
+
+#[tauri::command]
+pub fn notify_popup_bootstrap(
+    window: tauri::Window,
+) -> Result<CustomNotificationSnapshot, UiError> {
+    ensure_notify_popup_window(&window)?;
+    Ok(notify_window::bootstrap())
+}
+
+#[tauri::command]
+pub fn notify_popup_resize(window: tauri::Window, app: tauri::AppHandle, height: f64) -> Done {
+    ensure_notify_popup_window(&window)?;
+    notify_window::resize(&app, height)
+}
+
+#[tauri::command]
+pub fn notify_popup_focus_reply(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    active: bool,
+) -> Done {
+    ensure_notify_popup_window(&window)?;
+    notify_window::focus_reply(&app, active)
+}
+
+#[tauri::command]
+pub async fn notify_popup_action(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    id: String,
+    action: String,
+    reply_text: Option<String>,
+) -> Done {
+    ensure_notify_popup_window(&window)?;
+    notify_window::handle_action(&app, id, action, reply_text).await
+}
+
+#[tauri::command]
+pub fn notify_popup_preview(window: tauri::Window, app: tauri::AppHandle) -> Done {
+    ensure_main_window(&window)?;
+    notify_window::show_preview(&app)
 }
 
 /// Triggers an immediate OS notification toast (used e.g. by Keyword Radar break-mute).
@@ -2193,14 +2547,38 @@ pub fn show_local_notification(
     tg: State<'_, Telegram>,
     title: String,
     body: String,
+    slot: Option<String>,
+    peer_id: Option<i64>,
 ) -> Result<(), UiError> {
     use tauri::Manager;
-    use tauri_plugin_notification::NotificationExt;
     ensure_main_window(&window)?;
-    let (short_title, short_body) = if tg.settings.get().streamer_mode {
+    let app = window.app_handle();
+    let Some(alert_epoch) = crate::tray::notification_epoch() else {
+        return Ok(());
+    };
+    if tg.settings.get().streamer_mode {
+        return Ok(());
+    }
+    if let Some(ref s) = slot {
+        if tg.security.is_slot_hidden_now(s) || tg.security.should_hide_notifications(s) {
+            return Ok(());
+        }
+    }
+    let passcode_locked = app
+        .try_state::<crate::vault::AppPasscodeStore>()
+        .is_some_and(|store| store.is_locked());
+    let is_spoiler = slot
+        .as_deref()
+        .zip(peer_id)
+        .is_some_and(|(s, pid)| tg.settings.privacy_for(s).spoiler_chat_ids.contains(&pid));
+    let (short_title, short_body) = if passcode_locked || is_spoiler {
         (
             "project_alpha".to_owned(),
-            "Новое уведомление (режим стримера)".to_owned(),
+            if passcode_locked {
+                "Новое уведомление (приложение заблокировано)".to_owned()
+            } else {
+                "Новое сообщение".to_owned()
+            },
         )
     } else {
         let clean_title = crate::updates::sanitize_notification_text(&title);
@@ -2213,13 +2591,17 @@ pub fn show_local_notification(
     if short_title.is_empty() && short_body.is_empty() {
         return Ok(());
     }
-    let _ = window
-        .app_handle()
-        .notification()
-        .builder()
-        .title(short_title)
-        .body(short_body)
-        .show();
+    crate::windows_notify::show_local(
+        app,
+        alert_epoch,
+        crate::windows_notify::LocalNotification {
+            title: short_title,
+            body: short_body,
+            silent: tg.settings.silence_native_sound(false),
+            slot,
+            peer_id,
+        },
+    );
     Ok(())
 }
 
@@ -2231,9 +2613,9 @@ pub fn validate_external_url_scheme(raw: &str) -> Result<String, UiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_EXTERNAL_URL_CHARS
-        || trimmed.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<' | '>')
-        })
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<' | '>'))
     {
         return Err(UiError::new("LINK_REJECTED", "unsafe url scheme"));
     }
@@ -2288,16 +2670,20 @@ pub fn validate_external_url_scheme(raw: &str) -> Result<String, UiError> {
 
 /// Opens an external URL after strict Rust-side scheme validation.
 #[tauri::command]
-pub fn open_checked_external_url(
+pub async fn open_checked_external_url(
     window: tauri::Window,
     app: tauri::AppHandle,
     url: String,
 ) -> Done {
     ensure_main_window(&window)?;
     let checked = validate_external_url_scheme(&url)?;
-    tauri_plugin_opener::OpenerExt::opener(&app)
-        .open_url(checked, None::<&str>)
-        .map_err(|e| UiError::new("OPEN_URL_FAILED", e.to_string()))
+    tokio::task::spawn_blocking(move || {
+        tauri_plugin_opener::OpenerExt::opener(&app)
+            .open_url(checked, None::<&str>)
+            .map_err(|e| UiError::new("OPEN_URL_FAILED", e.to_string()))
+    })
+    .await
+    .map_err(UiError::internal)?
 }
 
 #[tauri::command]
@@ -2366,22 +2752,46 @@ pub async fn round_window_open(
     let target_scale = scale
         .or_else(|| session.as_ref().map(|s| s.scale))
         .unwrap_or(round_window::DEFAULT_SCALE);
+    // Reserve before waiting or dispatching so an older delayed open cannot
+    // replace a more recent PiP session. Retries reuse their original epoch.
     let open_epoch = app
         .try_state::<round_window::RoundWindowState>()
-        .map(|s| s.current_lifecycle_epoch());
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
-    let app_handle = app.clone();
-    app.run_on_main_thread(move || {
-        let res = round_window::open_or_update_for_epoch(
-            &app_handle,
-            open_epoch,
-            target_scale,
-            session.as_ref(),
-        );
-        let _ = tx.send(res);
-    })
-    .map_err(UiError::internal)?;
-    rx.await.map_err(UiError::internal)?
+        .map(|s| s.bump_lifecycle_epoch());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(750);
+    loop {
+        if let Some(state) = app.try_state::<round_window::RoundWindowState>() {
+            if state.is_closing() {
+                if !state.wait_until_not_closing(deadline).await {
+                    return Err(UiError::new(
+                        "ROUND_WINDOW_CLOSING",
+                        "previous round window is still closing",
+                    ));
+                }
+            }
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
+        let app_handle = app.clone();
+        let session_clone = session.clone();
+        app.run_on_main_thread(move || {
+            let res = round_window::open_or_update_for_epoch(
+                &app_handle,
+                open_epoch,
+                target_scale,
+                session_clone.as_ref(),
+            );
+            let _ = tx.send(res);
+        })
+        .map_err(UiError::internal)?;
+        match rx.await.map_err(UiError::internal)? {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.code == "ROUND_WINDOW_CLOSING" && tokio::time::Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[tauri::command]
@@ -2414,7 +2824,7 @@ pub async fn round_window_close(
     ensure_main_window(&window)?;
     if session_id.is_none() {
         if let Some(state) = app.try_state::<round_window::RoundWindowState>() {
-            state.bump_close_epoch();
+            state.bump_lifecycle_epoch();
         }
     }
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), UiError>>();
@@ -2558,7 +2968,8 @@ pub async fn plugins_set_grants(
 ) -> Result<PluginRecord, UiError> {
     ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
-        app.state::<PluginStore>().set_grants(&id, granted_permissions)
+        app.state::<PluginStore>()
+            .set_grants(&id, granted_permissions)
     })
     .await
     .map_err(UiError::internal)?
@@ -2662,6 +3073,24 @@ pub async fn net_status(
 }
 
 #[tauri::command]
+pub async fn fetch_tracking_filter(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    crate::net::http_client::fetch_tracking_filter(&tg.settings).await
+}
+
+#[tauri::command]
+pub async fn fetch_extera_profiles(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+) -> Result<String, UiError> {
+    ensure_main_window(&window)?;
+    crate::net::http_client::fetch_extera_profiles(&tg.settings).await
+}
+
+#[tauri::command]
 pub async fn net_save_proxy(
     window: tauri::Window,
     tg: State<'_, Telegram>,
@@ -2739,12 +3168,34 @@ pub async fn net_set_proxy_enabled(
 }
 
 #[tauri::command]
+pub fn net_proxy_health(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+) -> Result<Option<crate::net::proxy_health::ProxyHealth>, UiError> {
+    ensure_main_window(&window)?;
+    Ok(tg.net.proxy_health.current(&tg))
+}
+
+#[tauri::command]
+pub async fn net_check_active_proxy(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+) -> Result<crate::net::proxy_health::ProxyHealth, UiError> {
+    ensure_main_window(&window)?;
+    tg.net.proxy_health.check_now(window.app_handle()).await
+}
+
+#[tauri::command]
 pub async fn net_check_proxy(
     window: tauri::Window,
     tg: State<'_, Telegram>,
     id: String,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
+    if !tg.settings.network_allowed() {
+        return Err(UiError::new("SETTINGS_UNAVAILABLE", "network access is disabled while settings are unavailable"));
+    }
+    tg.net.proxy_health.reset();
     let snap = tg.settings.get();
     let entry = snap
         .proxies
@@ -2770,6 +3221,10 @@ pub async fn net_check_all_proxies(
     tg: State<'_, Telegram>,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
+    if !tg.settings.network_allowed() {
+        return Err(UiError::new("SETTINGS_UNAVAILABLE", "network access is disabled while settings are unavailable"));
+    }
+    tg.net.proxy_health.reset();
     let snap = tg.settings.get();
     let results = crate::net::ping::check_all(
         snap.proxies,
@@ -2789,6 +3244,10 @@ pub async fn net_check_tg_ws_proxy(
     tg: State<'_, Telegram>,
 ) -> Result<Option<i32>, UiError> {
     ensure_main_window(&window)?;
+    if !tg.settings.network_allowed() {
+        return Err(UiError::new("SETTINGS_UNAVAILABLE", "network access is disabled while settings are unavailable"));
+    }
+    tg.net.proxy_health.reset();
     let snap = tg.settings.get();
     let home_dc = tg.active_home_dc().await;
     Ok(crate::net::ping::check_tg_ws_proxy_for_home_dc(
@@ -2852,6 +3311,7 @@ pub async fn net_set_advanced(
         proxy_rotation_enabled,
         proxy_rotation_timeout_sec,
     )?;
+    crate::notify_vpn_watch(updated.bypass_proxy_on_vpn);
     crate::net::tg_ws_proxy::clear_dc_cooldown();
     crate::net::doh::clear_cache();
     crate::net::http_client::clear_client_cache();
@@ -2947,13 +3407,31 @@ pub async fn set_account_privacy(
     tg: State<'_, Telegram>,
     slot: String,
     profile: crate::settings::AccountPrivacyProfile,
+    field: Option<String>,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
     crate::tg::validate_slot(&slot)?;
     if tg.security.is_slot_hidden_now(&slot) {
         return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
     }
-    let updated = tg.settings.set_account_privacy(&slot, profile)?;
+    let updated = tg
+        .settings
+        .set_account_privacy(&slot, profile, field.as_deref())?;
+    Ok(redact_settings_for_ui(&tg, updated))
+}
+
+#[tauri::command]
+pub async fn toggle_account_ghost(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
+    crate::tg::validate_slot(&slot)?;
+    if tg.security.is_slot_hidden_now(&slot) {
+        return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+    }
+    let updated = tg.settings.toggle_account_ghost(&slot)?;
     Ok(redact_settings_for_ui(&tg, updated))
 }
 
@@ -3040,9 +3518,11 @@ pub async fn security_set_panic_pin(
 ) -> Result<crate::security::SecurityStatus, UiError> {
     ensure_main_window(&window)?;
     let sec = std::sync::Arc::clone(&tg.security);
-    tokio::task::spawn_blocking(move || sec.set_panic_pin(current_pin.as_deref(), panic_pin.as_deref()))
-        .await
-        .map_err(UiError::internal)?
+    tokio::task::spawn_blocking(move || {
+        sec.set_panic_pin(current_pin.as_deref(), panic_pin.as_deref())
+    })
+    .await
+    .map_err(UiError::internal)?
 }
 
 #[tauri::command]
@@ -3075,9 +3555,11 @@ pub async fn security_lock_hidden(
 ) -> Result<crate::security::SecurityStatus, UiError> {
     ensure_main_window(&window)?;
     let status = tg.security.lock_hidden();
+    let clear_res = crate::windows_notify::clear_all_async().await;
     tg.ensure_visible_active().await;
     crate::updates::set_account_count(tg.visible_slots().len());
     tg.recompute_unread();
+    clear_res.map_err(|err| UiError::new("NOTIFICATION_CLEAR_FAILED", err))?;
     Ok(status)
 }
 
@@ -3139,8 +3621,14 @@ pub async fn translate_poll(
     target_lang: Option<String>,
 ) -> Result<crate::translate::TranslatedPoll, UiError> {
     ensure_main_window(&window)?;
-    crate::translate::translate_poll(&tg, slot.as_deref(), peer_id, message_id, target_lang.as_deref())
-        .await
+    crate::translate::translate_poll(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        message_id,
+        target_lang.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3225,9 +3713,10 @@ pub async fn clear_translations_cache(
 ) -> Result<usize, UiError> {
     ensure_main_window(&window)?;
     let handles = crate::actions::handles_for_action(&tg, slot.as_deref()).await?;
-    crate::chats::with_db(&handles.db, |conn| {
+    crate::chats::with_db_async(&handles.db, |conn| {
         crate::store::chats::clear_translations_cache(conn)
     })
+    .await
 }
 
 #[tauri::command]
@@ -3292,10 +3781,7 @@ pub async fn delete_user_messages(
 }
 
 #[tauri::command]
-pub async fn set_recording_audio_mute(
-    window: tauri::Window,
-    muted: bool,
-) -> Result<(), UiError> {
+pub async fn set_recording_audio_mute(window: tauri::Window, muted: bool) -> Result<(), UiError> {
     ensure_main_window(&window)?;
     #[cfg(windows)]
     {
@@ -3464,13 +3950,14 @@ pub async fn app_passcode_migrate(
     ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
         use tauri::Manager;
-        app.state::<crate::vault::AppPasscodeStore>().migrate_legacy(
-            &salt_hex,
-            &pin_hash_hex,
-            panic_salt_hex.as_deref(),
-            panic_hash_hex.as_deref(),
-            auto_lock_minutes,
-        )
+        app.state::<crate::vault::AppPasscodeStore>()
+            .migrate_legacy(
+                &salt_hex,
+                &pin_hash_hex,
+                panic_salt_hex.as_deref(),
+                panic_hash_hex.as_deref(),
+                auto_lock_minutes,
+            )
     })
     .await
     .map_err(UiError::internal)?
@@ -3485,7 +3972,8 @@ pub async fn app_passcode_set_autolock(
     ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
         use tauri::Manager;
-        app.state::<crate::vault::AppPasscodeStore>().set_autolock(minutes)
+        app.state::<crate::vault::AppPasscodeStore>()
+            .set_autolock(minutes)
     })
     .await
     .map_err(UiError::internal)?
@@ -3525,12 +4013,18 @@ pub async fn app_passcode_lock(
     app: tauri::AppHandle,
 ) -> Result<(), UiError> {
     ensure_main_window(&window)?;
+    let app_for_lock = app.clone();
     tokio::task::spawn_blocking(move || {
         use tauri::Manager;
-        app.state::<crate::vault::AppPasscodeStore>().lock();
+        app_for_lock
+            .state::<crate::vault::AppPasscodeStore>()
+            .lock();
     })
     .await
-    .map_err(UiError::internal)
+    .map_err(UiError::internal)?;
+    crate::windows_notify::clear_all_async()
+        .await
+        .map_err(|err| UiError::new("NOTIFICATION_CLEAR_FAILED", err))
 }
 
 #[tauri::command]
@@ -3617,7 +4111,7 @@ pub async fn repeat_as_copy(
     topic_id: Option<i32>,
 ) -> Result<crate::actions::ForwardResult, UiError> {
     ensure_main_window(&window)?;
-    actions::repeat_as_copy(&tg, slot.as_deref(), peer_id, &ids, topic_id).await
+    Box::pin(actions::repeat_as_copy(&tg, slot.as_deref(), peer_id, &ids, topic_id)).await
 }
 
 #[tauri::command]
@@ -3710,9 +4204,19 @@ pub async fn story_media(
     slot: Option<String>,
     peer_id: i64,
     story_id: i32,
+    media_key: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<Option<String>, UiError> {
     ensure_main_window(&window)?;
-    crate::stories::story_media_path(&tg, slot.as_deref(), peer_id, story_id).await
+    crate::stories::story_media_path(
+        &tg,
+        slot.as_deref(),
+        peer_id,
+        story_id,
+        media_key.as_deref(),
+        refresh.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3728,14 +4232,18 @@ pub async fn stories_mark_read(
 }
 
 #[tauri::command]
-pub fn render_username_qr(
+pub async fn render_username_qr(
     window: tauri::Window,
     username: String,
     dark_hex: Option<String>,
     light_hex: Option<String>,
 ) -> Result<String, UiError> {
     ensure_main_window(&window)?;
-    crate::tg::render_username_qr(&username, dark_hex.as_deref(), light_hex.as_deref())
+    tokio::task::spawn_blocking(move || {
+        crate::tg::render_username_qr(&username, dark_hex.as_deref(), light_hex.as_deref())
+    })
+    .await
+    .map_err(UiError::internal)?
 }
 
 #[tauri::command]
@@ -3747,4 +4255,30 @@ pub async fn channel_recommendations(
 ) -> Result<Vec<actions::RecommendedChannel>, UiError> {
     ensure_main_window(&window)?;
     actions::channel_recommendations(&tg, slot.as_deref(), peer_id).await
+}
+
+#[tauri::command]
+pub async fn query_inline_bot(window: tauri::Window, tg: State<'_, Telegram>, slot: String, bot_username: String, peer_id: i64, query: String, offset: String, request_key: String, sequence: u32) -> Result<crate::inline_bots::InlineBotPage, UiError> {
+    ensure_main_window(&window)?;
+    crate::inline_bots::query(&tg, &slot, &bot_username, peer_id, &query, &offset, &request_key, sequence).await
+}
+#[tauri::command]
+pub async fn cancel_inline_bot_query(window: tauri::Window, tg: State<'_, Telegram>, slot: String, request_key: String, sequence: u32) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    crate::inline_bots::cancel(&tg, &slot, &request_key, sequence).await
+}
+#[tauri::command]
+pub async fn send_inline_bot_result(window: tauri::Window, tg: State<'_, Telegram>, slot: String, peer_id: i64, query_id: String, result_id: String, reply_to: Option<i32>, silent: bool, topic_id: Option<i32>, hide_via: bool) -> Result<MessageRow, UiError> {
+    ensure_main_window(&window)?;
+    crate::inline_bots::send(&tg, &slot, peer_id, &query_id, &result_id, reply_to, silent, topic_id, hide_via).await
+}
+#[tauri::command]
+pub async fn inline_bot_result_media(window: tauri::Window, tg: State<'_, Telegram>, slot: String, peer_id: i64, query_id: String, result_id: String, animated: bool) -> Result<Option<(String, String)>, UiError> {
+    ensure_main_window(&window)?;
+    crate::inline_bots::result_media(&tg, &slot, peer_id, &query_id, &result_id, animated).await
+}
+#[tauri::command]
+pub async fn start_inline_bot(window: tauri::Window, tg: State<'_, Telegram>, slot: String, bot_username: String, start_param: String) -> Result<i64, UiError> {
+    ensure_main_window(&window)?;
+    crate::inline_bots::start_pm(&tg, &slot, &bot_username, &start_param).await
 }

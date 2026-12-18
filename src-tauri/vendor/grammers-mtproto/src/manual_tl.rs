@@ -105,6 +105,7 @@ impl Deserializable for Message {
 /// ```tl
 /// rpc_result#f35c6d01 req_msg_id:long result:Object = RpcResult;
 /// ```
+#[allow(dead_code)]
 pub struct RpcResult {
     pub req_msg_id: i64,
     pub result: Vec<u8>,
@@ -112,6 +113,8 @@ pub struct RpcResult {
 
 impl RpcResult {
     /// Peek the constructor ID from the body.
+    // Kept for callers that inspect a deserialized RpcResult payload directly.
+    #[allow(dead_code)]
     pub fn inner_constructor(&self) -> Result<u32, tl::deserialize::Error> {
         u32::from_bytes(&self.result)
     }
@@ -213,6 +216,7 @@ pub(crate) struct GzipPacked {
 }
 
 impl GzipPacked {
+    #[allow(dead_code)]
     pub fn new(unpacked_data: &[u8]) -> Self {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
         // Safe to unwrap, in-memory data should not fail
@@ -221,11 +225,75 @@ impl GzipPacked {
         Self { packed_data }
     }
 
+    pub fn compress_to_bytes(unpacked_data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + unpacked_data.len() / 2);
+        out.extend_from_slice(&Self::CONSTRUCTOR_ID.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        let mut encoder = GzEncoder::new(out, Compression::best());
+        // Safe to unwrap, in-memory data should not fail
+        encoder.write_all(unpacked_data).unwrap();
+        let mut out = encoder.finish().unwrap();
+
+        let packed_len = out.len() - 8;
+        if packed_len < 254 {
+            out[4] = packed_len as u8;
+            out.copy_within(8.., 5);
+            out.truncate(5 + packed_len);
+        } else {
+            let len_bytes = (packed_len as u32).to_le_bytes();
+            out[4] = 254;
+            out[5] = len_bytes[0];
+            out[6] = len_bytes[1];
+            out[7] = len_bytes[2];
+        }
+        let rem = out.len() % 4;
+        if rem != 0 {
+            out.resize(out.len() + (4 - rem), 0);
+        }
+        out
+    }
+
     pub fn decompress(&self) -> Result<Vec<u8>, mtp::DeserializeError> {
         let writer = Vec::new();
         let mut decoder = GzDecoder::new(writer);
         decoder
             .write_all(&self.packed_data[..])
+            .map_err(|_| mtp::DeserializeError::DecompressionFailed)?;
+        decoder
+            .finish()
+            .map_err(|_| mtp::DeserializeError::DecompressionFailed)
+    }
+
+    pub fn decompress_bytes(buf: &[u8]) -> Result<Vec<u8>, mtp::DeserializeError> {
+        if buf.len() < 5 {
+            return Err(mtp::DeserializeError::MessageBufferTooSmall);
+        }
+        let constructor_id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        if constructor_id != Self::CONSTRUCTOR_ID {
+            return Err(mtp::DeserializeError::UnexpectedConstructor { id: constructor_id });
+        }
+        let first = buf[4];
+        let (len, data_start): (usize, usize) = if first < 254 {
+            (first as usize, 5)
+        } else if first == 254 {
+            if buf.len() < 8 {
+                return Err(mtp::DeserializeError::MessageBufferTooSmall);
+            }
+            let len = u32::from_le_bytes([buf[5], buf[6], buf[7], 0]) as usize;
+            (len, 8)
+        } else {
+            return Err(mtp::DeserializeError::DecompressionFailed);
+        };
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or(mtp::DeserializeError::MessageBufferTooSmall)?;
+        let packed = buf
+            .get(data_start..data_end)
+            .ok_or(mtp::DeserializeError::MessageBufferTooSmall)?;
+
+        let mut decoder = GzDecoder::new(Vec::new());
+        decoder
+            .write_all(packed)
             .map_err(|_| mtp::DeserializeError::DecompressionFailed)?;
         decoder
             .finish()

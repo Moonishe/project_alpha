@@ -3,7 +3,7 @@
 /**
  * One inline keyboard button under a bot message.
  */
-export type InlineButton = { text: string, 
+export type InlineButton = { text: string,
 /**
  * "callback", "url", "webApp", "switchInline", "copy", or "other".
  */

@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "notify-popup",
+  "description": "Minimal capability for the custom desktop notification popup window",
+  "windows": ["notify-popup"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-scale-factor"
+  ]
+}

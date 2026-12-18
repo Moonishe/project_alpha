@@ -210,12 +210,12 @@ fn sync_parent_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
 #[cfg(windows)]
-fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,

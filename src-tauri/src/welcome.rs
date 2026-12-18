@@ -5,10 +5,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use grammers_client::{peer::Peer, tl};
 use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use parking_lot::Mutex as SyncMutex;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use tauri::State;
 
-use crate::actions::generate_random_ids;
+use crate::actions::generate_random_id;
 use crate::chats::{dialog_id, resolve_peer};
 use crate::commands::ensure_main_window;
 use crate::error::UiError;
@@ -24,11 +26,10 @@ struct TemplateBaseline {
     slot: String,
     generation: String,
     peer_id: i64,
-    rows: std::collections::HashMap<i32, String>,
+    rows: FxHashMap<i32, String>,
 }
 
-static TEMPLATE_BASELINE: std::sync::Mutex<Option<TemplateBaseline>> =
-    std::sync::Mutex::new(None);
+static TEMPLATE_BASELINE: SyncMutex<Option<TemplateBaseline>> = SyncMutex::new(None);
 const MAX_TEXT_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Serialize, ts_rs::TS)]
@@ -291,7 +292,7 @@ pub async fn welcome_templates(
     let (handles, peer) = admin_peer(&tg, &slot, peer_id).await?;
     let result = templates(&handles, &peer).await?;
     ensure_account(&tg, &handles)?;
-    *TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(TemplateBaseline {
+    *TEMPLATE_BASELINE.lock() = Some(TemplateBaseline {
         slot,
         generation: handles.generation.to_string(),
         peer_id,
@@ -320,7 +321,7 @@ pub async fn welcome_template_save(
     let (handles, peer) = admin_peer(&tg, &slot, peer_id).await?;
     if let Some(id) = id {
         let baseline = {
-            let guard = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = TEMPLATE_BASELINE.lock();
             guard.as_ref()
                 .filter(|b| b.slot == slot && b.peer_id == peer_id
                     && b.generation == handles.generation.to_string())
@@ -349,14 +350,14 @@ pub async fn welcome_template_save(
             .await?;
         record_baseline_edit(&slot, peer_id, &handles.generation.to_string(), id, text);
     } else {
-        let random_id = generate_random_ids(1)[0];
+        let random_id = generate_random_id();
         handles
             .client
             .invoke(&new_template_request((&peer).into(), text, random_id))
             .await?;
         if let Ok(refreshed) = templates(&handles, &peer).await {
             if ensure_account(&tg, &handles).is_ok() {
-                let mut guard = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = TEMPLATE_BASELINE.lock();
                 if let Some(b) = guard.as_mut() {
                     if b.slot == slot
                         && b.peer_id == peer_id
@@ -376,7 +377,7 @@ pub async fn welcome_template_save(
 }
 
 fn record_baseline_edit(slot: &str, peer_id: i64, generation: &str, id: i32, text: String) {
-    let mut guard = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = TEMPLATE_BASELINE.lock();
     if let Some(b) = guard.as_mut() {
         if b.slot == slot && b.peer_id == peer_id && b.generation == generation {
             b.rows.insert(id, text);
@@ -413,7 +414,7 @@ pub async fn welcome_template_delete(
             "Telegram did not confirm template removal",
         ));
     }
-    if let Some(b) = TEMPLATE_BASELINE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(b) = TEMPLATE_BASELINE.lock().as_mut() {
         if b.slot == slot
             && b.peer_id == peer_id
             && b.generation == handles.generation.to_string()

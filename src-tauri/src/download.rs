@@ -276,14 +276,14 @@ impl CancelToken {
 /// clone too, so a failed fetch errors EVERY waiter instead of leaving one
 /// hanging on a sender that will never fire.
 pub(crate) struct SharedFlight<V> {
-    result: std::sync::Mutex<Option<Result<V, UiError>>>,
+    result: parking_lot::Mutex<Option<Result<V, UiError>>>,
     notify: Notify,
 }
 
 impl<V: Clone> SharedFlight<V> {
     pub(crate) fn new() -> Self {
         Self {
-            result: std::sync::Mutex::new(None),
+            result: parking_lot::Mutex::new(None),
             notify: Notify::new(),
         }
     }
@@ -291,10 +291,7 @@ impl<V: Clone> SharedFlight<V> {
     /// Publishes the outcome once. A late leader (or a drop guard) must not
     /// overwrite the first result a waiter may already have observed.
     pub(crate) fn complete(&self, result: Result<V, UiError>) {
-        let mut slot = self
-            .result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = self.result.lock();
         if slot.is_none() {
             *slot = Some(result);
             drop(slot);
@@ -304,10 +301,7 @@ impl<V: Clone> SharedFlight<V> {
 
     /// The published outcome, if the leader already finished.
     pub(crate) fn result(&self) -> Option<Result<V, UiError>> {
-        self.result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.result.lock().clone()
     }
 
     /// Waits for the leader's outcome. The waiter is registered BEFORE the
@@ -323,6 +317,91 @@ impl<V: Clone> SharedFlight<V> {
                 return result;
             }
             notified.await;
+        }
+    }
+}
+
+/// Coalesces concurrent async operations sharing the same key (`K`) into one
+/// leader execution. A cancelled leader removes its entry and completes the
+/// flight with `CANCELLED` so waiters never hang.
+pub(crate) struct FlightMap<K, V> {
+    flights: parking_lot::Mutex<rustc_hash::FxHashMap<K, std::sync::Arc<SharedFlight<V>>>>,
+}
+
+impl<K, V> Default for FlightMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> FlightMap<K, V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            flights: parking_lot::Mutex::new(rustc_hash::FxHashMap::default()),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> FlightMap<K, V> {
+    pub(crate) async fn run<F, Fut>(&self, key: K, work: F) -> Result<V, UiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<V, UiError>>,
+    {
+        struct Guard<'a, K: Eq + std::hash::Hash + Clone, V: Clone> {
+            map: &'a FlightMap<K, V>,
+            key: K,
+            flight: std::sync::Arc<SharedFlight<V>>,
+            completed: bool,
+        }
+
+        impl<K: Eq + std::hash::Hash + Clone, V: Clone> Drop for Guard<'_, K, V> {
+            fn drop(&mut self) {
+                self.map.remove_if_same(&self.key, &self.flight);
+                if !self.completed {
+                    self.flight.complete(Err(cancelled_error()));
+                }
+            }
+        }
+
+        let (flight, is_leader) = {
+            let mut map = self.flights.lock();
+            if let Some(existing) = map.get(&key) {
+                (std::sync::Arc::clone(existing), false)
+            } else {
+                let fresh = std::sync::Arc::new(SharedFlight::new());
+                map.insert(key.clone(), std::sync::Arc::clone(&fresh));
+                (fresh, true)
+            }
+        };
+
+        if !is_leader {
+            return flight.wait().await;
+        }
+
+        let mut guard = Guard {
+            map: self,
+            key,
+            flight: std::sync::Arc::clone(&flight),
+            completed: false,
+        };
+        let result = work().await;
+        guard.completed = true;
+        self.remove_if_same(&guard.key, &guard.flight);
+        flight.complete(result.clone());
+        result
+    }
+
+    fn remove_if_same(&self, key: &K, flight: &std::sync::Arc<SharedFlight<V>>)
+    where
+        K: Eq + std::hash::Hash,
+    {
+        let mut map = self.flights.lock();
+        if map
+            .get(key)
+            .is_some_and(|existing| std::sync::Arc::ptr_eq(existing, flight))
+        {
+            map.remove(key);
         }
     }
 }

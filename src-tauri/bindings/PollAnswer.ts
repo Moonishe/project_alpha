@@ -3,16 +3,16 @@
 /**
  * One answer of a poll, with its live result counters.
  */
-export type PollAnswer = { text: string, 
+export type PollAnswer = { text: string,
 /**
  * The option bytes, base64-encoded for the TS boundary (voting sends
  * them back verbatim).
  */
-option: string, voters: number, 
+option: string, voters: number,
 /**
  * The signed-in user voted for this answer.
  */
-chosen: boolean, 
+chosen: boolean,
 /**
  * Quiz: this is the correct answer.
  */

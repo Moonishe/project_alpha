@@ -3,7 +3,8 @@
 //! `WebProxy`, `Mtproto`, or DoH-resolved `Socks5`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use parking_lot::{Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -122,21 +123,19 @@ struct BridgeRoutes {
 }
 
 pub struct LoopbackBridge {
-    port: std::sync::Mutex<Option<u16>>,
+    port: Mutex<Option<u16>>,
     routes: Arc<RwLock<BridgeRoutes>>,
     auth_user: String,
     auth_pass: String,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    accept_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for LoopbackBridge {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Ok(mut guard) = self.accept_task.lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
+        if let Some(handle) = self.accept_task.lock().take() {
+            handle.abort();
         }
     }
 }
@@ -147,7 +146,7 @@ impl LoopbackBridge {
         rand::fill(&mut raw);
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
-            port: std::sync::Mutex::new(None),
+            port: Mutex::new(None),
             routes: Arc::new(RwLock::new(BridgeRoutes {
                 main: initial,
                 media: None,
@@ -155,7 +154,7 @@ impl LoopbackBridge {
             auth_user: hex::encode(&raw[..8]),
             auth_pass: hex::encode(&raw[8..24]),
             shutdown_tx,
-            accept_task: std::sync::Mutex::new(None),
+            accept_task: Mutex::new(None),
         }
     }
 
@@ -168,17 +167,17 @@ impl LoopbackBridge {
     }
 
     pub fn set_routes(&self, route: ActiveRoute, media_route: Option<ActiveRoute>) {
-        let mut guard = self.routes.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.routes.write();
         guard.main = route;
         guard.media = media_route;
     }
 
     pub fn current_route(&self) -> ActiveRoute {
-        self.routes.read().unwrap_or_else(|p| p.into_inner()).main.clone()
+        self.routes.read().main.clone()
     }
 
     pub fn ensure_started_sync(&self) -> Result<u16, String> {
-        let mut guard = self.port.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.port.lock();
         if let Some(p) = *guard {
             return Ok(p);
         }
@@ -218,7 +217,7 @@ impl LoopbackBridge {
                                 continue;
                             };
                             let _ = stream.set_nodelay(true);
-                            let snap = routes.read().unwrap_or_else(|p| p.into_inner()).clone();
+                            let snap = routes.read().clone();
                             let u = auth_user.clone();
                             let p = auth_pass.clone();
                             let mut child_shutdown = shutdown_rx.clone();
@@ -245,7 +244,7 @@ impl LoopbackBridge {
                 }
             }
         });
-        *self.accept_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(join);
+        *self.accept_task.lock() = Some(join);
         *guard = Some(port);
         Ok(port)
     }
@@ -255,7 +254,7 @@ impl LoopbackBridge {
     }
 
     pub fn port_if_started(&self) -> Option<u16> {
-        *self.port.lock().unwrap_or_else(|p| p.into_inner())
+        *self.port.lock()
     }
 }
 

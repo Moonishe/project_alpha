@@ -4,9 +4,8 @@
 //! `[text](url)` links. The markers are removed and become entities, whose
 //! offsets count UTF-16 units as Telegram expects.
 
-use std::collections::HashSet;
-
 use grammers_client::tl;
+use rustc_hash::FxHashSet;
 
 /// Markers that wrap a span, longest first so ``` wins over `.
 const MARKERS: [(&str, Kind); 7] = [
@@ -63,7 +62,7 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     if is_p2p_envelope(text) {
         return (text.to_string(), Vec::new());
     }
-    let mut literal_escapes = HashSet::new();
+    let mut literal_escapes = FxHashSet::default();
     let parsed = parse_with_link_escapes(text, &mut literal_escapes);
     if literal_escapes.is_empty() {
         parsed
@@ -77,7 +76,7 @@ pub fn parse(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
 
 fn parse_with_link_escapes(
     text: &str,
-    literal_escapes: &mut HashSet<usize>,
+    literal_escapes: &mut FxHashSet<usize>,
 ) -> (String, Vec<tl::enums::MessageEntity>) {
     let mut out = String::with_capacity(text.len());
     let mut units: i32 = 0; // UTF-16 length of `out`
@@ -137,7 +136,13 @@ fn parse_with_link_escapes(
                     }
                     let popped = open.pop().expect("checked above");
                     if has_content {
-                        entities.push((popped.source_pos, entity(kind, start, units - start)));
+                        let mut formatted = entity(kind, start, units - start);
+                        if body.len() != raw_body.len() {
+                            if let tl::enums::MessageEntity::Pre(ref mut pre) = formatted {
+                                pre.language = raw_body.split_once('\n').map(|(tag, _)| tag.trim_end_matches('\r').to_owned()).unwrap_or_default();
+                            }
+                        }
+                        entities.push((popped.source_pos, formatted));
                     } else {
                         // An empty span must not swallow the markers: keep
                         // both as literal text (M-1).
@@ -496,26 +501,32 @@ fn strip_language(body: &str) -> &str {
 /// Links must use an allowed scheme and fit Telegram's length limit; a bare
 /// host without a scheme is not a link.
 fn valid_url(url: &str) -> bool {
-    let scheme = match (url.find(':'), url.find('/')) {
-        (Some(colon), Some(slash)) if colon < slash => Some(colon),
-        (Some(colon), None) => Some(colon),
-        _ => None,
-    };
-    match scheme {
-        Some(colon) => {
-            url.encode_utf16().count() <= 2048
-                && match url[..colon].to_ascii_lowercase().as_str() {
-                    "http" | "https" => {
-                        let authority = url[colon + 1..].strip_prefix("//")
-                            .and_then(|s| s.split(['/', '?', '#', '\\']).next());
-                        authority.is_some_and(|s| !s.is_empty())
-                            && tauri::Url::parse(url).is_ok_and(|u| u.has_host())
-                    }
-                    "tg" | "mailto" | "tel" => utf16_len(url) <= 2048,
-                    _ => false,
-                }
-        }
-        None => false,
+    let Some((scheme, rest)) = url.split_once(':') else { return false };
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        || url.encode_utf16().count() > 2048
+    {
+        return false;
+    }
+    let dest = rest.split(['?', '#']).next().unwrap_or("");
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        // URL parsers silently repair a missing authority in https:///path.
+        dest.strip_prefix("//").is_some_and(|s| !s.is_empty() && !s.starts_with('/'))
+            && tauri::Url::parse(url).is_ok_and(|u| {
+                u.host_str().is_some_and(|host| !host.is_empty() && !host.contains(['(', ')']))
+            })
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        dest.split(',').all(|address| {
+            !address.contains('/') && address.split_once('@').is_some_and(|(a, b)| {
+                !a.is_empty() && !b.is_empty() && !b.contains('@')
+            })
+        })
+    } else if scheme.eq_ignore_ascii_case("tel") {
+        !dest.contains('/') && dest.bytes().any(|c| c.is_ascii_digit())
+    } else if scheme.eq_ignore_ascii_case("tg") {
+        let action = dest.strip_prefix("//").unwrap_or(dest);
+        !action.is_empty() && !action.starts_with('/')
+    } else {
+        false
     }
 }
 
@@ -713,6 +724,16 @@ mod tests {
     }
 
     #[test]
+    fn fenced_language_survives_send_and_incoming_conversion() {
+        let (text, spans) = parse("```python\r\nprint(1)\n```");
+        assert_eq!(text, "print(1)\n");
+        let tl::enums::MessageEntity::Pre(pre) = &spans[0] else { panic!("expected pre") };
+        assert_eq!(pre.language, "python");
+        let wire = crate::chats::entities(&spans);
+        assert_eq!(wire[0].target.as_deref(), Some("python"));
+    }
+
+    #[test]
     fn unclosed_markers_stay_literal() {
         assert_eq!(spans("2 ** 3"), ("2 ** 3".into(), vec![]));
         assert_eq!(spans("a `b"), ("a `b".into(), vec![]));
@@ -801,6 +822,21 @@ mod tests {
             links("[m](mailto:a@b)"),
             ("m".into(), vec![("textUrl", 0, 1, Some("mailto:a@b".into()))])
         );
+    }
+
+    #[test]
+    fn link_destinations_require_a_host_recipient_or_telegram_action() {
+        for target in ["https://", "https:///path", "https://a(b)", "http://:8443", "mailto:", "mailto:?subject=x",
+                       "mailto:@test", "tel:", "tel:+", "tg://", "tg://?domain=x", "tg:///user"] {
+            let text = format!("[a]({target})");
+            assert_eq!(links(&text), (text, vec![]));
+        }
+        for target in ["https://example.org:8080/path_%28entry%29", "mailto:a@b?subject=hi",
+                       "https://example.com/a%28b", "https://example.com/a%29b",
+                       "https://example.com/a(b(c))", "tel:+100", "tg://resolve?domain=demo", "tg:user?id=1"] {
+            assert_eq!(links(&format!("[a]({target})")),
+                ("a".into(), vec![("textUrl", 0, 1, Some(target.into()))]));
+        }
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! Read-only Telegram Stories viewer backend (`stories.*`, Layer 233) with
 //! strict Rust-enforced `ghost_stories` view-receipt blocking.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use grammers_client::tl;
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerInfo};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use crate::error::UiError;
@@ -17,6 +18,13 @@ const MAX_STORY_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const STORY_CHUNK_SIZE: i32 = 512 * 1024;
 /// Soft cap on cached story media files per slot so `stories/` cannot grow unbounded.
 const MAX_CACHED_STORIES: usize = 64;
+/// A staged part only exists during a local blocking write and atomic rename.
+/// Keep a wide margin before pruning it so a slow filesystem never loses a
+/// live publication, while crash leftovers are eventually reclaimed.
+const STORY_PART_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+/// Bound memory used by concurrent story downloads. Each transfer is capped at
+/// `MAX_STORY_MEDIA_BYTES` and is published only after the network phase ends.
+static STORY_MEDIA_DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// RAII handle pinning both the trusted account `cache_dir` and its `stories`
 /// child directory so neither can be swapped for a symlink or Windows directory
@@ -366,8 +374,24 @@ fn prune_stories_dir(dir: &std::path::Path, max_files: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, PathBuf)>> =
         std::collections::BinaryHeap::with_capacity(max_files.saturating_add(1));
+    let now = std::time::SystemTime::now();
     for e in rd.flatten() {
         let p = e.path();
+        if p.file_name().is_some_and(is_story_part_name) {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let stale = meta.is_file()
+                && !crate::tg::is_link(&meta)
+                && meta.modified().is_ok_and(|modified| {
+                    now.duration_since(modified)
+                        .is_ok_and(|age| age >= STORY_PART_STALE_AFTER)
+                });
+            if stale {
+                let _ = std::fs::remove_file(p);
+            }
+            continue;
+        }
         let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -401,6 +425,31 @@ fn prune_stories_dir(dir: &std::path::Path, max_files: usize) {
     }
 }
 
+/// Recognizes only parts produced by `publish_story_chunks_blocking`:
+/// `<story-media-name>.<pid>.<16-hex-nonce>.part`.
+fn is_story_part_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(name) = name.strip_suffix(".part") else {
+        return false;
+    };
+    let Some((name, nonce)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((media, pid)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !media.is_empty()
+        && pid.parse::<u32>().is_ok()
+        && nonce.len() == 16
+        && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && matches!(
+            std::path::Path::new(media).extension().and_then(|ext| ext.to_str()),
+            Some("jpg" | "mp4" | "webm")
+        )
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoryRow {
@@ -411,6 +460,8 @@ pub struct StoryRow {
     pub caption: String,
     /// `"photo" | "video" | "other"`
     pub kind: String,
+    /// File identity can change when an author edits an existing story.
+    pub media_key: Option<String>,
     pub duration: i32,
     pub pinned: bool,
     pub close_friends: bool,
@@ -464,6 +515,44 @@ fn classify_story_media(media: &tl::enums::MessageMedia) -> (&'static str, i32) 
     }
 }
 
+fn story_media_key(media: &tl::enums::MessageMedia) -> Option<String> {
+    match media {
+        tl::enums::MessageMedia::Photo(p) => match &p.photo {
+            Some(tl::enums::Photo::Photo(photo)) => Some(format!("{}.jpg", photo.id)),
+            _ => None,
+        },
+        tl::enums::MessageMedia::Document(d) => match &d.document {
+            Some(tl::enums::Document::Document(doc)) => {
+                let ext = if doc.mime_type.contains("webm") { "webm" } else { "mp4" };
+                Some(format!("{}.{ext}", doc.id))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn story_file_name(peer_id: i64, story_id: i32, key: &str) -> Option<String> {
+    let (id, ext) = key.split_once('.')?;
+    let id = id.parse::<i64>().ok()?;
+    matches!(ext, "jpg" | "webm" | "mp4").then(|| format!("{peer_id}_{story_id}_{id}.{ext}"))
+}
+
+// The viewer already chose an image or video element from this version of the feed.
+// Telegram can reuse a story ID when the author replaces its media.
+fn story_download_name(
+    peer_id: i64,
+    story_id: i32,
+    media: &tl::enums::MessageMedia,
+    requested_key: Option<&str>,
+) -> Option<String> {
+    let key = story_media_key(media)?;
+    if requested_key.is_some_and(|requested| requested != key) {
+        return None;
+    }
+    story_file_name(peer_id, story_id, &key)
+}
+
 fn map_story_item(peer_id: i64, raw: &tl::enums::StoryItem) -> Option<StoryRow> {
     let tl::enums::StoryItem::Item(item) = raw else {
         return None;
@@ -479,6 +568,7 @@ fn map_story_item(peer_id: i64, raw: &tl::enums::StoryItem) -> Option<StoryRow> 
         expire_date: item.expire_date,
         caption: item.caption.clone().unwrap_or_default(),
         kind: kind.to_owned(),
+        media_key: story_media_key(&item.media),
         duration,
         pinned: item.pinned,
         close_friends: item.close_friends,
@@ -513,8 +603,8 @@ fn chat_photo_id(photo: &tl::enums::ChatPhoto) -> Option<String> {
 fn collect_peer_meta(
     users: &[tl::enums::User],
     chats: &[tl::enums::Chat],
-) -> HashMap<i64, StoryPeerMeta> {
-    let mut map = HashMap::new();
+) -> FxHashMap<i64, StoryPeerMeta> {
+    let mut map = FxHashMap::default();
     for u in users {
         if let tl::enums::User::User(user) = u {
             let Some(pid) = PeerId::user(user.id) else {
@@ -578,9 +668,9 @@ fn collect_peer_meta(
 }
 
 fn merge_peer_story_batch(
-    by_peer: &mut HashMap<i64, PeerStoryGroup>,
+    by_peer: &mut FxHashMap<i64, PeerStoryGroup>,
     peer_stories: &[tl::enums::PeerStories],
-    meta_map: &HashMap<i64, StoryPeerMeta>,
+    meta_map: &FxHashMap<i64, StoryPeerMeta>,
     from_hidden: bool,
 ) {
     for ps_enum in peer_stories {
@@ -640,7 +730,7 @@ async fn fetch_stories_feed(
     let mut pages = Vec::new();
     let mut next = false;
     let mut state: Option<String> = None;
-    let mut seen_states = std::collections::HashSet::new();
+    let mut seen_states = FxHashSet::default();
 
     for page_idx in 0..MAX_PAGES {
         let req = tl::functions::stories::GetAllStories {
@@ -709,8 +799,8 @@ async fn fetch_stories_feed(
 async fn fetch_remote_dialog_meta(
     handles: &crate::tg::Handles,
     missing_ids: &[i64],
-) -> HashMap<i64, (bool, bool)> {
-    let mut resolved = HashMap::new();
+) -> FxHashMap<i64, (bool, bool)> {
+    let mut resolved = FxHashMap::default();
     if missing_ids.is_empty() {
         return resolved;
     }
@@ -760,7 +850,7 @@ pub async fn list_stories(
     let hidden_pages = fetch_stories_feed(&handles.client, true).await.unwrap_or_default();
 
     let mut peer_infos: Vec<PeerInfo> = Vec::new();
-    let mut by_peer: HashMap<i64, PeerStoryGroup> = HashMap::new();
+    let mut by_peer: FxHashMap<i64, PeerStoryGroup> = FxHashMap::default();
 
     for (from_hidden, pages) in [(false, &main_pages), (true, &hidden_pages)] {
         for all in pages {
@@ -781,16 +871,18 @@ pub async fn list_stories(
     // For peers missing from the remote reply, only accept `archived = true` from SQLite
     // (placeholders default to `archived = 0`, so unresolved non-archived rows stay `None`).
     let mut dialog_meta = fetch_remote_dialog_meta(&handles, &peer_ids).await;
-    let mut db_muted_only: HashMap<i64, bool> = HashMap::new();
+    let mut db_muted_only: FxHashMap<i64, bool> = FxHashMap::default();
     let missing_ids: Vec<i64> = peer_ids
         .iter()
         .copied()
         .filter(|pid| !dialog_meta.contains_key(pid))
         .collect();
     if !missing_ids.is_empty() {
-        if let Ok(db_meta) = crate::chats::with_db(&handles.db, |conn| {
+        if let Ok(db_meta) = crate::chats::with_db_async(&handles.db, move |conn| {
             crate::store::chats::dialog_story_meta(conn, &missing_ids)
-        }) {
+        })
+        .await
+        {
             for (pid, (db_archived, db_muted)) in db_meta {
                 if db_archived {
                     dialog_meta.insert(pid, (true, db_muted));
@@ -867,27 +959,257 @@ pub async fn peer_stories(
     Ok(items)
 }
 
+/// A staged file owns its pinned directory until cleanup is complete. This guard
+/// is created and dropped only inside `publish_story_chunks_blocking`, never on a
+/// Tokio worker or while a network request is in flight.
+struct StoryPart {
+    path: PathBuf,
+    directory: PinnedStoriesDir,
+    published: bool,
+}
+
+impl Drop for StoryPart {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn download_story_chunks<F, Fut>(
+    expected: Option<usize>,
+    current: impl Fn() -> bool,
+    mut fetch: F,
+) -> Result<Option<Vec<u8>>, UiError>
+where
+    F: FnMut(i64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, UiError>>,
+{
+    let too_big = || UiError::new("FILE_TOO_BIG", "Медиафайл истории превышает лимит 32 МБ");
+    let incomplete = || UiError::new("INCOMPLETE_DOWNLOAD", "История загрузилась не полностью");
+    if expected.is_some_and(|size| size > MAX_STORY_MEDIA_BYTES) {
+        return Err(too_big());
+    }
+    if !current() || expected == Some(0) {
+        return Ok(None);
+    }
+    // Story files are capped at 32 MiB and concurrency is bounded. Buffering
+    // the network result lets us avoid holding the account-directory pin and
+    // slot wipe lock across slow Telegram chunk requests.
+    let mut contents = Vec::with_capacity(expected.unwrap_or(0));
+    loop {
+        if !current() {
+            return Ok(None);
+        }
+        let offset = contents.len();
+        let bytes = fetch(offset as i64).await?;
+        if !current() {
+            return Ok(None);
+        }
+        let len = bytes.len();
+        if len > MAX_STORY_MEDIA_BYTES - contents.len() {
+            return Err(too_big());
+        }
+        if expected.is_some_and(|size| contents.len() + len > size) {
+            return Err(incomplete());
+        }
+        if len > 0 {
+            contents.extend_from_slice(&bytes);
+        }
+        if expected == Some(contents.len()) || len < STORY_CHUNK_SIZE as usize {
+            break;
+        }
+    }
+    if expected.is_some_and(|size| size != contents.len()) {
+        return Err(incomplete());
+    }
+    if contents.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(contents))
+}
+
+/// Synchronous disk publication. Call only from `spawn_blocking` while holding
+/// the slot guard, so cancellation cannot strand a pinned account directory.
+fn publish_story_chunks_blocking(
+    cache_dir: &std::path::Path,
+    name: &str,
+    contents: &[u8],
+    refresh: bool,
+) -> Result<String, UiError> {
+    use std::io::Write;
+    let pinned = PinnedStoriesDir::open(cache_dir, true)?
+        .ok_or_else(|| UiError::internal("failed to pin stories cache directory"))?;
+    let final_path = pinned.path().join(name);
+    let nonce: u64 = rand::random();
+    let part_path = pinned
+        .path()
+        .join(format!("{name}.{}.{nonce:016x}.part", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)?;
+    let mut part = StoryPart {
+        path: part_path,
+        directory: pinned,
+        published: false,
+    };
+    let write_result = file.write_all(contents).and_then(|()| file.flush());
+    drop(file);
+    write_result?;
+
+    // Never replace a directory or link in the pinned cache. `rename` on
+    // Windows fails when the destination exists, while `config::replace_file`
+    // uses MoveFileExW(REPLACE_EXISTING) to retain atomic replacement there.
+    match std::fs::symlink_metadata(&final_path) {
+        Ok(meta) if !meta.is_file() || crate::tg::is_link(&meta) => {
+            return Err(UiError::new("INVALID_PATH", "story cache target is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    if let Err(err) = crate::config::replace_file(&part.path, &final_path) {
+        // On an explicit decoder retry, even a same-length cached file is suspect.
+        if refresh {
+            return Err(err.into());
+        }
+        // A concurrent writer may already have published exactly this media.
+        let valid_existing = std::fs::symlink_metadata(&final_path)
+            .is_ok_and(|m| {
+                m.is_file() && !crate::tg::is_link(&m) && m.len() == contents.len() as u64
+            });
+        if !valid_existing {
+            return Err(err.into());
+        }
+    } else {
+        part.published = true;
+    }
+
+    if part.published {
+        prune_stories_dir(part.directory.path(), MAX_CACHED_STORIES);
+    }
+    Ok(final_path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+async fn cached_story_path(
+    cache_dir: &std::path::Path,
+    peer_id: i64,
+    story_id: i32,
+    media_key: Option<&str>,
+    refresh: bool,
+) -> Result<Option<String>, UiError> {
+    // Skip the local hit only on explicit retry. Keep the old file until the
+    // replacement has been downloaded and validated under the same media key.
+    if refresh {
+        return Ok(None);
+    }
+    let cache_dir = cache_dir.to_path_buf();
+    let media_key = media_key.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        cached_story_path_blocking(&cache_dir, peer_id, story_id, media_key.as_deref(), false)
+    })
+    .await
+    .map_err(UiError::internal)?
+}
+
+fn cached_story_path_blocking(
+    cache_dir: &std::path::Path,
+    peer_id: i64,
+    story_id: i32,
+    media_key: Option<&str>,
+    refresh: bool,
+) -> Result<Option<String>, UiError> {
+    if refresh {
+        return Ok(None);
+    }
+    let Some(name) = media_key.and_then(|key| story_file_name(peer_id, story_id, key)) else {
+        return Ok(None);
+    };
+    let Some(pinned) = PinnedStoriesDir::open(cache_dir, false)? else {
+        return Ok(None);
+    };
+    let candidate = pinned.path().join(name);
+    let valid = std::fs::symlink_metadata(&candidate).is_ok_and(|meta| {
+        meta.is_file()
+            && !crate::tg::is_link(&meta)
+            && meta.len() > 0
+            && meta.len() <= MAX_STORY_MEDIA_BYTES as u64
+    });
+    Ok(valid.then(|| candidate.to_string_lossy().into_owned()))
+}
+
+type StoryMediaFlightKey = (String, u64, i64, i32, Option<String>);
+static STORY_MEDIA_FLIGHTS: OnceLock<crate::download::FlightMap<StoryMediaFlightKey, Option<String>>> =
+    OnceLock::new();
+
 pub async fn story_media_path(
     tg: &Telegram,
     slot: Option<&str>,
     peer_id: i64,
     story_id: i32,
+    media_key: Option<&str>,
+    refresh: bool,
 ) -> Result<Option<String>, UiError> {
     if story_id <= 0 {
         return Ok(None);
     }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let cache_dir: PathBuf = tg.cache_dir_for(&handles.slot);
-    if let Some(pinned) = PinnedStoriesDir::open(&cache_dir, false)? {
-        for ext in ["jpg", "mp4", "webm"] {
-            let candidate = pinned.path().join(format!("{peer_id}_{story_id}.{ext}"));
-            if let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await {
-                if meta.is_file() && !meta.file_type().is_symlink() && !crate::tg::is_link(&meta) && meta.len() > 0 {
-                    return Ok(Some(candidate.to_string_lossy().into_owned()));
-                }
-            }
-        }
+    let current = || tg.slot_is_current(&handles.slot, handles.generation);
+    // Cache lookup briefly pins the Windows directory handles too. Serialize
+    // that open against logout/adopt so a concurrent erase or rename cannot
+    // fail while the handle is live.
+    let slot_db = tg.lock_slot_db(&handles.slot).await;
+    if !current() {
+        return Ok(None);
     }
+    let target_dir = cache_dir.clone();
+    let media_key_owned = media_key.map(str::to_owned);
+    let cached = tokio::task::spawn_blocking(move || {
+        let _slot_db = slot_db;
+        cached_story_path_blocking(
+            &target_dir,
+            peer_id,
+            story_id,
+            media_key_owned.as_deref(),
+            refresh,
+        )
+    })
+    .await
+    .map_err(UiError::internal)??;
+    if let Some(path) = cached {
+        return Ok(current().then_some(path));
+    }
+    if refresh {
+        return story_media_fetch(tg, &handles, cache_dir, peer_id, story_id, media_key, true).await;
+    }
+    let key: StoryMediaFlightKey = (
+        handles.slot.clone(),
+        handles.generation,
+        peer_id,
+        story_id,
+        media_key.map(str::to_owned),
+    );
+    STORY_MEDIA_FLIGHTS
+        .get_or_init(crate::download::FlightMap::new)
+        .run(key, || {
+            story_media_fetch(tg, &handles, cache_dir, peer_id, story_id, media_key, false)
+        })
+        .await
+}
+
+async fn story_media_fetch(
+    tg: &Telegram,
+    handles: &crate::tg::Handles,
+    cache_dir: PathBuf,
+    peer_id: i64,
+    story_id: i32,
+    media_key: Option<&str>,
+    refresh: bool,
+) -> Result<Option<String>, UiError> {
+    let current = || tg.slot_is_current(&handles.slot, handles.generation);
 
     let peer = crate::chats::resolve_peer(&handles, peer_id).await?;
     let resp = crate::download::timed(
@@ -913,21 +1235,29 @@ pub async fn story_media_path(
         return Ok(None);
     };
 
-    let (location, dc_id, ext) = match item.media {
+    if !current() {
+        return Ok(None);
+    }
+    let Some(name) = story_download_name(peer_id, story_id, &item.media, media_key) else {
+        return Ok(None);
+    };
+    let (location, dc_id, expected) = match item.media {
         tl::enums::MessageMedia::Photo(p) => {
             let Some(tl::enums::Photo::Photo(photo)) = p.photo else {
                 return Ok(None);
             };
-            let best_size = photo
+            let (best_size, expected) = photo
                 .sizes
                 .iter()
                 .rev()
                 .find_map(|s| match s {
-                    tl::enums::PhotoSize::Size(sz) => Some(sz.r#type.clone()),
-                    tl::enums::PhotoSize::Progressive(sz) => Some(sz.r#type.clone()),
+                    tl::enums::PhotoSize::Size(sz) => Some((sz.r#type.clone(), Some(sz.size))),
+                    tl::enums::PhotoSize::Progressive(sz) => {
+                        Some((sz.r#type.clone(), sz.sizes.iter().max().copied()))
+                    }
                     _ => None,
                 })
-                .unwrap_or_else(|| "x".to_owned());
+                .unwrap_or_else(|| ("x".to_owned(), None));
             (
                 tl::enums::InputFileLocation::InputPhotoFileLocation(
                     tl::types::InputPhotoFileLocation {
@@ -938,24 +1268,14 @@ pub async fn story_media_path(
                     },
                 ),
                 photo.dc_id,
-                "jpg",
+                expected.filter(|n| *n > 0).map(|n| n as usize),
             )
         }
         tl::enums::MessageMedia::Document(d) => {
             let Some(tl::enums::Document::Document(doc)) = d.document else {
                 return Ok(None);
             };
-            if doc.size as usize > MAX_STORY_MEDIA_BYTES {
-                return Err(UiError::new(
-                    "FILE_TOO_BIG",
-                    "медиафайл Story превышает лимит 32 МБ",
-                ));
-            }
-            let ext = if doc.mime_type.contains("webm") {
-                "webm"
-            } else {
-                "mp4"
-            };
+            let expected = usize::try_from(doc.size).map_err(UiError::internal)?;
             (
                 tl::enums::InputFileLocation::InputDocumentFileLocation(
                     tl::types::InputDocumentFileLocation {
@@ -966,21 +1286,17 @@ pub async fn story_media_path(
                     },
                 ),
                 doc.dc_id,
-                ext,
+                Some(expected),
             )
         }
         _ => return Ok(None),
     };
 
-    let Some(pinned) = PinnedStoriesDir::open(&cache_dir, true)? else {
-        return Err(UiError::internal("failed to pin stories cache directory"));
-    };
-    let mut bytes = Vec::new();
-    let mut offset = 0i64;
-    loop {
-        if !tg.slot_is_current(&handles.slot, handles.generation) {
-            return Ok(None);
-        }
+    let _permit = STORY_MEDIA_DOWNLOADS
+        .acquire()
+        .await
+        .map_err(UiError::internal)?;
+    let Some(contents) = download_story_chunks(expected, current, |offset| {
         let req = tl::functions::upload::GetFile {
             precise: true,
             cdn_supported: false,
@@ -988,82 +1304,51 @@ pub async fn story_media_path(
             offset,
             limit: STORY_CHUNK_SIZE,
         };
-        let chunk = crate::download::timed("story media chunk", Duration::from_secs(20), async {
-            handles
-                .client
-                .invoke_in_dc(dc_id, &req)
-                .await
-                .map_err(UiError::from)
-        })
-        .await?;
-        let tl::enums::upload::File::File(f) = chunk else {
-            return Err(UiError::new("MEDIA_CDN_REDIRECT", "CDN redirect unsupported"));
-        };
-        if f.bytes.is_empty() {
-            break;
+        let client = &handles.client;
+        async move {
+            let chunk =
+                crate::download::timed("story media chunk", Duration::from_secs(20), async {
+                    client
+                        .invoke_in_dc(dc_id, &req)
+                        .await
+                        .map_err(UiError::from)
+                })
+                .await?;
+            let tl::enums::upload::File::File(f) = chunk else {
+                return Err(UiError::new(
+                    "MEDIA_CDN_REDIRECT",
+                    "CDN redirect unsupported",
+                ));
+            };
+            Ok(f.bytes)
         }
-        if bytes.len() + f.bytes.len() > MAX_STORY_MEDIA_BYTES {
-            return Err(UiError::new(
-                "FILE_TOO_BIG",
-                "медиафайл Story превышает лимит 32 МБ",
-            ));
-        }
-        let n = f.bytes.len();
-        bytes.extend_from_slice(&f.bytes);
-        offset += n as i64;
-        if (n as i32) < STORY_CHUNK_SIZE {
-            break;
-        }
-    }
-    if bytes.is_empty() {
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    // The network phase owns no pin or per-slot filesystem lock. Serialize only
+    // the bounded local publication against logout/adopt and move the owned lock
+    // into the blocking task so aborting this future cannot race account cleanup.
+    let slot_db = tg.lock_slot_db(&handles.slot).await;
+    if !current() {
         return Ok(None);
     }
-    let final_path = pinned.path().join(format!("{peer_id}_{story_id}.{ext}"));
-    let mut nonce = [0u8; 8];
-    rand::fill(&mut nonce);
-    let tmp_path = pinned.path().join(format!(
-        "{peer_id}_{story_id}.{}.{:016x}.{ext}.part",
-        std::process::id(),
-        u64::from_le_bytes(nonce),
-    ));
-    {
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await
-            .map_err(|e| UiError::internal(e.to_string()))?;
-        if let Err(e) = file.write_all(&bytes).await.and_then(|()| Ok(())) {
-            drop(file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(UiError::internal(e.to_string()));
+    let target_dir = cache_dir;
+    let generation = tg.slot_generation_guard(&handles.slot, handles.generation);
+    let path = tokio::task::spawn_blocking(move || {
+        let _slot_db = slot_db;
+        match generation.run_if_current(|| {
+            publish_story_chunks_blocking(&target_dir, &name, &contents, refresh)
+        }) {
+            Some(result) => result.map(Some),
+            None => Ok(None),
         }
-        if let Err(e) = file.flush().await {
-            drop(file);
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(UiError::internal(e.to_string()));
-        }
-    }
-    if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
-        // Use symlink_metadata (not is_file) so a symlink race at final_path
-        // is never accepted as valid cached media.
-        let valid_existing = tokio::fs::symlink_metadata(&final_path)
-            .await
-            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
-        if valid_existing {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-        } else {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(UiError::internal(err.to_string()));
-        }
-    } else {
-        tokio::task::spawn_blocking(move || {
-            prune_stories_dir(pinned.path(), MAX_CACHED_STORIES);
-            drop(pinned);
-        });
-    }
-    Ok(Some(final_path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(UiError::internal)??;
+    Ok(path.filter(|_| current()))
 }
 
 /// Returns `true` if a read receipt was sent to Telegram, or `false` if blocked
@@ -1107,12 +1392,221 @@ pub async fn mark_stories_read(
 }
 
 fn should_send_story_read_receipt(settings: &crate::settings::Settings) -> bool {
-    !settings.get().ghost_stories
+    !settings.snapshot().ghost_stories
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn story_cache_for_test() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "alpha-story-chunks-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn assert_no_story_parts(root: &std::path::Path) {
+        let dir = root.join("stories");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            assert!(!dir.exists());
+            return;
+        };
+        assert!(!entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "part")));
+    }
+
+    async fn cache_story_chunks<F, Fut>(
+        root: PathBuf,
+        name: String,
+        expected: Option<usize>,
+        refresh: bool,
+        current: impl Fn() -> bool,
+        fetch: F,
+    ) -> Result<Option<String>, UiError>
+    where
+        F: FnMut(i64) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>, UiError>>,
+    {
+        let Some(contents) = download_story_chunks(expected, current, fetch).await? else {
+            return Ok(None);
+        };
+        let path = tokio::task::spawn_blocking(move || {
+            publish_story_chunks_blocking(&root, &name, &contents, refresh)
+        })
+        .await
+        .map_err(UiError::internal)??;
+        Ok(Some(path))
+    }
+
+    #[tokio::test]
+    async fn explicit_story_refresh_replaces_only_a_completed_download() {
+        let root = story_cache_for_test();
+        let open = || PinnedStoriesDir::open(&root, true).unwrap().unwrap();
+        let name = "1_2_3.mp4";
+        let path = open().path().join(name);
+        std::fs::write(&path, b"bad").unwrap();
+        let lookup = |refresh| cached_story_path(&root, 1, 2, Some("3.mp4"), refresh);
+        assert_eq!(lookup(false).await.unwrap(), Some(path.to_string_lossy().into_owned()));
+        assert!(lookup(true).await.unwrap().is_none());
+        let fetch = |bytes: Vec<u8>| {
+            cache_story_chunks(root.clone(), name.into(), Some(3), true, || true, move |_| {
+                std::future::ready(Ok(bytes.clone()))
+            })
+        };
+        let error = fetch(vec![1]).await.unwrap_err();
+        assert_eq!(error.code, "INCOMPLETE_DOWNLOAD");
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad");
+        assert_no_story_parts(&root);
+        let replaced = fetch(vec![1, 2, 3]).await.unwrap();
+        assert_eq!(replaced.as_deref(), path.to_str());
+        assert_eq!(lookup(false).await.unwrap(), replaced);
+        assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
+        assert_no_story_parts(&root);
+        remove_story_cache(&root).await;
+    }
+
+    #[tokio::test]
+    async fn story_chunks_stop_at_exact_declared_size_and_publish_complete_contents() {
+        let root = story_cache_for_test();
+        let mut offsets = Vec::new();
+        let n = STORY_CHUNK_SIZE as usize;
+        let path = cache_story_chunks(
+            root.clone(),
+            "1_2_3.mp4".into(),
+            Some(2 * n),
+            false,
+            || true,
+            |offset| {
+                offsets.push(offset);
+                assert!(offset < (2 * n) as i64);
+                std::future::ready(Ok(vec![if offset == 0 { 1 } else { 2 }; n]))
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(offsets, [0, n as i64]);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), n * 2);
+        assert!(bytes[..n].iter().all(|&b| b == 1));
+        assert!(bytes[n..].iter().all(|&b| b == 2));
+        assert_no_story_parts(&root);
+        remove_story_cache(&root).await;
+    }
+
+    async fn remove_story_cache(root: &std::path::Path) {
+        // Cleanup may briefly wait for a platform directory pin to be dropped.
+        for _ in 0..100 {
+            if std::fs::remove_dir_all(root).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn story_chunks_reject_short_long_or_oversized_downloads_without_replacing_media() {
+        let root = story_cache_for_test();
+        for (declared, len, code) in [
+            (8, 2, "INCOMPLETE_DOWNLOAD"),
+            (1, 2, "INCOMPLETE_DOWNLOAD"),
+            (MAX_STORY_MEDIA_BYTES + 1, 0, "FILE_TOO_BIG"),
+        ] {
+            let pinned = PinnedStoriesDir::open(&root, true).unwrap().unwrap();
+            let path = pinned.path().join("1_2_3.mp4");
+            std::fs::write(&path, b"original").unwrap();
+            let err = cache_story_chunks(
+                root.clone(),
+                "1_2_3.mp4".into(),
+                Some(declared),
+                true,
+                || true,
+                |_| {
+                    assert_ne!(len, 0, "oversize must be rejected before fetching");
+                    std::future::ready(Ok(vec![0; len]))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, code);
+            assert_eq!(std::fs::read(path).unwrap(), b"original");
+            assert_no_story_parts(&root);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn story_chunks_discard_a_late_reply_and_remove_part_on_abort_or_network_error() {
+        let root = story_cache_for_test();
+        let current = std::cell::Cell::new(true);
+        let name = "1_2_3.mp4";
+        let late = cache_story_chunks(
+            root.clone(),
+            name.into(),
+            None,
+            false,
+            || current.get(),
+            |_| {
+                current.set(false);
+                std::future::ready(Ok(vec![2; 7]))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(late.is_none());
+        assert!(!root.join("stories").exists());
+        let result = cache_story_chunks(
+            root.clone(),
+            name.into(),
+            None,
+            false,
+            || true,
+            |offset| async move {
+                if offset > 0 {
+                    return Err(UiError::new("NETWORK", "offline"));
+                }
+                Ok(vec![3; STORY_CHUNK_SIZE as usize])
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, "NETWORK");
+        assert!(!root.join("stories").exists());
+        assert_no_story_parts(&root);
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = ready.clone();
+        let task = tokio::spawn(cache_story_chunks(
+            root.clone(),
+            name.into(),
+            None,
+            false,
+            || true,
+            move |offset| {
+                let signal = signal.clone();
+                async move {
+                    if offset == 0 {
+                        return Ok(vec![4; STORY_CHUNK_SIZE as usize]);
+                    }
+                    signal.notify_one();
+                    std::future::pending().await
+                }
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(10), ready.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!root.join("stories").exists());
+        assert!(!root.join("stories").join(name).exists());
+        assert_no_story_parts(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn ghost_stories_blocks_read_receipt_and_fails_closed() {
@@ -1175,6 +1669,11 @@ mod tests {
             ttl_seconds: None,
         });
         assert_eq!(classify_story_media(&vid_doc), ("video", 15));
+        let download = |key| story_download_name(123, 9, &vid_doc, key);
+        assert_eq!(download(None).as_deref(), Some("123_9_77.mp4"));
+        assert_eq!(download(Some("77.mp4")), download(None));
+        assert_eq!(download(Some("77.jpg")), None);
+        assert_eq!(download(Some("78.mp4")), None);
 
         let raw_item = tl::enums::StoryItem::Item(Box::new(tl::types::StoryItem {
             pinned: true,
@@ -1212,12 +1711,17 @@ mod tests {
         assert_eq!(mapped.id, 9);
         assert_eq!(mapped.kind, "video");
         assert_eq!(mapped.duration, 15);
+        assert_eq!(mapped.media_key.as_deref(), Some("77.mp4"));
+        assert_ne!(super::story_file_name(123, 9, "77.mp4"), super::story_file_name(123, 9, "78.mp4"));
+        assert_eq!(super::story_file_name(123, 9, "-77.jpg").as_deref(), Some("123_9_-77.jpg"));
+        assert!(super::story_file_name(123, 9, "../1.jpg").is_none());
+        assert!(super::story_file_name(123, 9, "77.jpg/../1.jpg").is_none());
         assert_eq!(mapped.views_count, Some(42));
         assert!(mapped.pinned && mapped.noforwards);
 
         assert!(map_story_item(123, &tl::enums::StoryItem::Deleted(tl::types::StoryItemDeleted { id: 1 })).is_none());
 
-        // `prune_stories_dir` keeps `max_files` media files and ignores `.part` files.
+        // Fresh `.part` files remain in place while a local publication is active.
         let mut suffix = [0u8; 8];
         rand::fill(&mut suffix);
         let dir = std::env::temp_dir().join(format!(
@@ -1227,19 +1731,71 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("1_9.1.abcd.jpg.part");
+        let part = dir.join("1_9.77.jpg.123.000000000000abcd.part");
         std::fs::write(&part, b"tmp").unwrap();
         for i in 0..5 {
             std::fs::write(dir.join(format!("1_{i}.jpg")), b"img").unwrap();
         }
         prune_stories_dir(&dir, 3);
-        assert!(part.exists(), ".part file must not be pruned");
+        assert!(part.exists(), "a fresh staged publication must be kept");
         let kept = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
             .count();
         assert_eq!(kept, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_only_stale_regular_story_parts() {
+        let mut suffix = [0u8; 8];
+        rand::fill(&mut suffix);
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha_stories_part_prune_{}_{}",
+            std::process::id(),
+            u64::from_le_bytes(suffix)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old = dir.join("1_9_77.jpg.123.000000000000abcd.part");
+        let fresh = dir.join("1_9_78.jpg.123.000000000000abce.part");
+        let malformed = dir.join("1_9_79.jpg.123.abcf.part");
+        for path in [&old, &fresh, &malformed] {
+            std::fs::write(path, b"part").unwrap();
+        }
+        let stale_time = std::time::SystemTime::now()
+            .checked_sub(STORY_PART_STALE_AFTER + Duration::from_secs(60))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(stale_time))
+            .unwrap();
+
+        #[cfg(unix)]
+        let symlink_part = {
+            use std::os::unix::fs::symlink;
+            let target = dir.join("stale-target.jpg");
+            std::fs::write(&target, b"target").unwrap();
+            std::fs::File::open(&target)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(stale_time))
+                .unwrap();
+            let link = dir.join("1_9_80.jpg.123.000000000000abcf.part");
+            symlink(&target, &link).unwrap();
+            link
+        };
+
+        prune_stories_dir(&dir, MAX_CACHED_STORIES);
+
+        assert!(!old.exists(), "crash-orphaned parts older than the retention window are removed");
+        assert!(fresh.exists(), "fresh publication parts remain available");
+        assert!(malformed.exists(), "unrecognized temporary files are untouched");
+        #[cfg(unix)]
+        assert!(symlink_part.exists(), "a symlink is never removed as a cached part");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1502,7 +2058,7 @@ mod tests {
             max_read_id: Some(5),
             stories: vec![story],
         });
-        let mut by_peer = HashMap::new();
+        let mut by_peer = FxHashMap::default();
         merge_peer_story_batch(&mut by_peer, std::slice::from_ref(&ps), &meta, false);
         merge_peer_story_batch(&mut by_peer, &[ps], &meta, true);
         let merged = by_peer.get(&ch_id).expect("merged peer group");

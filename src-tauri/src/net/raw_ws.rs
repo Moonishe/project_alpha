@@ -1,7 +1,8 @@
 //! Minimal RFC 6455 WebSocket client over `tokio-rustls` + `webpki-roots`.
 //! Supports custom IP connect with explicit SNI and optional fronting (`check_hostname = false`).
 
-use std::collections::HashMap;
+use parking_lot::Mutex as SyncMutex;
+use rustc_hash::FxHashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -124,7 +125,7 @@ fn roots() -> Arc<RootCertStore> {
 
 pub fn tls_client_config(check_hostname: bool, expected_domain: Option<&str>) -> Arc<ClientConfig> {
     static STRICT: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    static FRONTING: OnceLock<std::sync::Mutex<HashMap<String, Arc<ClientConfig>>>> = OnceLock::new();
+    static FRONTING: OnceLock<SyncMutex<FxHashMap<String, Arc<ClientConfig>>>> = OnceLock::new();
     if check_hostname || expected_domain.is_none() {
         STRICT
             .get_or_init(|| {
@@ -146,8 +147,8 @@ pub fn tls_client_config(check_hostname: bool, expected_domain: Option<&str>) ->
         .map(extract_authority_host)
         .filter(|h| !h.is_empty())
     {
-        let cache = FRONTING.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = FRONTING.get_or_init(|| SyncMutex::new(FxHashMap::default()));
+        let mut guard = cache.lock();
         if let Some(cfg) = guard.get(&host) {
             return cfg.clone();
         }
@@ -179,9 +180,63 @@ impl<T: AsyncRead + Unpin + Send> ReadStream for T {}
 trait WriteStream: AsyncWrite + Unpin + Send {}
 impl<T: AsyncWrite + Unpin + Send> WriteStream for T {}
 
+const BASE_BUFFER_CAP: usize = 64 * 1024;
+const BURST_BUFFER_CAP: usize = 512 * 1024;
+const SMALL_FRAME_SHRINK_STREAK: u8 = 8;
+const IDLE_SHRINK_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct BurstBufferPolicy {
+    last_large_at: Option<std::time::Instant>,
+    small_streak: u8,
+}
+
+impl BurstBufferPolicy {
+    fn maybe_shrink(&mut self, buf: &mut Vec<u8>, frame_len: usize) {
+        self.maybe_shrink_at(buf, frame_len, std::time::Instant::now());
+    }
+
+    fn maybe_shrink_at(&mut self, buf: &mut Vec<u8>, frame_len: usize, now: std::time::Instant) {
+        if frame_len > BASE_BUFFER_CAP {
+            self.last_large_at = Some(now);
+            self.small_streak = 0;
+            if buf.capacity() > BURST_BUFFER_CAP {
+                buf.shrink_to(BURST_BUFFER_CAP);
+            }
+            return;
+        }
+        if buf.capacity() <= BASE_BUFFER_CAP {
+            self.small_streak = 0;
+            self.last_large_at = None;
+            return;
+        }
+        self.small_streak = self.small_streak.saturating_add(1);
+        let idle_expired = self
+            .last_large_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= IDLE_SHRINK_TIMEOUT);
+        if self.small_streak >= SMALL_FRAME_SHRINK_STREAK || idle_expired {
+            buf.shrink_to(BASE_BUFFER_CAP);
+            self.small_streak = 0;
+            self.last_large_at = None;
+        }
+    }
+}
+
+struct WriterState {
+    stream: Box<dyn WriteStream>,
+    buf: Vec<u8>,
+    policy: BurstBufferPolicy,
+}
+
+struct ReaderState {
+    reader: BufReader<Box<dyn ReadStream>>,
+    scratch: Vec<u8>,
+    policy: BurstBufferPolicy,
+}
+
 pub struct RawWebSocket {
-    reader: Mutex<BufReader<Box<dyn ReadStream>>>,
-    writer: Mutex<Box<dyn WriteStream>>,
+    reader: Mutex<ReaderState>,
+    writer: Mutex<WriterState>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -328,7 +383,7 @@ impl RawWebSocket {
         }
         req.push_str("\r\n");
 
-        let mut buf_reader = BufReader::new(reader);
+        let mut buf_reader = BufReader::with_capacity(32 * 1024, reader);
         tokio::time::timeout(timeout, async {
             writer
                 .write_all(req.as_bytes())
@@ -344,7 +399,7 @@ impl RawWebSocket {
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0);
 
-            let mut headers = HashMap::new();
+            let mut headers = FxHashMap::default();
             loop {
                 let line = Self::read_upgrade_line(&mut buf_reader, &mut remaining).await?;
                 if line == "\r\n" || line == "\n" {
@@ -376,8 +431,16 @@ impl RawWebSocket {
         .map_err(|_| "WS upgrade timeout".to_owned())??;
 
         Ok(Self {
-            reader: Mutex::new(buf_reader),
-            writer: Mutex::new(writer),
+            reader: Mutex::new(ReaderState {
+                reader: buf_reader,
+                scratch: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            writer: Mutex::new(WriterState {
+                stream: writer,
+                buf: Vec::with_capacity(4096),
+                policy: BurstBufferPolicy::default(),
+            }),
             closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -414,6 +477,31 @@ impl RawWebSocket {
     }
 
     pub async fn send_batch_binary(&self, parts: &[Vec<u8>]) -> Result<(), String> {
+        self.send_batch_with(|buf| {
+            for part in parts {
+                encode_client_frame_into(OP_BINARY, part, buf);
+            }
+        })
+        .await
+    }
+
+    pub async fn send_batch_ranges(
+        &self,
+        data: &[u8],
+        ranges: &[std::ops::Range<usize>],
+    ) -> Result<(), String> {
+        self.send_batch_with(|buf| {
+            for range in ranges {
+                encode_client_frame_into(OP_BINARY, &data[range.clone()], buf);
+            }
+        })
+        .await
+    }
+
+    async fn send_batch_with<F>(&self, encode: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut Vec<u8>),
+    {
         struct CancelCloseGuard<'a> {
             closed: &'a std::sync::atomic::AtomicBool,
             armed: bool,
@@ -433,13 +521,21 @@ impl RawWebSocket {
             closed: &self.closed,
             armed: true,
         };
-        for part in parts {
-            let frame = encode_client_frame(OP_BINARY, part);
-            if let Err(e) = writer.write_all(&frame).await {
-                return Err(e.to_string());
+        let WriterState { stream, buf, policy } = &mut *writer;
+        buf.clear();
+        encode(buf);
+        let frame_len = buf.len();
+        let res = if buf.is_empty() {
+            Ok(())
+        } else {
+            match stream.write_all(buf).await {
+                Ok(()) => stream.flush().await,
+                Err(e) => Err(e),
             }
-        }
-        if let Err(e) = writer.flush().await {
+        };
+        buf.clear();
+        policy.maybe_shrink(buf, frame_len);
+        if let Err(e) = res {
             return Err(e.to_string());
         }
         guard.armed = false;
@@ -453,11 +549,14 @@ impl RawWebSocket {
     pub async fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let frame = encode_client_frame(OP_CLOSE, &[]);
             let mut writer = self.writer.lock().await;
-            let _ = writer.write_all(&frame).await;
-            let _ = writer.flush().await;
-            let _ = writer.shutdown().await;
+            let WriterState { stream, buf, .. } = &mut *writer;
+            buf.clear();
+            encode_client_frame_into(OP_CLOSE, &[], buf);
+            let _ = stream.write_all(buf).await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            buf.clear();
         })
         .await;
     }
@@ -474,7 +573,6 @@ impl RawWebSocket {
                 }
             }
         }
-        let frame = encode_client_frame(opcode, payload);
         let mut writer = self.writer.lock().await;
         if opcode != OP_CLOSE && self.is_closed() {
             return Err("WS closed".to_owned());
@@ -483,10 +581,17 @@ impl RawWebSocket {
             closed: &self.closed,
             armed: true,
         };
-        if let Err(e) = writer.write_all(&frame).await {
-            return Err(e.to_string());
-        }
-        if let Err(e) = writer.flush().await {
+        let WriterState { stream, buf, policy } = &mut *writer;
+        buf.clear();
+        encode_client_frame_into(opcode, payload, buf);
+        let frame_len = buf.len();
+        let res = match stream.write_all(buf).await {
+            Ok(()) => stream.flush().await,
+            Err(e) => Err(e),
+        };
+        buf.clear();
+        policy.maybe_shrink(buf, frame_len);
+        if let Err(e) = res {
             return Err(e.to_string());
         }
         guard.armed = false;
@@ -494,13 +599,19 @@ impl RawWebSocket {
     }
 
     pub async fn recv(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.recv_into(timeout, &mut out).await?;
+        Ok(out)
+    }
+
+    pub async fn recv_into(&self, timeout: Duration, out: &mut Vec<u8>) -> Result<(), String> {
         if self.is_closed() {
             return Err("WS closed".to_owned());
         }
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| "WS timeout overflow".to_owned())?;
-        let mut reader = tokio::time::timeout_at(deadline, self.reader.lock())
+        let mut reader_state = tokio::time::timeout_at(deadline, self.reader.lock())
             .await
             .map_err(|_| "WS read timeout".to_owned())?;
         if self.is_closed() {
@@ -522,8 +633,13 @@ impl RawWebSocket {
             closed: &self.closed,
             armed: false,
         };
-        let mut frag: Vec<u8> = Vec::new();
+        out.clear();
         let mut fragmented = false;
+        let ReaderState {
+            reader,
+            scratch,
+            policy,
+        } = &mut *reader_state;
         loop {
             if !fragmented {
                 guard.armed = false;
@@ -533,8 +649,8 @@ impl RawWebSocket {
                     .map_err(|e| self.poison(e.to_string()))?;
             }
             guard.armed = true;
-            let (opcode, payload, fin) =
-                tokio::time::timeout_at(deadline, self.read_raw_frame(&mut *reader))
+            let (opcode, fin) =
+                tokio::time::timeout_at(deadline, self.read_raw_frame_into(reader, scratch))
                     .await
                     .map_err(|_| self.poison("WS read timeout"))?
                     .map_err(|e| self.poison(e))?;
@@ -548,7 +664,7 @@ impl RawWebSocket {
                     return Err("WS closed".to_owned());
                 }
                 OP_PING => {
-                    tokio::time::timeout_at(deadline, self.write_frame(OP_PONG, &payload))
+                    tokio::time::timeout_at(deadline, self.write_frame(OP_PONG, scratch))
                         .await
                         .map_err(|_| self.poison("WS pong timeout"))??;
                 }
@@ -557,28 +673,28 @@ impl RawWebSocket {
                     if was_fragmented {
                         return Err(self.poison("WS interleaved data frame during fragmented message"));
                     }
-                    if fin && frag.is_empty() {
-                        guard.armed = false;
-                        return Ok(payload);
-                    }
-                    frag.clear();
-                    frag.extend_from_slice(&payload);
+                    let frame_len = scratch.len();
+                    out.clear();
+                    out.extend_from_slice(scratch);
+                    policy.maybe_shrink(scratch, frame_len);
                     if fin {
                         guard.armed = false;
-                        return Ok(std::mem::take(&mut frag));
+                        return Ok(());
                     }
                 }
                 OP_CONT => {
                     if !was_fragmented {
                         return Err(self.poison("WS unexpected continuation frame"));
                     }
-                    if frag.len().saturating_add(payload.len()) > MAX_FRAME_LEN {
+                    if out.len().saturating_add(scratch.len()) > MAX_FRAME_LEN {
                         return Err(self.poison("WS fragmented message too large"));
                     }
-                    frag.extend_from_slice(&payload);
+                    let frame_len = scratch.len();
+                    out.extend_from_slice(scratch);
+                    policy.maybe_shrink(scratch, frame_len);
                     if fin {
                         guard.armed = false;
-                        return Ok(std::mem::take(&mut frag));
+                        return Ok(());
                     }
                 }
                 other => return Err(self.poison(format!("WS unexpected opcode {other}"))),
@@ -586,10 +702,11 @@ impl RawWebSocket {
         }
     }
 
-    async fn read_raw_frame(
+    async fn read_raw_frame_into(
         &self,
         reader: &mut (impl tokio::io::AsyncRead + Unpin),
-    ) -> Result<(u8, Vec<u8>, bool), String> {
+        payload: &mut Vec<u8>,
+    ) -> Result<(u8, bool), String> {
         let mut head = [0u8; 2];
         reader
             .read_exact(&mut head)
@@ -629,10 +746,10 @@ impl RawWebSocket {
         if masked {
             reader.read_exact(&mut mask).await.map_err(|e| e.to_string())?;
         }
-        let mut payload = vec![0u8; len];
+        payload.resize(len, 0);
         if len > 0 {
             reader
-                .read_exact(&mut payload)
+                .read_exact(payload)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -641,7 +758,7 @@ impl RawWebSocket {
                 *b ^= mask[i & 3];
             }
         }
-        Ok((opcode, payload, fin))
+        Ok((opcode, fin))
     }
 }
 
@@ -652,10 +769,10 @@ pub fn compute_accept_key(ws_key: &str) -> String {
     STANDARD.encode(hasher.finalize())
 }
 
-pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+pub fn encode_client_frame_into(opcode: u8, payload: &[u8], out: &mut Vec<u8>) {
     let len = payload.len();
     let header_len = 2 + if len < 126 { 0 } else if len <= 65535 { 2 } else { 8 } + 4;
-    let mut out = Vec::with_capacity(header_len + len);
+    out.reserve(header_len + len);
     out.push(0x80 | (opcode & 0x0f));
     if len < 126 {
         out.push(0x80 | (len as u8));
@@ -674,6 +791,11 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     for (i, b) in out[start..].iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
+}
+
+pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_client_frame_into(opcode, payload, &mut out);
     out
 }
 
@@ -750,8 +872,16 @@ mod tests {
                 // Server frame 2: interleaved new binary frame (FIN=1, opcode=2, len=2, "no") -> RFC 6455 protocol violation
                 let wire: Vec<u8> = vec![0x02, 0x02, b'h', b'i', 0x82, 0x02, b'n', b'o'];
                 let ws = RawWebSocket {
-                    reader: Mutex::new(BufReader::new(Box::new(std::io::Cursor::new(wire)))),
-                    writer: Mutex::new(Box::new(tokio::io::sink())),
+                    reader: Mutex::new(ReaderState {
+                        reader: BufReader::new(Box::new(std::io::Cursor::new(wire))),
+                        scratch: Vec::new(),
+                        policy: BurstBufferPolicy::default(),
+                    }),
+                    writer: Mutex::new(WriterState {
+                        stream: Box::new(tokio::io::sink()),
+                        buf: Vec::new(),
+                        policy: BurstBufferPolicy::default(),
+                    }),
                     closed: std::sync::atomic::AtomicBool::new(false),
                 };
                 assert!(ws.recv(Duration::from_secs(2)).await.is_err());
@@ -883,12 +1013,174 @@ mod tests {
             vec![0xC2, 0x02, b'a', b'b'],              // RSV1 bit set
         ] {
             let ws = RawWebSocket {
-                reader: Mutex::new(BufReader::new(Box::new(std::io::Cursor::new(bad_wire)))),
-                writer: Mutex::new(Box::new(tokio::io::sink())),
+                reader: Mutex::new(ReaderState {
+                    reader: BufReader::new(Box::new(std::io::Cursor::new(bad_wire))),
+                    scratch: Vec::new(),
+                    policy: BurstBufferPolicy::default(),
+                }),
+                writer: Mutex::new(WriterState {
+                    stream: Box::new(tokio::io::sink()),
+                    buf: Vec::new(),
+                    policy: BurstBufferPolicy::default(),
+                }),
                 closed: std::sync::atomic::AtomicBool::new(false),
             };
             assert!(ws.recv(Duration::from_secs(2)).await.is_err());
             assert!(ws.is_closed());
         }
+    }
+
+    #[tokio::test]
+    async fn recv_into_and_encode_client_frame_into_reuse_buffers() {
+        let wire = vec![
+            0x82, 0x05, b'h', b'e', b'l', b'l', b'o',
+            0x82, 0x03, b'b', b'y', b'e',
+        ];
+        let ws = RawWebSocket {
+            reader: Mutex::new(ReaderState {
+                reader: BufReader::new(Box::new(std::io::Cursor::new(wire))),
+                scratch: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            writer: Mutex::new(WriterState {
+                stream: Box::new(tokio::io::sink()),
+                buf: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut buf = Vec::with_capacity(64);
+        let cap_before = buf.capacity();
+        ws.recv_into(Duration::from_secs(2), &mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        assert_eq!(buf.capacity(), cap_before);
+
+        ws.recv_into(Duration::from_secs(2), &mut buf).await.unwrap();
+        assert_eq!(&buf, b"bye");
+        assert_eq!(buf.capacity(), cap_before);
+
+        let mut encoded = Vec::with_capacity(64);
+        encode_client_frame_into(OP_BINARY, b"abc", &mut encoded);
+        encode_client_frame_into(OP_BINARY, b"defg", &mut encoded);
+        assert!(encoded.len() > 7);
+    }
+
+    #[test]
+    fn burst_buffer_policy_retains_across_large_frames_and_shrinks_after_small_or_idle() {
+        let t0 = std::time::Instant::now();
+        let mut policy = BurstBufferPolicy::default();
+        let mut buf = Vec::with_capacity(128 * 1024);
+
+        // Consecutive large frames within burst cap: zero shrink.
+        policy.maybe_shrink_at(&mut buf, 96 * 1024, t0);
+        let burst_cap = buf.capacity();
+        assert!(burst_cap >= 128 * 1024);
+        for i in 1..5 {
+            policy.maybe_shrink_at(&mut buf, 96 * 1024, t0 + Duration::from_millis(i * 10));
+            assert_eq!(buf.capacity(), burst_cap, "must not shrink during large burst");
+        }
+
+        // Fewer than SMALL_FRAME_SHRINK_STREAK small frames: still retained.
+        for i in 0..(SMALL_FRAME_SHRINK_STREAK - 1) {
+            policy.maybe_shrink_at(&mut buf, 512, t0 + Duration::from_millis(100 + i as u64));
+            assert_eq!(buf.capacity(), burst_cap, "must not shrink before small streak limit");
+        }
+
+        // Another large frame resets the small streak.
+        policy.maybe_shrink_at(&mut buf, 96 * 1024, t0 + Duration::from_millis(200));
+        assert_eq!(buf.capacity(), burst_cap);
+
+        // SMALL_FRAME_SHRINK_STREAK consecutive small frames shrink back to BASE_BUFFER_CAP.
+        for i in 0..SMALL_FRAME_SHRINK_STREAK {
+            policy.maybe_shrink_at(&mut buf, 512, t0 + Duration::from_millis(300 + i as u64));
+        }
+        assert!(buf.capacity() <= BASE_BUFFER_CAP);
+
+        // Hard cap: frame > BURST_BUFFER_CAP shrinks to BURST_BUFFER_CAP, not BASE_BUFFER_CAP.
+        let mut big = Vec::with_capacity(768 * 1024);
+        policy.maybe_shrink_at(&mut big, 700 * 1024, t0 + Duration::from_secs(1));
+        assert!(big.capacity() <= BURST_BUFFER_CAP);
+        assert!(big.capacity() > BASE_BUFFER_CAP);
+
+        // Idle timeout shrinks on the first small frame after IDLE_SHRINK_TIMEOUT.
+        policy.maybe_shrink_at(&mut big, 128, t0 + Duration::from_secs(1) + IDLE_SHRINK_TIMEOUT);
+        assert!(big.capacity() <= BASE_BUFFER_CAP);
+    }
+
+    #[tokio::test]
+    async fn raw_ws_burst_send_and_recv_retains_buffer_then_shrinks_after_small_frames() {
+        fn encode_server_binary(payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(10 + payload.len());
+            out.push(0x80 | OP_BINARY);
+            if payload.len() < 126 {
+                out.push(payload.len() as u8);
+            } else if payload.len() <= 65535 {
+                out.push(126);
+                out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                out.push(127);
+                out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let large_payload = vec![0xABu8; 96 * 1024];
+        let small_payload = vec![0xCDu8; 64];
+        let mut wire = Vec::new();
+        for _ in 0..3 {
+            wire.extend_from_slice(&encode_server_binary(&large_payload));
+        }
+        for _ in 0..SMALL_FRAME_SHRINK_STREAK {
+            wire.extend_from_slice(&encode_server_binary(&small_payload));
+        }
+
+        let ws = RawWebSocket {
+            reader: Mutex::new(ReaderState {
+                reader: BufReader::new(Box::new(std::io::Cursor::new(wire))),
+                scratch: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            writer: Mutex::new(WriterState {
+                stream: Box::new(tokio::io::sink()),
+                buf: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        // Writer burst: 3 consecutive 96 KiB frames retain capacity without shrinking.
+        ws.send_binary(&large_payload).await.unwrap();
+        let writer_burst_cap = ws.writer.lock().await.buf.capacity();
+        assert!(writer_burst_cap >= 96 * 1024);
+        for _ in 0..2 {
+            ws.send_binary(&large_payload).await.unwrap();
+            assert_eq!(ws.writer.lock().await.buf.capacity(), writer_burst_cap);
+        }
+
+        // Writer small-frame streak shrinks back to <= 64 KiB.
+        for _ in 0..SMALL_FRAME_SHRINK_STREAK {
+            ws.send_binary(&small_payload).await.unwrap();
+        }
+        assert!(ws.writer.lock().await.buf.capacity() <= BASE_BUFFER_CAP);
+
+        // Reader burst: 3 consecutive 96 KiB frames retain scratch capacity without shrinking.
+        let mut out = Vec::new();
+        ws.recv_into(Duration::from_secs(2), &mut out).await.unwrap();
+        assert_eq!(out.len(), large_payload.len());
+        let reader_burst_cap = ws.reader.lock().await.scratch.capacity();
+        assert!(reader_burst_cap >= 96 * 1024);
+        for _ in 0..2 {
+            ws.recv_into(Duration::from_secs(2), &mut out).await.unwrap();
+            assert_eq!(out.len(), large_payload.len());
+            assert_eq!(ws.reader.lock().await.scratch.capacity(), reader_burst_cap);
+        }
+
+        // Reader small-frame streak shrinks scratch back to <= 64 KiB.
+        for _ in 0..SMALL_FRAME_SHRINK_STREAK {
+            ws.recv_into(Duration::from_secs(2), &mut out).await.unwrap();
+            assert_eq!(out.len(), small_payload.len());
+        }
+        assert!(ws.reader.lock().await.scratch.capacity() <= BASE_BUFFER_CAP);
     }
 }

@@ -1,11 +1,13 @@
 //! Pure-Rust WebProxy transport (`tdesktop-web-proxy-bridge-v1`) over HTTPS or WSS.
 //! Zero WebView overhead (adapted from NullcoreGram `WebProxyManager.kt`).
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,23 +31,21 @@ const FRAME_PONG: u8 = 0x06;
 const FRAME_HELLO: u8 = 0x10;
 const FRAME_HEADER_LEN: usize = 8;
 const MAX_FRAME_PAYLOAD: usize = 1024 * 1024;
+const MAX_RX_BUF: usize = 4 * 1024 * 1024;
 const STREAM_ID: u32 = 1;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const POLL_TIMEOUT: Duration = Duration::from_secs(35);
 
-static WEBPROXY_CLIENTS: OnceLock<Mutex<HashMap<(String, IpAddr, u16), reqwest::Client>>> =
+static WEBPROXY_CLIENTS: OnceLock<Mutex<FxHashMap<(String, IpAddr, u16), reqwest::Client>>> =
     OnceLock::new();
 
-fn webproxy_client_cache() -> &'static Mutex<HashMap<(String, IpAddr, u16), reqwest::Client>> {
-    WEBPROXY_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
+fn webproxy_client_cache() -> &'static Mutex<FxHashMap<(String, IpAddr, u16), reqwest::Client>> {
+    WEBPROXY_CLIENTS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 pub fn clear_client_cache() {
-    webproxy_client_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clear();
+    webproxy_client_cache().lock().clear();
 }
 
 fn cached_webproxy_client(
@@ -55,7 +55,7 @@ fn cached_webproxy_client(
 ) -> Result<reqwest::Client, String> {
     let key = (host.to_owned(), host_ip, port);
     {
-        let guard = webproxy_client_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let guard = webproxy_client_cache().lock();
         if let Some(client) = guard.get(&key) {
             return Ok(client.clone());
         }
@@ -71,7 +71,7 @@ fn cached_webproxy_client(
         builder = builder.resolve(host, SocketAddr::new(host_ip, port));
     }
     let client = builder.build().map_err(|e| e.to_string())?;
-    let mut guard = webproxy_client_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = webproxy_client_cache().lock();
     if guard.len() >= 8 {
         guard.clear();
     }
@@ -86,44 +86,82 @@ pub fn compute_bridge_capability(secret: &[u8; 16], host: &str) -> String {
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
-pub fn encode_frame(frame_type: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+pub fn encode_frame_into(frame_type: u8, stream_id: u32, payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(FRAME_HEADER_LEN + payload.len());
     out.push(frame_type);
     out.push(((stream_id >> 16) & 0xff) as u8);
     out.push(((stream_id >> 8) & 0xff) as u8);
     out.push((stream_id & 0xff) as u8);
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
+}
+
+pub fn encode_frame(frame_type: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame_into(frame_type, stream_id, payload, &mut out);
     out
 }
 
-pub fn decode_frames(buf: &mut Vec<u8>) -> Result<Vec<(u8, u32, Vec<u8>)>, String> {
-    let mut frames = Vec::new();
+fn payload_len(header: &[u8]) -> usize {
+    u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize
+}
+
+// Validate the entire block before delivering even its first frame. An invalid
+// header after valid data must still reject the whole block.
+fn complete_frame_bytes(buf: &[u8]) -> Result<usize, String> {
     let mut offset = 0usize;
-    while offset + FRAME_HEADER_LEN <= buf.len() {
-        let ftype = buf[offset];
-        let sid = ((buf[offset + 1] as u32) << 16)
-            | ((buf[offset + 2] as u32) << 8)
-            | (buf[offset + 3] as u32);
-        let size = u32::from_be_bytes([
-            buf[offset + 4],
-            buf[offset + 5],
-            buf[offset + 6],
-            buf[offset + 7],
-        ]) as usize;
+    while let Some(header) = buf[offset..].get(..FRAME_HEADER_LEN) {
+        let size = payload_len(header);
         if size > MAX_FRAME_PAYLOAD {
             return Err("WebProxy frame exceeds 1 MiB limit".to_owned());
         }
-        if offset + FRAME_HEADER_LEN + size > buf.len() {
+        if FRAME_HEADER_LEN + size > buf.len() - offset {
             break;
         }
-        let start = offset + FRAME_HEADER_LEN;
-        frames.push((ftype, sid, buf[start..start + size].to_vec()));
-        offset = start + size;
+        offset += FRAME_HEADER_LEN + size;
     }
-    if offset > 0 {
-        buf.drain(..offset);
+    Ok(offset)
+}
+
+// Only iterate a prefix validated by complete_frame_bytes. Borrow each payload
+// directly, with no per-frame allocation (including for empty control frames).
+fn frame_iter(mut bytes: &[u8]) -> impl Iterator<Item = (u8, u32, &[u8])> {
+    std::iter::from_fn(move || {
+        let header = bytes.get(..FRAME_HEADER_LEN)?;
+        let sid = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        let (payload, rest) = bytes[FRAME_HEADER_LEN..].split_at(payload_len(header));
+        bytes = rest;
+        Some((header[0], sid, payload))
+    })
+}
+
+fn take_frames(tail: &mut Vec<u8>, chunk: Vec<u8>) -> Result<Vec<u8>, String> {
+    if tail.len().saturating_add(chunk.len()) > MAX_RX_BUF {
+        return Err("WebProxy receive buffer exceeded 4 MiB".to_owned());
     }
+    if tail.is_empty() {
+        *tail = chunk;
+    } else {
+        tail.extend_from_slice(&chunk);
+    }
+    let used = complete_frame_bytes(tail)?;
+    if used == 0 {
+        return Ok(Vec::new());
+    }
+    // Pass the original allocation to the writer. Keep only an incomplete
+    // suffix across reads, never the high-water capacity of a large block.
+    let mut ready = std::mem::take(tail);
+    *tail = ready.split_off(used);
+    Ok(ready)
+}
+
+pub fn decode_frames(buf: &mut Vec<u8>) -> Result<Vec<(u8, u32, Vec<u8>)>, String> {
+    let used = complete_frame_bytes(buf)?;
+    let frames = frame_iter(&buf[..used])
+        .map(|(kind, sid, payload)| (kind, sid, payload.to_vec()))
+        .collect();
+    buf.drain(..used);
     Ok(frames)
 }
 
@@ -336,45 +374,48 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
     let (mut c_read, mut c_write) = tokio::io::split(client);
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
+        let mut frame = Vec::new();
         loop {
             let Ok(n) = c_read.read(&mut buf).await else {
                 break;
             };
             if n == 0 {
-                let _ = ws.send_binary(&encode_frame(FRAME_CLOSE, STREAM_ID, &[])).await;
+                encode_frame_into(FRAME_CLOSE, STREAM_ID, &[], &mut frame);
+                let _ = ws.send_binary(&frame).await;
                 break;
             }
-            let frame = encode_frame(FRAME_DATA, STREAM_ID, &buf[..n]);
+            encode_frame_into(FRAME_DATA, STREAM_ID, &buf[..n], &mut frame);
             if ws.send_binary(&frame).await.is_err() {
                 break;
+            }
+            if frame.capacity() > 64 * 1024 {
+                frame.clear();
+                frame.shrink_to(32 * 1024);
             }
         }
     };
 
     let down = async {
-        const MAX_RX_BUF: usize = 4 * 1024 * 1024;
         let mut rx_buf = Vec::new();
+        let mut pong_frame = Vec::new();
         loop {
             let Ok(chunk) = ws.recv(Duration::from_secs(90)).await else {
                 break;
             };
-            if rx_buf.len().saturating_add(chunk.len()) > MAX_RX_BUF {
-                break;
-            }
-            rx_buf.extend_from_slice(&chunk);
-            let Ok(frames) = decode_frames(&mut rx_buf) else {
+            let Ok(frames) = take_frames(&mut rx_buf, chunk) else {
                 break;
             };
-            for (ftype, sid, payload) in frames {
+            for (ftype, sid, payload) in frame_iter(&frames) {
                 match ftype {
                     FRAME_DATA if sid == STREAM_ID => {
-                        if !payload.is_empty() && c_write.write_all(&payload).await.is_err() {
+                        if !payload.is_empty() && c_write.write_all(payload).await.is_err() {
                             return;
                         }
                     }
                     FRAME_CLOSE if sid == STREAM_ID => return,
                     FRAME_PING => {
-                        let _ = ws.send_binary(&encode_frame(FRAME_PONG, 0, &payload)).await;
+                        encode_frame_into(FRAME_PONG, 0, payload, &mut pong_frame);
+                        let _ = ws.send_binary(&pong_frame).await;
                     }
                     FRAME_WINDOW | FRAME_PONG => {}
                     _ => {}
@@ -410,7 +451,12 @@ async fn read_bounded_body(
 }
 
 async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
+    use std::fmt::Write as _;
+
     let base_url = format_base_url(&sess.host, sess.port);
+    let up_url = format!("{base_url}/api/v1/up");
+    let down_url = format!("{base_url}/api/v1/down");
+    let auth_header = format!("Bearer {}", sess.session_token);
     let is_lanes = sess.carrier_mode == "https-lanes";
     let seq = AtomicU64::new(1);
 
@@ -436,14 +482,17 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
     };
 
     let up_task = async {
+        let mut seq_buf = String::with_capacity(20);
         while let Some(frame) = rx.recv().await {
             let s = seq.fetch_add(1, Ordering::Relaxed);
+            seq_buf.clear();
+            let _ = write!(seq_buf, "{s}");
             let mut req = sess
                 .http
-                .post(format!("{base_url}/api/v1/up"))
-                .header("Authorization", format!("Bearer {}", sess.session_token))
+                .post(&up_url)
+                .header("Authorization", &auth_header)
                 .header("Content-Type", "application/octet-stream")
-                .header("X-Up-Seq", s.to_string())
+                .header("X-Up-Seq", seq_buf.as_str())
                 .body(frame);
             if is_lanes {
                 req = req.header("X-Lane-ID", "1");
@@ -457,15 +506,14 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
     };
 
     let down_task = async {
-        const MAX_RX_BUF: usize = 4 * 1024 * 1024;
         let mut cursor = sess.down_cursor.clone();
         let mut rx_buf = Vec::new();
         let mut empty_polls = 0u32;
         loop {
             let mut req = sess
                 .http
-                .post(format!("{base_url}/api/v1/down"))
-                .header("Authorization", format!("Bearer {}", sess.session_token))
+                .post(&down_url)
+                .header("Authorization", &auth_header)
                 .header("X-Down-Cursor", &cursor);
             if is_lanes {
                 req = req.header("X-Lane-ID", "1");
@@ -495,21 +543,20 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
             let Ok(bytes) = read_bounded_body(resp, remaining).await else {
                 return Err(());
             };
-            rx_buf.extend_from_slice(&bytes);
-            let Ok(frames) = decode_frames(&mut rx_buf) else {
+            let Ok(frames) = take_frames(&mut rx_buf, bytes) else {
                 return Err(());
             };
-            for (ftype, sid, payload) in frames {
+            for (ftype, sid, payload) in frame_iter(&frames) {
                 match ftype {
                     FRAME_DATA if sid == STREAM_ID => {
-                        if !payload.is_empty() && c_write.write_all(&payload).await.is_err() {
+                        if !payload.is_empty() && c_write.write_all(payload).await.is_err() {
                             return Err(());
                         }
                     }
                     FRAME_CLOSE if sid == STREAM_ID => return Ok(()),
                     FRAME_PING => {
                         if tx_down
-                            .send(encode_frame(FRAME_PONG, 0, &payload))
+                            .send(encode_frame(FRAME_PONG, 0, payload))
                             .await
                             .is_err()
                         {
@@ -615,5 +662,54 @@ mod tests {
         bad.extend_from_slice(&STREAM_ID.to_be_bytes());
         bad.extend_from_slice(&((MAX_FRAME_PAYLOAD as u32) + 1).to_be_bytes());
         assert!(decode_frames(&mut bad).is_err());
+    }
+
+    #[test]
+    fn borrowed_frames_preserve_order_and_partial_headers_and_payloads() {
+        let expected: &[(u8, u32, &[u8])] = &[
+            (FRAME_DATA, STREAM_ID, b"abc"),
+            (FRAME_PING, 0, b""),
+            (FRAME_DATA, 0x123456, b"other"),
+            (FRAME_CLOSE, STREAM_ID, b""),
+        ];
+        let bytes: Vec<_> = expected.iter()
+            .flat_map(|&(kind, sid, data)| encode_frame(kind, sid, data))
+            .collect();
+        for split in 0..=bytes.len() {
+            let mut tail = Vec::new();
+            let first = take_frames(&mut tail, bytes[..split].to_vec()).unwrap();
+            assert_eq!(tail, bytes[first.len()..split]);
+            assert!(take_frames(&mut tail, vec![]).unwrap().is_empty());
+            let last = take_frames(&mut tail, bytes[split..].to_vec()).unwrap();
+            assert!(frame_iter(&first).chain(frame_iter(&last)).eq(expected.iter().copied()));
+            assert_eq!(tail.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn receive_limits_reject_the_entire_invalid_block_and_release_large_frames() {
+        let mut invalid = encode_frame(FRAME_DATA, STREAM_ID, b"valid");
+        invalid.extend_from_slice(&[FRAME_DATA, 0, 0, 1]);
+        invalid.extend_from_slice(&(MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes());
+        let saved = invalid.clone();
+        assert!(decode_frames(&mut invalid).is_err());
+        assert_eq!(saved, invalid);
+        assert!(take_frames(&mut Vec::new(), invalid).is_err());
+
+        let mut tail = vec![FRAME_DATA];
+        assert!(take_frames(&mut tail, vec![0; MAX_RX_BUF]).is_err());
+        assert_eq!(tail, [FRAME_DATA]);
+        let large = encode_frame(FRAME_DATA, STREAM_ID, &vec![0; MAX_FRAME_PAYLOAD]);
+        let mut block = large.repeat(3);
+        block.extend_from_slice(&large[..MAX_RX_BUF - block.len()]);
+        let mut tail = Vec::new();
+        let original = block.as_ptr();
+        let ready = take_frames(&mut tail, block).unwrap();
+        assert_eq!(ready.as_ptr(), original);
+        assert_eq!(frame_iter(&ready).count(), 3);
+        assert_eq!(tail.len(), MAX_RX_BUF - 3 * large.len());
+        let more = large[tail.len()..].to_vec();
+        assert_eq!(take_frames(&mut tail, more).unwrap(), large);
+        assert_eq!(tail.capacity(), 0);
     }
 }

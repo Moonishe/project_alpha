@@ -3,8 +3,9 @@
 //! Replaces heuristic JS `RegExp` backtracking with bounded finite-automaton compilation
 //! (`size_limit` / `dfa_size_limit`) plus curated RU/EN opt-in preset packs and live preview.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::Mutex;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -50,48 +51,65 @@ pub struct FilterBatchResponse {
     pub compiled_count: usize,
 }
 
+struct StaticPresetPack {
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    rules: &'static [&'static str],
+}
+
+const PRESET_PACKS: &[StaticPresetPack] = &[
+    StaticPresetPack {
+        id: "ru_ads",
+        title: "Маркировка рекламы (RU)",
+        description: "Скрывает посты с erid:, #реклама, ИНН рекламодателя и ОГРН.",
+        rules: &[
+            r"(?i)\berid\s*[:=]\s*[a-z0-9_-]{6,}",
+            r"(?i)(?:^|\s)#(?:реклама|промо|партнерскийпост|ad|sponsored)\b",
+            r"(?i)\bреклама\.?\s+(?:ооо|ип|ао|пао)\b",
+            r"(?i)\bинн\s*\d{10,12}\b.*\berid\b",
+        ],
+    },
+    StaticPresetPack {
+        id: "crypto_spam",
+        title: "Крипто-спам и аирдропы",
+        description: "Агрессивные обещания памп-сигналов, x100 и фейковых раздач.",
+        rules: &[
+            r"(?i)\b(?:гарантированн\w+\s+доход|сигнал\w+\s+на\s+фьючерс|крипто\s*связк)\w*",
+            r"(?i)\b(?:free\s+airdrop|guaranteed\s+profit|pump\s+signal|double\s+your\s+(?:btc|eth|ton|usdt))\b",
+            r"(?i)\b(?:арбитраж\s+крипт|p2p\s+связк)\w*",
+        ],
+    },
+    StaticPresetPack {
+        id: "betting_casino",
+        title: "Ставки и казино",
+        description: "Букмекерские промокоды, фрибеты, слоты и договорные матчи.",
+        rules: &[
+            r"(?i)\b(?:фрибет|промокод\s+на\s+бонус|договорн\w+\s+матч|экспресс\s+дня|онлайн[\s-]казино)\w*",
+            r"(?i)\b(?:1win|1xbet|melbet|mostbet|pin[\s-]?up\s+casino|free\s+spins)\b",
+        ],
+    },
+    StaticPresetPack {
+        id: "promo_links",
+        title: "Реферальные и промо-ссылки",
+        description: "Рекламные переходы с подпиской на закрытые боты и скидочные коды.",
+        rules: &[
+            r"(?i)\b(?:переходи\s+по\s+ссылке|успей\s+забрать\s+скидку|жми\s+на\s+кнопку\s+ниже)\b",
+            r"(?i)t\.me/\+[a-z0-9_-]{12,}.*(?:подпис|бесплатн|только\s+сегодня)",
+        ],
+    },
+];
+
 pub fn builtin_preset_packs() -> Vec<FilterPresetPack> {
-    vec![
-        FilterPresetPack {
-            id: "ru_ads".to_owned(),
-            title: "Маркировка рекламы (RU)".to_owned(),
-            description: "Скрывает посты с erid:, #реклама, ИНН рекламодателя и ОГРН.".to_owned(),
-            rules: vec![
-                r"(?i)\berid\s*[:=]\s*[a-z0-9_-]{6,}".to_owned(),
-                r"(?i)(?:^|\s)#(?:реклама|промо|партнерскийпост|ad|sponsored)\b".to_owned(),
-                r"(?i)\bреклама\.?\s+(?:ооо|ип|ао|пао)\b".to_owned(),
-                r"(?i)\bинн\s*\d{10,12}\b.*\berid\b".to_owned(),
-            ],
-        },
-        FilterPresetPack {
-            id: "crypto_spam".to_owned(),
-            title: "Крипто-спам и аирдропы".to_owned(),
-            description: "Агрессивные обещания памп-сигналов, x100 и фейковых раздач.".to_owned(),
-            rules: vec![
-                r"(?i)\b(?:гарантированн\w+\s+доход|сигнал\w+\s+на\s+фьючерс|крипто\s*связк)\w*".to_owned(),
-                r"(?i)\b(?:free\s+airdrop|guaranteed\s+profit|pump\s+signal|double\s+your\s+(?:btc|eth|ton|usdt))\b".to_owned(),
-                r"(?i)\b(?:арбитраж\s+крипт|p2p\s+связк)\w*".to_owned(),
-            ],
-        },
-        FilterPresetPack {
-            id: "betting_casino".to_owned(),
-            title: "Ставки и казино".to_owned(),
-            description: "Букмекерские промокоды, фрибеты, слоты и договорные матчи.".to_owned(),
-            rules: vec![
-                r"(?i)\b(?:фрибет|промокод\s+на\s+бонус|договорн\w+\s+матч|экспресс\s+дня|онлайн[\s-]казино)\w*".to_owned(),
-                r"(?i)\b(?:1win|1xbet|melbet|mostbet|pin[\s-]?up\s+casino|free\s+spins)\b".to_owned(),
-            ],
-        },
-        FilterPresetPack {
-            id: "promo_links".to_owned(),
-            title: "Реферальные и промо-ссылки".to_owned(),
-            description: "Рекламные переходы с подпиской на закрытые боты и скидочные коды.".to_owned(),
-            rules: vec![
-                r"(?i)\b(?:переходи\s+по\s+ссылке|успей\s+забрать\s+скидку|жми\s+на\s+кнопку\s+ниже)\b".to_owned(),
-                r"(?i)t\.me/\+[a-z0-9_-]{12,}.*(?:подпис|бесплатн|только\s+сегодня)".to_owned(),
-            ],
-        },
-    ]
+    PRESET_PACKS
+        .iter()
+        .map(|pack| FilterPresetPack {
+            id: pack.id.to_owned(),
+            title: pack.title.to_owned(),
+            description: pack.description.to_owned(),
+            rules: pack.rules.iter().map(|&r| r.to_owned()).collect(),
+        })
+        .collect()
 }
 
 struct CompiledRule {
@@ -104,22 +122,22 @@ fn compile_rules(
     preset_ids: &[String],
     custom_rules: &[String],
 ) -> Result<(Vec<CompiledRule>, Vec<FilterRuleError>), UiError> {
-    let packs = builtin_preset_packs();
-
     let mut raw_list: Vec<(Option<String>, String)> = Vec::new();
     let mut errors = Vec::new();
     let mut total_rules = 0usize;
-    for pack in packs {
-        if preset_ids.iter().any(|id| id == &pack.id) {
-            for r in pack.rules {
-                if total_rules >= MAX_FILTER_RULES {
-                    return Err(UiError::new(
-                        "FILTER_TOO_MANY_RULES",
-                        format!("превышен лимит правил фильтра ({MAX_FILTER_RULES})"),
-                    ));
+    if !preset_ids.is_empty() {
+        for pack in PRESET_PACKS {
+            if preset_ids.iter().any(|id| id == pack.id) {
+                for &r in pack.rules {
+                    if total_rules >= MAX_FILTER_RULES {
+                        return Err(UiError::new(
+                            "FILTER_TOO_MANY_RULES",
+                            format!("превышен лимит правил фильтра ({MAX_FILTER_RULES})"),
+                        ));
+                    }
+                    total_rules += 1;
+                    raw_list.push((Some(pack.id.to_owned()), r.to_owned()));
                 }
-                total_rules += 1;
-                raw_list.push((Some(pack.id.clone()), r));
             }
         }
     }
@@ -173,33 +191,86 @@ struct CachedCompiledRules {
     errors: Vec<FilterRuleError>,
 }
 
-static COMPILED_CACHE: OnceLock<Mutex<Option<CachedCompiledRules>>> = OnceLock::new();
+const COMPILED_CACHE_CAPACITY: usize = 8;
+
+static COMPILED_CACHE: OnceLock<Mutex<Vec<CachedCompiledRules>>> = OnceLock::new();
 
 fn compile_rules_cached(
     preset_ids: &[String],
     custom_rules: &[String],
 ) -> Result<(Arc<Vec<CompiledRule>>, Vec<FilterRuleError>), UiError> {
-    let cache = COMPILED_CACHE.get_or_init(|| Mutex::new(None));
+    let cache = COMPILED_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(COMPILED_CACHE_CAPACITY)));
     {
-        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(hit) = guard.as_ref() {
-            if hit.preset_ids.as_slice() == preset_ids
-                && hit.custom_rules.as_slice() == custom_rules
-            {
-                return Ok((Arc::clone(&hit.compiled), hit.errors.clone()));
+        let mut guard = cache.lock();
+        if let Some(pos) = guard.iter().position(|hit| {
+            hit.preset_ids.as_slice() == preset_ids && hit.custom_rules.as_slice() == custom_rules
+        }) {
+            let last = guard.len() - 1;
+            if pos != last {
+                let hit = guard.remove(pos);
+                guard.push(hit);
             }
+            let hit = guard.last().expect("non-empty cache");
+            return Ok((Arc::clone(&hit.compiled), hit.errors.clone()));
         }
     }
     let (compiled, errors) = compile_rules(preset_ids, custom_rules)?;
     let compiled = Arc::new(compiled);
-    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-    *guard = Some(CachedCompiledRules {
+    // The key includes the original strings, even discarded whitespace and
+    // invalid rules. Never retain an unbounded second copy of a pasted input.
+    if preset_ids.len() > MAX_FILTER_RULES
+        || custom_rules.len() > MAX_FILTER_RULES
+        || preset_ids
+            .iter()
+            .chain(custom_rules)
+            .any(|s| s.len() > 4 * MAX_RULE_CHARS)
+    {
+        return Ok((compiled, errors));
+    }
+    let mut guard = cache.lock();
+    if let Some(pos) = guard.iter().position(|hit| {
+        hit.preset_ids.as_slice() == preset_ids && hit.custom_rules.as_slice() == custom_rules
+    }) {
+        let last = guard.len() - 1;
+        if pos != last {
+            let hit = guard.remove(pos);
+            guard.push(hit);
+        }
+        let hit = guard.last().expect("non-empty cache");
+        return Ok((Arc::clone(&hit.compiled), hit.errors.clone()));
+    }
+    if guard.len() >= COMPILED_CACHE_CAPACITY {
+        guard.remove(0);
+    }
+    guard.push(CachedCompiledRules {
         preset_ids: preset_ids.to_vec(),
         custom_rules: custom_rules.to_vec(),
         compiled: Arc::clone(&compiled),
         errors: errors.clone(),
     });
     Ok((compiled, errors))
+}
+
+/// Reuse the exact batch predicates when filtering a stream of local rows.
+pub(crate) struct MessageFilter(Arc<Vec<CompiledRule>>);
+
+impl MessageFilter {
+    pub(crate) fn new(presets: &[String], rules: &[String]) -> Result<Self, UiError> {
+        Ok(Self(compile_rules_cached(presets, rules)?.0))
+    }
+
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        let slice = bounded(text);
+        self.0.iter().any(|rule| rule.re.is_match(slice))
+    }
+}
+
+fn bounded(text: &str) -> &str {
+    let mut end = text.len().min(MAX_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 pub fn match_batch(
@@ -217,15 +288,7 @@ pub fn match_batch(
     let compiled_count = compiled.len();
     let mut matches = Vec::with_capacity(texts.len());
     for (index, text) in texts.iter().enumerate() {
-        let slice = if text.len() > MAX_TEXT_BYTES {
-            let mut end = MAX_TEXT_BYTES;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            &text[..end]
-        } else {
-            text.as_str()
-        };
+        let slice = bounded(text);
         let hit = compiled.iter().find(|r| r.re.is_match(slice));
         matches.push(FilterMatchResult {
             index,
@@ -282,6 +345,16 @@ mod tests {
     }
 
     #[test]
+    fn oversized_keys_are_not_retained_but_valid_rules_still_match() {
+        let rules = [" ".repeat(1024 * 1024) + "ok", "я".repeat(4096)];
+        let (first, errors) = compile_rules_cached(&[], &rules).unwrap();
+        let (second, _) = compile_rules_cached(&[], &rules).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second[0].re.is_match("ok"));
+        assert_eq!(errors[0].rule, "я".repeat(64));
+    }
+
+    #[test]
     fn enforces_rule_count_rule_length_batch_limit_and_promo_pack() {
         let too_many: Vec<String> = (0..=MAX_FILTER_RULES).map(|i| format!("word{i}")).collect();
         let err = match_batch(&[], &too_many, &["word1".to_owned()]).unwrap_err();
@@ -307,5 +380,21 @@ mod tests {
         .unwrap();
         assert!(promo.matches[0].matched);
         assert_eq!(promo.matches[0].pack_id.as_deref(), Some("promo_links"));
+    }
+
+    #[test]
+    fn alternating_rule_sets_hit_bounded_lru_cache() {
+        let presets_a = vec!["ru_ads".to_owned()];
+        let custom_a = vec!["alpha_unique_rule".to_owned()];
+        let presets_b = vec!["crypto_spam".to_owned()];
+        let custom_b = vec!["beta_unique_rule".to_owned()];
+
+        let (compiled_a1, _) = compile_rules_cached(&presets_a, &custom_a).unwrap();
+        let (compiled_b1, _) = compile_rules_cached(&presets_b, &custom_b).unwrap();
+        let (compiled_a2, _) = compile_rules_cached(&presets_a, &custom_a).unwrap();
+        let (compiled_b2, _) = compile_rules_cached(&presets_b, &custom_b).unwrap();
+
+        assert!(Arc::ptr_eq(&compiled_a1, &compiled_a2));
+        assert!(Arc::ptr_eq(&compiled_b1, &compiled_b2));
     }
 }

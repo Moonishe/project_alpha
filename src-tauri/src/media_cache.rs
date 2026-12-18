@@ -1,6 +1,9 @@
 //! Per-message disk eviction. These are the generated cache names under
 //! `media/<slot>/{messages,files}`. Exported and preserved files live elsewhere.
 
+pub(crate) mod breakdown;
+pub use breakdown::{CacheBreakdown, CacheCategory};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,12 +48,15 @@ mod tests {
             fixture.file("media/111/files/-1000000000007_5.mp4"),
             fixture.file("media/111/files/-1000000000007_5.mp4.part"),
             fixture.file("media/111/files/-1000000000007_5.preview.ts"),
+            fixture.file("media/111/files/-1000000000007_5.preview.v123-1.txt"),
+            fixture.file("media/111/files/-1000000000007_6.preview.v123-2.123.0.json.part"),
             fixture.file("media/111/files/-1000000000007_6.preview.123.0.json.part"),
         ];
         let preserved = [
             fixture.file("media/111/messages/-1000000000007_50.jpg"),
             fixture.file("media/111/messages/-1000000000007_5.manual.jpg"),
             fixture.file("media/111/files/-1000000000007_5.note"),
+            fixture.file("media/111/files/-1000000000007_5.preview.vmanual-2.txt"),
             fixture.file("media/111/files/-1000000000008_5.mp4"),
             fixture.file("media/222/files/-1000000000007_5.mp4"),
             fixture.file("media/111/deleted/-1000000000007_5.mp4"),
@@ -59,7 +65,7 @@ mod tests {
 
         let result = remove(&cache, "111", -1000000000007, vec![5, 6]).unwrap();
 
-        assert_eq!(result.removed_files, 7);
+        assert_eq!(result.removed_files, targets.len() as u32);
         assert_eq!(result.failed_paths, 0);
         assert!(targets.iter().all(|path| !path.exists()));
         assert!(preserved.iter().all(|path| path.exists()));
@@ -81,6 +87,113 @@ mod tests {
         assert!(registry.access("111", 8, 1).is_ok());
         drop(eviction);
         assert!(registry.access("111", 7, 1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn partial_edit_eviction_bypasses_old_cache_until_refetch_succeeds() {
+        let registry = Registry::default();
+        let eviction = registry.evict("111", 7, &[5]).unwrap();
+        let partial = MediaCacheEviction {
+            message_ids: vec![5],
+            removed_files: 1,
+            failed_paths: 1,
+        };
+
+        assert!(finish_edit_eviction(&registry, "111", 7, 5, &partial).is_err());
+        drop(eviction);
+
+        let request = registry.access("111", 7, 5).unwrap();
+        let jpg = PathBuf::from("messages/7_5.jpg");
+        let webp = PathBuf::from("messages/7_5.webp");
+        let mp4 = PathBuf::from("files/7_5.mp4");
+        assert!(request.cache_path_is_stale(&jpg));
+        assert!(request.cache_path_is_stale(&webp));
+        assert!(request.cache_path_is_stale(&mp4));
+        // Replacing one variant makes only that exact path safe; other old
+        // variants remain hidden until a complete cleanup succeeds.
+        request.mark_cache_path_fresh(&webp).unwrap();
+        assert!(request.cache_path_is_stale(&jpg));
+        assert!(!request.cache_path_is_stale(&webp));
+        assert!(request.cache_path_is_stale(&mp4));
+        request.mark_cache_path_fresh(&mp4).unwrap();
+        assert!(!request.cache_path_is_stale(&mp4));
+        assert!(request.cache_path_is_stale(&jpg));
+        drop(request);
+
+        let clean = MediaCacheEviction {
+            message_ids: vec![5],
+            removed_files: 1,
+            failed_paths: 0,
+        };
+        let eviction = registry.evict("111", 7, &[5]).unwrap();
+        finish_edit_eviction(&registry, "111", 7, 5, &clean).unwrap();
+        drop(eviction);
+        let request = registry.access("111", 7, 5).unwrap();
+        assert!(!request.cache_path_is_stale(&webp));
+    }
+
+    #[tokio::test]
+    async fn stale_marker_survives_registry_restart_and_is_scoped_to_slot() {
+        let fixture = CacheFixture::new();
+        let accounts = fixture.0.join("accounts");
+        fs::create_dir_all(accounts.join("111")).unwrap();
+        fs::create_dir_all(accounts.join("222")).unwrap();
+        let jpg = fixture.0.join("media/111/messages/7_5.jpg");
+        let webp = fixture.0.join("media/111/messages/7_5.webp");
+
+        // The edit marker is committed before the RPC begins.
+        let first = Registry::with_marker_root(accounts.clone());
+        first.start_edit("111", 7, 5).unwrap();
+        drop(first);
+
+        // A cold Registry reloads the tombstone and bypasses all old variants.
+        let second = Registry::with_marker_root(accounts.clone());
+        let lease = second.access("111", 7, 5).unwrap();
+        second.reload_stale("111", 7, 5).unwrap();
+        assert!(lease.cache_path_is_stale(&jpg));
+        assert!(lease.cache_path_is_stale(&webp));
+        // A path fetched after the edit is allowlisted for later accesses in
+        // this process. The disk marker remains key-only across restarts.
+        lease.mark_cache_path_fresh(&webp).unwrap();
+        drop(lease);
+
+        // Every access reloads the disk marker. That reload must not discard
+        // the in-memory allowlist and trigger a redundant download.
+        let lease = second.access("111", 7, 5).unwrap();
+        second.reload_stale("111", 7, 5).unwrap();
+        assert!(lease.cache_path_is_stale(&jpg));
+        assert!(!lease.cache_path_is_stale(&webp));
+        drop(lease);
+        drop(second);
+
+        let third = Registry::with_marker_root(accounts.clone());
+        let lease = third.access("111", 7, 5).unwrap();
+        third.reload_stale("111", 7, 5).unwrap();
+        assert!(lease.cache_path_is_stale(&jpg));
+        // The durable tombstone is intentionally key-only: after a restart,
+        // every surviving variant is fetched again until full cleanup.
+        assert!(lease.cache_path_is_stale(&webp));
+        drop(lease);
+
+        // Same peer/message in another account has no marker.
+        let other = third.access("222", 7, 5).unwrap();
+        third.reload_stale("222", 7, 5).unwrap();
+        assert!(!other.cache_path_is_stale(&jpg));
+
+        // A complete eviction removes the durable marker. Account-directory
+        // erasure (including Panic PIN wipe) also removes it with the slot.
+        third.clear_after_eviction("111", 7, &[5]).unwrap();
+        drop(other);
+        drop(third);
+        let after_cleanup = Registry::with_marker_root(accounts.clone());
+        let lease = after_cleanup.access("111", 7, 5).unwrap();
+        after_cleanup.reload_stale("111", 7, 5).unwrap();
+        assert!(!lease.cache_path_is_stale(&jpg));
+        drop(lease);
+        drop(after_cleanup);
+
+        fs::remove_dir_all(accounts.join("111")).unwrap();
+        assert!(!accounts.join("111/.message-media-cache").exists());
     }
 
     #[cfg(windows)]
@@ -146,24 +259,46 @@ mod tests {
     }
 }
 use crate::error::UiError;
-use std::collections::{HashMap, HashSet};
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub(crate) const FILE_EXTENSIONS: &[&str] =
     &["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"];
 
 type Key = (String, i64, i32);
 
+#[derive(Clone)]
+struct StaleState {
+    fresh_paths: FxHashSet<PathBuf>,
+}
+
 enum Access {
     InUse(usize),
     Evicting,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Registry(Arc<Mutex<HashMap<Key, Access>>>);
+#[derive(Clone)]
+pub(crate) struct Registry {
+    active: Arc<Mutex<FxHashMap<Key, Access>>>,
+    // Per-message markers are also persisted under the account data directory,
+    // so cache invalidation survives process restarts and cache-only sweeps.
+    stale: Arc<Mutex<FxHashMap<Key, StaleState>>>,
+    marker_root: Option<Arc<PathBuf>>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            active: Arc::new(Mutex::new(FxHashMap::default())),
+            stale: Arc::new(Mutex::new(FxHashMap::default())),
+            marker_root: None,
+        }
+    }
+}
 
 /// Keep this alive in detached blocking tasks too. Dropping the async caller
 /// cannot release the key while a write or publication is still running.
@@ -179,11 +314,7 @@ struct LeaseInner {
 
 impl Drop for LeaseInner {
     fn drop(&mut self) {
-        let mut active = self
-            .registry
-            .0
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let mut active = self.registry.active.lock();
         for key in &self.keys {
             match active.get_mut(key) {
                 Some(Access::InUse(count)) if *count > 1 => *count -= 1,
@@ -192,6 +323,35 @@ impl Drop for LeaseInner {
                 }
             }
         }
+    }
+}
+
+impl Lease {
+    /// A path left behind by a failed edit eviction stays hidden until that
+    /// exact cache path has been successfully replaced after the edit.
+    pub(crate) fn cache_path_is_stale(&self, path: &Path) -> bool {
+        let stale = self._use.registry.stale.lock();
+        self._use.keys.iter().any(|key| {
+            stale.get(key).is_some_and(|state| {
+                relative_cache_path(key, path)
+                    .is_none_or(|relative| !state.fresh_paths.contains(&relative))
+            })
+        })
+    }
+
+    /// Allow this path after a successful write of replacement bytes. Keep the
+    /// message stale until a complete eviction succeeds, since other variants
+    /// (for example an old WebP next to a new JPEG) may still remain on disk.
+    pub(crate) fn mark_cache_path_fresh(&self, path: &Path) -> Result<(), UiError> {
+        let mut stale = self._use.registry.stale.lock();
+        for key in &self._use.keys {
+            let relative = relative_cache_path(key, path)
+                .ok_or_else(|| UiError::internal("invalid replacement cache path"))?;
+            if let Some(state) = stale.get_mut(key) {
+                state.fresh_paths.insert(relative);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -216,7 +376,93 @@ fn registry_slot(slot: &str) -> Result<String, UiError> {
     return Ok(slot.to_owned());
 }
 
+fn ui_error_to_io(error: UiError) -> io::Error {
+    io::Error::other(error.message)
+}
+
+fn relative_cache_path(key: &Key, path: &Path) -> Option<PathBuf> {
+    let directory = path.parent()?.file_name()?.to_str()?;
+    let name = path.file_name()?.to_str()?;
+    let stem = format!("{}_{}", key.1, key.2);
+    let suffix = name.strip_prefix(&stem)?.strip_prefix('.')?;
+    let extension = suffix;
+    let valid_extension = !extension.is_empty()
+        && extension.len() <= 16
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let allowed = match directory {
+        "messages" => matches!(extension, "jpg" | "webp"),
+        "files" => valid_extension && FILE_EXTENSIONS.contains(&extension),
+        _ => false,
+    };
+    allowed.then(|| PathBuf::from(directory).join(name))
+}
+
 impl Registry {
+    pub(crate) fn with_marker_root(root: PathBuf) -> Self {
+        Self {
+            marker_root: Some(Arc::new(root)),
+            ..Self::default()
+        }
+    }
+
+    /// Reload a persisted marker while the caller holds a message access
+    /// lease. This runs on the blocking pool so ordinary media reads never do
+    /// filesystem work on a Tokio worker.
+    pub(crate) fn reload_stale(&self, slot: &str, peer_id: i64, message_id: i32) -> io::Result<()> {
+        let key = (registry_slot(slot).map_err(ui_error_to_io)?, peer_id, message_id);
+        let state = match &self.marker_root {
+            Some(root) => load_stale_state(root, &key)?,
+            None => None,
+        };
+        let mut stale = self.stale.lock();
+        match state {
+            Some(state) => {
+                // The on-disk marker records only that this message is stale.
+                // Preserve paths already fetched successfully in this process
+                // when each new access reloads that marker.
+                stale.entry(key).or_insert(state);
+            }
+            None => {
+                stale.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist a durable tombstone before an edit RPC begins. If the application
+    /// exits after Telegram accepts the edit, the next process will still
+    /// bypass every old variant left in the shared media cache.
+    pub(crate) fn start_edit(&self, slot: &str, peer_id: i64, message_id: i32) -> io::Result<()> {
+        let key = (registry_slot(slot).map_err(ui_error_to_io)?, peer_id, message_id);
+        if let Some(root) = &self.marker_root {
+            write_stale_marker(root, &key)?;
+        }
+        self.stale.lock().insert(
+            key,
+            StaleState {
+                fresh_paths: FxHashSet::default(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn clear_after_eviction(
+        &self,
+        slot: &str,
+        peer_id: i64,
+        message_ids: &[i32],
+    ) -> Result<(), UiError> {
+        let slot = registry_slot(slot)?;
+        for &message_id in message_ids {
+            let key = (slot.clone(), peer_id, message_id);
+            if let Some(root) = &self.marker_root {
+                clear_stale_markers(root, &key).map_err(UiError::internal)?;
+            }
+            self.stale.lock().remove(&key);
+        }
+        Ok(())
+    }
+
     fn lease(&self, keys: Vec<Key>) -> Lease {
         Lease {
             _use: Arc::new(LeaseInner {
@@ -233,7 +479,7 @@ impl Registry {
         message_id: i32,
     ) -> Result<Lease, UiError> {
         let key = (registry_slot(slot)?, peer_id, message_id);
-        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut active = self.active.lock();
         match active.entry(key.clone()).or_insert(Access::InUse(0)) {
             Access::InUse(count) => *count += 1,
             Access::Evicting => return Err(busy()),
@@ -247,7 +493,7 @@ impl Registry {
             .iter()
             .map(|&id| (slot.clone(), peer_id, id))
             .collect();
-        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut active = self.active.lock();
         if keys.iter().any(|key| active.contains_key(key)) {
             return Err(busy());
         }
@@ -256,6 +502,39 @@ impl Registry {
         }
         Ok(self.lease(keys))
     }
+}
+
+/// Record the result of a post-edit cache eviction while the eviction lease
+/// remains held. On partial failure, keep a marker so future image requests
+/// bypass surviving old files until a replacement download succeeds.
+pub(crate) fn finish_edit_eviction(
+    registry: &Registry,
+    slot: &str,
+    peer_id: i64,
+    message_id: i32,
+    result: &MediaCacheEviction,
+) -> Result<(), UiError> {
+    if result.failed_paths > 0 {
+        let key = (registry_slot(slot)?, peer_id, message_id);
+        let needs_marker = !registry.stale.lock().contains_key(&key);
+        if needs_marker {
+            registry
+                .start_edit(slot, peer_id, message_id)
+                .map_err(UiError::internal)?;
+        }
+        tracing::warn!(
+            slot,
+            peer_id,
+            message_id,
+            failed_paths = result.failed_paths,
+            "some edited message cache files could not be removed; bypassing old cache bytes"
+        );
+        return Err(UiError::new(
+            "MEDIA_CACHE_EVICTION",
+            "some old media cache files could not be removed",
+        ));
+    }
+    registry.clear_after_eviction(slot, peer_id, &[message_id])
 }
 
 fn busy() -> UiError {
@@ -294,16 +573,19 @@ pub(crate) fn open_directory(
         return Err(io::Error::other("invalid media cache directory"));
     }
     // Hold a non-delete-shared handle so Windows cannot replace any of these
-    // directories with a junction between the check and child deletion.
+    // directories with a junction between the check and child operations.
     #[cfg(windows)]
     let handle = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
         };
         let handle = fs::OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ)
+            // Prevent replacing the directory itself, while permitting atomic
+            // child-file publication and deletion on Windows.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let metadata = handle.metadata()?;
@@ -333,6 +615,104 @@ pub(crate) fn open_directory(
         #[cfg(windows)]
         _handle: handle,
     }))
+}
+
+fn marker_stem(key: &Key) -> String {
+    format!("{}_{}", key.1, key.2)
+}
+
+fn marker_directory(
+    root: &Path,
+    slot_name: &str,
+    create: bool,
+) -> io::Result<Option<(CacheDirectory, CacheDirectory, CacheDirectory)>> {
+    let slot_name = registry_slot(slot_name).map_err(ui_error_to_io)?;
+    let Some(root_dir) = open_directory(root, None)? else {
+        return Ok(None);
+    };
+    let Some(slot_dir) = open_directory(&root_dir.path.join(slot_name), Some(&root_dir))? else {
+        return Ok(None);
+    };
+    let marker_path = slot_dir.path.join(".message-media-cache");
+    if create {
+        match fs::create_dir(&marker_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let Some(markers) = open_directory(&marker_path, Some(&slot_dir))? else {
+        return Ok(None);
+    };
+    Ok(Some((root_dir, slot_dir, markers)))
+}
+
+fn write_stale_marker(root: &Path, key: &Key) -> io::Result<()> {
+    let Some((_, _, directory)) = marker_directory(root, &key.0, true)? else {
+        return Err(io::Error::other("account marker directory is unavailable"));
+    };
+    let target = directory.path.join(format!("{}.stale", marker_stem(key)));
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if !meta.is_file() || crate::tg::is_link(&meta) || meta.len() > 128 {
+            return Err(io::Error::other("invalid stale cache marker"));
+        }
+        return Ok(());
+    }
+    let temporary = directory.path.join(format!(".{}.tmp", marker_stem(key)));
+    if let Ok(meta) = fs::symlink_metadata(&temporary) {
+        if !meta.is_file() || crate::tg::is_link(&meta) || meta.len() > 128 {
+            return Err(io::Error::other("invalid stale cache marker temp"));
+        }
+        fs::remove_file(&temporary)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(b"stale")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, &target)?;
+    Ok(())
+}
+
+fn load_stale_state(root: &Path, key: &Key) -> io::Result<Option<StaleState>> {
+    let Some((_, _, directory)) = marker_directory(root, &key.0, false)? else {
+        return Ok(None);
+    };
+    let stale_name = format!("{}.stale", marker_stem(key));
+    let stale_path = directory.path.join(&stale_name);
+    let stale_meta = match fs::symlink_metadata(&stale_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !stale_meta.is_file() || crate::tg::is_link(&stale_meta) || stale_meta.len() > 128 {
+        return Err(io::Error::other("invalid stale cache marker"));
+    }
+    Ok(Some(StaleState { fresh_paths: FxHashSet::default() }))
+}
+
+fn clear_stale_markers(root: &Path, key: &Key) -> io::Result<()> {
+    let Some((root_dir, slot_dir, directory)) = marker_directory(root, &key.0, false)? else {
+        return Ok(());
+    };
+    let prefix = format!("{}.", marker_stem(key));
+    for entry in fs::read_dir(&directory.path)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let valid = rest == "stale";
+        if valid {
+            remove_checked(&root_dir, &slot_dir, &directory, &entry.file_name(), |_| true)?;
+        }
+    }
+    let _ = fs::remove_dir(&directory.path);
+    Ok(())
 }
 
 pub(crate) fn remove_checked(
@@ -373,7 +753,7 @@ pub(crate) fn remove_checked(
     Ok(true)
 }
 
-fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
+fn owned_filename(name: &str, stems: &FxHashSet<String>, files: bool) -> bool {
     let Some((stem, variant)) = name.split_once('.') else {
         return false;
     };
@@ -383,7 +763,20 @@ fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
 
     let (variant, extensions) = if files {
         if let Some(preview) = variant.strip_prefix("preview.") {
-            (preview, crate::chats::TEXT_PREVIEW_EXTS)
+            let variant = match preview.split_once('.') {
+                Some((version, rest)) if version.starts_with('v') && version.contains('-') => {
+                    let Some((date, rev)) = version[1..].split_once('-') else {
+                        return false;
+                    };
+                    let valid = |s: &str| s.parse::<i64>().is_ok_and(|n| n >= 0 && n.to_string() == s);
+                    if !valid(date) || !valid(rev) {
+                        return false;
+                    }
+                    rest
+                }
+                _ => preview,
+            };
+            (variant, crate::chats::TEXT_PREVIEW_EXTS)
         } else {
             (variant, FILE_EXTENSIONS)
         }
@@ -417,7 +810,7 @@ fn owned_filename(name: &str, stems: &HashSet<String>, files: bool) -> bool {
     }
 }
 
-fn owned_stream_chunk(name: &str, stems: &HashSet<String>) -> bool {
+fn owned_stream_chunk(name: &str, stems: &FxHashSet<String>) -> bool {
     let Some(base) = name.strip_suffix(".bin") else {
         return false;
     };
@@ -448,7 +841,7 @@ pub(crate) fn remove(
     ids: Vec<i32>,
 ) -> Result<MediaCacheEviction, UiError> {
     validate_slot(slot)?;
-    let stems: HashSet<_> = ids.iter().map(|id| format!("{peer_id}_{id}")).collect();
+    let stems: FxHashSet<_> = ids.iter().map(|id| format!("{peer_id}_{id}")).collect();
     let mut result = MediaCacheEviction {
         message_ids: ids,
         removed_files: 0,

@@ -14,11 +14,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, KeyInit, Mac};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -183,14 +183,28 @@ fn validate_key(key: &str) -> Result<(), UiError> {
     {
         return Err(UiError::new("VAULT_INVALID_KEY", "invalid secret key"));
     }
+    // Reserve the scoped namespace. A malformed `slot:` key must never fall
+    // through to the global-key path and bypass hidden-account gating.
+    if let Some(rest) = key.strip_prefix("slot:") {
+        let Some((slot, name)) = rest.split_once(':') else {
+            return Err(UiError::new("VAULT_INVALID_KEY", "invalid secret key"));
+        };
+        if name.is_empty() || crate::tg::validate_slot(slot).is_err() {
+            return Err(UiError::new("VAULT_INVALID_KEY", "invalid secret key"));
+        }
+    }
     Ok(())
 }
 
 /// Extracts the owning slot from a `slot:<slot>:<name>` key, if scoped to a slot.
 pub fn slot_from_key(key: &str) -> Option<&str> {
     let rest = key.strip_prefix("slot:")?;
-    let (slot, _) = rest.split_once(':')?;
-    if slot.is_empty() { None } else { Some(slot) }
+    let (slot, name) = rest.split_once(':')?;
+    if name.is_empty() || crate::tg::validate_slot(slot).is_err() {
+        None
+    } else {
+        Some(slot)
+    }
 }
 
 #[cfg(windows)]
@@ -201,7 +215,10 @@ fn seal_bytes(plain: &[u8]) -> Result<(&'static str, String), UiError> {
     };
 
     if plain.len() > u32::MAX as usize {
-        return Err(UiError::new("VAULT_TOO_LARGE", "secret exceeds DPAPI limit"));
+        return Err(UiError::new(
+            "VAULT_TOO_LARGE",
+            "secret exceeds DPAPI limit",
+        ));
     }
     let data_in = CRYPT_INTEGER_BLOB {
         cbData: plain.len() as u32,
@@ -227,7 +244,10 @@ fn seal_bytes(plain: &[u8]) -> Result<(&'static str, String), UiError> {
         )
     };
     if ok == 0 || data_out.pbData.is_null() {
-        return Err(UiError::new("VAULT_CRYPTO_ERROR", "DPAPI CryptProtectData failed"));
+        return Err(UiError::new(
+            "VAULT_CRYPTO_ERROR",
+            "DPAPI CryptProtectData failed",
+        ));
     }
     let slice = unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize) };
     let encoded = B64.encode(slice);
@@ -245,7 +265,10 @@ fn unseal_bytes(enc: &str, data_b64: &str) -> Result<Vec<u8>, UiError> {
     };
 
     if enc != "dpapi" {
-        return Err(UiError::new("VAULT_UNSUPPORTED_ENC", "unsupported vault encoding"));
+        return Err(UiError::new(
+            "VAULT_UNSUPPORTED_ENC",
+            "unsupported vault encoding",
+        ));
     }
     let cipher = B64
         .decode(data_b64)
@@ -277,9 +300,13 @@ fn unseal_bytes(enc: &str, data_b64: &str) -> Result<Vec<u8>, UiError> {
         )
     };
     if ok == 0 || data_out.pbData.is_null() {
-        return Err(UiError::new("VAULT_CRYPTO_ERROR", "DPAPI CryptUnprotectData failed"));
+        return Err(UiError::new(
+            "VAULT_CRYPTO_ERROR",
+            "DPAPI CryptUnprotectData failed",
+        ));
     }
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize) };
+    let out_slice =
+        unsafe { std::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize) };
     let plain = out_slice.to_vec();
     zeroize_bytes(out_slice);
     unsafe {
@@ -297,7 +324,10 @@ fn seal_bytes(plain: &[u8]) -> Result<(&'static str, String), UiError> {
 #[cfg(not(windows))]
 fn unseal_bytes(enc: &str, data_b64: &str) -> Result<Vec<u8>, UiError> {
     if enc != "file0600" {
-        return Err(UiError::new("VAULT_UNSUPPORTED_ENC", "unsupported vault encoding"));
+        return Err(UiError::new(
+            "VAULT_UNSUPPORTED_ENC",
+            "unsupported vault encoding",
+        ));
     }
     B64.decode(data_b64)
         .map_err(|_| UiError::new("VAULT_CORRUPT", "invalid base64 vault entry"))
@@ -341,7 +371,9 @@ fn read_regular_file_bounded(
     io_code: &'static str,
 ) -> Result<Option<Vec<u8>>, UiError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() || crate::tg::is_link(&meta) => {
+        Ok(meta)
+            if meta.file_type().is_symlink() || !meta.is_file() || crate::tg::is_link(&meta) =>
+        {
             return Err(UiError::new(corrupt_code, "vault file path is invalid"));
         }
         Ok(meta) if meta.len() > max_bytes => {
@@ -381,8 +413,12 @@ impl SecretVault {
     }
 
     fn read_locked(&self) -> Result<VaultFile, UiError> {
-        let Some(raw) =
-            read_regular_file_bounded(&self.path, MAX_VAULT_FILE_BYTES, "VAULT_CORRUPT", "VAULT_IO_ERROR")?
+        let Some(raw) = read_regular_file_bounded(
+            &self.path,
+            MAX_VAULT_FILE_BYTES,
+            "VAULT_CORRUPT",
+            "VAULT_IO_ERROR",
+        )?
         else {
             return Ok(VaultFile {
                 version: 1,
@@ -395,14 +431,18 @@ impl SecretVault {
         let file: VaultFile = serde_json::from_slice(&raw)
             .map_err(|_| UiError::new("VAULT_CORRUPT", "secrets vault file is corrupt"))?;
         if file.version != 1 {
-            return Err(UiError::new("VAULT_CORRUPT", "unsupported secrets vault version"));
+            return Err(UiError::new(
+                "VAULT_CORRUPT",
+                "unsupported secrets vault version",
+            ));
         }
         Ok(file)
     }
 
     fn write_locked(&self, file: &VaultFile) -> Result<(), UiError> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| UiError::new("VAULT_IO_ERROR", e.to_string()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| UiError::new("VAULT_IO_ERROR", e.to_string()))?;
         }
         let raw = serde_json::to_vec(file).map_err(UiError::internal)?;
         if raw.len() as u64 > MAX_VAULT_FILE_BYTES {
@@ -417,7 +457,7 @@ impl SecretVault {
 
     pub fn get(&self, key: &str) -> Result<Option<String>, UiError> {
         validate_key(key)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let file = self.read_locked()?;
         let Some(entry) = file.entries.get(key) else {
             return Ok(None);
@@ -441,10 +481,13 @@ impl SecretVault {
                 format!("secret exceeds {MAX_SECRET_BYTES} byte limit"),
             ));
         }
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut file = self.read_locked()?;
         if !file.entries.contains_key(key) && file.entries.len() >= MAX_VAULT_ENTRIES {
-            return Err(UiError::new("VAULT_FULL", "secret vault entry limit reached"));
+            return Err(UiError::new(
+                "VAULT_FULL",
+                "secret vault entry limit reached",
+            ));
         }
         let (enc, data) = seal_bytes(value.as_bytes())?;
         file.version = 1;
@@ -460,7 +503,7 @@ impl SecretVault {
 
     pub fn delete(&self, key: &str) -> Result<bool, UiError> {
         validate_key(key)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut file = self.read_locked()?;
         let removed = file.entries.remove(key).is_some();
         if removed {
@@ -472,7 +515,7 @@ impl SecretVault {
     pub fn wipe_slot(&self, slot: &str) -> Result<usize, UiError> {
         crate::tg::validate_slot(slot)?;
         let prefix = format!("slot:{slot}:");
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut file = self.read_locked()?;
         let before = file.entries.len();
         file.entries.retain(|k, _| !k.starts_with(&prefix));
@@ -562,7 +605,9 @@ fn validate_passcode_input(raw: &str, label: &str) -> Result<String, UiError> {
     if !(MIN_PASSCODE_LEN..=MAX_PASSCODE_LEN).contains(&len) {
         return Err(UiError::new(
             "PASSCODE_INVALID",
-            format!("{label} должен содержать от {MIN_PASSCODE_LEN} до {MAX_PASSCODE_LEN} символов"),
+            format!(
+                "{label} должен содержать от {MIN_PASSCODE_LEN} до {MAX_PASSCODE_LEN} символов"
+            ),
         ));
     }
     Ok(trimmed.to_owned())
@@ -611,7 +656,7 @@ pub struct AppPasscodeStore {
 enum LoadedPasscode {
     Missing,
     Corrupt,
-    Ok(AppPasscodeFile),
+    Ok(Box<AppPasscodeFile>),
 }
 
 impl AppPasscodeStore {
@@ -626,8 +671,17 @@ impl AppPasscodeStore {
     /// Explicitly re-locks the backend passcode store so mutating IPC calls
     /// require a successful `verify()` before modifying or clearing the PIN.
     pub fn lock(&self) {
-        let mut rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rt = self.state.lock();
         rt.unlocked = false;
+    }
+
+    pub fn is_locked(&self) -> bool {
+        let rt = self.state.lock();
+        match self.load_locked() {
+            LoadedPasscode::Missing => false,
+            LoadedPasscode::Corrupt => true,
+            LoadedPasscode::Ok(_) => !rt.unlocked,
+        }
     }
 
     fn marker_present(marker: &Path) -> Result<bool, UiError> {
@@ -672,18 +726,22 @@ impl AppPasscodeStore {
         }
         let panic_valid = match (&file.panic_salt_hex, &file.panic_hash_hex) {
             (None, None) => file.panic_pepper.is_none(),
-            (Some(ps), Some(ph)) => is_valid_hex_bounded(ps, 8, 32) && is_valid_hex_bounded(ph, 32, 32),
+            (Some(ps), Some(ph)) => {
+                is_valid_hex_bounded(ps, 8, 32) && is_valid_hex_bounded(ph, 32, 32)
+            }
             _ => false,
         };
         if !panic_valid {
             return LoadedPasscode::Corrupt;
         }
         match (&file.salt_hex, &file.pin_hash_hex) {
-            (Some(s), Some(h)) if is_valid_hex_bounded(s, 8, 32) && is_valid_hex_bounded(h, 32, 32) => {
+            (Some(s), Some(h))
+                if is_valid_hex_bounded(s, 8, 32) && is_valid_hex_bounded(h, 32, 32) =>
+            {
                 if !marker_exists {
                     let _ = crate::config::write_private_json(&self.marker, b"1");
                 }
-                LoadedPasscode::Ok(file)
+                LoadedPasscode::Ok(Box::new(file))
             }
             (None, None) if !marker_exists => LoadedPasscode::Missing,
             _ => LoadedPasscode::Corrupt,
@@ -692,7 +750,8 @@ impl AppPasscodeStore {
 
     fn save_locked(&self, file: &AppPasscodeFile) -> Result<(), UiError> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| UiError::new("PASSCODE_IO_ERROR", e.to_string()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| UiError::new("PASSCODE_IO_ERROR", e.to_string()))?;
         }
         let raw = serde_json::to_vec(file).map_err(UiError::internal)?;
         crate::config::write_private_json(&self.path, &raw)
@@ -736,7 +795,7 @@ impl AppPasscodeStore {
     }
 
     pub fn status(&self) -> AppPasscodeStatus {
-        let rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = self.state.lock();
         let loaded = self.load_locked();
         self.status_from(&loaded, &rt)
     }
@@ -770,14 +829,13 @@ impl AppPasscodeStore {
         let (panic_salt_hex, panic_hash_hex, panic_pepper) = if let Some(ref p) = clean_panic {
             let ps_hex = random_salt_hex();
             let ps_bytes = hex::decode(&ps_hex).expect("valid hex salt");
-            let (ph, pp) =
-                hash_pin_with_sealed_pepper(p.as_bytes(), &ps_bytes, PBKDF2_ITERS)?;
+            let (ph, pp) = hash_pin_with_sealed_pepper(p.as_bytes(), &ps_bytes, PBKDF2_ITERS)?;
             (Some(ps_hex), Some(hex::encode(ph)), Some(pp))
         } else {
             (None, None, None)
         };
 
-        let mut rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rt = self.state.lock();
         let existing = self.load_locked();
         if !matches!(existing, LoadedPasscode::Missing) && !rt.unlocked {
             return Err(UiError::new(
@@ -788,7 +846,8 @@ impl AppPasscodeStore {
         let (final_ps, final_ph, final_pp) = if panic_pin.is_none() {
             if let LoadedPasscode::Ok(ref prev) = existing {
                 if let (Some(ps_hex), Some(ph_hex)) = (&prev.panic_salt_hex, &prev.panic_hash_hex) {
-                    if let (Ok(ps_bytes), Ok(ph_bytes)) = (hex::decode(ps_hex), hex::decode(ph_hex)) {
+                    if let (Ok(ps_bytes), Ok(ph_bytes)) = (hex::decode(ps_hex), hex::decode(ph_hex))
+                    {
                         if verify_optional_peppered_hash(
                             clean_pin.as_bytes(),
                             &ps_bytes,
@@ -839,7 +898,7 @@ impl AppPasscodeStore {
             .map_err(|e| UiError::new("PASSCODE_IO_ERROR", e.to_string()))?;
         rt.unlocked = true;
         rt.clear_failures();
-        Ok(self.status_from(&LoadedPasscode::Ok(file), &rt))
+        Ok(self.status_from(&LoadedPasscode::Ok(Box::new(file)), &rt))
     }
 
     /// Migrates an already-hashed legacy `localStorage` record without knowing the plaintext PIN.
@@ -874,7 +933,10 @@ impl AppPasscodeStore {
         write_marker: impl FnOnce(&Path) -> Result<(), UiError>,
     ) -> Result<AppPasscodeStatus, UiError> {
         if !is_valid_hex_bounded(salt_hex, 8, 32) || !is_valid_hex_bounded(pin_hash_hex, 32, 32) {
-            return Err(UiError::new("PASSCODE_INVALID", "invalid legacy passcode hash"));
+            return Err(UiError::new(
+                "PASSCODE_INVALID",
+                "invalid legacy passcode hash",
+            ));
         }
         let valid_panic = match (panic_salt_hex, panic_hash_hex) {
             (None, None) => (None, None),
@@ -884,10 +946,13 @@ impl AppPasscodeStore {
                 (Some(s.to_ascii_lowercase()), Some(h.to_ascii_lowercase()))
             }
             _ => {
-                return Err(UiError::new("PASSCODE_INVALID", "invalid legacy panic hash"));
+                return Err(UiError::new(
+                    "PASSCODE_INVALID",
+                    "invalid legacy panic hash",
+                ));
             }
         };
-        let mut rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rt = self.state.lock();
         let existing = self.load_locked();
         if !matches!(existing, LoadedPasscode::Missing) {
             return Ok(self.status_from(&existing, &rt));
@@ -910,11 +975,11 @@ impl AppPasscodeStore {
         rt.clear_failures();
         self.save_locked(&file)?;
         write_marker(&self.marker)?;
-        Ok(self.status_from(&LoadedPasscode::Ok(file), &rt))
+        Ok(self.status_from(&LoadedPasscode::Ok(Box::new(file)), &rt))
     }
 
     pub fn set_autolock(&self, minutes: u16) -> Result<AppPasscodeStatus, UiError> {
-        let rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = self.state.lock();
         let mut file = match self.load_locked() {
             LoadedPasscode::Ok(f) => {
                 if !rt.unlocked {
@@ -927,7 +992,10 @@ impl AppPasscodeStore {
             }
             LoadedPasscode::Missing => return Ok(self.status_from(&LoadedPasscode::Missing, &rt)),
             LoadedPasscode::Corrupt => {
-                return Err(UiError::new("PASSCODE_CORRUPT", "passcode store is corrupt"));
+                return Err(UiError::new(
+                    "PASSCODE_CORRUPT",
+                    "passcode store is corrupt",
+                ));
             }
         };
         file.auto_lock_minutes = normalize_autolock(minutes);
@@ -936,7 +1004,7 @@ impl AppPasscodeStore {
     }
 
     pub fn clear_panic(&self) -> Result<AppPasscodeStatus, UiError> {
-        let rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = self.state.lock();
         let mut file = match self.load_locked() {
             LoadedPasscode::Ok(f) => {
                 if !rt.unlocked {
@@ -949,7 +1017,10 @@ impl AppPasscodeStore {
             }
             LoadedPasscode::Missing => return Ok(self.status_from(&LoadedPasscode::Missing, &rt)),
             LoadedPasscode::Corrupt => {
-                return Err(UiError::new("PASSCODE_CORRUPT", "passcode store is corrupt"));
+                return Err(UiError::new(
+                    "PASSCODE_CORRUPT",
+                    "passcode store is corrupt",
+                ));
             }
         };
         file.panic_salt_hex = None;
@@ -960,7 +1031,7 @@ impl AppPasscodeStore {
     }
 
     pub fn clear(&self) -> Result<AppPasscodeStatus, UiError> {
-        let mut rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rt = self.state.lock();
         let existing = self.load_locked();
         if matches!(existing, LoadedPasscode::Missing) {
             rt.clear_failures();
@@ -995,7 +1066,7 @@ impl AppPasscodeStore {
 
     pub fn verify(&self, input: &str) -> AppPasscodeVerifyResult {
         let candidate = input.trim();
-        let mut rt = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rt = self.state.lock();
         let now = now_unix_sec();
         let mut file = match self.load_locked() {
             LoadedPasscode::Missing => {
@@ -1014,7 +1085,7 @@ impl AppPasscodeStore {
                     cooldown_remaining_sec: 0,
                 };
             }
-            LoadedPasscode::Ok(f) => f,
+            LoadedPasscode::Ok(f) => *f,
         };
         let active_cooldown = rt.cooldown_remaining(file.cooldown_until_unix, now);
         let cur_attempts = file.failed_attempts.max(rt.mem_failed_attempts);
@@ -1040,7 +1111,8 @@ impl AppPasscodeStore {
                 cooldown_remaining_sec: 0,
             };
         };
-        let (Ok(salt), Ok(expected_pin)) = (hex::decode(salt_hex), hex::decode(pin_hash_hex)) else {
+        let (Ok(salt), Ok(expected_pin)) = (hex::decode(salt_hex), hex::decode(pin_hash_hex))
+        else {
             return AppPasscodeVerifyResult {
                 outcome: "wrong".to_owned(),
                 failed_attempts: cur_attempts,
@@ -1083,11 +1155,9 @@ impl AppPasscodeStore {
             if effective_ok && file.pin_pepper.is_none() {
                 let new_salt_hex = random_salt_hex();
                 if let Ok(new_salt) = hex::decode(&new_salt_hex) {
-                    if let Ok((new_hash, new_pepper)) = hash_pin_with_sealed_pepper(
-                        candidate.as_bytes(),
-                        &new_salt,
-                        PBKDF2_ITERS,
-                    ) {
+                    if let Ok((new_hash, new_pepper)) =
+                        hash_pin_with_sealed_pepper(candidate.as_bytes(), &new_salt, PBKDF2_ITERS)
+                    {
                         file.version = 2;
                         file.salt_hex = Some(new_salt_hex);
                         file.pin_hash_hex = Some(hex::encode(new_hash));
@@ -1097,11 +1167,9 @@ impl AppPasscodeStore {
             } else if panic_ok && file.panic_pepper.is_none() {
                 let new_ps_hex = random_salt_hex();
                 if let Ok(new_ps) = hex::decode(&new_ps_hex) {
-                    if let Ok((new_ph, new_pp)) = hash_pin_with_sealed_pepper(
-                        candidate.as_bytes(),
-                        &new_ps,
-                        PBKDF2_ITERS,
-                    ) {
+                    if let Ok((new_ph, new_pp)) =
+                        hash_pin_with_sealed_pepper(candidate.as_bytes(), &new_ps, PBKDF2_ITERS)
+                    {
                         file.panic_salt_hex = Some(new_ps_hex);
                         file.panic_hash_hex = Some(hex::encode(new_ph));
                         file.panic_pepper = Some(new_pp);
@@ -1124,7 +1192,11 @@ impl AppPasscodeStore {
                 let next_attempts = cur_attempts.saturating_add(1);
                 rt.mem_failed_attempts = next_attempts;
                 let wait = cooldown_for_failures(next_attempts);
-                let until = if wait > 0 { now.saturating_add(wait) } else { 0 };
+                let until = if wait > 0 {
+                    now.saturating_add(wait)
+                } else {
+                    0
+                };
                 rt.mem_cooldown_until_unix = until;
                 rt.mem_cooldown_deadline = if wait > 0 {
                     Some(Instant::now() + std::time::Duration::from_secs(wait))
@@ -1150,7 +1222,11 @@ impl AppPasscodeStore {
         file.failed_attempts = next_attempts;
         rt.mem_failed_attempts = next_attempts;
         let wait = cooldown_for_failures(next_attempts);
-        let until = if wait > 0 { now.saturating_add(wait) } else { 0 };
+        let until = if wait > 0 {
+            now_unix_sec().saturating_add(wait)
+        } else {
+            0
+        };
         file.cooldown_until_unix = until;
         rt.mem_cooldown_until_unix = until;
         rt.mem_cooldown_deadline = if wait > 0 {
@@ -1208,11 +1284,26 @@ mod tests {
             assert!(disk.contains("\"dpapi\""));
         }
 
-        assert_eq!(vault.get("groq_api_key").unwrap().as_deref(), Some("gsk_test_12345"));
+        assert_eq!(
+            vault.get("groq_api_key").unwrap().as_deref(),
+            Some("gsk_test_12345")
+        );
         assert_eq!(vault.wipe_slot("42").unwrap(), 1);
         assert_eq!(vault.get("slot:42:p2p").unwrap(), None);
-        assert_eq!(vault.get("slot:99:p2p").unwrap().as_deref(), Some(r#"{"d":"other"}"#));
+        assert_eq!(
+            vault.get("slot:99:p2p").unwrap().as_deref(),
+            Some(r#"{"d":"other"}"#)
+        );
         assert!(vault.set("../escape", "bad").is_err());
+        for malformed in ["slot::p2p", "slot:../escape:p2p", "slot:42:", "slot:42"] {
+            assert_eq!(
+                vault.set(malformed, "bad").unwrap_err().code,
+                "VAULT_INVALID_KEY",
+                "malformed scoped key {malformed:?} must not be treated as global"
+            );
+        }
+        assert_eq!(slot_from_key("slot:42:p2p").as_deref(), Some("42"));
+        assert_eq!(slot_from_key("slot::p2p"), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1240,8 +1331,14 @@ mod tests {
 
         // Locked reloaded store must refuse clear/set/set_autolock/clear_panic.
         assert_eq!(reloaded.clear().unwrap_err().code, "PASSCODE_LOCKED");
-        assert_eq!(reloaded.set("5678", 0, None).unwrap_err().code, "PASSCODE_LOCKED");
-        assert_eq!(reloaded.set_autolock(15).unwrap_err().code, "PASSCODE_LOCKED");
+        assert_eq!(
+            reloaded.set("5678", 0, None).unwrap_err().code,
+            "PASSCODE_LOCKED"
+        );
+        assert_eq!(
+            reloaded.set_autolock(15).unwrap_err().code,
+            "PASSCODE_LOCKED"
+        );
         assert_eq!(reloaded.clear_panic().unwrap_err().code, "PASSCODE_LOCKED");
 
         // Deleting app-passcode.json while marker stays must fail closed!
@@ -1249,7 +1346,10 @@ mod tests {
         assert!(reloaded.status().corrupt);
         assert_eq!(reloaded.verify("1234").outcome, "wrong");
         assert_eq!(reloaded.clear().unwrap_err().code, "PASSCODE_LOCKED");
-        assert_eq!(reloaded.set("5678", 0, None).unwrap_err().code, "PASSCODE_LOCKED");
+        assert_eq!(
+            reloaded.set("5678", 0, None).unwrap_err().code,
+            "PASSCODE_LOCKED"
+        );
 
         // Already-unlocked session can explicitly clear both cleanly.
         store.clear().unwrap();
@@ -1322,7 +1422,9 @@ mod tests {
         // Even if `verify()` previously succeeded while the store was Missing,
         // migrating a protected legacy record MUST drop `unlocked` back to false.
         assert_eq!(store.verify("anything").outcome, "ok");
-        let st = store.migrate_legacy(&salt_ok, &hash_ok, None, None, 5).unwrap();
+        let st = store
+            .migrate_legacy(&salt_ok, &hash_ok, None, None, 5)
+            .unwrap();
         assert!(st.enabled && !st.corrupt);
         assert!(!store.status().corrupt);
         // Migrated store starts locked until verified.
@@ -1332,7 +1434,10 @@ mod tests {
         let dir2 = tmp_dir("panic_collision");
         let s2 = AppPasscodeStore::new(dir2.clone());
         s2.set("1234", 5, Some("9999")).unwrap();
-        assert_eq!(s2.set("9999", 5, None).unwrap_err().code, "PASSCODE_CONFLICT");
+        assert_eq!(
+            s2.set("9999", 5, None).unwrap_err().code,
+            "PASSCODE_CONFLICT"
+        );
         // Locking via `lock()` requires verify("1234"), while verify("9999") (panic) keeps it locked.
         s2.lock();
         assert_eq!(s2.verify("9999").outcome, "panic");
@@ -1347,7 +1452,10 @@ mod tests {
         assert_eq!(s_fault.verify("anything").outcome, "ok");
         let err = s_fault
             .migrate_legacy_with_marker(&salt_ok, &hash_ok, None, None, 5, |_| {
-                Err(UiError::new("PASSCODE_IO_ERROR", "simulated marker disk full"))
+                Err(UiError::new(
+                    "PASSCODE_IO_ERROR",
+                    "simulated marker disk full",
+                ))
             })
             .unwrap_err();
         assert_eq!(err.code, "PASSCODE_IO_ERROR");
@@ -1368,7 +1476,10 @@ mod tests {
         assert_eq!(store.verify("1234").outcome, "ok");
         assert_eq!(store.verify("9999").outcome, "panic");
         assert_eq!(store.clear().unwrap_err().code, "PASSCODE_LOCKED");
-        assert_eq!(store.set("5678", 5, None).unwrap_err().code, "PASSCODE_LOCKED");
+        assert_eq!(
+            store.set("5678", 5, None).unwrap_err().code,
+            "PASSCODE_LOCKED"
+        );
         assert_eq!(store.clear_panic().unwrap_err().code, "PASSCODE_LOCKED");
         // Verify stored file is v2 with OS-sealed pepper (not plain PBKDF2).
         let raw = fs::read_to_string(dir.join(PASSCODE_FILE)).unwrap();
@@ -1381,7 +1492,11 @@ mod tests {
         let dir_v1 = tmp_dir("v1_upgrade");
         let store_v1 = AppPasscodeStore::new(dir_v1.clone());
         let salt = "11223344556677881122334455667788";
-        let hash = hex::encode(pbkdf2_sha256(b"2468", &hex::decode(salt).unwrap(), PBKDF2_ITERS));
+        let hash = hex::encode(pbkdf2_sha256(
+            b"2468",
+            &hex::decode(salt).unwrap(),
+            PBKDF2_ITERS,
+        ));
         store_v1.migrate_legacy(salt, &hash, None, None, 5).unwrap();
         assert_eq!(store_v1.verify("2468").outcome, "ok");
         let upgraded: AppPasscodeFile =

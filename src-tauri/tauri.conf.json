@@ -23,7 +23,7 @@
         "minHeight": 480,
         "theme": "Dark",
         "backgroundColor": "#0d1118",
-        "additionalBrowserArgs": "--disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --js-flags=--max-old-space-size=128 --num-raster-threads=2 --disk-cache-size=8388608 --media-cache-size=8388608 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
+        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,MediaRouter,SitePerProcess,IsolateOrigins,site-per-process --js-flags=--max-old-space-size=128 --num-raster-threads=2 --disk-cache-size=8388608 --media-cache-size=8388608 --renderer-process-limit=1 --enable-features=NetworkServiceInProcess,AudioServiceInProcess"
       }
     ],
     "security": {

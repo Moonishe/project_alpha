@@ -1,4 +1,5 @@
 mod actions;
+mod chat_activity;
 mod chats;
 mod cleaner;
 mod commands;
@@ -7,11 +8,14 @@ mod currency;
 mod download;
 mod forum;
 mod instant_view;
+mod inline_bots;
 mod error;
 pub mod local_channels;
 pub mod lookup;
 mod markup;
 mod media;
+mod link_preview;
+mod ai_tools;
 mod media_cache;
 mod media_copy;
 mod media_picker;
@@ -25,9 +29,12 @@ mod rich_message;
 mod signed_gifts;
 mod outbox;
 pub mod plugins;
+mod profile_media;
 mod profile_migration;
+mod public_activity;
 pub mod round_inspect;
 pub mod round_window;
+pub mod notify_window;
 pub mod scam_registry;
 pub mod security;
 mod service;
@@ -46,10 +53,27 @@ pub mod vault;
 mod welcome;
 mod voice;
 mod webview;
+mod warmup;
+#[cfg(windows)]
+mod window_geometry;
+pub mod windows_notify;
 #[cfg(windows)]
 mod windows_shell;
 
 use tauri::{Emitter, Manager};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+static VPN_WATCH_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static VPN_WATCH_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+pub(crate) fn notify_vpn_watch(enabled: bool) {
+    VPN_WATCH_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+    VPN_WATCH_NOTIFY.notify_one();
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -81,12 +105,14 @@ pub fn run() {
                     tray::ShellAction::ToggleGhost | tray::ShellAction::ToggleStreamer
                 );
                 tray::dispatch_shell_action(app, action, bring_front);
+            } else if windows_notify::is_toast_activation_launch(args.iter()) {
+                // Windows COM SCM delivers the activation callback directly to the running
+                // instance's LocalServer32 activator; do not blindly force the window open.
             } else if !args.iter().any(|arg| arg == tray::MINIMIZED_ARG) {
                 tray::show_main(app);
             }
         }))
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_notification::init())
         // Started with Windows, the app opens straight to the tray with no
         // window (and no WebView): about 5 MB until the user opens it.
@@ -192,9 +218,11 @@ pub fn run() {
             );
             accounts.set_app(app.handle().clone());
             app.manage(accounts);
+            net::proxy_health::spawn(app.handle().clone());
             app.manage(outbox::Queue::default());
             tg::spawn_logged("outgoing-queue", outbox::work(app.handle().clone()));
             app.manage(signed_gifts::GiftCheckouts::default());
+            app.manage(profile_media::ProfileMedia::default());
             let scam_registry = scam_registry::ScamRegistry::new(config_dir.clone());
             app.manage(scam_registry);
             let plugin_store = plugins::PluginStore::new(config_dir.join("plugins"));
@@ -214,21 +242,40 @@ pub fn run() {
             tg::spawn_logged("connect-all", async move {
                 handle.state::<tg::Telegram>().connect_all().await;
             });
+            let initial_vpn_bypass = app
+                .state::<tg::Telegram>()
+                .settings
+                .snapshot()
+                .bypass_proxy_on_vpn;
+            VPN_WATCH_ENABLED.store(initial_vpn_bypass, std::sync::atomic::Ordering::Release);
             let vpn_watch_handle = app.handle().clone();
             tg::spawn_logged("vpn-route-watcher", async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 interval.tick().await;
                 loop {
-                    interval.tick().await;
-                    let tg = vpn_watch_handle.state::<tg::Telegram>();
-                    if tg.settings.get().bypass_proxy_on_vpn {
-                        let _ = tg.sync_route_if_drifted().await;
+                    if !VPN_WATCH_ENABLED.load(std::sync::atomic::Ordering::Acquire) {
+                        VPN_WATCH_NOTIFY.notified().await;
+                        interval.reset();
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            let tg = vpn_watch_handle.state::<tg::Telegram>();
+                            if tg.settings.snapshot().bypass_proxy_on_vpn {
+                                let _ = tg.sync_route_if_drifted().await;
+                            } else {
+                                VPN_WATCH_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        _ = VPN_WATCH_NOTIFY.notified() => {
+                            interval.reset();
+                        }
                     }
                 }
             });
             // Reclaim upload staging temp files abandoned by a previous session.
-            tauri::async_runtime::spawn_blocking(actions::prune_staging);
+            actions::schedule_staging_prune();
             // Reclaim interrupted picture/avatar/emoji downloads (C-1): only
             // `.part` files past the stale age are removed, so a download
             // starting now is never raced.
@@ -300,11 +347,15 @@ pub fn run() {
                 }
             });
             mem::show_in_title(app.handle().clone());
+            // Initialize native Windows 10/11 WinRT Toast engine & portable AUMID
+            // identity BEFORE tray/windows so notifications work reliably even when
+            // closed to the tray or started minimized.
+            windows_notify::init(app.handle());
             // Sync persisted streamer_mode into tray BEFORE tray::init so cold starts
             // (including `--minimized`) never flash real unread counts or sender info.
             tray::set_streamer_mode(
                 app.handle(),
-                app.state::<tg::Telegram>().settings.get().streamer_mode,
+                app.state::<tg::Telegram>().settings.snapshot().streamer_mode,
             );
             // A missing tray is not fatal: the app then quits when closed.
             if let Err(error) = tray::init(app.handle()) {
@@ -324,9 +375,10 @@ pub fn run() {
             let startup_action = tray::parse_action_from_args(std::env::args());
             let minimized = std::env::args_os()
                 .any(|arg| arg == std::ffi::OsStr::new(tray::MINIMIZED_ARG));
+            let toast_launch = windows_notify::is_toast_activation_launch(std::env::args_os());
             if let Some(action) = startup_action {
                 tray::dispatch_shell_action(app.handle(), action, true);
-            } else if !minimized || !tray::available() {
+            } else if (!minimized && !toast_launch) || !tray::available() {
                 tray::show_main(app.handle());
             }
             // Register Tauri v2 Updater only when a non-empty signing public key is
@@ -358,6 +410,7 @@ pub fn run() {
             tauri::WindowEvent::Resized(_) => {
                 if window.label() == "main" {
                     webview::on_resized(window);
+                    net::proxy_health::wake(window.app_handle());
                     // Restore from minimize fires Resized: wake the title task
                     // so it leaves its tray pause promptly (it re-checks visibility).
                     mem::wake();
@@ -366,6 +419,9 @@ pub fn run() {
             tauri::WindowEvent::Focused(focused) => {
                 if window.label() == "main" {
                     webview::on_focused(window, *focused);
+                    net::proxy_health::wake(window.app_handle());
+                } else if window.label() == notify_window::NOTIFY_WINDOW_LABEL && !*focused {
+                    notify_window::on_window_blur(window);
                 }
             }
             tauri::WindowEvent::Moved(pos) => {
@@ -391,30 +447,44 @@ pub fn run() {
             }
             tauri::WindowEvent::CloseRequested { .. } if window.label() == "main" => {
                 #[cfg(windows)]
-                if let Ok(hwnd) = window.hwnd() {
-                    windows_shell::clear(hwnd);
+                {
+                    windows_shell::set_recording_system_mute(false);
+                    if let Ok(hwnd) = window.hwnd() {
+                        window_geometry::remember(window, hwnd);
+                        windows_shell::clear(hwnd);
+                    }
                 }
                 if let Some(state) =
                     window.app_handle().try_state::<round_window::RoundWindowState>()
                 {
-                    state.bump_close_epoch();
+                    state.bump_lifecycle_epoch();
                 }
                 let _ = round_window::close_and_clear_session(window.app_handle());
             }
             tauri::WindowEvent::Destroyed => {
                 if window.label() == "main" {
+                    net::proxy_health::wake(window.app_handle());
                     let _ = round_window::close(window.app_handle());
+                    if let Some(tg) = window.try_state::<tg::Telegram>() {
+                        tg.set_active_chat(None);
+                    }
                     webview::on_destroyed(window);
                     // Window gone: let the title task re-evaluate and park at once.
                     mem::wake();
                 } else if window.label() == round_window::ROUND_WINDOW_LABEL {
-                    if let Some(state) =
-                        window.app_handle().try_state::<round_window::RoundWindowState>()
-                    {
-                        state.set_latest_session(None);
-                        state.persist_geometry_async();
-                    }
-                    let _ = window.app_handle().emit("round:closed", ());
+                    let closed_session_id = window
+                        .app_handle()
+                        .try_state::<round_window::RoundWindowState>()
+                        .and_then(|state| {
+                            let sid = state.latest_session().and_then(|s| s.session_id);
+                            state.on_window_destroyed();
+                            state.set_latest_session(None);
+                            state.persist_geometry_async();
+                            sid
+                        });
+                    let _ = window.app_handle().emit("round:closed", closed_session_id);
+                } else if window.label() == notify_window::NOTIFY_WINDOW_LABEL {
+                    notify_window::on_window_destroyed();
                 }
             }
             _ => {}
@@ -441,11 +511,18 @@ pub fn run() {
             commands::search_cached_dialogs,
             commands::load_dialogs,
             commands::cached_history,
+            commands::warm_chat_preview,
+            commands::preload_message_thumb,
+            commands::cancel_thumb_preload,
+            commands::chat_activity,
             commands::quote_previews,
             commands::history,
             commands::prefetch_history,
             commands::messages_around,
             commands::send_message,
+            link_preview::link_preview,
+            ai_tools::summarize_message,
+            ai_tools::compose_text_with_ai,
             outbox::submit_outgoing,
             outbox::outgoing_staging_generation,
             outbox::outgoing_queue,
@@ -464,6 +541,15 @@ pub fn run() {
             signed_gifts::quote_signed_gift,
             signed_gifts::confirm_signed_gift,
             commands::peer_info,
+            public_activity::public_activity,
+            profile_media::photos::profile_photos,
+            profile_media::photos::profile_photo,
+            profile_media::profile_music,
+            profile_media::profile_gifts,
+            profile_media::profile_gift_collections,
+            profile_media::groups::profile_common_groups,
+            profile_media::profile_artwork,
+            profile_media::stream::profile_music_url,
             commands::peer_presence,
             commands::shared_media,
             commands::pinned_summary,
@@ -471,6 +557,7 @@ pub fn run() {
             commands::contacts,
             commands::set_active_chat,
             commands::set_unread,
+            commands::sync_notification_sound,
             commands::get_system_theme,
             commands::get_system_locale,
             commands::set_desktop_appearance,
@@ -479,6 +566,7 @@ pub fn run() {
             commands::send_voice,
             commands::upload_file,
             commands::stage_file,
+            commands::staging_generation,
             commands::send_album,
             commands::set_typing,
             commands::folders,
@@ -486,12 +574,19 @@ pub fn run() {
             commands::delete_folder,
             commands::reorder_folders,
             commands::cache_size,
+            commands::cache_breakdown,
+            commands::clear_cache_categories,
             commands::clear_cache,
             commands::evict_message_media_cache,
             commands::search_chat,
             commands::search_global,
             commands::search_people,
             commands::resolve_username,
+            commands::query_inline_bot,
+            commands::cancel_inline_bot_query,
+            commands::send_inline_bot_result,
+            commands::inline_bot_result_media,
+            commands::start_inline_bot,
             commands::pin_dialog,
             commands::mark_unread,
             commands::archive_dialog,
@@ -510,6 +605,7 @@ pub fn run() {
             forum::forum_search,
             forum::forum_topic_pins,
             commands::edit_message,
+            commands::edit_message_media,
             commands::delete_messages,
             commands::pin_message,
             commands::forward_messages,
@@ -561,6 +657,8 @@ pub fn run() {
             stickers::sticker_set_items,
             stickers::saved_gifs_list,
             stickers::picker_media_thumb,
+            stickers::picker_media_animation,
+            stickers::picker_media_thumbs_cached,
             stickers::send_saved_document,
             welcome::welcome_templates,
             welcome::welcome_template_save,
@@ -572,6 +670,12 @@ pub fn run() {
             commands::clear_local_message_pins,
             commands::read_text_preview,
             commands::show_local_notification,
+            commands::sync_custom_notifications,
+            commands::notify_popup_bootstrap,
+            commands::notify_popup_resize,
+            commands::notify_popup_focus_reply,
+            commands::notify_popup_action,
+            commands::notify_popup_preview,
             commands::cross_account_forward,
             commands::save_ttl_to_downloads,
             commands::send_video_as_round,
@@ -602,12 +706,16 @@ pub fn run() {
             commands::plugins_export_backup,
             commands::plugins_import_backup,
             commands::net_status,
+            commands::fetch_tracking_filter,
+            commands::fetch_extera_profiles,
             commands::net_save_proxy,
             commands::net_delete_proxy,
             commands::net_import_proxies,
             commands::net_select_proxy,
             commands::net_set_proxy_enabled,
             commands::net_check_proxy,
+            commands::net_proxy_health,
+            commands::net_check_active_proxy,
             commands::net_check_all_proxies,
             commands::net_check_tg_ws_proxy,
             commands::net_rotate_proxy,
@@ -621,6 +729,7 @@ pub fn run() {
             commands::net_refresh_all_subscriptions,
             commands::net_set_media_route,
             commands::set_account_privacy,
+            commands::toggle_account_ghost,
             commands::clear_account_privacy,
             commands::toggle_spoiler_chat,
             commands::security_status,
@@ -683,6 +792,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_app, event| {
             if matches!(&event, tauri::RunEvent::Exit) {
+                windows_notify::shutdown();
                 #[cfg(windows)]
                 windows_shell::set_recording_system_mute(false);
                 if let Some(guard) = _app.try_state::<

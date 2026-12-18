@@ -9,7 +9,7 @@
 //! SQLite releases its clean cache pages, and Windows is asked to trim the
 //! Rust process's own working set — cold pages fault back in on access.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -32,10 +32,8 @@ fn should_schedule_blur_on_restore(minimized: bool, focused: bool) -> bool {
 }
 
 fn cancel_pending_blur_timer() {
-    if let Ok(mut slot) = BLUR_TIMER.lock() {
-        if let Some(handle) = slot.take() {
-            handle.abort();
-        }
+    if let Some(handle) = BLUR_TIMER.lock().take() {
+        handle.abort();
     }
 }
 
@@ -73,10 +71,8 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             shrink_sqlite_caches(&main_app);
         });
     });
-    if let Ok(mut slot) = BLUR_TIMER.lock() {
-        if let Some(prev) = slot.replace(task) {
-            prev.abort();
-        }
+    if let Some(prev) = BLUR_TIMER.lock().replace(task) {
+        prev.abort();
     }
 }
 

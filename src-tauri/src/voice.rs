@@ -88,9 +88,10 @@ fn windows_from_samples(energies: &[(f64, u64)]) -> [f64; WINDOWS] {
             continue;
         }
         let end = start + n;
-        // Windows partition [0, total); add this packet's energy to each window
-        // in proportion to the sample overlap (the fractions sum to 1).
-        for w in 0..WINDOWS {
+        // Windows partition [0, total); only [w_lo..=w_hi] can overlap [start, end).
+        let w_lo = ((start * WINDOWS as u64) / total).min((WINDOWS - 1) as u64) as usize;
+        let w_hi = (((end - 1) * WINDOWS as u64) / total).min((WINDOWS - 1) as u64) as usize;
+        for w in w_lo..=w_hi {
             let w_start = w as u64 * total / WINDOWS as u64;
             let w_end = (w as u64 + 1) * total / WINDOWS as u64;
             let lo = start.max(w_start);
@@ -316,6 +317,7 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
     }
     // Symphonia's stream type owns a 'static source. Taking the input by value
     // moves the caller's buffer straight into the cursor — no second copy.
+    let input_len = input.len();
     let ogg_input = input.starts_with(b"OggS");
     let matroska_input = input.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
     let options = FormatOptions {
@@ -379,12 +381,16 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
     let mut encoder = VoiceEncoder::with_bitrate(bit_rate)?;
     let mut resampler = Resampler::new(src_rate);
 
-    let mut ogg = Vec::new();
+    let mut ogg = Vec::with_capacity((input_len / 2).clamp(4096, 256 * 1024));
     let mut output_samples = 0u64;
     // One (energy, output-sample count) entry per decoded packet: the waveform
     // is distributed over the whole note by TIME at finalize, so its shape
     // tracks the audio even when packet durations vary.
-    let mut packet_energies: Vec<(f64, u64)> = Vec::new();
+    let mut packet_energies: Vec<(f64, u64)> = Vec::with_capacity(if is_opus {
+        (input_len / 64).clamp(64, 4096)
+    } else {
+        256
+    });
     let mut decode = if track.codec_params.codec == CODEC_TYPE_OPUS {
         // Symphonia 0.5 ships no Opus decoder, so its packets are handed to
         // libopus directly. A mono decoder downmixes stereo streams by
@@ -402,6 +408,7 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
         let mut sym_decoder = symphonia::default::get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(|e| format!("unsupported codec: {e}"))?;
+        let mut f32buf: Option<AudioBuffer<f32>> = None;
         Box::new(move |packet: &[u8], out: &mut Vec<f32>| -> Result<usize, String> {
             let buffer = sym_decoder
                 .decode(&Packet::new_from_slice(0, 0, 0, packet))
@@ -411,20 +418,22 @@ fn convert_inner(input: Vec<u8>, bit_rate: i32) -> Result<ConvertedVoice, String
                 out.try_reserve(frames - out.len()).map_err(|e| e.to_string())?;
                 out.resize(frames, 0.0);
             }
-            // `make_equivalent` sizes the destination from the source spec,
-            // so the conversion below cannot write past `frames`.
-            let mut f32buf: AudioBuffer<f32> = buffer.make_equivalent();
-            buffer.convert(&mut f32buf);
-            let channels = f32buf.spec().channels.count();
+            // Reuse `f32buf` across packets when spec and capacity match.
+            let converted = match &mut f32buf {
+                Some(b) if b.spec() == buffer.spec() && b.capacity() >= frames => b,
+                slot => slot.insert(buffer.make_equivalent()),
+            };
+            buffer.convert(converted);
+            let channels = converted.spec().channels.count();
             if channels == 0 {
                 return Err("audio packet has no channels".into());
             }
             if channels == 1 {
-                out[..frames].copy_from_slice(f32buf.chan(0));
+                out[..frames].copy_from_slice(converted.chan(0));
             } else {
                 // Mix down to mono: average all channels per frame.
                 for (i, o) in out.iter_mut().enumerate().take(frames) {
-                    *o = (0..channels).map(|c| f32buf.chan(c)[i]).sum::<f32>()
+                    *o = (0..channels).map(|c| converted.chan(c)[i]).sum::<f32>()
                         / channels as f32;
                 }
             }

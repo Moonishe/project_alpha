@@ -5,7 +5,7 @@
 //! WebView never handles download URLs, signatures, or installer bytes.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use semver::Version;
@@ -146,6 +146,12 @@ struct CandidateUpdate {
     update: Update,
 }
 
+struct InstallMeta {
+    id: String,
+    version: String,
+    notes: Option<String>,
+}
+
 struct ActiveDownloadMeta {
     id: String,
     version: String,
@@ -163,6 +169,7 @@ struct InnerState {
     candidate: Option<CandidateUpdate>,
     active_download: Option<ActiveDownloadMeta>,
     verified: Option<VerifiedUpdate>,
+    installing: Option<InstallMeta>,
     download_cancel: Option<std::sync::Arc<tokio::sync::Notify>>,
     download_cancelled: bool,
 }
@@ -187,20 +194,38 @@ impl UpdaterService {
                 candidate: None,
                 active_download: None,
                 verified: None,
+                installing: None,
                 download_cancel: None,
                 download_cancelled: false,
             }),
         }
     }
 
+    fn begin_verification(&self, generation: u64) -> bool {
+        let mut g = self.inner.lock();
+        if g.generation != generation || g.phase != UpdaterPhase::Downloading || g.download_cancelled {
+            return false;
+        }
+        g.phase = UpdaterPhase::Verifying;
+        true
+    }
+
     pub fn snapshot(&self) -> UpdaterSnapshot {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.lock();
         let (update_id, version, notes, downloaded_bytes, total_bytes) =
             if let Some(ref v) = g.verified {
                 (
                     Some(v.id.clone()),
                     Some(v.update.version.clone()),
                     v.update.body.clone(),
+                    None,
+                    None,
+                )
+            } else if let Some(ref meta) = g.installing {
+                (
+                    Some(meta.id.clone()),
+                    Some(meta.version.clone()),
+                    meta.notes.clone(),
                     None,
                     None,
                 )
@@ -309,7 +334,7 @@ pub fn pick_best_version<'a, T>(
         if let Some(parsed) = is_version_eligible(current, ver_str, channel) {
             let replace = match &best {
                 None => true,
-                Some((cur_best, _)) => parsed > *cur_best,
+                Some((cur_best, _)) => parsed.cmp_precedence(cur_best).is_gt(),
             };
             if replace {
                 best = Some((parsed, item));
@@ -384,7 +409,15 @@ fn classify_updater_error(err: &tauri_plugin_updater::Error) -> UpdaterError {
             "unsupported_target",
             format!("В манифесте нет пакета для платформы {target}."),
         ),
-        UErr::Minisign(_) | UErr::Base64(_) => UpdaterError::new(
+        UErr::TargetsNotFound(targets) => UpdaterError::new(
+            "unsupported_target",
+            format!("В манифесте нет пакета для платформ {}.", targets.join(", ")),
+        ),
+        UErr::Minisign(_)
+        | UErr::Base64(_)
+        | UErr::SignatureUtf8(_)
+        | UErr::SignedVersionMismatch { .. }
+        | UErr::MissingSignedVersion => UpdaterError::new(
             "signature",
             "Не удалось проверить криптографическую подпись обновления.",
         ),
@@ -404,17 +437,39 @@ fn classify_updater_error(err: &tauri_plugin_updater::Error) -> UpdaterError {
 }
 
 async fn confirm_endpoint_404(endpoint: &str, proxy: Option<&url::Url>) -> bool {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
-    if let Some(proxy_url) = proxy {
-        if let Ok(p) = reqwest::Proxy::all(proxy_url.as_str()) {
-            builder = builder.proxy(p);
-        }
-    }
-    let client = match builder.build() {
-        Ok(c) => c,
-        Err(_) => return false,
+    static CLIENT_CACHE: std::sync::OnceLock<Mutex<Option<(Option<String>, reqwest::Client)>>> =
+        std::sync::OnceLock::new();
+    let proxy_key = proxy.map(|u| u.as_str().to_owned());
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+    let cached = {
+        let g = cache.lock();
+        g.as_ref()
+            .filter(|(k, _)| *k == proxy_key)
+            .map(|(_, c)| c.clone())
     };
-    match client.head(endpoint).send().await {
+    let client = if let Some(c) = cached {
+        c
+    } else {
+        let mut builder = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(1);
+        if let Some(proxy_url) = proxy {
+            if let Ok(p) = reqwest::Proxy::all(proxy_url.as_str()) {
+                builder = builder.proxy(p);
+            }
+        }
+        let Ok(c) = builder.build() else {
+            return false;
+        };
+        *cache.lock() = Some((proxy_key, c.clone()));
+        c
+    };
+    match client
+        .head(endpoint)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
         Ok(resp) => resp.status().as_u16() == 404,
         Err(_) => false,
     }
@@ -473,7 +528,7 @@ pub async fn updater_set_channel(
     service: State<'_, UpdaterService>,
     channel: ReleaseChannel,
 ) -> Result<UpdaterSnapshot, UpdaterError> {
-    let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = service.inner.lock();
     if matches!(
         g.phase,
         UpdaterPhase::Checking
@@ -509,7 +564,7 @@ pub async fn updater_check(
     channel: ReleaseChannel,
 ) -> Result<CheckReply, UpdaterError> {
     let op_gen = {
-        let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = service.inner.lock();
         if !g.enabled {
             return Ok(CheckReply::Disabled {
                 reason: g
@@ -527,11 +582,7 @@ pub async fn updater_check(
         ) {
             return Err(UpdaterError::new("busy", "Операция обновления уже выполняется."));
         }
-        if g.active_channel != Some(channel) {
-            g.candidate = None;
-            g.verified = None;
-            g.active_channel = Some(channel);
-        } else if g.phase == UpdaterPhase::Ready {
+        if g.active_channel == Some(channel) && g.phase == UpdaterPhase::Ready {
             if let Some(ref v) = g.verified {
                 if v.channel == channel {
                     return Ok(CheckReply::Ready {
@@ -543,6 +594,10 @@ pub async fn updater_check(
             }
         }
         g.generation = g.generation.wrapping_add(1);
+        // Expire the previous offer even if the new check fails.
+        g.candidate = None;
+        g.verified = None;
+        g.active_channel = Some(channel);
         g.phase = UpdaterPhase::Checking;
         g.generation
     };
@@ -581,7 +636,7 @@ pub async fn updater_check(
         },
     }
 
-    let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = service.inner.lock();
     if g.generation != op_gen {
         return Err(UpdaterError::new(
             "stale_update",
@@ -603,15 +658,12 @@ pub async fn updater_check(
             proxy: offer_proxy,
             update: upd,
         });
-        g.verified = None;
         g.phase = UpdaterPhase::Available;
         Ok(reply)
     } else if let Some(err) = hard_error {
         g.phase = UpdaterPhase::Idle;
         Err(err)
     } else {
-        g.candidate = None;
-        g.verified = None;
         g.phase = UpdaterPhase::Idle;
         Ok(CheckReply::UpToDate)
     }
@@ -636,7 +688,7 @@ pub async fn updater_download(
         downloaded_atomic,
         total_atomic,
     ) = {
-        let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = service.inner.lock();
         if !g.enabled {
             return Err(UpdaterError::new("disabled", "Автообновление отключено."));
         }
@@ -716,9 +768,9 @@ pub async fn updater_download(
     let progress_done = progress.clone();
     let downloaded_cb = downloaded_atomic;
     let total_cb = total_atomic;
-    let last_emit = std::sync::Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-    let last_emit_cb = last_emit.clone();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
 
+    let verifier = service.inner();
     let download_fut = update.download(
         move |chunk_len, content_len| {
             let acc = downloaded_cb.fetch_add(chunk_len as u64, Ordering::Relaxed)
@@ -727,10 +779,9 @@ pub async fn updater_download(
             if let Some(t) = total {
                 total_cb.store(t, Ordering::Relaxed);
             }
-            let mut guard = last_emit_cb.lock().unwrap_or_else(|e| e.into_inner());
             let is_complete = total.is_some_and(|t| acc >= t);
-            if is_complete || guard.elapsed() >= Duration::from_millis(60) {
-                *guard = Instant::now();
+            if is_complete || last_emit.elapsed() >= Duration::from_millis(60) {
+                last_emit = Instant::now();
                 let _ = progress_chunk.send(UpdateEvent::Downloading {
                     id: chunk_id.clone(),
                     downloaded: acc,
@@ -740,6 +791,9 @@ pub async fn updater_download(
         },
         move || {
             // Download stream ended; signature verification runs immediately after inside `download()`.
+            if !verifier.begin_verification(op_gen) {
+                return;
+            }
             let _ = progress_done.send(UpdateEvent::Verifying {
                 id: update_id.clone(),
             });
@@ -752,7 +806,7 @@ pub async fn updater_download(
         res = download_fut => Ok(res),
     };
 
-    let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = service.inner.lock();
     g.download_cancel = None;
     g.active_download = None;
     let was_cancelled = outcome.is_err() || g.download_cancelled;
@@ -770,7 +824,7 @@ pub async fn updater_download(
         return Err(UpdaterError::new("cancelled", "Загрузка обновления отменена."));
     }
     if g.generation != op_gen {
-        if g.phase == UpdaterPhase::Downloading {
+        if matches!(g.phase, UpdaterPhase::Downloading | UpdaterPhase::Verifying) {
             g.phase = UpdaterPhase::Idle;
         }
         return Err(UpdaterError::new(
@@ -779,7 +833,19 @@ pub async fn updater_download(
         ));
     }
 
-    match outcome.unwrap() {
+    let Ok(outcome) = outcome else {
+        // Unreachable: `was_cancelled` above already returned for `Err(())`. Fail soft
+        // instead of panicking, keeping the candidate so the user can retry.
+        g.candidate = Some(CandidateUpdate {
+            id: dl_id,
+            channel: offer_channel,
+            proxy: offer_proxy,
+            update,
+        });
+        g.phase = UpdaterPhase::Available;
+        return Err(UpdaterError::new("internal", "Внутренняя ошибка загрузки обновления."));
+    };
+    match outcome {
         Ok(bytes) => {
             let id = dl_id;
             g.verified = Some(VerifiedUpdate {
@@ -808,7 +874,7 @@ pub async fn updater_download(
 
 #[tauri::command]
 pub fn updater_cancel_download(service: State<'_, UpdaterService>) -> Result<(), UpdaterError> {
-    let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = service.inner.lock();
     if g.phase == UpdaterPhase::Downloading {
         g.download_cancelled = true;
         if let Some(notify) = g.download_cancel.take() {
@@ -833,7 +899,7 @@ pub async fn install_and_relaunch(
     }
 
     let (op_gen, verified) = {
-        let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = service.inner.lock();
         if !g.enabled {
             return Err(UpdaterError::new("disabled", "Автообновление отключено."));
         }
@@ -860,6 +926,12 @@ pub async fn install_and_relaunch(
             return Err(UpdaterError::new("stale_update", "Идентификатор обновления устарел."));
         }
         g.generation = g.generation.wrapping_add(1);
+        // Keep only the display metadata here while the blocking installer owns the bytes.
+        g.installing = Some(InstallMeta {
+            id: v.id.clone(),
+            version: v.update.version.clone(),
+            notes: v.update.body.clone(),
+        });
         g.phase = UpdaterPhase::Installing;
         (g.generation, v)
     };
@@ -884,8 +956,9 @@ pub async fn install_and_relaunch(
         }
         Ok((Err(err), update, bytes)) => {
             INSTALLING.store(false, Ordering::SeqCst);
-            let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = service.inner.lock();
             if g.generation == op_gen {
+                g.installing = None;
                 g.verified = Some(VerifiedUpdate { id, channel, update, bytes });
                 g.phase = UpdaterPhase::Ready;
             }
@@ -896,8 +969,9 @@ pub async fn install_and_relaunch(
         }
         Err(join_err) => {
             INSTALLING.store(false, Ordering::SeqCst);
-            let mut g = service.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = service.inner.lock();
             if g.generation == op_gen {
+                g.installing = None;
                 g.phase = UpdaterPhase::Idle;
             }
             Err(UpdaterError::new(
@@ -911,6 +985,29 @@ pub async fn install_and_relaunch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updater_errors_distinguish_missing_targets_bad_manifests_and_signatures() {
+        use tauri_plugin_updater::Error as E;
+        let invalid_json = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        for (error, expected) in [
+            (E::ReleaseNotFound, "incomplete_check"),
+            (E::TargetNotFound("windows-x86_64".into()), "unsupported_target"),
+            (E::Serialization(invalid_json), "invalid_manifest"),
+            (E::TargetsNotFound(vec!["windows-x86_64".into()]), "unsupported_target"),
+            (E::SignatureUtf8("invalid".into()), "signature"),
+            (E::MissingSignedVersion, "signature"),
+            (
+                E::SignedVersionMismatch { signed: "1.0.0".into(), announced: "1.1.0".into() },
+                "signature",
+            ),
+            (E::Network("offline".into()), "network"),
+        ] {
+            let classified = classify_updater_error(&error);
+            assert_eq!(classified.code, expected);
+            assert!(!classified.message.trim().is_empty());
+        }
+    }
 
     #[test]
     fn semver_eligibility_strictly_isolates_stable_and_unstable_channels() {
@@ -940,6 +1037,47 @@ mod tests {
         assert!(is_version_eligible("0.0.10", "0.0.11-unstable.1", ReleaseChannel::Stable).is_none());
         assert!(is_version_eligible("0.0.1-alpha.1", "0.0.2-unstable.1", ReleaseChannel::Stable).is_none());
         assert!(is_version_eligible("0.0.20", "0.0.10", ReleaseChannel::Stable).is_none());
+    }
+
+    #[test]
+    fn highest_version_does_not_rank_equal_build_metadata_or_legacy_patches_higher() {
+        let selected = pick_best_version(
+            "0.0.1-alpha.12",
+            ReleaseChannel::Unstable,
+            [
+                ("0.0.2-unstable.1+first", "first"),
+                ("0.0.2-unstable.1+second", "second"),
+                ("0.0.1-alpha.15", "older"),
+                ("0.0.10", "different channel"),
+            ],
+        );
+        assert_eq!(selected.map(|(_, id)| id), Some("first"));
+    }
+
+    #[test]
+    fn restored_progress_waits_for_total_and_cancel_prevents_verification() {
+        let svc = UpdaterService::new(true, None);
+        let total = std::sync::Arc::new(AtomicU64::new(0));
+        {
+            let mut g = svc.inner.lock();
+            g.phase = UpdaterPhase::Downloading;
+            g.active_channel = Some(ReleaseChannel::Unstable);
+            g.active_download = Some(ActiveDownloadMeta {
+                id: "preview".into(),
+                version: "0.0.2-unstable.1".into(),
+                notes: None,
+                downloaded_bytes: std::sync::Arc::new(AtomicU64::new(42)),
+                total_bytes: total.clone(),
+            });
+            g.download_cancelled = true;
+        }
+        assert!(!svc.begin_verification(0));
+        let snap = svc.snapshot();
+        assert_eq!(snap.phase, UpdaterPhase::Downloading);
+        assert_eq!(snap.downloaded_bytes, Some(42));
+        assert_eq!(snap.total_bytes, None);
+        total.store(100, Ordering::Relaxed);
+        assert_eq!(svc.snapshot().total_bytes, Some(100));
     }
 
     #[test]
@@ -981,6 +1119,35 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn restored_update_tells_verification_from_installation() {
+        let svc = UpdaterService::new(true, None);
+        {
+            let mut g = svc.inner.lock();
+            g.phase = UpdaterPhase::Downloading;
+            g.generation = 5;
+        }
+        assert!(!svc.begin_verification(4));
+        assert_eq!(svc.snapshot().phase, UpdaterPhase::Downloading);
+        assert!(svc.begin_verification(5));
+        assert_eq!(svc.snapshot().phase, UpdaterPhase::Verifying);
+        {
+            let mut g = svc.inner.lock();
+            g.phase = UpdaterPhase::Installing;
+            g.installing = Some(InstallMeta {
+                id: "abc".into(),
+                version: "1.2.3".into(),
+                notes: Some("Notes".into()),
+            });
+        }
+        assert!(!svc.begin_verification(5));
+        let snap = svc.snapshot();
+        assert_eq!(snap.phase, UpdaterPhase::Installing);
+        assert_eq!(snap.update_id.as_deref(), Some("abc"));
+        assert_eq!(snap.version.as_deref(), Some("1.2.3"));
+        assert_eq!(snap.notes.as_deref(), Some("Notes"));
     }
 
     #[test]

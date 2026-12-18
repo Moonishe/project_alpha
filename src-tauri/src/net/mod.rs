@@ -8,6 +8,7 @@ pub mod hysteria2;
 pub mod mtproto_proxy;
 pub mod ping;
 pub mod proxy_store;
+pub mod proxy_health;
 pub mod raw_ws;
 pub mod stall;
 pub mod subscription;
@@ -55,7 +56,8 @@ pub struct EffectiveConnectionSpec {
 
 pub struct NetManager {
     bridge: LoopbackBridge,
-    last_applied_route: std::sync::Mutex<Option<String>>,
+    last_applied_route: parking_lot::Mutex<Option<String>>,
+    pub proxy_health: proxy_health::ProxyHealthMonitor,
 }
 
 impl Default for NetManager {
@@ -115,11 +117,11 @@ pub fn route_signature(route: &ActiveRoute, vpn_bypassed: bool, settings: &AppSe
         route.label(),
         vpn_bypassed,
         main_enabled,
-        &settings.active_proxy_id,
+        main_enabled.then_some(&settings.active_proxy_id),
         main.map(proxy_route_key),
         (allow_main && main.is_none()).then(|| settings.proxy_url.trim()),
         &settings.media_route_mode,
-        &settings.media_proxy_id,
+        (!vpn_bypassed && settings.media_route_mode == "proxy").then_some(&settings.media_proxy_id),
         media.map(proxy_route_key),
         dc_map,
         settings.doh_provider,
@@ -140,15 +142,13 @@ impl NetManager {
                 custom_doh_url: String::new(),
                 ip_strategy: 0,
             }),
-            last_applied_route: std::sync::Mutex::new(None),
+            last_applied_route: parking_lot::Mutex::new(None),
+            proxy_health: proxy_health::ProxyHealthMonitor::default(),
         }
     }
 
     pub fn route_drift_detected(&self, settings: &AppSettings) -> bool {
-        let guard = self
-            .last_applied_route
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let guard = self.last_applied_route.lock();
         let Some(prev) = guard.as_deref() else {
             return false;
         };
@@ -165,10 +165,7 @@ impl NetManager {
         &self,
         settings: &AppSettings,
     ) -> Result<EffectiveConnectionSpec, UiError> {
-        let mut applied = self
-            .last_applied_route
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut applied = self.last_applied_route.lock();
         let vpn_active = vpn::is_vpn_active();
         let (route, vpn_bypassed) = compute_route(settings, vpn_active);
         let media_route = try_compute_media_route(settings, vpn_active)?;
@@ -485,7 +482,7 @@ mod tests {
         let rejected = |s: &AppSettings| {
             assert!(net.prepare_connection_sync(s).is_err());
             assert_eq!(
-                net.last_applied_route.lock().unwrap().as_deref(),
+                net.last_applied_route.lock().as_deref(),
                 Some(applied.as_str())
             );
         };

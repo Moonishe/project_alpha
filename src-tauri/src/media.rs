@@ -19,28 +19,62 @@ const MAX_THUMB_SIDE: i32 = 800;
 const STICKER_SIDE: i32 = 512;
 
 #[derive(Clone)]
-pub(crate) enum ImageRefresh {
-    Message { message: Message, allow_ephemeral: bool },
+enum ImageRefresh {
+    // ImageSource is also embedded in MediaInfo for plain text and avatars.
+    // Only downloadable thumbnails need to keep a message for a retry.
+    Message { message: std::sync::Arc<Message>, allow_ephemeral: bool },
     CustomEmoji(i64),
+}
+
+#[derive(Clone)]
+enum Picture {
+    Remote(tl::enums::InputFileLocation),
+    Inline(std::sync::Arc<[u8]>),
 }
 
 /// A downloadable picture: a photo thumbnail, a static sticker or an avatar.
 #[derive(Clone)]
 pub struct ImageSource {
-    location: tl::enums::InputFileLocation,
+    location: Picture,
     dc_id: Option<i32>,
     refresh: Option<ImageRefresh>,
     /// Exact byte length when Telegram supplied it for this thumbnail/original.
-    expected_size: Option<usize>,
+    pub(crate) expected_size: Option<usize>,
     pub width: i32,
     pub height: i32,
     /// File extension matching the image format.
     pub ext: &'static str,
 }
 
+impl ImageSource {
+    /// Use the pre-downloaded branch of SafeDownloadIter and the usual cache
+    /// commit checks for embedded frames, without creating a file location.
+    pub(crate) fn inline_preview(bytes: Vec<u8>, width: i32, height: i32, ext: &'static str) -> Self {
+        Self {
+            expected_size: Some(bytes.len()),
+            location: Picture::Inline(bytes.into()),
+            dc_id: None,
+            refresh: None,
+            width,
+            height,
+            ext,
+        }
+    }
+}
+
 impl Downloadable for ImageSource {
     fn to_raw_input_location(&self) -> Option<tl::enums::InputFileLocation> {
-        Some(self.location.clone())
+        match &self.location {
+            Picture::Remote(location) => Some(location.clone()),
+            Picture::Inline(_) => None,
+        }
+    }
+
+    fn to_data(&self) -> Option<Vec<u8>> {
+        match &self.location {
+            Picture::Remote(_) => None,
+            Picture::Inline(bytes) => Some(bytes.to_vec()),
+        }
     }
 
     fn dc_id(&self) -> Option<i32> {
@@ -77,57 +111,52 @@ impl MediaInfo {
     }
 }
 
-pub fn describe(message: &Message) -> MediaInfo {
-    describe_with_opts(message, false, true)
+/// Only the thumbnail downloader needs a refresh payload. Move the message
+/// into it once, after the TTL and media-kind checks have passed.
+pub(crate) fn message_image(message: Message, allow_ephemeral: bool) -> Option<ImageSource> {
+    let mut image = describe_with(&message, allow_ephemeral).image?;
+    image.refresh = Some(ImageRefresh::Message {
+        message: std::sync::Arc::new(message),
+        allow_ephemeral,
+    });
+    Some(image)
 }
 
-/// Returns the declared Telegram document MIME type when `message` carries a document/sticker.
-pub(crate) fn document_mime(message: &Message) -> Option<String> {
-    let raw = match message.media()? {
-        Media::Document(doc) => doc.raw.document,
-        Media::Sticker(st) => st.document.raw.document,
-        _ => None,
+/// Borrow the declared MIME type without reconstructing the entire document.
+pub(crate) fn document_mime(media: &Media) -> Option<&str> {
+    let raw = match media {
+        Media::Document(doc) => &doc.raw.document,
+        Media::Sticker(st) => &st.document.raw.document,
+        _ => return None,
     };
     match raw {
         Some(tl::enums::Document::Document(doc)) if !doc.mime_type.is_empty() => {
-            Some(doc.mime_type)
+            Some(&doc.mime_type)
         }
         _ => None,
     }
 }
 
-/// Metadata-only variant of `describe`: skips cloning `grammers::Message` into
-/// `ImageRefresh` when callers only need dimensions, kind or file metadata.
+/// Describe media without retaining the message or including ephemeral files.
 pub fn describe_meta(message: &Message) -> MediaInfo {
-    describe_with_opts(message, false, false)
+    describe_with(message, false)
 }
 
-/// Same as `describe`, but when `allow_ephemeral` is true the TTL gate on
-/// images and playable formats is skipped: the user opted into keeping
-/// self-destructing media, so a downloadable picture and file extension are
-/// produced for it just like for ordinary media.
+/// Include self-destructing images and playable files only with explicit opt-in.
 pub fn describe_with(message: &Message, allow_ephemeral: bool) -> MediaInfo {
-    describe_with_opts(message, allow_ephemeral, true)
+    describe_media(message, message.media().as_ref(), allow_ephemeral)
 }
 
-/// Shared implementation for `describe`, `describe_meta`, and `describe_with`.
-/// When `include_image_refresh` is false, `ImageSource::refresh` is left `None`
-/// to avoid cloning `grammers::Message` on hot metadata-only paths.
-pub fn describe_with_opts(
+/// Reuse the parsed media when the caller also needs the payload or MIME.
+pub(crate) fn describe_media(
     message: &Message,
+    media: Option<&Media>,
     allow_ephemeral: bool,
-    include_image_refresh: bool,
 ) -> MediaInfo {
-    if message.action().is_some() {
-        return MediaInfo::plain("service");
+    if let Some(action) = message.action() {
+        return service_media(action);
     }
-    let make_refresh = || {
-        include_image_refresh.then(|| ImageRefresh::Message {
-            message: message.clone(),
-            allow_ephemeral,
-        })
-    };
-    match message.media() {
+    match media {
         // A link preview is still an ordinary text message.
         Some(Media::WebPage(_)) => MediaInfo::plain("text"),
         None => match &message.raw {
@@ -145,22 +174,59 @@ pub fn describe_with_opts(
                 image: if gated {
                     None
                 } else {
-                    photo_image(&photo.raw, make_refresh())
+                    photo_image(&photo.raw)
                 },
                 ..MediaInfo::plain("photo")
             }
         }
         Some(Media::Document(document)) => {
-            document_info_with(&document.raw, allow_ephemeral, make_refresh())
+            document_info_with(&document.raw, allow_ephemeral)
         }
         Some(Media::Sticker(sticker)) => {
-            document_info_with(&sticker.document.raw, allow_ephemeral, make_refresh())
+            document_info_with(&sticker.document.raw, allow_ephemeral)
         }
         Some(Media::Contact(_)) => MediaInfo::plain("contact"),
         Some(Media::Poll(_)) => MediaInfo::plain("poll"),
         Some(Media::Geo(_) | Media::GeoLive(_) | Media::Venue(_)) => MediaInfo::plain("location"),
         Some(Media::Dice(_)) => MediaInfo::plain("dice"),
         Some(_) => MediaInfo::plain("media"),
+    }
+}
+
+/// Service photos and gift previews use the exact locations carried by the action.
+pub(crate) fn service_media(action: &tl::enums::MessageAction) -> MediaInfo {
+    use tl::enums::MessageAction as Action;
+    let image = match action {
+        Action::ChatEditPhoto(photo) => match &photo.photo {
+            tl::enums::Photo::Photo(photo) => photo_source(photo, MAX_THUMB_SIDE),
+            _ => None,
+        },
+        Action::StarGift(gift) => gift_preview(&gift.gift),
+        Action::StarGiftUnique(gift) => gift_preview(&gift.gift),
+        _ => None,
+    };
+    MediaInfo { image, ..MediaInfo::plain("service") }
+}
+
+fn gift_preview(gift: &tl::enums::StarGift) -> Option<ImageSource> {
+    let document = match gift {
+        tl::enums::StarGift::Gift(gift) => Some(&gift.sticker),
+        tl::enums::StarGift::Unique(gift) => gift.attributes.iter().find_map(|attribute| match attribute {
+            tl::enums::StarGiftAttribute::Model(model) => Some(&model.document),
+            _ => None,
+        }),
+    }?;
+    match document {
+        tl::enums::Document::Document(document) => document_thumb(document),
+        _ => None,
+    }
+}
+
+pub(crate) fn media_spoiler(media: Option<&tl::enums::MessageMedia>) -> bool {
+    match media {
+        Some(tl::enums::MessageMedia::Photo(photo)) => photo.spoiler,
+        Some(tl::enums::MessageMedia::Document(document)) => document.spoiler,
+        _ => false,
     }
 }
 
@@ -405,18 +471,23 @@ pub fn is_ephemeral(media: &Media) -> bool {
 
 /// The profile photo of a peer, in its small variant.
 pub fn avatar(peer: PeerRef, photo_id: i64) -> ImageSource {
+    peer_avatar(peer, photo_id, false)
+}
+
+pub(crate) fn peer_avatar(peer: PeerRef, photo_id: i64, big: bool) -> ImageSource {
+    let side = if big { 640 } else { 160 };
     ImageSource {
-        location: tl::types::InputPeerPhotoFileLocation {
-            big: false,
+        location: Picture::Remote(tl::types::InputPeerPhotoFileLocation {
+            big,
             peer: peer.into(),
             photo_id,
         }
-        .into(),
+        .into()),
         dc_id: None,
         refresh: None,
         expected_size: None,
-        width: 160,
-        height: 160,
+        width: side,
+        height: side,
         ext: "jpg",
     }
 }
@@ -435,7 +506,7 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
     };
     if document.mime_type == "image/webp" {
         return Some(ImageSource {
-            location: location(String::new()),
+            location: Picture::Remote(location(String::new())),
             dc_id: Some(document.dc_id),
             refresh: Some(ImageRefresh::CustomEmoji(document.id)),
             expected_size: usize::try_from(document.size).ok().filter(|&sz| sz > 0),
@@ -446,7 +517,7 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
     }
     let (thumb_size, width, height, expected_size) = pick_thumb(document.thumbs.as_deref()?)?;
     Some(ImageSource {
-        location: location(thumb_size),
+        location: Picture::Remote(location(thumb_size)),
         dc_id: Some(document.dc_id),
         refresh: Some(ImageRefresh::CustomEmoji(document.id)),
         expected_size,
@@ -454,6 +525,67 @@ pub fn custom_emoji(document: &tl::types::Document) -> Option<ImageSource> {
         height,
         // Preview frames of emoji are WebP whatever their size type says.
         ext: "webp",
+    })
+}
+
+/// Telegram gift models are read through the same account-scoped cache as
+/// their stills. Never pass arbitrary documents to the asset protocol.
+pub(crate) fn gift_animation(document: &tl::types::Document) -> Option<ImageSource> {
+    let size = usize::try_from(document.size).ok().filter(|&n| n > 0)?;
+    let ext = match document.mime_type.as_str() {
+        "application/x-tgsticker" if size <= 512 * 1024 => "tgs",
+        "video/webm" if size <= 1024 * 1024 => "webm",
+        _ => return None,
+    };
+    if document.id == 0 || document.dc_id <= 0 {
+        return None;
+    }
+    Some(ImageSource {
+        location: Picture::Remote(tl::types::InputDocumentFileLocation {
+            id: document.id,
+            access_hash: document.access_hash,
+            file_reference: document.file_reference.clone(),
+            thumb_size: String::new(),
+        }.into()),
+        dc_id: Some(document.dc_id),
+        refresh: None,
+        expected_size: Some(size),
+        width: 512,
+        height: 512,
+        ext,
+    })
+}
+
+/// Small originals eligible for a visible panel decoder lease. Static and
+/// oversized documents keep their thumbnail; never expose arbitrary documents.
+pub(crate) fn picker_animation(document: &tl::types::Document) -> Option<ImageSource> {
+    let size = usize::try_from(document.size).ok().filter(|&n| n > 0)?;
+    let ext = match document.mime_type.as_str() {
+        "application/x-tgsticker" if size <= 512 * 1024 => "tgs",
+        "video/webm" if size <= 1024 * 1024 => "webm",
+        "video/mp4" if size <= 8 * 1024 * 1024 => "mp4",
+        _ => return None,
+    };
+    let mut dimensions = (512, 512);
+    for attribute in &document.attributes {
+        match attribute {
+            tl::enums::DocumentAttribute::ImageSize(v) => dimensions = (v.w, v.h),
+            tl::enums::DocumentAttribute::Video(v) => {
+                if !v.duration.is_finite() || !(0.0..=30.0).contains(&v.duration) { return None; }
+                dimensions = (v.w, v.h);
+            }
+            _ => {}
+        }
+    }
+    if document.id == 0 || document.dc_id <= 0 ||
+        !(1..=1024).contains(&dimensions.0) || !(1..=1024).contains(&dimensions.1) { return None; }
+    Some(ImageSource {
+        location: Picture::Remote(tl::types::InputDocumentFileLocation {
+            id: document.id, access_hash: document.access_hash,
+            file_reference: document.file_reference.clone(), thumb_size: String::new(),
+        }.into()),
+        dc_id: Some(document.dc_id), refresh: None, expected_size: Some(size),
+        width: dimensions.0, height: dimensions.1, ext,
     })
 }
 
@@ -470,7 +602,7 @@ pub fn document_thumb(document: &tl::types::Document) -> Option<ImageSource> {
     };
     if document.mime_type == "image/webp" {
         return Some(ImageSource {
-            location: location(String::new()),
+            location: Picture::Remote(location(String::new())),
             dc_id: Some(document.dc_id),
             refresh: None,
             expected_size: usize::try_from(document.size).ok().filter(|&sz| sz > 0),
@@ -481,7 +613,7 @@ pub fn document_thumb(document: &tl::types::Document) -> Option<ImageSource> {
     }
     let (thumb_size, width, height, expected_size) = pick_thumb(document.thumbs.as_deref()?)?;
     Some(ImageSource {
-        location: location(thumb_size),
+        location: Picture::Remote(location(thumb_size)),
         dc_id: Some(document.dc_id),
         refresh: None,
         expected_size,
@@ -489,6 +621,25 @@ pub fn document_thumb(document: &tl::types::Document) -> Option<ImageSource> {
         height,
         ext: "jpg",
     })
+}
+
+/// Verify the file before serving it. Telegram often supplies an exact
+/// thumbnail byte count, which also detects incomplete nonempty cache entries.
+pub(crate) async fn cached_image_matches(path: &Path, source: &ImageSource) -> bool {
+    tokio::fs::symlink_metadata(path).await.is_ok_and(|m| {
+        m.is_file()
+            && !crate::tg::is_link(&m)
+            && m.len() > 0
+            && source.expected_size.is_none_or(|size| m.len() == size as u64)
+    })
+}
+
+pub(crate) fn is_file_reference_error(err: &UiError) -> bool {
+    let code = err.code.as_str();
+    matches!(code, "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID" | "FILE_REFERENCE_EMPTY")
+        || code.strip_prefix("FILE_REFERENCE_")
+            .and_then(|rest| rest.strip_suffix("_EXPIRED"))
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Runs a download and, only for an expired or invalid file reference,
@@ -508,7 +659,7 @@ where
 {
     match download(source.clone()).await {
         Ok(value) => Ok(value),
-        Err(first) if first.code == "FILE_REFERENCE_EXPIRED" || first.code == "FILE_REFERENCE_INVALID" => match refresh(source).await? {
+        Err(first) if is_file_reference_error(&first) => match refresh(source).await? {
             Some(fresh) => download(fresh).await,
             None => Err(first),
         },
@@ -537,6 +688,7 @@ async fn refresh_image_source(
             else {
                 return Ok(None);
             };
+            // A refresh is only retried once, so the new source needs no retry payload.
             Ok(describe_with(&message, *allow_ephemeral).image)
         }
         ImageRefresh::CustomEmoji(id) => {
@@ -558,12 +710,23 @@ async fn refresh_image_source(
 async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>, UiError> {
     const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
+    let expected_cap = source.size().map(|sz| sz.min(MAX_IMAGE_BYTES));
     let mut download = crate::download::SafeDownloadIter::new(client.clone(), source);
     while let Some(chunk) = download.next().await? {
         if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
             return Err(UiError::new("MEDIA_TOO_BIG", "image exceeds 32 MiB size limit"));
         }
-        bytes.extend_from_slice(&chunk);
+        // Most thumbnails and avatars fit in one Telegram response.
+        if bytes.is_empty() {
+            bytes = chunk;
+        } else {
+            if let Some(cap) = expected_cap {
+                if cap > bytes.capacity() {
+                    bytes.reserve_exact(cap - bytes.len());
+                }
+            }
+            bytes.extend_from_slice(&chunk);
+        }
     }
     Ok(bytes)
 }
@@ -571,6 +734,7 @@ async fn download_image(client: &Client, source: &ImageSource) -> Result<Vec<u8>
 /// Fetch policy with injectable I/O. The download result carries the source
 /// used for that attempt, so validation never falls back to the stale size.
 async fn fetch_with<S, D, R, DFut, RFut>(
+    account: ImageAccount<'_>,
     source: S,
     path: &Path,
     lease: Option<crate::media_cache::Lease>,
@@ -601,40 +765,72 @@ where
         ),
     )
     .await?;
-    // The commit (mkdir + write + rename) is sync disk I/O: run it on the
-    // blocking pool. `bytes` is already owned, so it moves in without a copy.
+    // Take the same guard used by forget_account *after* the RPC. A reply that
+    // lost the race with logout must never recreate the old slot on disk.
+    let slot_guard = account.tg.lock_slot_db(account.slot).await;
+    account.check()?;
     let path = path.to_path_buf();
     let expected = expected_size(&used_source);
     tauri::async_runtime::spawn_blocking(move || {
-        let _lease = lease;
+        // A cancelled caller must not release these while the write is queued.
+        let _guards = (lease, slot_guard);
         commit_image(&path, &bytes, expected)
     })
-        .await
-        .map_err(UiError::internal)?
+    .await
+    .map_err(UiError::internal)??;
+    account.check()
 }
 
-/// Downloads `source` to `path`. The file appears under its final name only
-/// once complete, so a half-written picture is never served. The download
-/// and its reference-refresh retry share one deadline. Once a disk commit
-/// starts, its result is awaited rather than reported as a network timeout.
-pub async fn fetch(client: &Client, source: &ImageSource, path: &Path) -> Result<(), UiError> {
-    fetch_guarded(client, source, path, None).await
+#[derive(Clone, Copy)]
+struct ImageAccount<'a> {
+    tg: &'a crate::tg::Telegram,
+    slot: &'a str,
+    generation: u64,
 }
 
-pub(crate) async fn fetch_guarded(
-    client: &Client,
+impl ImageAccount<'_> {
+    fn check(self) -> Result<(), UiError> {
+        ensure_account_current(self.tg, self.slot, self.generation)
+    }
+}
+
+pub(crate) fn ensure_account_current(
+    tg: &crate::tg::Telegram,
+    slot: &str,
+    generation: u64,
+) -> Result<(), UiError> {
+    if !tg.slot_is_current(slot, generation) || tg.security.is_slot_hidden_now(slot) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account is no longer available"));
+    }
+    Ok(())
+}
+
+/// A thumbnail download and its optional retry share one permit and deadline.
+/// The per-account filesystem lock is acquired only after the network wait.
+pub(crate) async fn fetch_for_account(
+    tg: &crate::tg::Telegram,
+    handles: &crate::tg::Handles,
+    source: &ImageSource,
+    path: &Path,
+) -> Result<(), UiError> {
+    fetch_for_account_guarded(tg, handles, source, path, None).await
+}
+
+pub(crate) async fn fetch_for_account_guarded(
+    tg: &crate::tg::Telegram,
+    handles: &crate::tg::Handles,
     source: &ImageSource,
     path: &Path,
     lease: Option<crate::media_cache::Lease>,
 ) -> Result<(), UiError> {
-    fetch_inner(client, source, path, lease).await
-}
-
-async fn fetch_inner(client: &Client, source: &ImageSource, path: &Path, lease: Option<crate::media_cache::Lease>) -> Result<(), UiError> {
-    let download_client = client.clone();
-    let refresh_client = client.clone();
+    let account = ImageAccount { tg, slot: &handles.slot, generation: handles.generation };
+    let _permit = tg.thumb_downloads.acquire().await.map_err(UiError::internal)?;
+    account.check()?;
+    let download_client = handles.media_client().clone();
+    let refresh_client = handles.client.clone();
     let original_ext = source.ext;
     fetch_with(
+        account,
         source.clone(),
         path,
         lease,
@@ -655,7 +851,11 @@ async fn fetch_inner(client: &Client, source: &ImageSource, path: &Path, lease: 
             }
         },
     )
-    .await
+    .await?;
+    // Count successful writes from every producer, including profile artwork
+    // and the sticker picker. Cache hits and failed downloads never reach here.
+    crate::chats::maybe_trim_thumbnails(tg, handles, path);
+    Ok(())
 }
 
 /// A per-attempt partial path. It keeps the conventional `.part` suffix (the
@@ -676,14 +876,23 @@ pub(crate) fn unique_partial(path: &Path) -> std::path::PathBuf {
     path.with_file_name(format!("{stem}.{}.{seq}{ext}.part", std::process::id()))
 }
 
+/// Only these disposable per-account trees participate in trimming and
+/// startup cleanup. Preserved attachments must never be included.
+pub(crate) const THUMBNAIL_CACHES: [(&str, u64); 5] = [
+    ("messages", 300 * 1024 * 1024),
+    ("avatars", 50 * 1024 * 1024),
+    ("emoji", 50 * 1024 * 1024),
+    ("picker", 50 * 1024 * 1024),
+    ("profile", 50 * 1024 * 1024),
+];
+
 /// C-1: removes `.part` files abandoned by a crashed session under the
-/// per-account `messages`, `avatars` and `emoji` cache trees. Only entries
+/// per-account thumbnail cache trees. Only entries
 /// older than `STALE_PART_AGE` are reclaimed: a fresher one may still be
 /// downloading. Final cached files never end in `.part`, so they are never
 /// touched. Links are skipped, never followed or deleted.
 pub(crate) fn sweep_stale_partials(cache_media_root: &Path) {
     const STALE_PART_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-    const TREES: [&str; 4] = ["messages", "avatars", "emoji", "picker"];
     let now = std::time::SystemTime::now();
     use crate::media_cache::{open_directory, remove_checked};
 
@@ -697,7 +906,7 @@ pub(crate) fn sweep_stale_partials(cache_media_root: &Path) {
         let Ok(Some(account)) = open_directory(&entry.path(), Some(&root)) else {
             continue;
         };
-        for tree in TREES {
+        for (tree, _) in THUMBNAIL_CACHES {
             let Ok(Some(dir)) = open_directory(&account.path.join(tree), Some(&account)) else {
                 continue;
             };
@@ -722,7 +931,7 @@ pub(crate) fn sweep_stale_partials(cache_media_root: &Path) {
 
 /// Validates and atomically installs a downloaded image. Every failure removes
 /// the partial file; an older complete cache entry, if any, is left untouched.
-fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Result<(), UiError> {
+pub(crate) fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Result<(), UiError> {
     use std::io::Write;
 
     if bytes.is_empty() {
@@ -744,7 +953,7 @@ fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Resu
             break;
         };
         if std::fs::symlink_metadata(cur)
-            .map(|m| m.file_type().is_symlink())
+            .map(|m| crate::tg::is_link(&m))
             .unwrap_or(false)
         {
             return Err(UiError::new(
@@ -810,24 +1019,27 @@ fn commit_image(path: &Path, bytes: &[u8], expected_size: Option<usize>) -> Resu
 
 pub(crate) fn photo_image(
     media: &tl::types::MessageMediaPhoto,
-    refresh: Option<ImageRefresh>,
 ) -> Option<ImageSource> {
     // describe_with owns the TTL policy; rejecting it here again would also
     // block callers whose save_ttl opt-in explicitly lifted that gate.
     let Some(tl::enums::Photo::Photo(photo)) = &media.photo else {
         return None;
     };
-    let (thumb_size, width, height, expected_size) = pick_thumb(&photo.sizes)?;
+    photo_source(photo, MAX_THUMB_SIDE)
+}
+
+pub(crate) fn photo_source(photo: &tl::types::Photo, max_side: i32) -> Option<ImageSource> {
+    let (thumb_size, width, height, expected_size) = pick_thumb_up_to(&photo.sizes, max_side)?;
     Some(ImageSource {
-        location: tl::types::InputPhotoFileLocation {
+        location: Picture::Remote(tl::types::InputPhotoFileLocation {
             id: photo.id,
             access_hash: photo.access_hash,
             file_reference: photo.file_reference.clone(),
             thumb_size,
         }
-        .into(),
+        .into()),
         dc_id: Some(photo.dc_id),
-        refresh,
+        refresh: None,
         expected_size,
         width,
         height,
@@ -838,7 +1050,6 @@ pub(crate) fn photo_image(
 pub(crate) fn document_info_with(
     media: &tl::types::MessageMediaDocument,
     allow_ephemeral: bool,
-    refresh: Option<ImageRefresh>,
 ) -> MediaInfo {
     let Some(tl::enums::Document::Document(document)) = &media.document else {
         return MediaInfo::plain("document");
@@ -912,9 +1123,9 @@ pub(crate) fn document_info_with(
         // A static sticker is itself a small image: show the real thing.
         let (width, height) = image_size.unwrap_or((STICKER_SIDE, STICKER_SIDE));
         Some(ImageSource {
-            location: location(String::new()),
+            location: Picture::Remote(location(String::new())),
             dc_id: Some(document.dc_id),
-            refresh,
+            refresh: None,
             expected_size: usize::try_from(document.size).ok().filter(|&sz| sz > 0),
             width,
             height,
@@ -929,9 +1140,9 @@ pub(crate) fn document_info_with(
             .map(|(thumb_size, thumb_w, thumb_h, expected_size)| {
                 let (width, height) = video_size.unwrap_or((thumb_w, thumb_h));
                 ImageSource {
-                    location: location(thumb_size),
+                    location: Picture::Remote(location(thumb_size)),
                     dc_id: Some(document.dc_id),
-                    refresh,
+                    refresh: None,
                     expected_size,
                     width,
                     height,
@@ -968,6 +1179,10 @@ pub(crate) fn document_info_with(
 /// Picks the largest thumbnail that still fits `MAX_THUMB_SIDE`, or the
 /// smallest one when all are bigger. Returns its type and dimensions.
 fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32, Option<usize>)> {
+    pick_thumb_up_to(sizes, MAX_THUMB_SIDE)
+}
+
+fn pick_thumb_up_to(sizes: &[tl::enums::PhotoSize], max_side: i32) -> Option<(String, i32, i32, Option<usize>)> {
     let downloadable = sizes.iter().filter_map(|size| match size {
         tl::enums::PhotoSize::Size(s) => Some((
             s.r#type.clone(),
@@ -991,7 +1206,7 @@ fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32, Optio
     let (mut fitting, mut smallest): (Option<Candidate>, Option<Candidate>) = (None, None);
     for candidate in downloadable {
         let side = candidate.1.max(candidate.2);
-        if side <= MAX_THUMB_SIDE && fitting.as_ref().is_none_or(|f| side > f.1.max(f.2)) {
+        if side <= max_side && fitting.as_ref().is_none_or(|f| side > f.1.max(f.2)) {
             fitting = Some(candidate.clone());
         }
         if smallest.as_ref().is_none_or(|s| side < s.1.max(s.2)) {
@@ -1004,6 +1219,40 @@ fn pick_thumb(sizes: &[tl::enums::PhotoSize]) -> Option<(String, i32, i32, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_photo_preview_and_spoiler_use_telegram_media_fields() {
+        let photo: tl::enums::Photo = tl::types::Photo {
+            has_stickers: false, id: 10, access_hash: 20, file_reference: vec![1, 2, 3],
+            date: 30, sizes: vec![size("m", 320, 240)], video_sizes: None, dc_id: 4,
+        }.into();
+        let action = tl::enums::MessageAction::ChatEditPhoto(tl::types::MessageActionChatEditPhoto { photo: photo.clone() });
+        let info = service_media(&action);
+        assert_eq!(info.kind, "service");
+        let image = info.image.unwrap();
+        assert_eq!((image.width, image.height), (320, 240));
+        assert!(service_media(&tl::enums::MessageAction::ChatDeletePhoto).image.is_none());
+        let mut media = tl::types::MessageMediaPhoto {
+            spoiler: true, live_photo: false, photo: Some(photo), ttl_seconds: None, video: None,
+        };
+        assert!(media_spoiler(Some(&media.clone().into())));
+        media.spoiler = false;
+        assert!(!media_spoiler(Some(&media.into())));
+        assert!(!media_spoiler(None));
+        let document = tl::types::MessageMediaDocument {
+            nopremium: false, spoiler: true, video: true, round: false, voice: false,
+            document: None, alt_documents: None, ttl_seconds: None, video_cover: None, video_timestamp: None,
+        };
+        assert!(media_spoiler(Some(&document.into())));
+    }
+
+    #[test]
+    fn compact_storage_keeps_plain_messages_free_of_inline_refresh_payloads() {
+        let bytes = std::mem::size_of::<ImageRefresh>();
+        eprintln!("ImageRefresh={bytes}, ImageSource={}, MediaInfo={}",
+            std::mem::size_of::<ImageSource>(), std::mem::size_of::<MediaInfo>());
+        assert!(bytes <= 4 * std::mem::size_of::<u64>(), "refresh metadata: {bytes} bytes");
+    }
 
     fn size(kind: &str, w: i32, h: i32) -> tl::enums::PhotoSize {
         tl::types::PhotoSize {
@@ -1106,7 +1355,7 @@ mod tests {
                 video_cover: None,
                 video_timestamp: None,
             };
-            let info = document_info_with(&media, false, None);
+            let info = document_info_with(&media, false);
             assert_eq!(info.kind, "video");
             assert_eq!(info.file_ext, expected_ext, "MIME {mime}");
             let img = info.image.expect("video preview");
@@ -1159,6 +1408,16 @@ mod tests {
         let stale_avatar = avatars.join("9_9.4242.9.jpg.part");
         std::fs::write(&stale_avatar, b"x").unwrap();
         touch(&stale_avatar);
+        let profile = root.join("123").join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let stale_art = profile.join("99_80x80.4242.9.webp.part");
+        let fresh_art = profile.join("99_80x80.4242.10.webp.part");
+        let final_art = profile.join("99_80x80.webp");
+        for path in [&stale_art, &fresh_art, &final_art] {
+            std::fs::write(path, b"art").unwrap();
+        }
+        touch(&stale_art);
+        touch(&final_art);
         // A directory is not a file and must be left alone.
         let part_dir = dir.join("nested.part");
         std::fs::create_dir_all(&part_dir).unwrap();
@@ -1167,6 +1426,8 @@ mod tests {
 
         assert!(!stale.exists(), "an abandoned partial is reclaimed");
         assert!(!stale_avatar.exists());
+        assert!(!stale_art.exists(), "abandoned profile artwork must be reclaimed");
+        assert!(fresh_art.is_file() && final_art.is_file());
         assert!(fresh.exists(), "a fresh partial may still be downloading");
         assert!(final_file.exists(), "final cached pictures are never touched");
         assert!(part_dir.exists(), "a directory is not a partial file");
@@ -1251,6 +1512,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_or_indexed_file_reference_is_refreshed_once() {
+        for code in ["FILE_REFERENCE_EMPTY", "FILE_REFERENCE_0_EXPIRED"] {
+            let attempts = std::cell::Cell::new(0);
+            let bytes = with_fresh_reference(
+                false,
+                |refreshed| {
+                    attempts.set(attempts.get() + 1);
+                    std::future::ready(if refreshed {
+                        Ok(b"fresh")
+                    } else {
+                        Err(UiError::new(code, "missing or expired file reference"))
+                    })
+                },
+                |_| std::future::ready(Ok(Some(true))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes, b"fresh");
+            assert_eq!(attempts.get(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn arbitrary_download_errors_are_not_retried() {
         let attempts = std::cell::Cell::new(0);
         let err = with_fresh_reference(
@@ -1300,16 +1584,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_thumbnail_cannot_resurrect_slot_or_replace_new_login_file() {
+        let dir = temp_image_dir("slot-erase");
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let slot = "88";
+        let path = tg.cache_dir_for(slot).join("picker").join("123.webp");
+        for reconnect in [false, true] {
+            let account = ImageAccount { tg: &tg, slot, generation: tg.lifecycle_gen(slot) };
+            let guard = tg.lock_slot_db(slot).await;
+            let publication = fetch_with(
+                account,
+                (),
+                &path,
+                None,
+                |_| Some(3),
+                |_| std::future::ready(Ok(b"old".to_vec())),
+                |_| std::future::ready(Ok(None)),
+            );
+            tokio::pin!(publication);
+            // Poll once while the slot is busy so the write is genuinely queued.
+            tokio::select! {
+                biased;
+                result = &mut publication => panic!("an erased slot is still locked: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            tg.bump_lifecycle(slot);
+            if reconnect {
+                commit_image(&path, b"new", Some(3)).unwrap();
+            }
+            drop(guard);
+            assert_eq!(publication.await.unwrap_err().code, "ACCOUNT_GONE");
+            if reconnect {
+                assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            } else {
+                assert!(!tg.cache_dir_for(slot).exists());
+            }
+        }
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thumbnail_cache_rejects_empty_short_and_oversized_entries() {
+        let dir = temp_image_dir("thumb-hit");
+        let path = dir.join("photo.webp");
+        let mut doc = raw_document("image/webp", "poster.webp");
+        doc.size = 4;
+        let mut source = document_thumb(&doc).unwrap();
+        assert!(!cached_image_matches(&path, &source).await);
+        for len in [0, 1, 3, 4, 5] {
+            std::fs::write(&path, vec![1; len]).unwrap();
+            assert_eq!(cached_image_matches(&path, &source).await, len == 4);
+        }
+        source.expected_size = None;
+        assert!(cached_image_matches(&path, &source).await);
+        std::fs::write(&path, []).unwrap();
+        assert!(!cached_image_matches(&path, &source).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn refreshed_source_size_validates_the_retry() {
         #[derive(Clone)]
         struct SizedSource {
-            expected_size: Option<usize>,
+            pub(crate) expected_size: Option<usize>,
             fresh: bool,
         }
 
         let dir = temp_image_dir("fresh-size");
-        let path = dir.join("photo.jpg");
+        let tg = crate::tg::Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let path = tg.cache_dir_for("77").join("photo.jpg");
         fetch_with(
+            ImageAccount { tg: &tg, slot: "77", generation: tg.lifecycle_gen("77") },
             SizedSource {
                 expected_size: Some(4),
                 fresh: false,
@@ -1346,6 +1692,16 @@ mod tests {
         assert_eq!(err.code, "MEDIA_INCOMPLETE");
         assert!(!path.exists(), "a short response must not become a cache hit");
         assert_eq!(partial_count(&dir), 0, "a failed response must not leave a partial file");
+    }
+
+    #[test]
+    fn existing_image_is_replaced_without_leaving_a_partial() {
+        let dir = temp_image_dir("replace");
+        let path = dir.join("photo.jpg");
+        std::fs::write(&path, b"old").unwrap();
+        commit_image(&path, b"fresh", Some(5)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+        assert_eq!(partial_count(&dir), 0);
     }
 
     #[test]
@@ -1399,7 +1755,7 @@ mod tests {
 
         // The caller has already applied save_ttl; this low-level constructor
         // must not reject the photo a second time and lose the download.
-        let source = photo_image(&media, None).expect("TTL photo source after the caller allowed it");
+        let source = photo_image(&media).expect("TTL photo source after the caller allowed it");
         assert_eq!((source.width, source.height, source.ext), (320, 240, "jpg"));
         assert_eq!(source.expected_size, Some(7_680));
     }

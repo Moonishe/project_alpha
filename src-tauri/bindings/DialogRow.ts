@@ -5,63 +5,63 @@ import type { Presence } from "./Presence";
  * One row of the chat list. `id` is the Bot-API style dialog ID, which is
  * unique across users, groups and channels.
  */
-export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, lastText: string, lastDate: number, lastOutgoing: boolean, 
+export type DialogRow = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, lastText: string, lastDate: number, lastOutgoing: boolean,
 /**
  * ID of the last message, to tell whether an own one was read.
  */
-lastId: number, 
+lastId: number,
 /**
  * Origin for account-side preview visibility. Older caches may lack it.
  */
-lastSenderId?: number, lastReplySenderId?: number, unread: number, 
+lastSenderId?: number, lastReplySenderId?: number, unread: number,
 /**
  * Manual "mark as unread" badge synced from Telegram (`Dialog.unread_mark` / `UpdateDialogUnreadMark`).
  */
-unreadMark?: boolean, pinned: boolean, 
+unreadMark?: boolean, pinned: boolean,
 /**
  * True when this dialog is pinned on Telegram's server (kept separately from `local_pin_order`
  * so unlimited-pins mode shows both server and local pins and unpins by source).
  */
-serverPinned?: boolean, 
+serverPinned?: boolean,
 /**
  * Telegram server pin rank (ascending; lower = closer to top). Kept separate
  * from `local_pin_order` so server pins stay in Telegram order in unlimited mode (#011).
  */
-serverPinOrder?: number, 
+serverPinOrder?: number,
 /**
  * Device-only pin order (unlimitedPins mode): 0 = not locally pinned.
  * The newest pin carries the highest number; the pinned block sorts
  * by it descending. Server resyncs never produce it.
  */
-localPinOrder: number, 
+localPinOrder: number,
 /**
  * Lives in the Archive folder rather than the main list.
  */
-archived: boolean, 
+archived: boolean,
 /**
  * Profile photo ID, as a string: it does not fit a JavaScript number.
  */
-photoId: string | null, 
+photoId: string | null,
 /**
  * Own messages up to this ID have been read by the other side.
  */
-readOutbox: number, 
+readOutbox: number,
 /**
  * Reactions to own messages not seen yet.
  */
-unreadReactions: number, 
+unreadReactions: number,
 /**
  * Notifications are off for this chat.
  */
-muted: boolean, 
+muted: boolean,
 /**
  * A private chat with someone in the user's contacts.
  */
-contact: boolean, 
+contact: boolean,
 /**
  * A private chat with a bot.
  */
-bot: boolean, 
+bot: boolean,
 /**
  * Online status of a private chat's user. Changes too often to be worth
  * caching, so rows loaded from disk have none.

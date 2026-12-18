@@ -2,8 +2,10 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
 
 use serde::Serialize;
 
@@ -65,10 +67,7 @@ impl NetLog {
             ok,
             detail: redact_secrets(detail).chars().take(MAX_DETAIL_CHARS).collect(),
         };
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.entries.lock();
         if guard.len() >= MAX_ENTRIES {
             guard.pop_front();
         }
@@ -83,10 +82,7 @@ impl NetLog {
             return Vec::new();
         }
         let q = query.to_ascii_lowercase();
-        let guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.entries.lock();
         guard
             .iter()
             .rev()
@@ -106,10 +102,7 @@ impl NetLog {
     }
 
     pub fn clear(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.entries.lock().clear();
     }
 }
 
@@ -119,7 +112,19 @@ pub fn redact_secrets(input: &str) -> String {
     if input.len() > MAX_DETAIL_CHARS * 4 {
         return "***".to_owned();
     }
-    let mut out = redact_scheme_userinfo(input);
+    if !input
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'=' | b':' | b' '))
+    {
+        return input.to_owned();
+    }
+    let mut out = if input.contains("://") && input.contains('@') {
+        redact_scheme_userinfo(input)
+    } else {
+        input.to_owned()
+    };
+    let mut lower = out.to_ascii_lowercase();
     for prefix in [
         "authorization:",
         "x-session-token:",
@@ -146,25 +151,33 @@ pub fn redact_secrets(input: &str) -> String {
         "bootstrap=",
         "bridge=",
     ] {
-        out = redact_after_marker_ci(&out, prefix);
+        if lower.contains(prefix) {
+            out = redact_after_marker_ci(&out, &lower, prefix);
+            lower = out.to_ascii_lowercase();
+        }
     }
-    for json_key in [
-        "\"access_token\"",
-        "\"client_secret\"",
-        "\"api_key\"",
-        "\"apikey\"",
-        "\"api_hash\"",
-        "\"phone_code_hash\"",
-        "\"token\"",
-        "\"secret\"",
-        "\"password\"",
-        "\"passwd\"",
-        "\"pass\"",
-        "\"bootstrap\"",
-        "\"bridge\"",
-        "\"authorization\"",
-    ] {
-        out = redact_json_key_ci(&out, json_key);
+    if lower.contains('"') {
+        for json_key in [
+            "\"access_token\"",
+            "\"client_secret\"",
+            "\"api_key\"",
+            "\"apikey\"",
+            "\"api_hash\"",
+            "\"phone_code_hash\"",
+            "\"token\"",
+            "\"secret\"",
+            "\"password\"",
+            "\"passwd\"",
+            "\"pass\"",
+            "\"bootstrap\"",
+            "\"bridge\"",
+            "\"authorization\"",
+        ] {
+            if lower.contains(json_key) {
+                out = redact_json_key_ci(&out, &lower, json_key);
+                lower = out.to_ascii_lowercase();
+            }
+        }
     }
     out
 }
@@ -192,9 +205,8 @@ fn redact_scheme_userinfo(input: &str) -> String {
     result
 }
 
-fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
+fn redact_after_marker_ci(input: &str, lower: &str, marker_lower: &str) -> String {
     let mut result = String::with_capacity(input.len());
-    let lower = input.to_ascii_lowercase();
     let mut cursor = 0usize;
     while let Some(rel) = lower[cursor..].find(marker_lower) {
         let pos = cursor + rel;
@@ -247,9 +259,8 @@ fn redact_after_marker_ci(input: &str, marker_lower: &str) -> String {
 }
 
 /// Redacts JSON `"key" : <value>` entries even when whitespace appears before `:`.
-fn redact_json_key_ci(input: &str, key_lower: &str) -> String {
+fn redact_json_key_ci(input: &str, lower: &str, key_lower: &str) -> String {
     let mut result = String::with_capacity(input.len());
-    let lower = input.to_ascii_lowercase();
     let mut cursor = 0usize;
     while let Some(rel) = lower[cursor..].find(key_lower) {
         let pos = cursor + rel;
@@ -374,5 +385,14 @@ mod tests {
         assert!(!redacted.contains("gamma"));
         assert!(!redacted.contains("delta"));
         assert!(redacted.contains("user=ok"));
+    }
+
+    #[test]
+    fn redacts_fast_path_clean_inputs_and_bearer_without_colon() {
+        assert_eq!(redact_secrets("ok"), "ok");
+        assert_eq!(redact_secrets("149.154.167.50"), "149.154.167.50");
+        let bearer_only = redact_secrets("Bearer top_secret_token");
+        assert!(!bearer_only.contains("top_secret_token"));
+        assert!(bearer_only.starts_with("Bearer ***"));
     }
 }

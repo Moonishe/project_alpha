@@ -3,11 +3,11 @@
 /**
  * A chat folder, with the rules official clients use to fill it.
  */
-export type Folder = { id: number, title: string, emoticon: string | null, contacts: boolean, nonContacts: boolean, groups: boolean, channels: boolean, bots: boolean, excludeMuted: boolean, excludeRead: boolean, excludeArchived: boolean, 
+export type Folder = { id: number, title: string, emoticon: string | null, contacts: boolean, nonContacts: boolean, groups: boolean, channels: boolean, bots: boolean, excludeMuted: boolean, excludeRead: boolean, excludeArchived: boolean,
 /**
  * Chats always in the folder, pinned ones first.
  */
-include: Array<number>, 
+include: Array<number>,
 /**
  * Chats explicitly pinned inside this folder (subset of `include`, in pin order).
  */

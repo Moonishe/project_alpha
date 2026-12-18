@@ -1,12 +1,12 @@
 //! Telegram's account block list and the channel's current restrictions.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use grammers_client::{Client, tl};
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerKind};
+use parking_lot::{Mutex, MutexGuard};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde::Serialize;
 use tauri::State;
 
@@ -90,10 +90,8 @@ pub(crate) struct BlockList {
 }
 
 impl BlockList {
-    fn state(&self) -> std::sync::MutexGuard<'_, BlockState> {
-        self.data
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn state(&self) -> MutexGuard<'_, BlockState> {
+        self.data.lock()
     }
 
     pub(crate) fn snapshot(&self) -> BlockedPeersSnapshot {
@@ -126,7 +124,7 @@ impl BlockList {
                 .as_ref()
                 .is_some_and(|d| !d.is_empty());
             if has_deltas {
-                state.during_refresh = Some(HashMap::new());
+                state.during_refresh = Some(HashMap::default());
                 continue;
             }
             return Ok(state.finish(peers));
@@ -184,7 +182,7 @@ async fn fetch_blocked(client: &Client, block_list: &BlockList) -> Result<HashSe
         if attempt > 0 {
             block_list.reset_refresh_deltas();
         }
-        let mut peers = HashSet::new();
+        let mut peers = HashSet::default();
         let mut offset = 0i32;
         let mut pages = 0usize;
         loop {
@@ -267,7 +265,7 @@ impl BlockList {
     }
 
     fn reset_refresh_deltas(&self) {
-        self.state().during_refresh = Some(HashMap::new());
+        self.state().during_refresh = Some(HashMap::default());
     }
 }
 
@@ -275,7 +273,7 @@ struct DuringRefreshReset<'a>(&'a BlockList);
 
 impl<'a> DuringRefreshReset<'a> {
     fn begin(list: &'a BlockList) -> Self {
-        list.state().during_refresh = Some(HashMap::new());
+        list.state().during_refresh = Some(HashMap::default());
         Self(list)
     }
 }
@@ -306,7 +304,7 @@ fn map_blocked_page(
     users: Vec<tl::enums::User>,
     chats: Vec<tl::enums::Chat>,
 ) -> Vec<BlockedPeerDetail> {
-    let mut user_map: HashMap<i64, (String, Option<String>, bool)> = HashMap::new();
+    let mut user_map: HashMap<i64, (String, Option<String>, bool)> = HashMap::default();
     for user in users {
         if let tl::enums::User::User(user) = user {
             let name = [user.first_name, user.last_name]
@@ -320,7 +318,7 @@ fn map_blocked_page(
             user_map.insert(user.id, (name, username, user.bot));
         }
     }
-    let mut chat_map: HashMap<i64, (String, Option<String>)> = HashMap::new();
+    let mut chat_map: HashMap<i64, (String, Option<String>)> = HashMap::default();
     for chat in chats {
         match chat {
             tl::enums::Chat::Channel(row) => {
@@ -379,9 +377,9 @@ async fn fetch_blocked_details(
         if attempt > 0 {
             handles.ui.block_list.reset_refresh_deltas();
         }
-        let mut peers = HashSet::new();
+        let mut peers = HashSet::default();
         let mut details: Vec<BlockedPeerDetail> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut offset = 0i32;
         let mut pages = 0usize;
         loop {
@@ -483,7 +481,7 @@ pub async fn moderation_blocked_details(
             .as_ref()
             .is_some_and(|d| !d.is_empty());
         if has_deltas {
-            state.during_refresh = Some(HashMap::new());
+            state.during_refresh = Some(HashMap::default());
             continue;
         }
         if let Some(deltas) = state.during_refresh.as_ref() {
@@ -609,7 +607,7 @@ fn identity_index(
     users: Vec<tl::enums::User>,
     chats: Vec<tl::enums::Chat>,
 ) -> HashMap<i64, ModerationIdentity> {
-    let mut by_id = HashMap::with_capacity(users.len() + chats.len());
+    let mut by_id = HashMap::with_capacity_and_hasher(users.len() + chats.len(), Default::default());
     for user in users {
         if let tl::enums::User::User(user) = user {
             let name = [user.first_name, user.last_name]
@@ -662,7 +660,7 @@ async fn load_known_actors(
     participants: &[tl::enums::ChannelParticipant],
     identities: &mut HashMap<i64, ModerationIdentity>,
 ) {
-    let mut ids = HashSet::new();
+    let mut ids = HashSet::default();
     let mut input_users = Vec::new();
     for participant in participants {
         let tl::enums::ChannelParticipant::Banned(row) = participant else {
@@ -756,7 +754,7 @@ fn denied() -> RestrictionsPage {
 const KICKED_OFFSET_BASE: i32 = 1_000_000_000;
 
 fn dedup_restriction_rows(rows: Vec<RestrictionRow>) -> Vec<RestrictionRow> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         if seen.insert(row.target.id) {
@@ -946,7 +944,7 @@ mod tests {
             if let Some(deltas) = state.during_refresh.as_ref() {
                 apply_details_deltas(&mut details, deltas);
             }
-            state.finish(HashSet::from([10, 12]))
+            state.finish(HashSet::from_iter([10, 12]))
         };
         assert_eq!(snap.peers, vec![12]);
         assert_eq!(details.iter().map(|d| d.id).collect::<Vec<_>>(), vec![12]);
@@ -955,10 +953,10 @@ mod tests {
     #[test]
     fn block_list_preserves_updates_that_arrive_while_collecting_pages() {
         let list = BlockList::default();
-        list.state().during_refresh = Some(HashMap::new());
+        list.state().during_refresh = Some(HashMap::default());
         list.set(10, false);
         list.set(11, true);
-        let final_page = list.state().finish(HashSet::from([10, 12]));
+        let final_page = list.state().finish(HashSet::from_iter([10, 12]));
         assert_eq!(final_page.peers, vec![11, 12]);
         assert!(final_page.ready);
     }

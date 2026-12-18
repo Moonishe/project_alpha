@@ -3,9 +3,9 @@ import type { MessageRow } from "./MessageRow";
 
 /**
  * Outcome of a forward. `rows` are the messages that landed; `skipped` counts
- * messages that could not be reproduced on the copy-resend path (polls,
- * service messages, TTL media) OR remained unforwarded after a mid-batch
- * chunk error (in which case `partial_error` carries the reason and
- * `forwarded_source_ids` lists only the IDs confirmed forwarded).
+ * messages a cross-account copy could not reproduce (polls, service messages,
+ * TTL media) or messages left after a partial mid-batch error (in which case
+ * `partial_error` carries the reason and `forwarded_source_ids` lists only
+ * the IDs confirmed forwarded).
  */
 export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, partialError?: string | null, };

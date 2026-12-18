@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -41,6 +41,7 @@ fn demote_live_source(source: &mut Option<String>) {
 pub struct CurrencyCache {
     path: PathBuf,
     inner: Mutex<Option<CurrencyRatesSnapshot>>,
+    disk: tokio::sync::Mutex<()>,
 }
 
 impl CurrencyCache {
@@ -48,16 +49,22 @@ impl CurrencyCache {
         Self {
             path,
             inner: Mutex::new(None),
+            disk: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn load_cached(&self) -> Option<CurrencyRatesSnapshot> {
-        if let Ok(guard) = self.inner.lock() {
+    async fn load_cached(&self) -> Option<CurrencyRatesSnapshot> {
+        {
+            let guard = self.inner.lock();
             if let Some(snapshot) = guard.as_ref() {
                 return Some(snapshot.clone());
             }
         }
-        let raw = std::fs::read_to_string(&self.path).ok()?;
+        let _disk = self.disk.lock().await;
+        if let Some(snapshot) = self.inner.lock().as_ref() {
+            return Some(snapshot.clone());
+        }
+        let raw = tokio::fs::read_to_string(&self.path).await.ok()?;
         let mut parsed: CurrencyRatesSnapshot = serde_json::from_str(&raw).ok()?;
         if parsed.rates.is_empty() {
             return None;
@@ -82,24 +89,43 @@ impl CurrencyCache {
                 demote_live_source(&mut parsed.crypto_source);
             }
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         Some(guard.get_or_insert(parsed).clone())
     }
 
-    fn store_cached(&self, snapshot: &CurrencyRatesSnapshot) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    async fn store_cached(&self, snapshot: &CurrencyRatesSnapshot) {
+        let _disk = self.disk.lock().await;
         let mut cached = snapshot.clone();
         cached.source = "cache".to_owned();
         demote_live_source(&mut cached.fiat_source);
         demote_live_source(&mut cached.crypto_source);
-        *guard = Some(cached);
+        let Ok(json) = serde_json::to_string(&cached) else {
+            return;
+        };
+        *self.inner.lock() = Some(cached);
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if tokio::fs::create_dir_all(parent).await.is_err() {
+                return;
+            }
         }
-        if let Ok(json) = serde_json::to_string(snapshot) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
+        let tmp = self.path.with_extension("json.tmp");
+        if tokio::fs::write(&tmp, json).await.is_ok() {
+            match tokio::fs::rename(&tmp, &self.path).await {
+                Ok(()) => {}
+                Err(err)
+                    if cfg!(windows)
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::AlreadyExists
+                                | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    // Windows does not replace an existing destination during rename.
+                    if tokio::fs::remove_file(&self.path).await.is_ok() {
+                        let _ = tokio::fs::rename(&tmp, &self.path).await;
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -217,7 +243,6 @@ fn carry_over_stale_crypto(
     let Some(prev) = previous else {
         return;
     };
-    let is_live_crypto = live.crypto_source.as_deref() == Some("live");
     let mut copied = false;
     for code in CRYPTO_CODES {
         if !live.rates.contains_key(code) {
@@ -229,9 +254,18 @@ fn carry_over_stale_crypto(
             }
         }
     }
-    if copied && !is_live_crypto {
-        live.crypto_updated_at = prev.crypto_updated_at.or(Some(prev.updated_at));
-        let prev_src = prev.crypto_source.as_deref().unwrap_or(prev.source.as_str());
+    if copied {
+        // The UI has one timestamp for all crypto codes. A fresh TON quote
+        // must not make a carried-over BTC quote look freshly fetched.
+        let previous_time = prev.crypto_updated_at.unwrap_or(prev.updated_at);
+        live.crypto_updated_at = Some(
+            live.crypto_updated_at
+                .map_or(previous_time, |t| t.min(previous_time)),
+        );
+        let prev_src = prev
+            .crypto_source
+            .as_deref()
+            .unwrap_or(prev.source.as_str());
         live.crypto_source = Some(if prev_src == "fallback" {
             "fallback".to_owned()
         } else {
@@ -316,7 +350,7 @@ pub async fn currency_rates(
         return Err(UiError::new("FORBIDDEN", "main window required"));
     }
     let now = now_unix_secs();
-    let cached = cache.load_cached();
+    let cached = cache.load_cached().await;
     if !force_refresh.unwrap_or(false) {
         if let Some(ref snapshot) = cached {
             if is_fresh(snapshot, now) {
@@ -328,7 +362,7 @@ pub async fn currency_rates(
     match fetch_live_rates(&tg.settings).await {
         Ok(mut live) => {
             carry_over_stale_crypto(&mut live, cached.as_ref());
-            cache.store_cached(&live);
+            cache.store_cached(&live).await;
             Ok(live)
         }
         Err(err) => {
@@ -352,7 +386,8 @@ mod tests {
         assert!(!rates.contains_key("BAD"));
         assert!(!rates.contains_key("X"));
 
-        let cg = r#"{"the-open-network":{"usd":5.0},"bitcoin":{"usd":100000.0},"tether":{"usd":1.0}}"#;
+        let cg =
+            r#"{"the-open-network":{"usd":5.0},"bitcoin":{"usd":100000.0},"tether":{"usd":1.0}}"#;
         merge_coingecko_crypto(&mut rates, cg);
         assert!((rates["TON"] - 0.2).abs() < 1e-9);
         assert!((rates["BTC"] - 0.00001).abs() < 1e-12);
@@ -363,8 +398,8 @@ mod tests {
         assert!(!fiat_only.contains_key("TON"));
     }
 
-    #[test]
-    fn disk_cache_roundtrip_and_ttl_freshness() {
+    #[tokio::test]
+    async fn disk_cache_roundtrip_and_ttl_freshness() {
         let dir = std::env::temp_dir().join(format!(
             "project_alpha_currency_test_{}_{}",
             std::process::id(),
@@ -382,18 +417,23 @@ mod tests {
             fiat_source: Some("live".to_owned()),
             crypto_source: None,
         };
-        cache.store_cached(&snap);
+        cache.store_cached(&snap).await;
+        let mut refreshed = snap.clone();
+        refreshed.updated_at += 1;
+        refreshed.fiat_updated_at = Some(1_000_001);
+        refreshed.rates.insert("RUB".to_owned(), 96.0);
+        cache.store_cached(&refreshed).await;
 
         let cache2 = CurrencyCache::new(path);
-        let loaded = cache2.load_cached().unwrap();
+        let loaded = cache2.load_cached().await.unwrap();
         assert_eq!(loaded.source, "cache");
         assert_eq!(loaded.fiat_source.as_deref(), Some("cache"));
-        assert_eq!(loaded.fiat_updated_at, Some(1_000_000));
-        assert_eq!(loaded.rates.get("RUB"), Some(&95.0));
-        assert!(is_fresh(&loaded, 1_000_000 + RATES_TTL_SECS - 1));
-        assert!(!is_fresh(&loaded, 1_000_000 + RATES_TTL_SECS));
+        assert_eq!(loaded.fiat_updated_at, Some(1_000_001));
+        assert_eq!(loaded.rates.get("RUB"), Some(&96.0));
+        assert!(is_fresh(&loaded, 1_000_001 + RATES_TTL_SECS - 1));
+        assert!(!is_fresh(&loaded, 1_000_001 + RATES_TTL_SECS));
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[test]
@@ -438,7 +478,10 @@ mod tests {
             r#"{"bitcoin":{"usd":1e-320},"the-open-network":{"usd":5.0}}"#,
         );
         assert_eq!(inserted, 1);
-        assert!(!rates.contains_key("BTC"), "infinite reciprocal must be rejected");
+        assert!(
+            !rates.contains_key("BTC"),
+            "infinite reciprocal must be rejected"
+        );
         assert_eq!(rates.get("TON"), Some(&0.2));
 
         let prev = CurrencyRatesSnapshot {
@@ -464,5 +507,9 @@ mod tests {
         carry_over_stale_crypto(&mut partial_live, Some(&prev));
         assert_eq!(partial_live.rates.get("TON"), Some(&0.2));
         assert_eq!(partial_live.rates.get("BTC"), Some(&0.00001));
+        assert_eq!(partial_live.crypto_updated_at, Some(1_000));
+        assert_eq!(partial_live.crypto_source.as_deref(), Some("cache"));
+        assert_eq!(partial_live.fiat_updated_at, Some(2_000));
+        assert_eq!(partial_live.fiat_source.as_deref(), Some("live"));
     }
 }

@@ -14,8 +14,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::FxHashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State, Window};
 use tokio::sync::Notify;
@@ -31,13 +32,10 @@ pub(crate) fn check_replay(
     handles: &Handles,
     replay: Option<Replay>,
 ) -> Result<(), UiError> {
-    if replay.is_some_and(|replay| {
-        handles.generation != replay.generation
-            || !tg.slot_is_current(&handles.slot, handles.generation)
-    }) {
+    if replay.is_some_and(|replay| handles.generation != replay.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
-    Ok(())
+    tg.ensure_send_current(handles)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -50,6 +48,8 @@ enum Payload {
     Text {
         body: String,
         silent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_preview: Option<crate::link_preview::LinkPreviewOptions>,
     },
     Rich {
         markdown: String,
@@ -85,6 +85,8 @@ pub(crate) enum Submission {
     Text {
         body: String,
         silent: bool,
+        #[serde(default, rename = "linkPreview")]
+        link_preview: Option<crate::link_preview::LinkPreviewOptions>,
     },
     Rich {
         markdown: String,
@@ -106,9 +108,10 @@ impl Submission {
     fn prepare(self) -> Result<(Payload, Vec<(String, u64)>), UiError> {
         let mut staging = Vec::new();
         let payload = match self {
-            Self::Text { body, silent } => {
+            Self::Text { body, silent, link_preview } => {
                 chats::prepare_text(&body)?;
-                Payload::Text { body, silent }
+                if let Some(preview) = &link_preview { preview.validate()?; }
+                Payload::Text { body, silent, link_preview }
             }
             Self::Rich { markdown } => {
                 crate::rich_message::prepare_markdown(&markdown)?;
@@ -141,7 +144,7 @@ impl Submission {
                 Payload::Files { caption, files }
             }
             Self::Voice { token, size } => {
-                if size == 0 || size > 32 * 1024 * 1024 {
+                if !(1..=VOICE_LIMIT).contains(&size) {
                     return Err(UiError::new("VOICE_EMPTY", "invalid recorded voice note"));
                 }
                 staging.push((token, size));
@@ -164,6 +167,7 @@ struct NewJob {
     payload: Payload,
 }
 
+#[derive(Clone)]
 struct Job {
     id: i64,
     peer_id: i64,
@@ -177,6 +181,9 @@ struct Job {
 
 impl Job {
     fn staged_ids(&self) -> &[i64] {
+        if self.error.as_deref() == Some("CORRUPT_ROW") {
+            return &self.random_ids;
+        }
         match self.payload {
             Payload::Files { .. } | Payload::Voice { .. } => &self.random_ids,
             Payload::Text { .. } | Payload::Rich { .. } => &[],
@@ -211,6 +218,36 @@ fn insert(
     Ok(conn.last_insert_rowid())
 }
 
+/// Older databases may contain a queued purge marker before the startup
+/// reconciler has copied it into the peer hold table. Honor both formats
+/// in the same transaction as the submission or manual retry.
+fn peer_hold(conn: &rusqlite::Connection, peer_id: i64) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT state FROM peer_purge_holds WHERE peer_id = ?1
+         UNION ALL
+         SELECT error FROM outgoing_queue WHERE peer_id = ?1 AND error IN (?2, ?3, ?4, ?5)
+         LIMIT 1",
+    )?
+    .query_row(
+        params![
+            peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_CONFIRMED, PEER_PURGE_PENDING,
+            PEER_PURGE_INTERRUPTED,
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn check_peer_hold(conn: &rusqlite::Connection, peer_id: i64) -> Result<(), UiError> {
+    if peer_hold(conn, peer_id)?.is_some() {
+        return Err(UiError::new(
+            "OUTBOX_NOT_RETRYABLE",
+            "Отправка остановлена из-за незавершённой очистки чата",
+        ));
+    }
+    Ok(())
+}
+
 fn enqueue_batch(
     db: &Db,
     peer_id: i64,
@@ -220,6 +257,10 @@ fn enqueue_batch(
 ) -> Result<Vec<i64>, UiError> {
     let mut conn = db.lock().map_err(UiError::internal)?;
     let tx = conn.transaction()?;
+    // After a restart the in-memory suppression guard is gone, but a durable
+    // hold still prevents the worker from ever selecting this peer. Don't
+    // accept a new draft into an indefinitely blocked lane or lose it on purge.
+    check_peer_hold(&tx, peer_id)?;
     let ids = jobs
         .iter()
         .map(|job| {
@@ -254,109 +295,162 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
             )
         })
     }
+    // Persisted JSON can decode yet still be unusable for idempotent replay.
+    // Treat it like any other damaged row before it can claim a peer lane.
+    let random_ids: Vec<i64> = json(row, 4)?;
+    let payload: Payload = json(row, 5)?;
+    let expected = match &payload {
+        Payload::Files { files, .. } => files.len(),
+        _ => 1,
+    };
+    if !(1..=10).contains(&expected)
+        || random_ids.len() != expected
+        || random_ids.iter().enumerate().any(|(i, id)| *id == 0 || random_ids[..i].contains(id))
+    {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            "invalid outgoing random IDs".into(),
+        ));
+    }
     Ok(Job {
         id: row.get(0)?,
         peer_id: row.get(1)?,
         topic_id: row.get(2)?,
         reply_to: row.get(3)?,
-        random_ids: json(row, 4)?,
-        payload: json(row, 5)?,
+        random_ids,
+        payload,
         attempt: row.get(6)?,
         error: row.get(7)?,
     })
 }
 
+const MAX_LIGHTWEIGHT_STREAK: u8 = 4;
+
+#[cfg(test)]
 fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Option<Job>, UiError> {
+    next_ready_with_fairness(db, now, blocked_peers, false)
+}
+
+fn next_ready_with_fairness(
+    db: &Db,
+    now: i64,
+    blocked_peers: &[i64],
+    prefer_oldest_fifo: bool,
+) -> Result<Option<Job>, UiError> {
     crate::chats::with_db(db, |conn| {
-        // Loop so that isolating a corrupt lane head immediately unblocks the next
-        // valid job in the same peer/topic lane without waiting for another tick.
-        for _ in 0..32 {
-            let mut corrupt_rows: Vec<(i64, String)> = Vec::new();
-            let best = {
-                let mut query = conn.prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM outgoing_queue job
-                     WHERE job.error IS NULL AND job.next_try <= ?1 AND NOT EXISTS (
-                         SELECT 1 FROM peer_purge_holds h WHERE h.peer_id = job.peer_id
-                     ) AND NOT EXISTS (
-                         SELECT 1 FROM outgoing_queue held WHERE held.peer_id = job.peer_id
-                             AND held.error IN (?3, ?4, ?5, ?6)
-                     ) AND NOT EXISTS (
-                         SELECT 1 FROM outgoing_queue earlier WHERE earlier.id < job.id
-                             AND earlier.peer_id = job.peer_id AND COALESCE(earlier.topic_id, ?2) = COALESCE(job.topic_id, ?2)
-                             AND earlier.error IS NULL
-                     ) ORDER BY job.id"
-                ))?;
-                let mut rows = query.query(params![
-                    now,
-                    GENERAL_TOPIC,
-                    PEER_PURGE_PRE_RPC,
-                    PEER_PURGE_CONFIRMED,
-                    PEER_PURGE_PENDING,
-                    PEER_PURGE_INTERRUPTED
-                ])?;
-                // Keep strict FIFO per peer (each peer's oldest eligible lane head),
-                // then prioritize lightweight text/rich over unstarted heavy uploads
-                // across different peers.
-                let mut seen_peers: HashSet<i64> = HashSet::new();
-                let mut best: Option<Job> = None;
-                while let Some(row) = rows.next()? {
-                    let job = match from_row(row) {
-                        Ok(job) => job,
-                        Err(err) => {
-                            if let Ok(bad_id) = row.get::<_, i64>(0) {
-                                tracing::warn!(
-                                    job_id = bad_id,
-                                    "isolating corrupt outbox row so it cannot poison queue: {err}"
-                                );
-                                let mut reason = format!("CORRUPT_ROW: {err}");
-                                if reason.len() > 512 {
-                                    let mut end = 512;
-                                    while end > 0 && !reason.is_char_boundary(end) {
-                                        end -= 1;
-                                    }
-                                    reason.truncate(end);
+        next_ready_with_fairness_in(conn, now, blocked_peers, prefer_oldest_fifo)
+    })
+}
+
+async fn next_ready_with_fairness_async(
+    db: &Db,
+    now: i64,
+    blocked_peers: Vec<i64>,
+    prefer_oldest_fifo: bool,
+) -> Result<Option<Job>, UiError> {
+    crate::chats::with_db_async(db, move |conn| {
+        next_ready_with_fairness_in(conn, now, &blocked_peers, prefer_oldest_fifo)
+    })
+    .await
+}
+
+fn next_ready_with_fairness_in(
+    conn: &rusqlite::Connection,
+    now: i64,
+    blocked_peers: &[i64],
+    prefer_oldest_fifo: bool,
+) -> rusqlite::Result<Option<Job>> {
+    // Loop so that isolating a corrupt lane head immediately unblocks the next
+    // valid job in the same peer/topic lane without waiting for another tick.
+    for _ in 0..32 {
+        let mut corrupt_rows: Vec<(i64, String)> = Vec::new();
+        let best = {
+            static READY_SQL: LazyLock<String> = LazyLock::new(|| format!(
+                "SELECT {COLUMNS} FROM outgoing_queue job
+                 WHERE job.error IS NULL AND job.next_try <= ?1 AND NOT EXISTS (
+                     SELECT 1 FROM peer_purge_holds h WHERE h.peer_id = job.peer_id
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM outgoing_queue held WHERE held.peer_id = job.peer_id
+                         AND held.error IN (?2, ?3, ?4, ?5)
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM outgoing_queue earlier WHERE earlier.id < job.id
+                         AND earlier.peer_id = job.peer_id
+                         AND COALESCE(earlier.topic_id, {GENERAL_TOPIC}) = COALESCE(job.topic_id, {GENERAL_TOPIC})
+                         AND earlier.error IS NULL
+                 ) ORDER BY job.id"
+            ));
+            let mut query = conn.prepare_cached(&READY_SQL)?;
+            let mut rows = query.query(params![
+                now,
+                PEER_PURGE_PRE_RPC,
+                PEER_PURGE_CONFIRMED,
+                PEER_PURGE_PENDING,
+                PEER_PURGE_INTERRUPTED
+            ])?;
+            // Keep strict FIFO per peer (each peer's oldest eligible lane head),
+            // then prioritize lightweight text/rich over unstarted heavy uploads
+            // across different peers.
+            let mut seen_peers: FxHashSet<i64> = FxHashSet::default();
+            let mut best: Option<Job> = None;
+            while let Some(row) = rows.next()? {
+                let job = match from_row(row) {
+                    Ok(job) => job,
+                    Err(err) => {
+                        if let Ok(bad_id) = row.get::<_, i64>(0) {
+                            tracing::warn!(
+                                job_id = bad_id,
+                                "isolating corrupt outbox row so it cannot poison queue: {err}"
+                            );
+                            let mut reason = format!("CORRUPT_ROW: {err}");
+                            if reason.len() > 512 {
+                                let mut end = 512;
+                                while end > 0 && !reason.is_char_boundary(end) {
+                                    end -= 1;
                                 }
-                                corrupt_rows.push((bad_id, reason));
-                                continue;
+                                reason.truncate(end);
                             }
-                            return Err(err);
+                            corrupt_rows.push((bad_id, reason));
+                            continue;
                         }
-                    };
-                    if blocked_peers.contains(&job.peer_id) || !seen_peers.insert(job.peer_id) {
-                        continue;
+                        return Err(err);
                     }
-                    let better = match &best {
-                        None => true,
-                        Some(prev) => {
-                            (job.delivery_class(), job.id) < (prev.delivery_class(), prev.id)
-                        }
-                    };
-                    if better {
-                        best = Some(job);
-                        if best.as_ref().is_some_and(|j| j.delivery_class() == 0) {
-                            // Rows arrive ordered by id ASC; the first class-0 peer head
-                            // is strictly optimal.
-                            break;
-                        }
+                };
+                if blocked_peers.contains(&job.peer_id) || !seen_peers.insert(job.peer_id) {
+                    continue;
+                }
+                let better = match &best {
+                    None => true,
+                    Some(prev) if prefer_oldest_fifo => job.id < prev.id,
+                    Some(prev) => {
+                        (job.delivery_class(), job.id) < (prev.delivery_class(), prev.id)
+                    }
+                };
+                if better {
+                    best = Some(job);
+                    if prefer_oldest_fifo || best.as_ref().is_some_and(|j| j.delivery_class() == 0) {
+                        // Rows arrive ordered by id ASC; the first eligible peer head
+                        // (or first class-0 head when prioritizing lightweight) is optimal.
+                        break;
                     }
                 }
-                best
-            };
-            if corrupt_rows.is_empty() {
-                return Ok(best);
             }
-            for (bad_id, reason) in corrupt_rows {
-                let _ = conn.execute(
-                    "UPDATE outgoing_queue SET error = ?2 WHERE id = ?1 AND error IS NULL",
-                    params![bad_id, reason],
-                );
-            }
-            if best.is_some() {
-                return Ok(best);
-            }
+            best
+        };
+        if corrupt_rows.is_empty() {
+            return Ok(best);
         }
-        Ok(None)
-    })
+        for (bad_id, reason) in corrupt_rows {
+            let _ = conn.execute(
+                "UPDATE outgoing_queue SET error = ?2 WHERE id = ?1 AND error IS NULL",
+                params![bad_id, reason],
+            );
+        }
+        if best.is_some() {
+            return Ok(best);
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -364,24 +458,56 @@ fn next_ready(db: &Db, now: i64) -> Result<Option<Job>, UiError> {
     next_ready_filtered(db, now, &[])
 }
 
+// Management must keep working even before the scheduler quarantines a bad
+// row. The scheduler always uses from_row when claiming a job.
+fn management_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    if let Ok(job) = from_row(row) {
+        return Ok(job);
+    }
+    let ids = row.get_ref(4)?.as_str().ok()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    Ok(Job {
+        id: row.get(0)?,
+        peer_id: row.get(1)?,
+        topic_id: row.get(2).unwrap_or(None),
+        reply_to: None,
+        random_ids: ids,
+        payload: Payload::Text {
+            body: "Повреждённое сообщение".into(),
+            silent: false,
+            link_preview: None,
+        },
+        attempt: 0,
+        error: Some("CORRUPT_ROW".into()),
+    })
+}
+
 fn get(db: &Db, id: i64) -> Result<Option<Job>, UiError> {
     crate::chats::with_db(db, |conn| {
         conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM outgoing_queue job WHERE job.id = ?1"
         ))?
-        .query_row([id], from_row)
+        .query_row([id], management_row)
         .optional()
     })
 }
 
 fn list(db: &Db, peer_id: i64, topic_id: Option<i32>) -> Result<Vec<Job>, UiError> {
     crate::chats::with_db(db, |conn| {
+        let hold = peer_hold(conn, peer_id)?;
         let mut query = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM outgoing_queue job WHERE job.peer_id = ?1
              AND (?2 IS NULL OR COALESCE(job.topic_id, ?3) = ?2) ORDER BY job.id"
         ))?;
         query
-            .query_map(params![peer_id, topic_id, GENERAL_TOPIC], from_row)?
+            .query_map(params![peer_id, topic_id, GENERAL_TOPIC], |row| {
+                let mut job = management_row(row)?;
+                if let Some(state) = &hold {
+                    job.error = Some(state.clone());
+                }
+                Ok(job)
+            })?
             .collect()
     })
 }
@@ -399,7 +525,7 @@ fn defer(db: &Db, id: i64, next_try: i64) -> Result<(), UiError> {
 fn defer_paused(db: &Db, id: i64, next_try: i64) -> Result<(), UiError> {
     crate::chats::with_db(db, |conn| {
         conn.execute(
-            "UPDATE outgoing_queue SET next_try = ?2 WHERE id = ?1",
+            "UPDATE outgoing_queue SET next_try = MAX(next_try, ?2) WHERE id = ?1 AND error IS NULL",
             params![id, next_try],
         )
         .map(|_| ())
@@ -417,13 +543,23 @@ fn fail(db: &Db, id: i64, code: &str) -> Result<(), UiError> {
 }
 
 fn retry(db: &Db, id: i64, now: i64) -> Result<(), UiError> {
-    crate::chats::with_db(db, |conn| {
-        conn.execute(
-            "UPDATE outgoing_queue SET error = NULL, next_try = ?2 WHERE id = ?1",
+    let mut conn = db.lock().map_err(UiError::internal)?;
+    let tx = conn.transaction()?;
+    let peer: Option<i64> = tx.prepare_cached(
+        "SELECT peer_id FROM outgoing_queue WHERE id = ?1",
+    )?.query_row([id], |row| row.get(0)).optional()?;
+    if let Some(peer_id) = peer {
+        check_peer_hold(&tx, peer_id)?;
+        // An already retried job can be waiting for FLOOD_WAIT by the time a
+        // second click from another pane reaches us. Keep that deadline intact.
+        tx.execute(
+            "UPDATE outgoing_queue SET error = NULL, next_try = ?2
+             WHERE id = ?1 AND error IS NOT NULL AND error NOT GLOB 'CORRUPT_ROW*'",
             params![id, now],
-        )
-        .map(|_| ())
-    })
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn cancel_job(db: &Db, id: i64) -> Result<(), UiError> {
@@ -444,6 +580,13 @@ fn cancel_job(db: &Db, id: i64) -> Result<(), UiError> {
                     | PEER_PURGE_PENDING
                     | PEER_PURGE_INTERRUPTED
             ) {
+                // The last legacy row may be the only durable record of a purge.
+                // Removing a job never means the user confirmed the purge finished.
+                tx.execute(
+                    "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2)
+                     ON CONFLICT(peer_id) DO NOTHING",
+                    params![peer_id, err],
+                )?;
                 tx.execute(
                     "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND id != ?3 AND error IS NULL",
                     params![peer_id, err, id],
@@ -468,59 +611,127 @@ pub(crate) const PEER_PURGE_CONFIRMED: &str = "PEER_PURGE_CONFIRMED";
 pub(crate) const PEER_PURGE_PENDING: &str = "PEER_PURGE_PENDING";
 pub(crate) const PEER_PURGE_INTERRUPTED: &str = "PEER_PURGE_INTERRUPTED";
 
+fn mark_peer_purge_pending_in(
+    conn: &mut rusqlite::Connection,
+    peer_id: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    // Both callers hold the peer lock. An older PRE_RPC here belongs to
+    // an attempt with unknown outcome, even before the next app restart.
+    // A rejection of this attempt must never resume its queued messages.
+    tx.execute(
+        "UPDATE outgoing_queue SET error = ?3 WHERE peer_id = ?1 AND error = ?2",
+        params![peer_id, PEER_PURGE_PRE_RPC, PEER_PURGE_INTERRUPTED],
+    )?;
+    let previous = peer_hold(&tx, peer_id)?;
+    let state = match previous.as_deref() {
+        Some(PEER_PURGE_PRE_RPC) => PEER_PURGE_INTERRUPTED,
+        Some(held) => held,
+        None => PEER_PURGE_PRE_RPC,
+    };
+    tx.execute(
+        "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2)
+         ON CONFLICT(peer_id) DO UPDATE SET state = excluded.state",
+        params![peer_id, state],
+    )?;
+    tx.execute(
+        "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error IS NULL",
+        params![peer_id, PEER_PURGE_PRE_RPC],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn mark_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
-    crate::chats::with_db(db, |conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2) ON CONFLICT(peer_id) DO NOTHING",
-            params![peer_id, PEER_PURGE_PRE_RPC],
-        )?;
-        tx.execute(
-            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error IS NULL",
-            params![peer_id, PEER_PURGE_PRE_RPC],
-        )?;
-        tx.commit()?;
-        Ok(())
-    })
+    crate::chats::with_db(db, |conn| mark_peer_purge_pending_in(conn, peer_id))
 }
 
+pub(crate) async fn mark_peer_purge_pending_async(
+    db: &Db,
+    generation: crate::tg::SlotGenerationGuard,
+    peer_id: i64,
+) -> Result<(), UiError> {
+    let applied = crate::chats::with_db_async(db, move |conn| {
+        generation
+            .run_if_current(|| mark_peer_purge_pending_in(conn, peer_id))
+            .transpose()
+    })
+    .await?;
+    applied.ok_or_else(|| UiError::new("ACCOUNT_GONE", "the account was logged out"))
+}
+
+fn confirm_peer_purge_in(conn: &mut rusqlite::Connection, peer_id: i64) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2)
+         ON CONFLICT(peer_id) DO UPDATE SET state = excluded.state",
+        params![peer_id, PEER_PURGE_CONFIRMED],
+    )?;
+    tx.execute(
+        "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error IN (?3, ?4, ?5)",
+        params![
+            peer_id,
+            PEER_PURGE_CONFIRMED,
+            PEER_PURGE_PRE_RPC,
+            PEER_PURGE_INTERRUPTED,
+            PEER_PURGE_PENDING
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn confirm_peer_purge(db: &Db, peer_id: i64) -> Result<(), UiError> {
-    crate::chats::with_db(db, |conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO peer_purge_holds (peer_id, state) VALUES (?1, ?2)
-             ON CONFLICT(peer_id) DO UPDATE SET state = excluded.state",
-            params![peer_id, PEER_PURGE_CONFIRMED],
-        )?;
-        tx.execute(
-            "UPDATE outgoing_queue SET error = ?2 WHERE peer_id = ?1 AND error IN (?3, ?4, ?5)",
-            params![
-                peer_id,
-                PEER_PURGE_CONFIRMED,
-                PEER_PURGE_PRE_RPC,
-                PEER_PURGE_INTERRUPTED,
-                PEER_PURGE_PENDING
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
-    })
+    crate::chats::with_db(db, |conn| confirm_peer_purge_in(conn, peer_id))
 }
 
-pub(crate) fn clear_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
-    crate::chats::with_db(db, |conn| {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM peer_purge_holds WHERE peer_id = ?1 AND state = ?2",
-            params![peer_id, PEER_PURGE_PRE_RPC],
-        )?;
-        tx.execute(
-            "UPDATE outgoing_queue SET error = NULL WHERE peer_id = ?1 AND error = ?2",
-            params![peer_id, PEER_PURGE_PRE_RPC],
-        )?;
-        tx.commit()?;
-        Ok(())
+pub(crate) async fn confirm_peer_purge_async(
+    db: &Db,
+    generation: crate::tg::SlotGenerationGuard,
+    peer_id: i64,
+) -> Result<(), UiError> {
+    let applied = crate::chats::with_db_async(db, move |conn| {
+        generation
+            .run_if_current(|| confirm_peer_purge_in(conn, peer_id))
+            .transpose()
     })
+    .await?;
+    applied.ok_or_else(|| UiError::new("ACCOUNT_GONE", "the account was logged out"))
+}
+
+fn clear_peer_purge_pending_in(conn: &mut rusqlite::Connection, peer_id: i64) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM peer_purge_holds WHERE peer_id = ?1 AND state = ?2",
+        params![peer_id, PEER_PURGE_PRE_RPC],
+    )?;
+    tx.execute(
+        "UPDATE outgoing_queue SET error = NULL WHERE peer_id = ?1 AND error = ?2",
+        params![peer_id, PEER_PURGE_PRE_RPC],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn clear_peer_purge_pending(db: &Db, peer_id: i64) -> Result<(), UiError> {
+    crate::chats::with_db(db, |conn| clear_peer_purge_pending_in(conn, peer_id))
+}
+
+pub(crate) async fn clear_peer_purge_pending_async(
+    db: &Db,
+    generation: crate::tg::SlotGenerationGuard,
+    peer_id: i64,
+) -> Result<(), UiError> {
+    let applied = crate::chats::with_db_async(db, move |conn| {
+        generation
+            .run_if_current(|| clear_peer_purge_pending_in(conn, peer_id))
+            .transpose()
+    })
+    .await?;
+    applied.ok_or_else(|| UiError::new("ACCOUNT_GONE", "the account was logged out"))
 }
 
 pub(crate) fn reconcile_peer_purge_pending(
@@ -532,7 +743,7 @@ pub(crate) fn reconcile_peer_purge_pending(
     // A live purge inserts into `suppressed` before writing PRE_RPC. Holding
     // `suppressed` across the reset guarantees no new PRE_RPC can appear
     // mid-reconcile, while sticky is read first (matching Drop lock order).
-    let mut live: HashSet<i64> = queue
+    let mut live: FxHashSet<i64> = queue
         .sticky_suppressed
         .lock()
         .map(|set| {
@@ -611,7 +822,7 @@ fn remove_for_peer(db: &Db, peer_id: i64) -> Result<(), UiError> {
     })
 }
 
-pub(crate) fn finalize_purged_peer(
+pub(crate) async fn finalize_purged_peer(
     tg: &Telegram,
     handles: &Handles,
     peer_id: i64,
@@ -620,9 +831,26 @@ pub(crate) fn finalize_purged_peer(
     let folder = tg.outbox_folder(handles);
     let mut topics: std::collections::BTreeSet<Option<i32>> = std::collections::BTreeSet::new();
     topics.insert(None);
+    let mut ids_to_remove = Vec::new();
     for (topic_id, ids) in purged {
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return;
+        }
         topics.insert(*topic_id);
-        discard_files(&folder, ids);
+        ids_to_remove.extend(ids.iter().copied());
+    }
+    if !ids_to_remove.is_empty() {
+        let generation_guard = tg.slot_generation_guard(&handles.slot, handles.generation);
+        let removed = tokio::task::spawn_blocking(move || {
+            generation_guard.run_if_current(|| discard_files(&folder, &ids_to_remove))
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if !removed {
+            return;
+        }
     }
     let events: Vec<_> = topics
         .into_iter()
@@ -632,7 +860,9 @@ pub(crate) fn finalize_purged_peer(
             messages: Vec::new(),
         })
         .collect();
-    handles.ui.send(events);
+    if tg.slot_is_current(&handles.slot, handles.generation) {
+        handles.ui.send(events);
+    }
 }
 
 #[allow(dead_code)]
@@ -656,8 +886,38 @@ pub(crate) fn purge_peer(
         .map(|j| (j.topic_id, j.staged_ids().to_vec()))
         .collect();
     let count = purged.len();
-    finalize_purged_peer(tg, handles, peer_id, &purged);
+    finalize_purged_peer_sync(tg, handles, peer_id, &purged);
     Ok(count)
+}
+
+#[allow(dead_code)]
+fn finalize_purged_peer_sync(
+    tg: &Telegram,
+    handles: &Handles,
+    peer_id: i64,
+    purged: &[(Option<i32>, Vec<i64>)],
+) {
+    let folder = tg.outbox_folder(handles);
+    let mut topics = std::collections::BTreeSet::new();
+    topics.insert(None);
+    for (topic_id, ids) in purged {
+        if !tg.slot_is_current(&handles.slot, handles.generation) {
+            return;
+        }
+        topics.insert(*topic_id);
+        discard_files(&folder, ids);
+    }
+    let events: Vec<_> = topics
+        .into_iter()
+        .map(|topic_id| UiEvent::OutgoingQueue {
+            peer_id,
+            topic_id,
+            messages: Vec::new(),
+        })
+        .collect();
+    if tg.slot_is_current(&handles.slot, handles.generation) {
+        handles.ui.send(events);
+    }
 }
 
 fn now() -> i64 {
@@ -685,19 +945,39 @@ fn parse_outbox_data_filename(name: &str) -> Option<u64> {
 /// `copy_staged_files` and `enqueue_batch` (or after DB removal before unlink) (#040).
 /// Must be called only while holding the account's staging write lock.
 fn reconcile_orphan_outbox_files(
-    db: &Db,
+    db: Db,
     folder: &Path,
     now: SystemTime,
+    current: impl Fn() -> bool,
 ) -> Result<usize, UiError> {
-    if !folder.is_dir() {
+    if !current() || !folder.is_dir() {
+        return Ok(0);
+    }
+    let entries = match std::fs::read_dir(folder) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    // The folder can stay empty between uploads. Peek before taking the DB
+    // lock and keep the first candidate for the same, single directory walk.
+    let mut candidates = entries
+        .enumerate()
+        .take_while(|(index, _)| *index == 0 || *index % 64 != 0 || current())
+        .filter_map(|(_, entry)| {
+            let entry = entry.ok()?;
+            let id = parse_outbox_data_filename(entry.file_name().to_str()?)?;
+            Some((entry, id))
+        })
+        .peekable();
+    if candidates.peek().is_none() {
         return Ok(0);
     }
     // Collect EVERY referenced random_id across all queued jobs (including failed ones).
     // Fail closed if any row cannot be parsed so we never delete live attachments.
-    let referenced: HashSet<u64> = crate::chats::with_db(db, |conn| {
+    let referenced: FxHashSet<u64> = crate::chats::with_db(&db, |conn| {
         let mut stmt = conn.prepare_cached("SELECT random_ids FROM outgoing_queue")?;
         let mut rows = stmt.query([])?;
-        let mut ids = HashSet::new();
+        let mut ids = FxHashSet::default();
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
             let parsed: Vec<i64> = serde_json::from_str(&raw).map_err(|err| {
@@ -713,34 +993,23 @@ fn reconcile_orphan_outbox_files(
         }
         Ok(ids)
     })?;
-
-    let entries = match std::fs::read_dir(folder) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err.into()),
-    };
+    // The staging guard protects this snapshot. Do not keep the account's DB
+    // file open for the walk, especially when logout removes it on Windows.
+    drop(db);
+    if !current() {
+        return Ok(0);
+    }
 
     let mut removed = 0usize;
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.file_type().is_file() {
+    for (entry, file_id) in candidates {
+        if referenced.contains(&file_id) {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let Some(file_id) = parse_outbox_data_filename(&name) else {
-            continue;
-        };
-        if referenced.contains(&file_id) {
+        if !meta.file_type().is_file() {
             continue;
         }
         let Ok(modified) = meta.modified() else {
@@ -753,6 +1022,9 @@ fn reconcile_orphan_outbox_files(
         if age < ORPHAN_GRACE {
             continue;
         }
+        if !current() {
+            break;
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => removed += 1,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -764,60 +1036,214 @@ fn reconcile_orphan_outbox_files(
     Ok(removed)
 }
 
+#[must_use]
+struct PendingCopies(Vec<std::path::PathBuf>);
+
+impl PendingCopies {
+    fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+/// Finalize staged attachment ownership on the same blocking worker that
+/// commits the corresponding queue row. If the IPC future is cancelled while
+/// SQLite is committing, `spawn_blocking` continues; keeping these values in
+/// that closure prevents `Drop` from deleting files that became durable.
+fn finish_pending_copies<T>(
+    result: Result<T, UiError>,
+    copies: PendingCopies,
+    staging_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+) -> Result<T, UiError> {
+    match result {
+        Ok(value) => {
+            copies.commit();
+            drop(staging_guard);
+            Ok(value)
+        }
+        Err(error) => {
+            drop(copies);
+            drop(staging_guard);
+            Err(error)
+        }
+    }
+}
+
+impl Drop for PendingCopies {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn copy_staged_files(
     folder: &Path,
     slot: &str,
+    generation: u64,
     ids: &[i64],
     staged: &[(String, u64)],
-) -> Result<(), UiError> {
+    current: impl Fn() -> bool,
+) -> Result<PendingCopies, UiError> {
     use std::fs::{self, File, OpenOptions};
-    if staged.is_empty() {
-        return Ok(());
+    use std::io::Read;
+    let ensure_current = || {
+        if current() {
+            Ok(())
+        } else {
+            Err(UiError::new("ACCOUNT_GONE", "the account was logged out"))
+        }
+    };
+    if ids.len() != staged.len() {
+        return Err(UiError::new("UPLOAD_FAILED", "attachment count mismatch"));
     }
+    if staged.is_empty() {
+        return Ok(PendingCopies(Vec::new()));
+    }
+    // Each group was validated separately. The staging namespace is shared
+    // by the entire submission, so a reused token would copy the last file twice.
+    let mut seen = FxHashSet::with_capacity_and_hasher(staged.len(), Default::default());
+    if staged.iter().any(|(token, _)| !seen.insert(token)) {
+        return Err(UiError::new("UPLOAD_FAILED", "duplicate staged file token"));
+    }
+    ensure_current()?;
     match fs::create_dir(folder) {
         Ok(()) => (),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => (),
         Err(error) => return Err(error.into()),
     }
-    let mut owned = Vec::with_capacity(ids.len());
-    let mut copy = || -> Result<(), UiError> {
-        for (&id, (token, expected_size)) in ids.iter().zip(staged) {
-            let mut source = File::open(actions::staging_path(slot, token)?)?;
-            if source.metadata()?.len() != *expected_size {
-                return Err(UiError::new(
-                    "UPLOAD_FAILED",
-                    "a staged file has an unexpected length",
-                ));
-            }
-            let path = outbox_file(folder, id);
-            let mut output = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)?;
-            owned.push(path);
-            if std::io::copy(&mut source, &mut output)? != *expected_size {
-                return Err(UiError::new(
-                    "UPLOAD_FAILED",
-                    "a staged file changed during copying",
-                ));
-            }
-            output.sync_all()?;
+    let mut owned = PendingCopies(Vec::with_capacity(ids.len()));
+    for (&id, (token, expected_size)) in ids.iter().zip(staged) {
+        ensure_current()?;
+        let mut source = File::open(actions::staging_path_for_generation(slot, token, generation)?)?;
+        if source.metadata()?.len() != *expected_size {
+            return Err(UiError::new(
+                "UPLOAD_FAILED",
+                "a staged file has an unexpected length",
+            ));
         }
-        Ok(())
-    };
-    let result = copy();
-    if result.is_err() {
-        for path in owned {
-            let _ = fs::remove_file(path);
+        let path = outbox_file(folder, id);
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        owned.0.push(path);
+        // Bound how much work can continue after logout during a large copy.
+        let changed = || UiError::new("UPLOAD_FAILED", "a staged file changed during copying");
+        let mut remaining = *expected_size;
+        while remaining > 0 {
+            let chunk = remaining.min(8 * 1024 * 1024);
+            if std::io::copy(&mut (&mut source).take(chunk), &mut output)? != chunk {
+                return Err(changed());
+            }
+            remaining -= chunk;
+            ensure_current()?;
         }
+        if source.metadata()?.len() != *expected_size {
+            return Err(changed());
+        }
+        output.sync_all()?;
     }
-    result
+    Ok(owned)
 }
 
 fn discard_files(folder: &Path, ids: &[i64]) {
     for &id in ids {
         let _ = std::fs::remove_file(outbox_file(folder, id));
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliveryStatus {
+    Ready,
+    Paused,
+    Aborted,
+}
+
+fn delivery_status(
+    conn: &rusqlite::Connection,
+    job_id: i64,
+    peer_id: i64,
+) -> rusqlite::Result<DeliveryStatus> {
+    let ready: Option<bool> = conn
+        .prepare_cached("SELECT error IS NULL FROM outgoing_queue WHERE id = ?1 AND peer_id = ?2")?
+        .query_row(params![job_id, peer_id], |row| row.get(0))
+        .optional()?;
+    let Some(ready) = ready else {
+        return Ok(DeliveryStatus::Aborted);
+    };
+    if !ready || peer_hold(conn, peer_id)?.is_some() {
+        return Ok(DeliveryStatus::Paused);
+    }
+    Ok(DeliveryStatus::Ready)
+}
+
+fn delivery_status_result(status: DeliveryStatus) -> Result<(), UiError> {
+    match status {
+        DeliveryStatus::Ready => Ok(()),
+        DeliveryStatus::Paused => {
+            Err(UiError::new("OUTBOX_PAUSED", "outgoing job is on hold"))
+        }
+        DeliveryStatus::Aborted => {
+            Err(UiError::new("OUTBOX_ABORTED", "outgoing job was cancelled"))
+        }
+    }
+}
+
+/// Run the delivery guard off the Tokio worker. The queue row and durable
+/// peer hold are read under the same SQLite connection, preserving the
+/// decision from delivery status and peer holds without blocking async delivery.
+async fn check_delivery_async(db: &Db, job: &Job) -> Result<(), UiError> {
+    let id = job.id;
+    let peer_id = job.peer_id;
+    let status = crate::chats::with_db_async(db, move |conn| {
+        delivery_status(conn, id, peer_id)
+    })
+    .await?;
+    delivery_status_result(status)
+}
+
+/// Check the entire persisted album before the first upload. A missing or
+/// truncated later member must leave the rest available for a manual retry.
+async fn check_attachments(folder: &Path, job: &Job) -> Result<(), UiError> {
+    let Payload::Files { files, .. } = &job.payload else {
+        return Ok(());
+    };
+    if job.random_ids.len() != files.len() || !(1..=10).contains(&files.len()) {
+        return Err(UiError::new("OUTBOX_INVALID", "invalid queued attachment count"));
+    }
+    let unavailable = || UiError::new("UPLOAD_FAILED", "a queued attachment is missing or changed");
+    for (file, &id) in files.iter().zip(&job.random_ids) {
+        let metadata = tokio::fs::symlink_metadata(outbox_file(folder, id))
+            .await
+            .map_err(|_| unavailable())?;
+        if !metadata.is_file() || metadata.len() != file.size || file.size == 0 {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+const VOICE_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// A recording may be truncated or replaced while offline. Bound the read
+/// independently of the stat and verify its exact length before transcoding.
+async fn read_queued_voice(path: &Path, size: u64) -> Result<Vec<u8>, UiError> {
+    use tokio::io::AsyncReadExt;
+    let invalid = || UiError::new("OUTBOX_INVALID", "the queued recording is missing or changed");
+    if !(1..=VOICE_LIMIT).contains(&size) {
+        return Err(invalid());
+    }
+    let metadata = tokio::fs::symlink_metadata(path).await.map_err(|_| invalid())?;
+    if !metadata.is_file() || metadata.len() != size {
+        return Err(invalid());
+    }
+    let file = tokio::fs::File::open(path).await?;
+    let mut recording = Vec::with_capacity((size + 1) as usize);
+    file.take(size + 1).read_to_end(&mut recording).await?;
+    if recording.len() as u64 != size {
+        return Err(invalid());
+    }
+    Ok(recording)
 }
 
 async fn deliver(
@@ -830,9 +1256,7 @@ async fn deliver(
     if queue.is_suppressed(&handles.slot, handles.generation, job.peer_id) {
         return Err(UiError::new("OUTBOX_PAUSED", "peer operation in progress"));
     }
-    if get(&handles.db, job.id)?.is_none() {
-        return Err(UiError::new("OUTBOX_ABORTED", "outgoing job was cancelled"));
-    }
+    check_delivery_async(&handles.db, job).await?;
     let invalid = || UiError::new("OUTBOX_INVALID", "the queued message is invalid");
     let replay = Replay {
         random_id: *job.random_ids.first().ok_or_else(invalid)?,
@@ -840,7 +1264,7 @@ async fn deliver(
     };
     check_replay(tg, handles, Some(replay))?;
     match &job.payload {
-        Payload::Text { body, silent } => {
+        Payload::Text { body, silent, link_preview } => {
             let (text, entities) = chats::prepare_text(body)?;
             Ok(vec![
                 chats::send_prepared_text(
@@ -855,6 +1279,7 @@ async fn deliver(
                     job.topic_id,
                     None,
                     Some(replay),
+                    link_preview.clone(),
                 )
                 .await?,
             ])
@@ -874,14 +1299,14 @@ async fn deliver(
                     job.topic_id,
                     Some(rich),
                     Some(replay),
+                    None,
                 )
                 .await?,
             ])
         }
         Payload::Files { caption, files } => {
-            if job.random_ids.len() != files.len() {
-                return Err(invalid());
-            }
+            check_attachments(folder, job).await?;
+            check_replay(tg, handles, Some(replay))?;
             if let [file] = files.as_slice() {
                 let path = outbox_file(folder, replay.random_id);
                 let file_data = actions::OutgoingFile {
@@ -936,17 +1361,14 @@ async fn deliver(
         }
         Payload::Voice { size } => {
             let path = outbox_file(folder, replay.random_id);
-            if *size > 32 * 1024 * 1024 || tokio::fs::metadata(&path).await?.len() != *size {
-                return Err(invalid());
-            }
-            let recording = tokio::fs::read(path).await?;
+            let recording = read_queued_voice(&path, *size).await?;
             Ok(vec![
                 actions::send_voice_with_replay(
                     tg,
                     &handles.slot,
                     job.peer_id,
                     job.reply_to,
-                    &recording,
+                    recording.into(),
                     job.topic_id,
                     Some(replay),
                 )
@@ -962,6 +1384,7 @@ type PeerKey = (String, u64, i64);
 #[derive(Default)]
 pub(crate) struct Queue {
     active: Mutex<HashMap<Account, i64>>,
+    lightweight_streak: Mutex<HashMap<Account, u8>>,
     suppressed: Mutex<HashMap<PeerKey, usize>>,
     sticky_suppressed: Mutex<HashSet<PeerKey>>,
     pub(crate) peer_epoch: Mutex<HashMap<PeerKey, u64>>,
@@ -1125,24 +1548,55 @@ impl Queue {
         peers
     }
 
-    fn claim(
+    async fn claim(
         &self,
         handles: &Handles,
         only: Option<i64>,
     ) -> Result<Option<(Job, Lease<'_>)>, UiError> {
         let account = (handles.slot.clone(), handles.generation);
         let blocked = self.blocked_peers(&handles.slot, handles.generation);
-        let mut active = self.active.lock().map_err(UiError::internal)?;
-        if active.contains_key(&account) {
-            return Ok(None);
+        {
+            let active = self.active.lock().map_err(UiError::internal)?;
+            if active.contains_key(&account) {
+                return Ok(None);
+            }
         }
-        let job = next_ready_filtered(&handles.db, now(), &blocked)?;
+        let prefer_oldest_fifo = self
+            .lightweight_streak
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&account).copied())
+            .unwrap_or(0)
+            >= MAX_LIGHTWEIGHT_STREAK;
+        let job = next_ready_with_fairness_async(
+            &handles.db,
+            now(),
+            blocked,
+            prefer_oldest_fifo,
+        )
+        .await?;
         let Some(job) = job.filter(|job| {
             only.is_none_or(|id| job.id == id)
                 && !self.is_suppressed(&handles.slot, handles.generation, job.peer_id)
         }) else {
             return Ok(None);
         };
+        // Several slot workers can race after the asynchronous DB read. Only
+        // one may mark the account active; the other drops its duplicate claim.
+        let mut active = self.active.lock().map_err(UiError::internal)?;
+        if active.contains_key(&account)
+            || self.is_suppressed(&handles.slot, handles.generation, job.peer_id)
+        {
+            return Ok(None);
+        }
+        if let Ok(mut streaks) = self.lightweight_streak.lock() {
+            if job.delivery_class() == 0 && !prefer_oldest_fifo {
+                let count = streaks.entry(account.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            } else {
+                streaks.insert(account.clone(), 0);
+            }
+        }
         active.insert(account.clone(), job.id);
         Ok(Some((
             job,
@@ -1191,7 +1645,7 @@ async fn process(
     handles: &Handles,
     only: Option<i64>,
 ) -> Result<Option<Vec<MessageRow>>, UiError> {
-    let Some((job, lease)) = queue.claim(handles, only)? else {
+    let Some((job, lease)) = queue.claim(handles, only).await? else {
         return Ok(None);
     };
     let peer_lock = queue.peer_lock(&handles.slot, handles.generation, job.peer_id);
@@ -1217,22 +1671,38 @@ async fn process(
             "outgoing delivery timed out waiting for peer lock",
         ))
     };
+    if delivery.as_ref().is_err_and(|err| matches!(err.code.as_str(), "NETWORK" | "TIMEOUT")) {
+        tg.net.proxy_health.reset();
+    }
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Ok(None);
     }
-    let rows = settle_delivery(&handles.db, &folder, &job, delivery, now())?;
-    drop(_peer_guard);
+    let generation_guard = tg.slot_generation_guard(&handles.slot, handles.generation);
+    let rows = {
+        let db = handles.db.clone();
+        let folder = folder.clone();
+        let job_bg = job.clone();
+        tokio::task::spawn_blocking(move || {
+            generation_guard.run_if_current(|| {
+                settle_delivery(&db, &folder, &job_bg, delivery, now())
+            })
+        })
+        .await
+        .map_err(UiError::internal)?
+    };
+    let Some(rows) = rows else {
+        return Ok(None);
+    };
+    // Release the sending flag before notifying the UI, but serialize this
+    // notification with purge notifications for the same peer.
     drop(lease);
-    publish(
-        handles,
-        &job,
-        if only.is_none() {
-            rows.clone().unwrap_or_default()
-        } else {
-            Vec::new()
-        },
-    );
-    Ok(rows)
+    if _peer_guard.is_some() {
+        // The initiating pane can disappear before its IPC receipt arrives.
+        // Every mounted pane still needs the confirmed rows and final queue state.
+        publish(handles, &job, rows.as_ref().ok().and_then(Option::as_ref).cloned().unwrap_or_default());
+    }
+    drop(_peer_guard);
+    rows
 }
 
 fn settle_delivery(
@@ -1252,7 +1722,27 @@ fn settle_delivery(
         Ok(mut rows) => {
             // Telegram may acknowledge without providing a message ID. The
             // live stream will show the real row, so avoid a second local copy.
-            rows.retain(|row| row.id > 0);
+            rows.retain(|row| row.id > 0 && row.peer_id == job.peer_id);
+            // Each sender caches the echo before awaiting read receipts. During
+            // that await a live edit or deletion may already have superseded it.
+            if !rows.is_empty() {
+                crate::chats::with_db(db, |conn| {
+                    rows.retain_mut(|row| {
+                        match crate::store::chats::get_message_checked(conn, row.peer_id, row.id) {
+                            Ok(Some(current)) if !current.deleted => {
+                                *row = current;
+                                true
+                            }
+                            Ok(_) => false,
+                            Err(err) => {
+                                tracing::warn!("outbox confirmation lookup failed: {err}");
+                                false
+                            }
+                        }
+                    });
+                    Ok(())
+                })?;
+            }
             remove(db, job.id)?;
             discard_files(folder, job.staged_ids());
             Some(rows)
@@ -1315,6 +1805,7 @@ pub(crate) async fn outgoing_staging_generation(
 ) -> Result<String, UiError> {
     ensure_main_window(&window)?;
     let handles = tg.handles_for(&slot).await?;
+    tg.ensure_send_current(&handles)?;
     let Some(pid) = peer_id else {
         return Err(UiError::new(
             "PEER_REQUIRED",
@@ -1340,6 +1831,7 @@ pub(crate) async fn submit_outgoing(
     ensure_main_window(&window)?;
     crate::forum::validate_optional_topic(peer_id, topic_id)?;
     let handles = tg.handles_for(&slot).await?;
+    tg.ensure_send_current(&handles)?;
     let is_media = matches!(
         &submission,
         Submission::Files { .. } | Submission::FileGroups { .. } | Submission::Voice { .. }
@@ -1385,53 +1877,61 @@ pub(crate) async fn submit_outgoing(
             payload,
         });
     }
-    let folder = tg.outbox_folder(&handles);
-    let staging_lock = queue.staging_lock(&handles.slot, handles.generation);
-    let _staging_guard = if !staged.is_empty() {
-        Some(staging_lock.clone().read_owned().await)
+    let (copies, staging_guard) = if staged.is_empty() {
+        (PendingCopies(Vec::new()), None)
     } else {
-        None
-    };
-    if !staged.is_empty() {
-        let (folder, slot, ids, staged) = (
-            folder.clone(),
-            slot.clone(),
-            staged_ids.clone(),
-            staged.clone(),
-        );
-        let blocking_guard = staging_lock.read_owned().await;
+        let guard = queue.staging_lock(&handles.slot, handles.generation).read_owned().await;
+        let app = window.app_handle().clone();
+        let generation = handles.generation;
+        let folder = tg.outbox_folder(&handles);
+        let slot = slot.clone();
+        let staged = staged.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let _guard = blocking_guard;
-            copy_staged_files(&folder, &slot, &ids, &staged)
+            // Keep the guard through the copy even if the IPC task is cancelled,
+            // then transfer it to the DB commit worker before releasing it.
+            let tg = app.state::<Telegram>();
+            let current = || tg.slot_is_current(&slot, generation);
+            copy_staged_files(&folder, &slot, generation, &staged_ids, &staged, current)
+                .map(|copies| (copies, Some(guard)))
         })
         .await
-        .map_err(UiError::internal)??;
-    }
+        .map_err(UiError::internal)??
+    };
     let ids = {
-        let epochs = queue.peer_epoch.lock().map_err(UiError::internal)?;
-        let current_epoch = epochs
-            .get(&(handles.slot.clone(), handles.generation, peer_id))
-            .copied()
-            .unwrap_or(0);
-        if queue.is_suppressed(&handles.slot, handles.generation, peer_id)
-            || current_epoch != initial_epoch
-        {
-            Err(UiError::new("CHAT_DELETED", "the chat was deleted or cleared"))
-        } else if tg.slot_is_current(&handles.slot, handles.generation) {
-            enqueue_batch(&handles.db, peer_id, topic_id, &pending, now())
-        } else {
-            Err(UiError::new("ACCOUNT_GONE", "the account was logged out"))
-        }
+        let app_bg = window.app_handle().clone();
+        let db = handles.db.clone();
+        let slot_bg = handles.slot.clone();
+        let generation = handles.generation;
+        let handles_bg = handles.clone();
+        let pending_copies = copies;
+        let staging_guard = staging_guard;
+        tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let queue = app_bg.state::<Queue>();
+                let tg = app_bg.state::<Telegram>();
+                let epochs = queue.peer_epoch.lock().map_err(UiError::internal)?;
+                let current_epoch = epochs
+                    .get(&(slot_bg.clone(), generation, peer_id))
+                    .copied()
+                    .unwrap_or(0);
+                if queue.is_suppressed(&slot_bg, generation, peer_id)
+                    || current_epoch != initial_epoch
+                {
+                    Err(UiError::new("CHAT_DELETED", "the chat was deleted or cleared"))
+                } else {
+                    tg.ensure_send_current(&handles_bg)?;
+                    enqueue_batch(&db, peer_id, topic_id, &pending, now())
+                }
+            })();
+            finish_pending_copies(result, pending_copies, staging_guard)
+        })
+        .await
+        .map_err(UiError::internal)?
     };
-    let mut ids = match ids {
-        Ok(ids) => ids.into_iter(),
-        Err(error) => {
-            discard_files(&folder, &staged_ids);
-            return Err(error);
-        }
-    };
+    let ids = ids?;
+    let mut ids = ids.into_iter();
     for (token, _) in &staged {
-        actions::discard_staged(&slot, token);
+        actions::discard_staged(&slot, token).await;
     }
     if ids.len() > 1 {
         // All groups are durable now. The worker can send them even if the
@@ -1475,11 +1975,17 @@ pub(crate) async fn outgoing_queue(
 ) -> Result<Vec<QueueEntry>, UiError> {
     ensure_main_window(&window)?;
     let handles = tg.handles_for(&slot).await?;
-    let active = queue.active.lock().map_err(UiError::internal)?;
-    let sending = active
-        .get(&(handles.slot.clone(), handles.generation))
-        .copied();
-    Ok(list(&handles.db, peer_id, topic_id)?
+    let sending = {
+        let active = queue.active.lock().map_err(UiError::internal)?;
+        active
+            .get(&(handles.slot.clone(), handles.generation))
+            .copied()
+    };
+    let db = handles.db.clone();
+    let jobs = tokio::task::spawn_blocking(move || list(&db, peer_id, topic_id))
+        .await
+        .map_err(UiError::internal)??;
+    Ok(jobs
         .into_iter()
         .map(|job| QueueEntry {
             id: job.id,
@@ -1509,36 +2015,72 @@ pub(crate) async fn change_outgoing(
 ) -> Result<(), UiError> {
     ensure_main_window(&window)?;
     let handles = tg.handles_for(&slot).await?;
-    let active = queue.active.lock().map_err(UiError::internal)?;
-    if active.get(&(handles.slot.clone(), handles.generation)) == Some(&id) {
-        return Err(UiError::new("OUTBOX_SENDING", "Сообщение уже отправляется"));
-    }
-    let Some(job) = get(&handles.db, id)? else {
+    let app_bg = window.app_handle().clone();
+    let handles_bg = handles.clone();
+    let job = tokio::task::spawn_blocking(move || -> Result<Option<Job>, UiError> {
+        let queue = app_bg.state::<Queue>();
+        let tg = app_bg.state::<Telegram>();
+        let active = queue.active.lock().map_err(UiError::internal)?;
+        if active.get(&(handles_bg.slot.clone(), handles_bg.generation)) == Some(&id) {
+            return Err(UiError::new("OUTBOX_SENDING", "Сообщение уже отправляется"));
+        }
+        let Some(job) = get(&handles_bg.db, id)? else {
+            return Ok(None);
+        };
+        if !tg.slot_is_current(&handles_bg.slot, handles_bg.generation) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+        }
+        if cancel {
+            cancel_job(&handles_bg.db, id)?;
+            // A corrupt record may point at another job’s attachment. The orphan
+            // sweep checks all remaining references before unlinking these files.
+            if job.error.as_deref() != Some("CORRUPT_ROW")
+                && tg.slot_is_current(&handles_bg.slot, handles_bg.generation)
+            {
+                discard_files(&tg.outbox_folder(&handles_bg), job.staged_ids());
+            }
+        } else {
+            if job.error.as_deref().is_some_and(|e| {
+                e.starts_with("CORRUPT_ROW") || e.starts_with("PEER_PURGE_")
+            }) {
+                return Err(UiError::new(
+                    "OUTBOX_NOT_RETRYABLE",
+                    "Сообщение нельзя отправить повторно: удалите его из очереди",
+                ));
+            }
+            retry(&handles_bg.db, id, now())?;
+        }
+        drop(active);
+        Ok(Some(job))
+    })
+    .await
+    .map_err(UiError::internal)??;
+    let Some(job) = job else {
         return Ok(());
     };
-    if cancel {
-        cancel_job(&handles.db, id)?;
-        discard_files(&tg.outbox_folder(&handles), job.staged_ids());
-    } else {
-        if job.error.as_deref().is_some_and(|e| {
-            e.starts_with("CORRUPT_ROW") || e.starts_with("PEER_PURGE_")
-        }) {
-            return Err(UiError::new(
-                "OUTBOX_NOT_RETRYABLE",
-                "Сообщение нельзя отправить повторно: удалите его из очереди",
-            ));
-        }
-        retry(&handles.db, id, now())?;
-    }
-    drop(active);
     publish(&handles, &job, Vec::new());
     queue.wake.notify_one();
     Ok(())
 }
 
+/// Reserve the pass only when no files are being staged. A corrupt queue row
+/// or an unreadable directory must not cause another full scan on every send.
+fn claim_orphan_sweep(
+    queue: &Queue,
+    key: &Account,
+    last: &mut HashMap<Account, std::time::Instant>,
+) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    const INTERVAL: Duration = Duration::from_secs(60);
+    if last.get(key).is_some_and(|prev| prev.elapsed() < INTERVAL) {
+        return None;
+    }
+    let guard = queue.staging_lock(&key.0, key.1).try_write_owned().ok()?;
+    last.insert(key.clone(), std::time::Instant::now());
+    Some(guard)
+}
+
 pub(crate) async fn work(app: tauri::AppHandle) {
     const MAX_CONCURRENT_SLOTS: usize = 4;
-    const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
     let tg = app.state::<Telegram>();
     let queue = app.state::<Queue>();
     let tg_ref: &Telegram = &tg;
@@ -1555,7 +2097,9 @@ pub(crate) async fn work(app: tauri::AppHandle) {
         std::pin::Pin<Box<dyn std::future::Future<Output = (String, bool)> + Send + '_>>,
     > = FuturesUnordered::new();
 
-    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    // The startup pass is already requested. Avoid an immediate second tick.
+    let period = Duration::from_secs(3);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let notified = queue_ref.wake.notified();
     tokio::pin!(notified);
@@ -1566,7 +2110,7 @@ pub(crate) async fn work(app: tauri::AppHandle) {
         // or 3s periodic tick) — never immediately re-scan after an empty pass!
         if scan_requested {
             scan_requested = false;
-            let mut slots: Vec<String> = tg_ref.ready_outbox_slots().await.into_iter().collect();
+            let mut slots = tg_ref.ready_outbox_slots().await;
             if !slots.is_empty() {
                 let shift = cursor % slots.len();
                 slots.rotate_left(shift);
@@ -1595,12 +2139,18 @@ pub(crate) async fn work(app: tauri::AppHandle) {
                 continue;
             }
             if !reconciled.contains(&key) {
-                match reconcile_peer_purge_pending(
-                    &handles.db,
-                    queue_ref,
-                    &handles.slot,
-                    handles.generation,
-                ) {
+                let db_bg = handles.db.clone();
+                let app_bg = app.clone();
+                let slot_bg = handles.slot.clone();
+                let gen_bg = handles.generation;
+                let res = tokio::task::spawn_blocking(move || {
+                    let queue = app_bg.state::<Queue>();
+                    reconcile_peer_purge_pending(&db_bg, &queue, &slot_bg, gen_bg)
+                })
+                .await
+                .map_err(UiError::internal)
+                .and_then(|r| r);
+                match res {
                     Ok(()) => {
                         reconciled.insert(key.clone());
                     }
@@ -1609,26 +2159,24 @@ pub(crate) async fn work(app: tauri::AppHandle) {
                     }
                 }
             }
-            // #040: Startup + periodic orphan `.data` cleanup under non-blocking write lease.
-            let due_sweep = last_orphan_sweep
-                .get(&key)
-                .is_none_or(|prev| prev.elapsed() >= ORPHAN_SWEEP_INTERVAL);
-            if due_sweep {
-                let lock = queue_ref.staging_lock(&handles.slot, handles.generation);
-                if let Ok(_write_guard) = lock.try_write_owned() {
-                    if tg_ref.slot_is_current(&handles.slot, handles.generation) {
-                        let folder = tg_ref.outbox_folder(&handles);
-                        if let Err(err) = reconcile_orphan_outbox_files(&handles.db, &folder, SystemTime::now()) {
-                            tracing::warn!(slot = %handles.slot, "outbox orphan cleanup failed: {}", err.message);
-                        } else {
-                            last_orphan_sweep.insert(key, std::time::Instant::now());
-                        }
+            if let Some(guard) = claim_orphan_sweep(queue_ref, &key, &mut last_orphan_sweep) {
+                // Move both the DB snapshot and filesystem walk off the async
+                // sender. The staging guard stays with the worker until it exits.
+                let db = handles.db.clone();
+                let folder = tg_ref.outbox_folder(&handles);
+                let worker_app = app.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let tg = worker_app.state::<Telegram>();
+                    let current = || tg.slot_is_current(&key.0, key.1);
+                    if let Err(err) = reconcile_orphan_outbox_files(db, &folder, SystemTime::now(), current) {
+                        tracing::warn!(slot = %key.0, "outbox orphan cleanup failed: {}", err.message);
                     }
-                }
+                });
             }
             running.push(Box::pin(async move {
                 let progressed = matches!(process(tg_ref, queue_ref, &handles, None).await, Ok(Some(_)));
-                (handles.slot.clone(), progressed)
+                (handles.slot, progressed)
             }));
         }
         tokio::select! {
@@ -1658,10 +2206,46 @@ mod tests {
     use super::*;
     use crate::store::chats as cache;
 
+    #[test]
+    fn preview_choices_survive_queue_serialization_and_legacy_rows_still_load() {
+        let legacy: Payload = serde_json::from_str(r#"{"kind":"text","body":"old","silent":false}"#).unwrap();
+        assert!(matches!(legacy, Payload::Text { link_preview: None, .. }));
+        let payload = Payload::Text { body: "https://example.com".into(), silent: true,
+            link_preview: Some(crate::link_preview::LinkPreviewOptions {
+                url: "https://example.com".into(), disabled: true, above_text: true, media_size: "small".into(),
+            }) };
+        let restored: Payload = serde_json::from_str(&serde_json::to_string(&payload).unwrap()).unwrap();
+        let Payload::Text { link_preview: Some(options), .. } = restored else { panic!("lost preview choices") };
+        assert!(options.disabled && options.above_text);
+        assert_eq!(options.media_size, "small");
+    }
+
+    #[test]
+    fn delivery_timeout_reserves_more_time_for_files_and_voice() {
+        let rich = Payload::Rich { markdown: "**hi**".into() };
+        let files = Payload::Files {
+            caption: "hi".into(),
+            files: vec![Attachment {
+                token: "test".into(),
+                name: "note.txt".into(),
+                size: 2,
+                as_photo: false,
+                video: String::new(),
+            }],
+        };
+        for payload in [text("hi"), rich] {
+            assert_eq!(delivery_timeout(&payload), Duration::from_secs(60));
+        }
+        for payload in [files, Payload::Voice { size: 2 }] {
+            assert_eq!(delivery_timeout(&payload), Duration::from_secs(300));
+        }
+    }
+
     fn text(body: &str) -> Payload {
         Payload::Text {
             body: body.into(),
             silent: false,
+            link_preview: None,
         }
     }
 
@@ -1683,7 +2267,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "project_alpha-outbox-{}-{}.db",
             std::process::id(),
-            actions::generate_random_ids(1)[0]
+            actions::generate_random_id()
         ));
         let db = crate::store::open(&path).unwrap();
         let first = enqueue(
@@ -1727,6 +2311,118 @@ mod tests {
     }
 
     #[test]
+    fn same_session_rejected_purge_retry_does_not_release_an_ambiguous_first_attempt() {
+        for legacy in [false, true] {
+            let db = crate::store::open(":memory:").unwrap();
+            let held = enqueue(&db, 10, None, None, &[22], &text("held"), 10).unwrap();
+            let other = enqueue(&db, 20, None, None, &[23], &text("other"), 10).unwrap();
+            mark_peer_purge_pending(&db, 10).unwrap();
+            if legacy {
+                db.lock().unwrap().execute("DELETE FROM peer_purge_holds", []).unwrap();
+            }
+            // A timeout or a cancelled future left the first outcome unknown.
+            // Only the second RPC is known to have been rejected.
+            mark_peer_purge_pending(&db, 10).unwrap();
+            clear_peer_purge_pending(&db, 10).unwrap();
+            assert_eq!(next_ready(&db, 11).unwrap().unwrap().id, other);
+            assert_eq!(get(&db, held).unwrap().unwrap().error.as_deref(), Some(PEER_PURGE_INTERRUPTED));
+            assert_eq!(retry(&db, held, 11).unwrap_err().code, "OUTBOX_NOT_RETRYABLE");
+            // A later successful purge can still finish the cleanup.
+            confirm_peer_purge(&db, 10).unwrap();
+            remove_for_peer(&db, 10).unwrap();
+            assert!(get(&db, held).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn already_claimed_delivery_rechecks_the_hold_after_waiting_for_the_chat() {
+        let db = crate::store::open(":memory:").unwrap();
+        let id = enqueue(&db, 10, None, None, &[24], &text("held"), 10).unwrap();
+        let claimed = next_ready(&db, 11).unwrap().unwrap();
+        // The worker picked the row just before the purge acquired the peer
+        // lock. PRE_RPC remains durable after the live guard drops on timeout.
+        let queue = Queue::default();
+        let guard = queue.suppress_peer("slot", 1, 10);
+        mark_peer_purge_pending(&db, 10).unwrap();
+        drop(guard);
+        assert!(!queue.is_suppressed("slot", 1, 10));
+        assert_eq!(check_delivery_async(&db, &claimed).await.unwrap_err().code, "OUTBOX_PAUSED");
+        // Check the peer-level hold even if the legacy per-row marker is absent.
+        db.lock().unwrap().execute("UPDATE outgoing_queue SET error = NULL WHERE id = ?1", [id]).unwrap();
+        assert_eq!(check_delivery_async(&db, &claimed).await.unwrap_err().code, "OUTBOX_PAUSED");
+        clear_peer_purge_pending(&db, 10).unwrap();
+        check_delivery_async(&db, &claimed).await.unwrap();
+        fail(&db, id, "CHAT_WRITE_FORBIDDEN").unwrap();
+        assert_eq!(check_delivery_async(&db, &claimed).await.unwrap_err().code, "OUTBOX_PAUSED");
+        cancel_job(&db, id).unwrap();
+        assert_eq!(check_delivery_async(&db, &claimed).await.unwrap_err().code, "OUTBOX_ABORTED");
+    }
+
+    #[test]
+    fn retry_is_conditional_on_a_current_terminal_failure_without_a_purge_hold() {
+        let db = crate::store::open(":memory:").unwrap();
+        let id = enqueue(&db, 10, None, None, &[101], &text("first"), 100).unwrap();
+        fail(&db, id, "CHAT_WRITE_FORBIDDEN").unwrap();
+        retry(&db, id, 101).unwrap();
+        defer(&db, id, 900).unwrap();
+        // A delayed second click must not cancel a new server backoff.
+        retry(&db, id, 102).unwrap();
+        assert!(next_ready(&db, 102).unwrap().is_none());
+        assert_eq!(next_ready(&db, 900).unwrap().unwrap().id, id);
+        fail(&db, id, "CHAT_WRITE_FORBIDDEN").unwrap();
+        mark_peer_purge_pending(&db, 10).unwrap();
+        assert_eq!(retry(&db, id, 103).unwrap_err().code, "OUTBOX_NOT_RETRYABLE");
+        clear_peer_purge_pending(&db, 10).unwrap();
+        assert!(next_ready(&db, 900).unwrap().is_none());
+        assert_eq!(get(&db, id).unwrap().unwrap().error.as_deref(), Some("CHAT_WRITE_FORBIDDEN"));
+    }
+
+    #[test]
+    fn legacy_purge_before_startup_reconciliation_does_not_swallow_a_new_draft() {
+        let db = crate::store::open(":memory:").unwrap();
+        let id = enqueue(&db, 10, None, None, &[101], &text("legacy"), 100).unwrap();
+        fail(&db, id, PEER_PURGE_INTERRUPTED).unwrap();
+        let draft = [NewJob { reply_to: None, ids: vec![102], payload: text("draft") }];
+        assert_eq!(enqueue_batch(&db, 10, None, &draft, 100).unwrap_err().code, "OUTBOX_NOT_RETRYABLE");
+        assert_eq!(list(&db, 10, None).unwrap().len(), 1);
+        assert!(enqueue_batch(&db, 20, None, &draft, 100).is_ok());
+    }
+
+    #[test]
+    fn legacy_purge_cancellation_before_reconcile_keeps_the_chat_on_hold() {
+        for state in [PEER_PURGE_PRE_RPC, PEER_PURGE_PENDING, PEER_PURGE_CONFIRMED, PEER_PURGE_INTERRUPTED] {
+            let db = crate::store::open(":memory:").unwrap();
+            let held = enqueue(&db, 10, None, None, &[1], &text("old"), 10).unwrap();
+            let failed = enqueue(&db, 10, Some(2), None, &[2], &text("manual"), 10).unwrap();
+            fail(&db, held, state).unwrap();
+            fail(&db, failed, "CHAT_WRITE_FORBIDDEN").unwrap();
+            // A legacy row can be removed from a visible queue before the worker starts.
+            cancel_job(&db, held).unwrap();
+            assert!(get(&db, held).unwrap().is_none());
+            assert_eq!(retry(&db, failed, 11).unwrap_err().code, "OUTBOX_NOT_RETRYABLE");
+            reconcile_peer_purge_pending(&db, &Queue::default(), "slot", 1).unwrap();
+            cancel_job(&db, failed).unwrap();
+            let batch = [NewJob { reply_to: None, ids: vec![3], payload: text("draft") }];
+            assert!(enqueue_batch(&db, 10, None, &batch, 12).is_err());
+            assert!(enqueue_batch(&db, 20, None, &batch, 12).is_ok());
+            remove_for_peer(&db, 10).unwrap();
+            assert!(enqueue_batch(&db, 10, None, &batch, 12).is_ok());
+        }
+    }
+
+    #[test]
+    fn legacy_purge_is_visible_on_other_topics_before_reconcile() {
+        let db = crate::store::open(":memory:").unwrap();
+        let held = enqueue(&db, 10, Some(3), None, &[1], &text("old"), 10).unwrap();
+        let failed = enqueue(&db, 10, Some(4), None, &[2], &text("manual"), 10).unwrap();
+        fail(&db, held, PEER_PURGE_INTERRUPTED).unwrap();
+        fail(&db, failed, "CHAT_WRITE_FORBIDDEN").unwrap();
+        let jobs = list(&db, 10, Some(4)).unwrap();
+        assert_eq!(jobs[0].error.as_deref(), Some(PEER_PURGE_INTERRUPTED));
+        assert_eq!(get(&db, failed).unwrap().unwrap().error.as_deref(), Some("CHAT_WRITE_FORBIDDEN"));
+    }
+
+    #[test]
     fn terminal_failure_waits_for_explicit_retry_and_can_be_removed() {
         let db = crate::store::open(":memory:").unwrap();
         let first = enqueue(&db, 51, None, None, &[111], &text("first"), 100).unwrap();
@@ -1741,6 +2437,25 @@ mod tests {
         assert_eq!(next_ready(&db, 101).unwrap().unwrap().id, first);
         remove(&db, first).unwrap();
         assert_eq!(next_ready(&db, 101).unwrap().unwrap().id, second);
+    }
+
+    #[test]
+    fn outbox_restarted_purge_blocks_new_submissions_and_reports_held_failures() {
+        let db = crate::store::open(":memory:").unwrap();
+        let old = enqueue(&db, 10, None, None, &[111], &text("old"), 100).unwrap();
+        fail(&db, old, "CHAT_WRITE_FORBIDDEN").unwrap();
+        mark_peer_purge_pending(&db, 10).unwrap();
+        reconcile_peer_purge_pending(&db, &Queue::default(), "slot", 2).unwrap();
+        let pending = [NewJob { reply_to: None, ids: vec![112], payload: text("draft") }];
+        assert_eq!(enqueue_batch(&db, 10, None, &pending, 101).unwrap_err().code, "OUTBOX_NOT_RETRYABLE");
+        let listed = list(&db, 10, None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].error.as_deref(), Some(PEER_PURGE_INTERRUPTED));
+        assert_eq!(get(&db, old).unwrap().unwrap().error.as_deref(), Some("CHAT_WRITE_FORBIDDEN"));
+        cancel_job(&db, old).unwrap();
+        assert!(enqueue_batch(&db, 10, None, &pending, 103).is_err());
+        assert!(enqueue_batch(&db, 20, None, &pending, 103).is_ok());
+        assert_eq!(next_ready(&db, 104).unwrap().unwrap().peer_id, 20);
     }
 
     #[test]
@@ -1779,12 +2494,84 @@ mod tests {
         );
     }
 
-    #[test]
-    fn staged_attachment_bytes_survive_reopen_and_partial_copy_is_rolled_back() {
+    #[tokio::test]
+    async fn queued_voice_rechecks_file_type_size_and_exact_bytes() {
+        let folder = std::env::temp_dir().join(format!("project-alpha-voice-{}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = outbox_file(&folder, 12);
+        assert!(read_queued_voice(&path, 4).await.is_err());
+        assert!(read_queued_voice(&folder, 4).await.is_err());
+        std::fs::write(&path, b"test").unwrap();
+        for size in [0, 3, 5, VOICE_LIMIT + 1] {
+            assert_eq!(read_queued_voice(&path, size).await.unwrap_err().code, "OUTBOX_INVALID");
+        }
+        assert_eq!(read_queued_voice(&path, 4).await.unwrap(), b"test");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replay_checks_the_entire_album_before_upload_and_preserves_the_rest_on_failure() {
+        let db = crate::store::open(":memory:").unwrap();
+        let folder = std::env::temp_dir().join(format!(
+            "project-alpha-replay-{}-{}", std::process::id(), rand::random::<u64>(),
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let files = ["a", "b"].map(|token| Attachment {
+            token: token.into(), name: format!("{token}.jpg"), size: 4,
+            as_photo: true, video: String::new(),
+        });
+        let payload = Payload::Files { caption: String::new(), files: files.into() };
+        let id = enqueue(&db, 10, None, None, &[11, 12], &payload, 100).unwrap();
+        let job = next_ready(&db, 100).unwrap().unwrap();
+        let first = outbox_file(&folder, 11);
+        let second = outbox_file(&folder, 12);
+        std::fs::write(&first, b"keep").unwrap();
+        let missing = check_attachments(&folder, &job).await.unwrap_err();
+        std::fs::write(&second, b"cut").unwrap();
+        let truncated = check_attachments(&folder, &job).await;
+        std::fs::write(&second, b"kept").unwrap();
+        check_attachments(&folder, &job).await.unwrap();
+        settle_delivery(&db, &folder, &job, Err(missing), 101).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&second).unwrap(), b"kept");
+        discard_files(&folder, &job.random_ids);
+        std::fs::remove_dir(folder).unwrap();
+        assert_eq!(get(&db, id).unwrap().unwrap().error.as_deref(), Some("UPLOAD_FAILED"));
+        assert!(truncated.is_err());
+        retry(&db, id, 102).unwrap();
+        assert_eq!(next_ready(&db, 102).unwrap().unwrap().random_ids, [11, 12]);
+    }
+
+    #[tokio::test]
+    async fn retiring_account_does_not_stage_more_files_or_recreate_the_folder() {
+        let slot = format!("retire-{}-{}", std::process::id(), rand::random::<u64>());
+        let folder = std::env::temp_dir().join(format!("project_alpha-test-{slot}"));
+        let staged = [("a".to_owned(), 1), ("b".to_owned(), 1)];
+        for (token, _) in &staged {
+            actions::stage_chunk(&slot, token, b"s", 0).unwrap();
+        }
+        let ids = [101, 102];
+        let stale = copy_staged_files(&folder, &slot, 0, &ids, &staged, || false).err();
+        let recreated = folder.exists();
+        let interrupted = copy_staged_files(&folder, &slot, 0, &ids, &staged, || {
+            !outbox_file(&folder, ids[0]).exists()
+        }).err();
+        for (token, _) in &staged {
+            actions::discard_staged(&slot, token).await;
+        }
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(!recreated);
+        assert_eq!(stale.unwrap().code, "ACCOUNT_GONE");
+        assert_eq!(interrupted.unwrap().code, "ACCOUNT_GONE");
+    }
+
+    #[tokio::test]
+    async fn staged_attachment_bytes_survive_reopen_and_partial_copy_is_rolled_back() {
         let slot = format!(
             "outbox-{}-{}",
             std::process::id(),
-            actions::generate_random_ids(1)[0].unsigned_abs()
+            actions::generate_random_id().unsigned_abs()
         );
         let root = std::env::temp_dir().join(format!("project_alpha-test-{slot}"));
         std::fs::create_dir(&root).unwrap();
@@ -1798,15 +2585,17 @@ mod tests {
             copy_staged_files(
                 &folder,
                 &slot,
+                0,
                 &random_ids,
-                &[staged[0].clone(), ("b".into(), 9)]
+                &[staged[0].clone(), ("b".into(), 9)],
+                || true,
             )
             .is_err()
         );
         assert!(!outbox_file(&folder, 101).exists());
-        copy_staged_files(&folder, &slot, &random_ids, &staged).unwrap();
+        let copies = copy_staged_files(&folder, &slot, 0, &random_ids, &staged, || true).unwrap();
         for (token, _) in &staged {
-            actions::discard_staged(&slot, token);
+            actions::discard_staged(&slot, token).await;
         }
 
         let db = crate::store::open(&db_path).unwrap();
@@ -1827,6 +2616,7 @@ mod tests {
         .unwrap()
         .0;
         let id = enqueue(&db, 51, None, Some(4), &random_ids, &payload, 100).unwrap();
+        copies.commit();
         drop(db);
         let db = crate::store::open(&db_path).unwrap();
         let restored = get(&db, id).unwrap().unwrap();
@@ -1861,6 +2651,37 @@ mod tests {
             retry_delay(&UiError::new("CHAT_WRITE_FORBIDDEN", "denied"), 0),
             None
         );
+    }
+
+    #[test]
+    fn outbox_ack_uses_current_text_and_drops_deleted_or_pending_echoes() {
+        let db = crate::store::open(":memory:").unwrap();
+        let peer = -1000000000007;
+        enqueue(&db, peer, Some(9), None, &[181], &text("pending"), 100).unwrap();
+        let job = next_ready(&db, 101).unwrap().unwrap();
+        let mut rows = Vec::new();
+        for id in [1, 2, 3, -4] {
+            let mut row = actions::accepted_pending_row(peer, 181, "original".into(), None);
+            row.id = id;
+            rows.push(row);
+        }
+        {
+            let mut conn = db.lock().unwrap();
+            cache::save_messages(&mut conn, &rows[..3]).unwrap();
+            let mut edited = rows[0].clone();
+            edited.text = "edited".into();
+            edited.edited = true;
+            edited.edit_date = Some(300);
+            cache::save_messages_live_inner(&conn, &[edited]).unwrap();
+            cache::delete_messages(&mut conn, false, Some(peer), &[2]).unwrap();
+            cache::delete_messages(&mut conn, true, Some(peer), &[3]).unwrap();
+        }
+        let confirmed = settle_delivery(&db, Path::new(""), &job, Ok(rows), 101).unwrap().unwrap();
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].id, 1);
+        assert_eq!(confirmed[0].text, "edited");
+        assert!(get(&db, job.id).unwrap().is_none());
+        assert!(cache::get_message(&db.lock().unwrap(), peer, 3).unwrap().deleted);
     }
 
     #[test]
@@ -2027,7 +2848,7 @@ mod tests {
             let mut conn = db.lock().unwrap();
             cache::clear_or_archive_chat_with_outbox(&mut conn, peer_id, false).unwrap()
         };
-        assert_eq!(purged, vec![(Some(9), vec![402])]);
+        assert_eq!(purged, vec![(Some(9), Vec::new())]);
         assert!(get(&db, j_queued).unwrap().is_none());
 
         // Ordering 2: late attachment stage holding pre_stage_epoch sees epoch mismatch.
@@ -2090,7 +2911,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "project_alpha-outbox-purge-pending-{}-{}.db",
             std::process::id(),
-            actions::generate_random_ids(1)[0].unsigned_abs()
+            actions::generate_random_id().unsigned_abs()
         ));
         let db = crate::store::open(&path).unwrap();
         let target_pending = enqueue(&db, 10, None, None, &[501], &text("pending"), 100).unwrap();
@@ -2214,6 +3035,60 @@ mod tests {
     }
 
     #[test]
+    fn v44_migration_keeps_general_topic_fifo_and_other_ready_topics() {
+        let path = std::env::temp_dir().join(format!(
+            "project-alpha-outbox-v44-{}-{}.db",
+            std::process::id(),
+            rand::random::<u64>(),
+        ));
+        let db = crate::store::open(&path).unwrap();
+        db.lock().unwrap().execute_batch(
+            "DROP INDEX IF EXISTS outgoing_queue_heads;
+             DROP INDEX IF EXISTS outgoing_queue_holds;
+             DROP TABLE local_channel_unread;
+             PRAGMA user_version = 44;",
+        ).unwrap();
+        let push = |id, topic, at| enqueue(&db, 10, topic, None, &[id], &text("test"), at).unwrap();
+        let delayed = push(11, None, 200);
+        let general = push(12, Some(GENERAL_TOPIC), 100);
+        let failed = push(13, Some(42), 100);
+        let ready = push(14, Some(42), 100);
+        db.lock().unwrap().execute(
+            "UPDATE outgoing_queue SET error = 'FAILED' WHERE id = ?1", [failed],
+        ).unwrap();
+        drop(db);
+
+        let db = crate::store::open(&path).unwrap();
+        let indexes: i32 = db.lock().unwrap().query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+             AND name IN ('outgoing_queue_heads', 'outgoing_queue_holds')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(indexes, 2);
+        assert_eq!(get(&db, failed).unwrap().unwrap().error.as_deref(), Some("FAILED"));
+        let choose = |now| next_ready_with_fairness(&db, now, &[], true).unwrap().map(|job| job.id);
+        assert_eq!(choose(100), Some(ready));
+        assert_eq!(choose(200), Some(delayed));
+        cancel_job(&db, delayed).unwrap();
+        assert_eq!(choose(100), Some(general));
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fairness_selects_oldest_ready_upload_without_bypassing_blocked_peers() {
+        let db = crate::store::open(":memory:").unwrap();
+        let upload = enqueue(&db, 10, None, None, &[101], &Payload::Voice { size: 12 }, 100).unwrap();
+        let light = enqueue(&db, 20, None, None, &[102], &text("fast"), 100).unwrap();
+        let choose = |blocked: &[i64], fifo| next_ready_with_fairness(&db, 100, blocked, fifo)
+            .unwrap().map(|job| job.id);
+        assert_eq!(choose(&[], false), Some(light));
+        assert_eq!(choose(&[], true), Some(upload));
+        assert_eq!(choose(&[10], true), Some(light));
+        assert_eq!(choose(&[10, 20], true), None);
+    }
+
+    #[test]
     fn wave3_outbox_priority_prefers_other_peer_text_while_preserving_same_peer_fifo() {
         let db = crate::store::open(":memory:").unwrap();
         // Peer 10 enqueues heavy file first, then text for Peer 10, then text for Peer 20.
@@ -2245,6 +3120,63 @@ mod tests {
     }
 
     #[test]
+    fn orphan_sweep_defers_failed_retries_and_skips_active_staging() {
+        let db = crate::store::open(":memory:").unwrap();
+        let folder = std::env::temp_dir().join(format!("outbox-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let job = enqueue(&db, 12, None, None, &[33], &Payload::Voice { size: 4 }, 100).unwrap();
+        let attachment = outbox_file(&folder, 33);
+        db.lock().unwrap().execute(
+            "UPDATE outgoing_queue SET random_ids = '{' WHERE id = ?1", [job],
+        ).unwrap();
+        // Malformed IDs must only be read when there is an attachment to check.
+        let stray = folder.join("unrelated.data");
+        std::fs::write(&stray, b"keep").unwrap();
+        let skipped = reconcile_orphan_outbox_files(db.clone(), &folder, SystemTime::now(), || true);
+        assert_eq!(skipped.unwrap(), 0);
+        std::fs::remove_file(stray).unwrap();
+        std::fs::write(&attachment, b"live").unwrap();
+        let queue = Queue::default();
+        let key = ("slot".to_owned(), 7);
+        let mut last = HashMap::new();
+        let read = queue.staging_lock(&key.0, key.1).try_read_owned().unwrap();
+        assert!(claim_orphan_sweep(&queue, &key, &mut last).is_none());
+        assert!(last.is_empty());
+        drop(read);
+        let mut attempts = 0;
+        for _ in 0..100 {
+            if let Some(_guard) = claim_orphan_sweep(&queue, &key, &mut last) {
+                attempts += 1;
+                assert!(reconcile_orphan_outbox_files(
+                    db.clone(), &folder, SystemTime::now() + 2 * ORPHAN_GRACE, || true,
+                ).is_err());
+            }
+        }
+        assert!(claim_orphan_sweep(&queue, &(key.0.clone(), 8), &mut last).is_some());
+        // Simulate a repaired row on the next pass. Even overdue attachments
+        // with a scheduled retry must survive, while true orphans go away.
+        db.lock().unwrap().execute(
+            "UPDATE outgoing_queue SET random_ids = '[33]', next_try = ?1 WHERE id = ?2",
+            params![now() + 3600, job],
+        ).unwrap();
+        let orphan = outbox_file(&folder, 34);
+        std::fs::write(&orphan, b"gone").unwrap();
+        last.insert(key.clone(), std::time::Instant::now() - Duration::from_secs(61));
+        let _guard = claim_orphan_sweep(&queue, &key, &mut last).unwrap();
+        let removed = reconcile_orphan_outbox_files(
+            db.clone(), &folder, SystemTime::now() + 2 * ORPHAN_GRACE, || true,
+        ).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!orphan.exists());
+        assert!(get(&db, job).unwrap().is_some());
+        let content = std::fs::read(&attachment).unwrap();
+        std::fs::remove_file(attachment).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        assert_eq!(content, b"live");
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn wave3_orphan_reconcile_cleans_only_old_unreferenced_data_files() {
         let db = crate::store::open(":memory:").unwrap();
         let folder = std::env::temp_dir().join(format!("project_alpha-outbox-orphans-{}", std::process::id()));
@@ -2265,13 +3197,24 @@ mod tests {
         std::fs::write(&stray, b"keep").unwrap();
 
         // Fresh orphan (now = current time) must survive grace window.
-        let removed_fresh = reconcile_orphan_outbox_files(&db, &folder, SystemTime::now()).unwrap();
+        let removed_fresh = reconcile_orphan_outbox_files(db.clone(), &folder, SystemTime::now(), || true).unwrap();
         assert_eq!(removed_fresh, 0);
         assert!(orphan.exists());
 
         // Old orphan (now = +120s) is removed; referenced failed job & stray survive.
         let future = SystemTime::now() + Duration::from_secs(120);
-        let removed_old = reconcile_orphan_outbox_files(&db, &folder, future).unwrap();
+        let first_check = std::cell::Cell::new(true);
+        let stale = reconcile_orphan_outbox_files(db.clone(), &folder, future, || {
+            if first_check.replace(false) {
+                true
+            } else {
+                assert_eq!(Arc::strong_count(&db), 1);
+                false
+            }
+        }).unwrap();
+        assert_eq!(stale, 0, "a logout during the walk retires the worker");
+        assert!(orphan.exists());
+        let removed_old = reconcile_orphan_outbox_files(db.clone(), &folder, future, || true).unwrap();
         assert_eq!(removed_old, 1);
         assert!(!orphan.exists());
         assert!(outbox_file(&folder, neg_id).exists());
@@ -2279,6 +3222,72 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn malformed_random_id_sets_are_isolated_before_delivery() {
+        let db = crate::store::open(":memory:").unwrap();
+        let file = |token: &str| Attachment {
+            token: token.to_owned(), name: "x".into(), size: 1,
+            as_photo: false, video: String::new(),
+        };
+        let album = Payload::Files { caption: String::new(), files: vec![file("a"), file("b")] };
+        let voice = Payload::Voice { size: 2 };
+        let mut bad = Vec::new();
+        for (ids, payload) in [
+            (vec![], &voice), (vec![0], &voice), (vec![42, 43], &voice),
+            (vec![51], &album), (vec![52, 52], &album),
+        ] {
+            bad.push(enqueue(&db, 10, None, None, &ids, payload, 100).unwrap());
+        }
+        let good = enqueue(&db, 10, None, None, &[-10], &voice, 100).unwrap();
+        assert_eq!(next_ready(&db, 100).unwrap().unwrap().id, good);
+        for id in bad {
+            let row = get(&db, id).unwrap().unwrap();
+            assert_eq!(row.error.as_deref(), Some("CORRUPT_ROW"));
+            cancel_job(&db, id).unwrap();
+        }
+        assert_eq!(list(&db, 10, None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_staging_token_across_file_groups_cannot_copy_the_wrong_file_twice() {
+        let slot = format!("outbox-{}-{}", std::process::id(), rand::random::<u64>());
+        let folder = std::env::temp_dir().join(format!("project-alpha-test-{slot}"));
+        actions::stage_chunk(&slot, "shared", b"first", 0).unwrap();
+        actions::stage_chunk(&slot, "shared", b"other", 0).unwrap();
+        let staged = [("shared".into(), 5), ("shared".into(), 5)];
+        let result = copy_staged_files(&folder, &slot, 0, &[1, 2], &staged, || true);
+        let code = result.err().map(|error| error.code);
+        assert!(!outbox_file(&folder, 1).exists());
+        assert!(!outbox_file(&folder, 2).exists());
+        assert_eq!(std::fs::read(actions::staging_path(&slot, "shared").unwrap()).unwrap(), b"other");
+        actions::discard_staged(&slot, "shared").await;
+        let _ = std::fs::remove_dir(folder);
+        assert_eq!(code.as_deref(), Some("UPLOAD_FAILED"));
+    }
+
+    #[test]
+    fn corrupt_jobs_remain_visible_and_cancellable_before_and_after_isolation() {
+        let db = crate::store::open(":memory:").unwrap();
+        let bad = enqueue(&db, 10, None, None, &[919], &Payload::Voice { size: 1 }, 100).unwrap();
+        let good = enqueue(&db, 10, None, None, &[920], &text("ok"), 100).unwrap();
+        db.lock().unwrap().execute(
+            "UPDATE outgoing_queue SET payload = '{' WHERE id = ?1", [bad],
+        ).unwrap();
+
+        assert_eq!(list(&db, 10, None).unwrap().len(), 2);
+        assert_eq!(next_ready(&db, 100).unwrap().unwrap().id, good);
+        let jobs = list(&db, 10, None).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[0].error.as_deref().unwrap().starts_with("CORRUPT_ROW"));
+        assert!(jobs[1].error.is_none());
+        let job = get(&db, bad).unwrap().unwrap();
+        assert!(job.error.as_deref().unwrap().starts_with("CORRUPT_ROW"));
+        assert_eq!(job.staged_ids(), &[919]);
+        cancel_job(&db, bad).unwrap();
+        assert!(get(&db, bad).unwrap().is_none());
+        assert_eq!(next_ready(&db, 100).unwrap().unwrap().id, good);
     }
 
     #[test]
@@ -2314,5 +3323,63 @@ mod tests {
             err_col.as_deref().is_some_and(|e| e.starts_with("CORRUPT_ROW:")),
             "corrupt row should be marked with CORRUPT_ROW error, got {err_col:?}"
         );
+    }
+
+    #[test]
+    fn uncommitted_pending_copies_are_removed_on_drop_and_kept_on_commit() {
+        let dir = std::env::temp_dir().join(format!("alpha-outbox-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rolled_back = dir.join("101.bin");
+        let committed = dir.join("202.bin");
+        std::fs::write(&rolled_back, b"rollback").unwrap();
+        std::fs::write(&committed, b"commit").unwrap();
+
+        {
+            let _guard = PendingCopies(vec![rolled_back.clone()]);
+        }
+        assert!(!rolled_back.exists(), "uncommitted copy must be deleted on drop");
+
+        {
+            let guard = PendingCopies(vec![committed.clone()]);
+            guard.commit();
+        }
+        assert!(committed.exists(), "committed copy must remain after commit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_copy_ownership_survives_cancellation_of_blocking_join() {
+        let dir = std::env::temp_dir()
+            .join(format!("alpha-outbox-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copied = dir.join("attachment.bin");
+        std::fs::write(&copied, b"queued attachment").unwrap();
+
+        let copies = PendingCopies(vec![copied.clone()]);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            let result = finish_pending_copies(Ok::<_, UiError>(()), copies, None);
+            done_tx.send(()).unwrap();
+            result
+        });
+
+        started_rx.await.unwrap();
+        // Aborting the async join does not stop a blocking closure that has
+        // already started; it must own and commit the files itself.
+        task.abort();
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+
+        assert!(
+            copied.exists(),
+            "a cancelled IPC waiter must not remove committed files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

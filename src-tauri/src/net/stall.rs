@@ -55,22 +55,36 @@ impl StallWatchdog {
     }
 
     pub fn record_up(&mut self, n: usize, now: Instant) {
+        let _ = self.record_up_armed(n, now);
+    }
+
+    /// Records upstream bytes and returns `true` if the stall timer just armed (`None -> Some`).
+    pub fn record_up_armed(&mut self, n: usize, now: Instant) -> bool {
         if n == 0 {
-            return;
+            return false;
         }
         self.bytes_up = self.bytes_up.saturating_add(n as u64);
         if self.bytes_down < EARLY_WINDOW_BYTES && self.pending_since.is_none() {
             self.pending_since = Some(now);
+            return true;
         }
+        false
     }
 
     pub fn record_down(&mut self, n: usize, now: Instant) {
+        let _ = self.record_down_cleared(n, now);
+    }
+
+    /// Records downstream bytes and returns `true` if a pending stall window was cleared.
+    pub fn record_down_cleared(&mut self, n: usize, now: Instant) -> bool {
         if n == 0 {
-            return;
+            return false;
         }
+        let was_pending = self.pending_since.is_some();
         self.bytes_down = self.bytes_down.saturating_add(n as u64);
         self.last_down_at = now;
         self.pending_since = None;
+        was_pending
     }
 
     pub fn is_stalled(&self, now: Instant) -> bool {
@@ -79,6 +93,53 @@ impl StallWatchdog {
         }
         self.pending_since
             .is_some_and(|since| now.saturating_duration_since(since) >= EARLY_STALL_TIMEOUT)
+    }
+}
+
+/// Event-driven early-stall monitor: sleeps without polling while idle, arms a single
+/// `sleep_until(pending_since + EARLY_STALL_TIMEOUT)` when upstream bytes await a reply,
+/// and disarms permanently once `bytes_down >= disarm_bytes`.
+pub async fn wait_for_stall(
+    watchdog: &parking_lot::Mutex<StallWatchdog>,
+    notify: &tokio::sync::Notify,
+    disarm_bytes: u64,
+    transport: &str,
+    target: &str,
+) -> u64 {
+    loop {
+        let state = {
+            let g = watchdog.lock();
+            if g.bytes_down >= disarm_bytes {
+                None
+            } else {
+                let now = Instant::now();
+                Some((
+                    g.is_stalled(now),
+                    g.bytes_down,
+                    g.pending_since
+                        .map(|since| tokio::time::Instant::from_std(since + EARLY_STALL_TIMEOUT)),
+                ))
+            }
+        };
+        let Some((stalled, down_bytes, deadline)) = state else {
+            std::future::pending::<()>().await;
+            unreachable!();
+        };
+        if stalled {
+            record_stall(transport, target, down_bytes);
+            return down_bytes;
+        }
+        match deadline {
+            Some(dl) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(dl) => {}
+                    _ = notify.notified() => {}
+                }
+            }
+            None => {
+                notify.notified().await;
+            }
+        }
     }
 }
 
@@ -95,10 +156,11 @@ pub async fn relay_with_stall_guard<A, B>(
 {
     let (mut cr, mut cw) = tokio::io::split(client);
     let (mut rr, mut rw) = tokio::io::split(remote);
-    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
     let stalled_flag = std::sync::atomic::AtomicBool::new(false);
 
     let progress = tokio::sync::Notify::new();
+    let stall_notify = tokio::sync::Notify::new();
 
     async fn forward_chunk<W: tokio::io::AsyncWrite + Unpin>(
         writer: &mut W,
@@ -124,10 +186,9 @@ pub async fn relay_with_stall_guard<A, B>(
             if n == 0 {
                 return rw.shutdown().await;
             }
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_up(n, Instant::now());
+            if watchdog.lock().record_up_armed(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
             forward_chunk(&mut rw, &buf[..n], &progress).await?;
         }
     };
@@ -139,34 +200,16 @@ pub async fn relay_with_stall_guard<A, B>(
             if n == 0 {
                 return cw.shutdown().await;
             }
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_down(n, Instant::now());
+            if watchdog.lock().record_down_cleared(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
             forward_chunk(&mut cw, &buf[..n], &progress).await?;
         }
     };
 
     let guard = async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let (stalled, down_bytes) = {
-                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
-                (g.is_stalled(now), g.bytes_down)
-            };
-            if stalled {
-                stalled_flag.store(true, Ordering::Relaxed);
-                record_stall(transport, target, down_bytes);
-                break;
-            }
-            if down_bytes >= EARLY_WINDOW_BYTES {
-                // Past early window: stay dormant until up/down finishes.
-                std::future::pending::<()>().await;
-            }
-        }
+        wait_for_stall(&watchdog, &stall_notify, EARLY_WINDOW_BYTES, transport, target).await;
+        stalled_flag.store(true, Ordering::Relaxed);
     };
 
     let idle = async {
@@ -241,6 +284,46 @@ mod tests {
         assert_eq!(reply, b"pong-reply");
 
         upstream.await.unwrap();
-        let _ = relay.await.unwrap();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_stall_arms_and_disarms_via_notify() {
+        let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
+        let notify = tokio::sync::Notify::new();
+
+        // While idle, wait_for_stall stays dormant without tripping.
+        let idle_check = tokio::time::timeout(
+            Duration::from_millis(40),
+            wait_for_stall(&watchdog, &notify, EARLY_WINDOW_BYTES, "test", "idle"),
+        )
+        .await;
+        assert!(idle_check.is_err());
+
+        // Arm upstream write, then clear via downstream reply before timeout.
+        assert!(watchdog.lock().record_up_armed(64, Instant::now()));
+        notify.notify_one();
+        assert!(watchdog.lock().record_down_cleared(128, Instant::now()));
+        notify.notify_one();
+
+        let cleared_check = tokio::time::timeout(
+            Duration::from_millis(40),
+            wait_for_stall(&watchdog, &notify, EARLY_WINDOW_BYTES, "test", "cleared"),
+        )
+        .await;
+        assert!(cleared_check.is_err());
+
+        // Back-dated pending_since trips immediately once notified.
+        {
+            let mut g = watchdog.lock();
+            g.pending_since = Some(Instant::now() - EARLY_STALL_TIMEOUT - Duration::from_millis(10));
+        }
+        let tripped = tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_stall(&watchdog, &notify, EARLY_WINDOW_BYTES, "test", "stalled"),
+        )
+        .await
+        .expect("expired stall window should return immediately");
+        assert_eq!(tripped, 128);
     }
 }

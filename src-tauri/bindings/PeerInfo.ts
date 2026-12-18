@@ -2,41 +2,42 @@
 import type { LinkedDiscussion } from "./LinkedDiscussion";
 import type { MediaCount } from "./MediaCount";
 import type { PeerTechnicalInfo } from "./PeerTechnicalInfo";
+import type { ProfileShowcase } from "./ProfileShowcase";
 import type { TelegramPeerWarnings } from "./TelegramPeerWarnings";
 
 /**
  * What the profile panel shows about a chat.
  */
-export type PeerInfo = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, username: string | null, phone: string | null, about: string, members: number | null, 
+export type PeerInfo = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, username: string | null, phone: string | null, about: string, members: number | null,
 /**
  * Members online now (supergroups and channels).
  */
-online: number | null, 
+online: number | null,
 /**
  * "13.11" or "13.11.1990".
  */
-birthday: string | null, 
+birthday: string | null,
 /**
  * Groups shared with this user.
  */
-commonChats: number | null, 
+commonChats: number | null,
 /**
  * The chat's invite link, when the user may see it.
  */
-inviteLink: string | null, muted: boolean, 
+inviteLink: string | null, muted: boolean,
 /**
  * Shared media, files and links in the chat, non-zero counts only.
  */
-media: Array<MediaCount>, 
+media: Array<MediaCount>,
 /**
  * Official Telegram scam/fake flags on the matched user or channel.
  */
-telegramWarnings: TelegramPeerWarnings | null, 
+telegramWarnings: TelegramPeerWarnings | null,
 /**
  * Linked supergroup that this account can resolve, for a broadcast channel.
  */
-linkedDiscussion?: LinkedDiscussion, 
+linkedDiscussion?: LinkedDiscussion,
 /**
  * Identifiers and selected Telegram flags for the technical profile view.
  */
-technical?: PeerTechnicalInfo, };
+technical?: PeerTechnicalInfo, showcase?: ProfileShowcase, };

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{fmt, panic};
 
+use bytes::Bytes;
 use grammers_mtproto::{MAX_REQUEST_SIZE, mtp, transport};
 use grammers_session::Session;
 use grammers_session::storages::{ErasedSession, erase};
@@ -42,7 +43,7 @@ type InvokeResponse = Vec<u8>;
 enum Request {
     Invoke {
         dc_id: i32,
-        body: Vec<u8>,
+        body: Bytes,
         tx: oneshot::Sender<Result<InvokeResponse, InvocationError>>,
     },
     CheckRetry {
@@ -58,7 +59,7 @@ enum Request {
 }
 
 struct Rpc {
-    body: Vec<u8>,
+    body: Bytes,
     tx: oneshot::Sender<Result<InvokeResponse, InvocationError>>,
 }
 
@@ -172,6 +173,14 @@ impl SenderPoolHandle {
         dc_id: i32,
         body: Vec<u8>,
     ) -> Result<InvokeResponse, InvocationError> {
+        self.raw_invoke_bytes_in_dc(dc_id, body.into()).await
+    }
+
+    async fn raw_invoke_bytes_in_dc(
+        &self,
+        dc_id: i32,
+        body: Bytes,
+    ) -> Result<InvokeResponse, InvocationError> {
         if body.len() > MAX_REQUEST_SIZE {
             return Err(InvocationError::Dropped("request body is too large"));
         }
@@ -207,11 +216,15 @@ impl SenderPoolHandle {
         dc_id: i32,
         request_body: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
+        let request_body = Bytes::from(request_body);
         let mut fail_count = NonZeroU32::new(1).unwrap();
         let mut slept_so_far = Duration::default();
 
         loop {
-            match self.raw_invoke_in_dc(dc_id, request_body.clone()).await {
+            match self
+                .raw_invoke_bytes_in_dc(dc_id, request_body.clone())
+                .await
+            {
                 Ok(response) => break Ok(response),
                 Err(e) => {
                     let error_info = format!("{}", e);
@@ -613,15 +626,14 @@ impl SenderPoolRunner {
             .map(|tl::enums::DcOption::Option(option)| option)
             .filter(|option| !option.media_only && !option.tcpo_only && option.r#static)
         {
-            let mut dc_option = self
-                .session
-                .dc_option(option.id)?
-                .unwrap_or_else(|| DcOption {
-                    id: option.id,
-                    ipv4: SocketAddrV4::new(Ipv4Addr::from_bits(0), 0),
-                    ipv6: SocketAddrV6::new(Ipv6Addr::from_bits(0), 0, 0, 0),
-                    auth_key: None,
-                });
+            let existing = self.session.dc_option(option.id)?;
+            let prev_addrs = existing.as_ref().map(|d| (d.ipv4, d.ipv6));
+            let mut dc_option = existing.unwrap_or_else(|| DcOption {
+                id: option.id,
+                ipv4: SocketAddrV4::new(Ipv4Addr::from_bits(0), 0),
+                ipv6: SocketAddrV6::new(Ipv6Addr::from_bits(0), 0, 0, 0),
+                auth_key: None,
+            });
             if option.ipv6 {
                 dc_option.ipv6 = SocketAddrV6::new(
                     option
@@ -649,7 +661,9 @@ impl SenderPoolRunner {
                     )
                 }
             }
-            self.session.set_dc_option(&dc_option).await?;
+            if prev_addrs != Some((dc_option.ipv4, dc_option.ipv6)) {
+                self.session.set_dc_option(&dc_option).await?;
+            }
         }
         Ok(())
     }
@@ -785,9 +799,18 @@ async fn run_sender(
     let mut pending_updates: VecDeque<UpdatesLike> = VecDeque::new();
     let mut updates_closed = false;
     let mut last_activity = Instant::now();
+    let idle_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(
+        last_activity + IDLE_NON_HOME_DC_TIMEOUT,
+    ));
+    tokio::pin!(idle_sleep);
 
     loop {
         let had_pending = sender.has_pending_requests();
+        let idle_deadline =
+            tokio::time::Instant::from_std(last_activity + IDLE_NON_HOME_DC_TIMEOUT);
+        if idle_sleep.deadline() != idle_deadline {
+            idle_sleep.as_mut().reset(idle_deadline);
+        }
 
         tokio::select! {
             step = sender.step() => match step {
@@ -885,7 +908,7 @@ async fn run_sender(
                 }
                 None => break Ok(()),
             },
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(last_activity + IDLE_NON_HOME_DC_TIMEOUT)), if !home_sender && !sender.has_pending_requests() => {
+            _ = &mut idle_sleep, if !home_sender && !sender.has_pending_requests() => {
                 debug!(dc_id, "closing idle non-home DC sender");
                 break Ok(());
             }

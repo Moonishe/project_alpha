@@ -10,9 +10,9 @@
 //! - Streams response bodies with a strict 256 KiB cap and 10s timeout.
 //! - Per-process minimum spacing rate limit prevents accidental request bursts.
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::State;
 use url::Url;
@@ -63,7 +63,7 @@ pub struct GithubLookupResult {
 }
 
 fn check_rate_limit() -> Result<(), UiError> {
-    let mut guard = LAST_LOOKUP_AT.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = LAST_LOOKUP_AT.lock();
     let now = Instant::now();
     if let Some(prev) = *guard {
         if now.duration_since(prev) < MIN_LOOKUP_INTERVAL {

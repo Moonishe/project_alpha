@@ -6,7 +6,7 @@
  * `code` is stable and machine-readable (Telegram's RPC error name where there
  * is one); the frontend maps it to a localized text and falls back to `message`.
  */
-export type UiError = { code: string, message: string, 
+export type UiError = { code: string, message: string,
 /**
  * Set for flood waits: how long Telegram asks to wait before retrying.
  */

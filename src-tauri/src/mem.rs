@@ -71,6 +71,31 @@ async fn pause_on(notify: &tokio::sync::Notify, visible: impl Fn() -> bool) {
     }
 }
 
+// Privacy changes must also update minimized windows, where sampling is paused.
+// Reuse the last sample rather than probing the process tree on a mode toggle.
+static LAST_SAMPLE: parking_lot::Mutex<Option<MemInfo>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn refresh_title_for_privacy<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let info = *LAST_SAMPLE.lock();
+            // Check the mask on the UI thread so a queued sample cannot undo it.
+            let _ = window.set_title(&window_title(info));
+        }
+    });
+}
+
+pub(crate) fn window_title(info: Option<MemInfo>) -> String {
+    let unread = crate::tray::unread_total();
+    let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
+    match info {
+        Some(info) => format!("project_alpha{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024)),
+        None => format!("project_alpha{count}"),
+    }
+}
+
 /// Keeps "project_alpha — 64 МБ ОЗУ" in the main window's title. A Tokio task (no
 /// dedicated OS thread / stack) that ticks every `TITLE_EVERY` while the window
 /// is on screen and parks on `WAKE` — without any timer — while it is not.
@@ -104,13 +129,10 @@ pub fn show_in_title<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             };
             tree = next_tree;
             starts = next_starts;
-            let unread = UNREAD.load(std::sync::atomic::Ordering::Relaxed);
-            let count = if unread > 0 { format!(" ({unread})") } else { String::new() };
-            let title = match info {
-                Some(info) => format!("project_alpha{count} — {} МБ ОЗУ", info.bytes / (1024 * 1024)),
-                None => format!("project_alpha{count}"),
-            };
-            if title != shown && window.set_title(&title).is_ok() {
+            let title = window_title(info);
+            if title != shown {
+                *LAST_SAMPLE.lock() = info;
+                refresh_title_for_privacy(&app);
                 shown = title;
             }
             // Visible: sample on the fixed cadence. Visibility is re-checked at

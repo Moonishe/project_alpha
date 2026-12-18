@@ -6,8 +6,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use parking_lot::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
@@ -51,6 +52,10 @@ pub struct MonitorWorkArea {
     pub height: i32,
 }
 
+fn default_volume() -> f64 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -64,6 +69,8 @@ pub struct RoundWindowSession {
     pub title: String,
     pub playing: bool,
     pub muted: bool,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
     pub position_sec: f64,
     pub duration_sec: f64,
     pub playback_rate: f64,
@@ -91,7 +98,7 @@ struct GeometrySave {
 
 impl GeometrySave {
     fn write(self) {
-        let mut written = self.written.lock().unwrap_or_else(|p| p.into_inner());
+        let mut written = self.written.lock();
         if self.revision > *written {
             // Advance watermark before attempting I/O so an older queued save
             // cannot overwrite a newer revision if the newer write fails.
@@ -110,7 +117,9 @@ pub struct RoundWindowState {
     geometry: Mutex<RoundWindowGeometry>,
     latest_session: Mutex<Option<RoundWindowSession>>,
     lifecycle: Mutex<()>,
-    close_epoch: AtomicU64,
+    lifecycle_epoch: AtomicU64,
+    closing: AtomicBool,
+    destroyed_notify: Arc<tokio::sync::Notify>,
     applied_capture_mode: Mutex<Option<u8>>,
 }
 
@@ -125,21 +134,63 @@ impl RoundWindowState {
             written_revision: Arc::new(Mutex::new(0)),
             latest_session: Mutex::new(None),
             lifecycle: Mutex::new(()),
-            close_epoch: AtomicU64::new(0),
+            lifecycle_epoch: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
+            destroyed_notify: Arc::new(tokio::sync::Notify::new()),
             applied_capture_mode: Mutex::new(None),
         }
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    pub fn set_closing(&self, closing: bool) {
+        self.closing.store(closing, Ordering::Release);
+        if !closing {
+            self.destroyed_notify.notify_waiters();
+        }
+    }
+
+    fn request_close<E>(&self, close: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        // Destruction may be reported before close() returns. Set the flag
+        // first so that the callback always has the final say on success.
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(error) = close() {
+            self.set_closing(false);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn on_window_destroyed(&self) {
+        self.set_closing(false);
+    }
+
+    pub async fn wait_until_not_closing(&self, deadline: tokio::time::Instant) -> bool {
+        loop {
+            let notified = self.destroyed_notify.notified();
+            if !self.is_closing() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !self.is_closing();
+            }
+        }
+    }
+
     pub fn current_lifecycle_epoch(&self) -> u64 {
-        self.close_epoch.load(Ordering::Acquire)
+        self.lifecycle_epoch.load(Ordering::Acquire)
     }
 
-    pub fn bump_close_epoch(&self) -> u64 {
-        self.close_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    pub fn bump_lifecycle_epoch(&self) -> u64 {
+        self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lifecycle.lock().unwrap_or_else(|p| p.into_inner())
+    pub fn lock_lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle.lock()
     }
 
     pub fn geometry(&self) -> RoundWindowGeometry {
@@ -211,23 +262,15 @@ impl RoundWindowState {
     }
 
     pub fn set_latest_session(&self, session: Option<RoundWindowSession>) {
-        *self
-            .latest_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = session;
+        *self.latest_session.lock() = session;
     }
 
     pub fn latest_session(&self) -> Option<RoundWindowSession> {
-        self.latest_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.latest_session.lock().clone()
     }
 
-    fn lock_geometry(&self) -> std::sync::MutexGuard<'_, RoundWindowGeometry> {
-        self.geometry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock_geometry(&self) -> MutexGuard<'_, RoundWindowGeometry> {
+        self.geometry.lock()
     }
 }
 
@@ -286,26 +329,18 @@ fn apply_capture_protection(
         let tg = app.try_state::<crate::tg::Telegram>().ok_or_else(|| {
             UiError::new("ROUND_WINDOW_OPEN_FAILED", "Capture settings unavailable")
         })?;
-        let mode = tg.settings.get().capture_protection;
+        let mode = tg.settings.snapshot().capture_protection;
         let prev_mode = app
             .try_state::<RoundWindowState>()
-            .and_then(|s| *s.applied_capture_mode.lock().unwrap_or_else(|p| p.into_inner()));
+            .and_then(|s| *s.applied_capture_mode.lock());
         if !is_new_window && prev_mode == Some(mode) {
             return Ok(());
         }
         if mode > 0 || prev_mode.is_some_and(|m| m > 0) {
             if mode > 0 {
-                if let Err(hide_err) = win.hide() {
-                    win.destroy().map_err(|destroy_err| {
-                        UiError::new(
-                            "ROUND_WINDOW_OPEN_FAILED",
-                            format!(
-                                "Could not hide PiP: {hide_err}; could not destroy it: {destroy_err}"
-                            ),
-                        )
-                    })?;
-                    return Err(UiError::new("ROUND_WINDOW_OPEN_FAILED", hide_err.to_string()));
-                }
+                // The caller handles destruction exactly once for all open failures.
+                win.hide()
+                    .map_err(|err| UiError::new("ROUND_WINDOW_OPEN_FAILED", err.to_string()))?;
             }
             let hwnd = win
                 .hwnd()
@@ -314,15 +349,25 @@ fn apply_capture_protection(
                 .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
         }
         if let Some(state) = app.try_state::<RoundWindowState>() {
-            *state
-                .applied_capture_mode
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(mode);
+            *state.applied_capture_mode.lock() = Some(mode);
         }
     }
     #[cfg(not(windows))]
     let _ = (app, win, is_new_window);
     Ok(())
+}
+
+fn cleanup_open_error<E: std::fmt::Display>(
+    open_err: UiError,
+    destroy: impl FnOnce() -> Result<(), E>,
+) -> UiError {
+    match destroy() {
+        Ok(()) => open_err,
+        Err(err) => UiError::new(
+            "ROUND_WINDOW_CLEANUP_FAILED",
+            format!("{}; destroy failed: {err}", open_err.message),
+        ),
+    }
 }
 
 fn open_or_update_in_memory(
@@ -356,13 +401,21 @@ fn open_or_update_in_memory(
     );
 
     if let Some(win) = app.get_webview_window(ROUND_WINDOW_LABEL) {
+        if app
+            .try_state::<RoundWindowState>()
+            .is_some_and(|state| state.is_closing())
+        {
+            return Err(UiError::new(
+                "ROUND_WINDOW_CLOSING",
+                "round window is still closing",
+            ));
+        }
         let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
         let _ = win.set_size(PhysicalSize::new(phys_size as u32, phys_size as u32));
         if let Err(err) = apply_capture_protection(app, &win, false)
             .and_then(|()| win.show().map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string())))
         {
-            let _ = win.destroy();
-            return Err(err);
+            return Err(cleanup_open_error(err, || win.destroy()));
         }
         let to_persist = app.try_state::<RoundWindowState>().map(|state| {
             state.set_geometry_in_memory(Some(target_x), Some(target_y), clamped_scale);
@@ -371,6 +424,9 @@ fn open_or_update_in_memory(
         return Ok(to_persist);
     }
 
+    if let Some(state) = app.try_state::<RoundWindowState>() {
+        state.set_closing(false);
+    }
     let win = WebviewWindowBuilder::new(
         app,
         ROUND_WINDOW_LABEL,
@@ -386,7 +442,10 @@ fn open_or_update_in_memory(
     .shadow(false)
     .visible(false)
     .inner_size(logical_size, logical_size)
-    .position(target_x as f64 / sf, target_y as f64 / sf)
+    .position(target_x as f64 / sf, target_y as f64 / sf);
+    #[cfg(windows)]
+    let win = win.additional_browser_args("--autoplay-policy=no-user-gesture-required");
+    let win = win
     .build()
     .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;
     crate::webview::attach_permission_guard(&win);
@@ -395,8 +454,7 @@ fn open_or_update_in_memory(
     if let Err(err) = apply_capture_protection(app, &win, true)
         .and_then(|()| win.show().map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string())))
     {
-        let _ = win.destroy();
-        return Err(err);
+        return Err(cleanup_open_error(err, || win.destroy()));
     }
 
     let to_persist = app.try_state::<RoundWindowState>().map(|state| {
@@ -465,13 +523,14 @@ fn close_in_memory(app: &tauri::AppHandle) -> Result<Option<GeometrySave>, UiErr
     }
 
     if let Some(state) = app.try_state::<RoundWindowState>() {
-        *state
-            .applied_capture_mode
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        *state.applied_capture_mode.lock() = None;
     }
-    win.close()
-        .map_err(|e| UiError::new("ROUND_WINDOW_CLOSE_FAILED", e.to_string()))?;
+    let close = || win.close().map_err(|e| UiError::new("ROUND_WINDOW_CLOSE_FAILED", e.to_string()));
+    if let Some(state) = app.try_state::<RoundWindowState>() {
+        state.request_close(close)?;
+    } else {
+        close()?;
+    }
     Ok(to_persist)
 }
 
@@ -495,6 +554,22 @@ pub fn close_and_clear_session(app: &tauri::AppHandle) -> Result<(), UiError> {
     close_for_session_and_clear(app, None)
 }
 
+fn session_allows_close(
+    latest: Option<&RoundWindowSession>,
+    expected_session_id: Option<&str>,
+) -> bool {
+    let Some(req_id) = expected_session_id else {
+        return true;
+    };
+    let Some(current) = latest else {
+        return false;
+    };
+    match current.session_id.as_deref() {
+        None => true,
+        Some(cur_id) => !req_id.is_empty() && cur_id == req_id,
+    }
+}
+
 /// Closes `"round-pip"` only if `expected_session_id` is `None` or matches the
 /// currently active session's `session_id` (or the current session has no ID).
 /// Prevents a delayed close from an older round playback session from killing a
@@ -506,21 +581,21 @@ pub fn close_for_session_and_clear(
     let save = {
         let state = app.try_state::<RoundWindowState>();
         let _guard = state.as_deref().map(|s| s.lock_lifecycle());
-        if let (Some(req_id), Some(state_ref)) = (expected_session_id, state.as_deref()) {
-            let current_id = state_ref
-                .latest_session()
-                .and_then(|s| s.session_id);
-            if let Some(cur_id) = current_id.as_deref() {
-                if cur_id != req_id {
-                    return Ok(());
-                }
+        if expected_session_id.is_some() {
+            let Some(state_ref) = state.as_deref() else {
+                return Ok(());
+            };
+            let latest = state_ref.latest_session();
+            if !session_allows_close(latest.as_ref(), expected_session_id) {
+                return Ok(());
             }
         }
+        let save = close_in_memory(app)?;
         if let Some(state_ref) = state.as_deref() {
-            state_ref.bump_close_epoch();
+            state_ref.bump_lifecycle_epoch();
             state_ref.set_latest_session(None);
         }
-        close_in_memory(app)?
+        save
     };
     if let Some(save) = save {
         spawn_save_geometry(save);
@@ -529,7 +604,7 @@ pub fn close_for_session_and_clear(
 }
 
 /// Opens or updates `"round-pip"` and optionally relays `session` under a single
-/// `lifecycle` lock acquisition, aborting cleanly if `close_epoch` advanced.
+/// `lifecycle` lock acquisition, aborting cleanly if `lifecycle_epoch` advanced.
 pub fn open_or_update_for_epoch(
     app: &tauri::AppHandle,
     expected_epoch: Option<u64>,
@@ -541,7 +616,10 @@ pub fn open_or_update_for_epoch(
         let _guard = state.as_deref().map(|s| s.lock_lifecycle());
         if let (Some(state_ref), Some(epoch)) = (state.as_deref(), expected_epoch) {
             if state_ref.current_lifecycle_epoch() != epoch {
-                return Ok(());
+                return Err(UiError::new(
+                    "ROUND_WINDOW_OPEN_CANCELLED",
+                    "round window open superseded by a newer open or close",
+                ));
             }
         }
         let save = open_or_update_in_memory(app, scale)?;
@@ -549,8 +627,22 @@ pub fn open_or_update_for_epoch(
             if let Some(state_ref) = state.as_deref() {
                 state_ref.set_latest_session(Some(sess.clone()));
             }
-            app.emit_to(ROUND_WINDOW_LABEL, EVENT_ROUND_SESSION, sess)
-                .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))?;
+            if let Err(err) = app.emit_to(ROUND_WINDOW_LABEL, EVENT_ROUND_SESSION, sess) {
+                match close_in_memory(app) {
+                    Ok(_) => {
+                        if let Some(state_ref) = state.as_deref() {
+                            state_ref.set_latest_session(None);
+                        }
+                        return Err(UiError::new("ROUND_WINDOW_EMIT_FAILED", err.to_string()));
+                    }
+                    Err(close_err) => {
+                        return Err(UiError::new(
+                            "ROUND_WINDOW_CLEANUP_FAILED",
+                            format!("{err}; cleanup failed: {}", close_err.message),
+                        ));
+                    }
+                }
+            }
         }
         save
     };
@@ -576,14 +668,27 @@ pub fn update_for_epoch(
                 return Ok(());
             }
         }
+        if app.get_webview_window(ROUND_WINDOW_LABEL).is_none() {
+            return Ok(());
+        }
+        let active_session = state.as_deref().and_then(|s| s.latest_session());
+        if let Some(sess) = session {
+            let Some(cur) = active_session.as_ref() else {
+                return Ok(());
+            };
+            match (sess.session_id.as_deref(), cur.session_id.as_deref()) {
+                (Some(req_id), Some(cur_id)) if !req_id.is_empty() && req_id == cur_id && sess.slot == cur.slot => {}
+                _ => return Ok(()),
+            }
+        } else if active_session.is_none() {
+            return Ok(());
+        }
         let mut save = None;
         if let Some(target_scale) = scale {
             save = open_or_update_in_memory(app, target_scale)?;
         } else if let Some(sess) = session {
             let current_scale = state.as_deref().map(|s| s.geometry().scale);
-            if current_scale.is_some_and(|s| s != clamp_scale(sess.scale))
-                && app.get_webview_window(ROUND_WINDOW_LABEL).is_some()
-            {
+            if current_scale.is_some_and(|s| s != clamp_scale(sess.scale)) {
                 save = open_or_update_in_memory(app, sess.scale)?;
             }
         }
@@ -605,7 +710,7 @@ pub fn update_for_epoch(
 /// Synchronously closes `"round-pip"` and flushes geometry (used on process exit).
 pub fn close_sync(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<RoundWindowState>() {
-        state.bump_close_epoch();
+        state.bump_lifecycle_epoch();
         let _guard = state.lock_lifecycle();
         state.set_latest_session(None);
         if let Ok(Some(save)) = close_in_memory(app) {
@@ -640,21 +745,67 @@ pub async fn close_async(app: &tauri::AppHandle) -> Result<(), UiError> {
     Ok(())
 }
 
-/// Relays playback session state from `"main"` to `"round-pip"`.
-pub fn emit_session(app: &tauri::AppHandle, session: &RoundWindowSession) -> Result<(), UiError> {
+fn session_relay_matches_epoch(
+    current_epoch: u64,
+    expected_epoch: Option<u64>,
+    active_session: Option<&RoundWindowSession>,
+    incoming: &RoundWindowSession,
+) -> bool {
+    if let Some(epoch) = expected_epoch {
+        if current_epoch != epoch {
+            return false;
+        }
+    }
+    if let Some(cur) = active_session {
+        if cur.slot != incoming.slot {
+            return false;
+        }
+        if let Some(cur_id) = cur.session_id.as_deref().filter(|id| !id.is_empty()) {
+            match incoming.session_id.as_deref() {
+                Some(inc_id) if !inc_id.is_empty() && inc_id == cur_id => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Relays playback session state from `"main"` to `"round-pip"`, rejecting stale
+/// delayed relays whose epoch or active session identity no longer matches.
+pub fn emit_session_for_epoch(
+    app: &tauri::AppHandle,
+    expected_epoch: Option<u64>,
+    session: &RoundWindowSession,
+) -> Result<bool, UiError> {
     let state = app.try_state::<RoundWindowState>();
     let _guard = state.as_deref().map(|s| s.lock_lifecycle());
-    if let Some(state) = state.as_deref() {
-        state.set_latest_session(Some(session.clone()));
+    if let Some(state_ref) = state.as_deref() {
+        let active = state_ref.latest_session();
+        if !session_relay_matches_epoch(
+            state_ref.current_lifecycle_epoch(),
+            expected_epoch,
+            active.as_ref(),
+            session,
+        ) {
+            return Ok(false);
+        }
+        state_ref.set_latest_session(Some(session.clone()));
     }
     app.emit_to(ROUND_WINDOW_LABEL, EVENT_ROUND_SESSION, session)
-        .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))
+        .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))?;
+    Ok(true)
+}
+
+/// Relays playback session state from `"main"` to `"round-pip"`.
+pub fn emit_session(app: &tauri::AppHandle, session: &RoundWindowSession) -> Result<(), UiError> {
+    let _ = emit_session_for_epoch(app, None, session)?;
+    Ok(())
 }
 
 fn validate_round_command(command: &RoundWindowCommand) -> Result<(), UiError> {
     const ALLOWED: &[&str] = &[
         "ready", "play", "pause", "progress", "ended", "return", "close", "error", "seek", "rate",
-        "mute", "unmute", "toggle",
+        "mute", "unmute", "toggle", "volume",
     ];
     if !ALLOWED.contains(&command.command.as_str()) {
         return Err(UiError::new("INVALID_ROUND_COMMAND", "unsupported round command"));
@@ -663,6 +814,11 @@ fn validate_round_command(command: &RoundWindowCommand) -> Result<(), UiError> {
         if !v.is_finite() {
             return Err(UiError::new("INVALID_ROUND_COMMAND", "non-finite command value"));
         }
+        if command.command == "volume" && !(0.0..=1.0).contains(&v) {
+            return Err(UiError::new("INVALID_ROUND_COMMAND", "volume out of range"));
+        }
+    } else if command.command == "volume" {
+        return Err(UiError::new("INVALID_ROUND_COMMAND", "missing volume value"));
     }
     Ok(())
 }
@@ -670,6 +826,19 @@ fn validate_round_command(command: &RoundWindowCommand) -> Result<(), UiError> {
 /// Relays playback control commands from `"round-pip"` to `"main"`.
 pub fn emit_command(app: &tauri::AppHandle, command: &RoundWindowCommand) -> Result<(), UiError> {
     validate_round_command(command)?;
+    if command.command == "return" {
+        let matches_active = app
+            .try_state::<RoundWindowState>()
+            .and_then(|s| s.latest_session())
+            .is_some_and(|cur| {
+                cur.session_id.is_some()
+                    && command.session_id == cur.session_id
+                    && command.slot == cur.slot
+            });
+        if matches_active {
+            crate::tray::show_main(app);
+        }
+    }
     app.emit_to("main", EVENT_ROUND_COMMAND, command)
         .map_err(|e| UiError::new("ROUND_WINDOW_EMIT_FAILED", e.to_string()))
 }
@@ -761,6 +930,46 @@ async fn persist_geometry_blocking(save: GeometrySave) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_failure_reports_whether_cleanup_succeeded() {
+        let open_error = || UiError::new("ROUND_WINDOW_OPEN_FAILED", "show failed");
+        let failed = cleanup_open_error(open_error(), || Err::<(), _>("destroy failed"));
+        assert_eq!(failed.code, "ROUND_WINDOW_CLEANUP_FAILED");
+        assert!(failed.message.contains("show failed"));
+        assert!(failed.message.contains("destroy failed"));
+        let cleaned = cleanup_open_error(open_error(), || Ok::<(), &str>(()));
+        assert_eq!(cleaned.code, "ROUND_WINDOW_OPEN_FAILED");
+    }
+
+    #[test]
+    fn closing_handles_immediate_destruction_failure_and_duplicate_requests() {
+        let state = RoundWindowState::new(std::env::temp_dir().join("alpha-round-close-test"));
+        state.request_close(|| {
+            assert!(state.is_closing());
+            state.on_window_destroyed();
+            Ok::<(), ()>(())
+        }).unwrap();
+        assert!(!state.is_closing());
+        assert_eq!(state.request_close(|| Err("failed")), Err("failed"));
+        assert!(!state.is_closing());
+        state.request_close(|| Ok::<(), ()>(())).unwrap();
+        assert!(state.is_closing());
+        state.request_close::<()>(|| panic!("duplicate close")).unwrap();
+        state.on_window_destroyed();
+        assert!(!state.is_closing());
+    }
+
+    #[test]
+    fn later_lifecycle_requests_invalidate_pending_opens() {
+        let state = RoundWindowState::new(std::env::temp_dir().join("alpha-round-epoch-test"));
+        let first = state.bump_lifecycle_epoch();
+        let second = state.bump_lifecycle_epoch();
+        assert_ne!(first, state.current_lifecycle_epoch());
+        assert_eq!(second, state.current_lifecycle_epoch());
+        state.bump_lifecycle_epoch();
+        assert_ne!(second, state.current_lifecycle_epoch());
+    }
 
     #[test]
     fn round_window_scale_and_diameter_clamped() {
@@ -941,5 +1150,65 @@ mod tests {
                 "INVALID_ROUND_COMMAND"
             );
         }
+        assert!(validate_round_command(&RoundWindowCommand {
+            command: "volume".into(),
+            value: Some(0.65),
+            session_id: None,
+            slot: None,
+        })
+        .is_ok());
+        for bad_vol in [None, Some(-0.1), Some(1.25)] {
+            assert_eq!(
+                validate_round_command(&RoundWindowCommand {
+                    command: "volume".into(),
+                    value: bad_vol,
+                    session_id: None,
+                    slot: None,
+                })
+                .unwrap_err()
+                .code,
+                "INVALID_ROUND_COMMAND"
+            );
+        }
+    }
+
+    #[test]
+    fn session_allows_close_matches_documented_contract_and_relay_rejects_stale_epoch() {
+        let make_sess = |id: Option<&str>, slot: &str| RoundWindowSession {
+            session_id: id.map(str::to_owned),
+            slot: Some(slot.to_owned()),
+            peer_id: 1,
+            message_id: 2,
+            src: "file:///a.mp4".into(),
+            title: "Alice".into(),
+            position_sec: 0.0,
+            duration_sec: 10.0,
+            playing: true,
+            muted: false,
+            volume: 1.0,
+            playback_rate: 1.0,
+            scale: 220,
+        };
+
+        let no_id = make_sess(None, "1");
+        let sess_a = make_sess(Some("s-a"), "1");
+        let sess_b = make_sess(Some("s-b"), "1");
+
+        // No active session -> expected ID must not close.
+        assert!(!session_allows_close(None, Some("s-a")));
+        // Active session with no ID -> documented contract allows close.
+        assert!(session_allows_close(Some(&no_id), Some("s-a")));
+        // Active session with matching ID -> allows close; mismatched or empty rejects.
+        assert!(session_allows_close(Some(&sess_a), Some("s-a")));
+        assert!(!session_allows_close(Some(&sess_a), Some("s-b")));
+        assert!(!session_allows_close(Some(&sess_a), Some("")));
+        assert!(session_allows_close(Some(&sess_a), None));
+
+        // Delayed relay with stale epoch, mismatched slot, or identity-less update against known active ID must be rejected.
+        assert!(!session_relay_matches_epoch(5, Some(4), Some(&sess_b), &sess_a));
+        assert!(!session_relay_matches_epoch(5, Some(5), Some(&sess_b), &sess_a));
+        assert!(!session_relay_matches_epoch(5, None, Some(&sess_b), &no_id));
+        assert!(!session_relay_matches_epoch(5, None, Some(&sess_b), &make_sess(None, "2")));
+        assert!(session_relay_matches_epoch(5, Some(5), Some(&sess_b), &sess_b));
     }
 }

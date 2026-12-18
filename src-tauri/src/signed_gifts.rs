@@ -2,9 +2,9 @@
 
 use crate::{actions, chats, commands::ensure_main_window, error::UiError, tg::Telegram};
 use grammers_client::{InvocationError, tl};
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static QUOTE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -19,9 +19,9 @@ pub(crate) struct GiftCheckouts(Mutex<CheckoutState>);
 
 #[derive(Default)]
 struct CheckoutState {
-    quotes: HashMap<String, Checkout>,
-    latest_accepted: HashMap<String, u64>,
-    submitting: HashSet<(i64, String)>,
+    quotes: FxHashMap<String, Checkout>,
+    latest_accepted: FxHashMap<String, u64>,
+    submitting: FxHashSet<(i64, String)>,
 }
 
 struct Checkout {
@@ -34,25 +34,52 @@ struct Checkout {
 }
 
 impl GiftCheckouts {
-    fn add(&self, slot: String, account: i64, checkout: Checkout, sequence: u64) -> Result<(), UiError> {
-        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+    /// Drops quotes that belong to a retired account lifecycle. Keep
+    /// `submitting` entries: an ambiguous Stars RPC must continue blocking a
+    /// duplicate payment even if the account logs out before the process exits.
+    pub(crate) fn forget_slot(&self, slot: &str) {
+        let mut active = self.0.lock();
+        active.quotes.remove(slot);
+        active.latest_accepted.remove(slot);
+    }
+
+    fn add(
+        &self,
+        slot: String,
+        account: i64,
+        checkout: Checkout,
+        sequence: u64,
+    ) -> Result<(), UiError> {
+        let mut active = self.0.lock();
         let now = Instant::now();
         active.quotes.retain(|_, entry| entry.expires > now);
-        if active.submitting.contains(&(account, checkout.slug_key.clone())) {
+        if active
+            .submitting
+            .contains(&(account, checkout.slug_key.clone()))
+        {
             return Err(uncertain_payment());
         }
         let latest = active.latest_accepted.entry(slot.clone()).or_default();
         if sequence <= *latest {
-            return Err(UiError::new("GIFT_QUOTE_EXPIRED", "Запросите актуальную цену подарка"));
+            return Err(UiError::new(
+                "GIFT_QUOTE_EXPIRED",
+                "Запросите актуальную цену подарка",
+            ));
         }
         *latest = sequence;
         active.quotes.insert(slot, checkout);
         Ok(())
     }
 
-    fn consume(&self, slot: &str, account: i64, generation: u64, token: &str) -> Result<Checkout, UiError> {
+    fn consume(
+        &self,
+        slot: &str,
+        account: i64,
+        generation: u64,
+        token: &str,
+    ) -> Result<Checkout, UiError> {
         let expired = || UiError::new("GIFT_QUOTE_EXPIRED", "Запросите актуальную цену подарка");
-        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut active = self.0.lock();
         let checkout = active.quotes.get(slot).ok_or_else(expired)?;
         if checkout.token != token
             || checkout.generation != generation
@@ -68,7 +95,7 @@ impl GiftCheckouts {
     }
 
     fn release(&self, account: i64, slug_key: String) {
-        let mut active = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut active = self.0.lock();
         active.submitting.remove(&(account, slug_key));
     }
 }
@@ -200,19 +227,17 @@ pub(crate) async fn quote_signed_gift(
     }
     let random = actions::generate_random_ids(2);
     let token = format!("{:016x}{:016x}", random[0] as u64, random[1] as u64);
-    checkouts.add(
-        slot,
-        handles.self_id,
-        Checkout {
-            token: token.clone(),
-            generation: handles.generation,
-            expires: Instant::now() + QUOTE_LIFETIME,
-            slug_key: slug.to_ascii_lowercase(),
-            invoice,
-            form_id,
-        },
-        sequence,
-    )?;
+    let checkout = Checkout {
+        token: token.clone(),
+        generation: handles.generation,
+        expires: Instant::now() + QUOTE_LIFETIME,
+        slug_key: slug.to_ascii_lowercase(),
+        invoice,
+        form_id,
+    };
+    tg.slot_generation_guard(&handles.slot, handles.generation)
+        .run_if_current(|| checkouts.add(handles.slot.clone(), handles.self_id, checkout, sequence))
+        .ok_or_else(|| UiError::new("ACCOUNT_GONE", "Аккаунт уже недоступен"))??;
     Ok(GiftQuote {
         token,
         slug,
@@ -247,9 +272,9 @@ pub(crate) async fn confirm_signed_gift(
             checkouts.release(handles.self_id, checkout.slug_key);
             Ok(())
         }
-        Ok(tl::enums::payments::PaymentResult::PaymentVerificationNeeded(verification)) => {
-            Err(UiError::new("GIFT_PAYMENT_VERIFICATION_NEEDED", verification.url))
-        }
+        Ok(tl::enums::payments::PaymentResult::PaymentVerificationNeeded(verification)) => Err(
+            UiError::new("GIFT_PAYMENT_VERIFICATION_NEEDED", verification.url),
+        ),
         Err(err) if payment_was_rejected(&err) => {
             checkouts.release(handles.self_id, checkout.slug_key);
             Err(err.into())
@@ -296,15 +321,52 @@ mod tests {
             .into(),
             form_id: 8,
         };
-        checkouts.add("111".to_owned(), 42, make_quote(), 1).unwrap();
+        checkouts
+            .add("111".to_owned(), 42, make_quote(), 1)
+            .unwrap();
         assert!(checkouts.consume("222", 42, 7, "token").is_err());
         assert!(checkouts.consume("111", 42, 8, "token").is_err());
         assert!(checkouts.consume("111", 42, 7, "other").is_err());
         assert_eq!(checkouts.consume("111", 42, 7, "token").unwrap().form_id, 8);
         assert!(checkouts.consume("111", 42, 7, "token").is_err());
-        assert!(checkouts.add("222".to_owned(), 42, make_quote(), 2).is_err());
+        assert!(
+            checkouts
+                .add("222".to_owned(), 42, make_quote(), 2)
+                .is_err()
+        );
         assert!(checkouts.add("333".to_owned(), 99, make_quote(), 3).is_ok());
         checkouts.release(42, "gift-1".to_owned());
         assert!(checkouts.add("222".to_owned(), 42, make_quote(), 4).is_ok());
+    }
+
+    #[test]
+    fn forgetting_a_slot_drops_its_quote_without_clearing_other_slots() {
+        let checkouts = GiftCheckouts::default();
+        let make_quote = |token: &str| Checkout {
+            token: token.to_owned(),
+            generation: 7,
+            expires: Instant::now() + QUOTE_LIFETIME,
+            slug_key: format!("{token}-gift"),
+            invoice: tl::types::InputInvoiceStarGiftResale {
+                slug: format!("{token}-Gift"),
+                ton: false,
+                show_name: true,
+                to_id: tl::enums::InputPeer::PeerSelf,
+                message: None,
+            }
+            .into(),
+            form_id: 8,
+        };
+        checkouts
+            .add("111".to_owned(), 42, make_quote("one"), 1)
+            .unwrap();
+        checkouts
+            .add("222".to_owned(), 84, make_quote("two"), 2)
+            .unwrap();
+
+        checkouts.forget_slot("111");
+
+        assert!(checkouts.consume("111", 42, 7, "one").is_err());
+        assert_eq!(checkouts.consume("222", 84, 7, "two").unwrap().form_id, 8);
     }
 }

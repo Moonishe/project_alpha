@@ -495,6 +495,7 @@ pub async fn handle_tunnel(
     let down = async {
         if is_ee {
             let mut hdr = [0u8; 5];
+            let mut body = Vec::new();
             loop {
                 let n = r_read.read(&mut hdr).await?;
                 if n == 0 {
@@ -503,7 +504,7 @@ pub async fn handle_tunnel(
                 r_read.read_exact(&mut hdr[n..]).await?;
                 let rtype = hdr[0];
                 let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-                let mut body = vec![0u8; rlen];
+                body.resize(rlen, 0);
                 r_read.read_exact(&mut body).await?;
                 if rtype == TLS_APPDATA {
                     tg_dec.apply_keystream(&mut body);
@@ -511,6 +512,10 @@ pub async fn handle_tunnel(
                     c_write.write_all(&body).await?;
                 } else if rtype != TLS_CCS && rtype != TLS_HANDSHAKE {
                     return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                if body.capacity() > 64 * 1024 {
+                    body.clear();
+                    body.shrink_to(16 * 1024);
                 }
             }
         } else {

@@ -15,7 +15,7 @@ use tokio_rustls::TlsConnector;
 use crate::net::doh;
 use crate::net::proxy_store::{ProxyEntry, parse_uuid_bytes};
 use crate::net::raw_ws::RawWebSocket;
-use crate::net::stall::{EARLY_WINDOW_BYTES, IDLE_TIMEOUT, StallWatchdog, record_stall};
+use crate::net::stall::{EARLY_WINDOW_BYTES, IDLE_TIMEOUT, StallWatchdog, wait_for_stall};
 use crate::net_log::NetLog;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -448,9 +448,10 @@ async fn relay_stream_vless<R>(
     let Ok(Ok(())) = tokio::time::timeout(CONNECT_TIMEOUT, rw.write_all(&req_hdr)).await else {
         return;
     };
-    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
 
     let progress = tokio::sync::Notify::new();
+    let stall_notify = tokio::sync::Notify::new();
     let idle = async {
         while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
             .await
@@ -482,10 +483,9 @@ async fn relay_stream_vless<R>(
                 return rw.shutdown().await.map_err(|_| ());
             }
             write_payload(&mut rw, &buf[..n], &progress).await?;
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_up(n, Instant::now());
+            if watchdog.lock().record_up_armed(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
         }
     };
 
@@ -517,10 +517,9 @@ async fn relay_stream_vless<R>(
                 }
             };
             if !payload.is_empty() {
-                watchdog
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .record_down(payload.len(), Instant::now());
+                if watchdog.lock().record_down_cleared(payload.len(), Instant::now()) {
+                    stall_notify.notify_one();
+                }
                 write_payload(&mut cw, payload, &progress).await?;
             }
             if header_done && !header_buf.is_empty() {
@@ -529,25 +528,13 @@ async fn relay_stream_vless<R>(
         }
     };
 
-    let guard = async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let (stalled, down_bytes) = {
-                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
-                (g.is_stalled(now), g.bytes_down)
-            };
-            if stalled {
-                record_stall("vless", target_label, down_bytes);
-                break;
-            }
-            if down_bytes >= EARLY_WINDOW_BYTES {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+    let guard = wait_for_stall(
+        &watchdog,
+        &stall_notify,
+        EARLY_WINDOW_BYTES,
+        "vless",
+        target_label,
+    );
 
     tokio::select! {
         _ = async { tokio::try_join!(up, down) } => {},
@@ -566,8 +553,9 @@ async fn relay_ws_vless(
         return;
     };
     let (mut cr, mut cw) = tokio::io::split(client);
-    let watchdog = std::sync::Mutex::new(StallWatchdog::new(Instant::now()));
+    let watchdog = parking_lot::Mutex::new(StallWatchdog::new(Instant::now()));
     let progress = tokio::sync::Notify::new();
+    let stall_notify = tokio::sync::Notify::new();
     let idle = async {
         while tokio::time::timeout(IDLE_TIMEOUT, progress.notified())
             .await
@@ -591,10 +579,9 @@ async fn relay_ws_vless(
                 break;
             };
             progress.notify_one();
-            watchdog
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_up(n, Instant::now());
+            if watchdog.lock().record_up_armed(n, Instant::now()) {
+                stall_notify.notify_one();
+            }
         }
     };
 
@@ -630,10 +617,9 @@ async fn relay_ws_vless(
             if header_done {
                 if !data.is_empty() {
                     progress.notify_one();
-                    watchdog
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .record_down(data.len(), Instant::now());
+                    if watchdog.lock().record_down_cleared(data.len(), Instant::now()) {
+                        stall_notify.notify_one();
+                    }
                     if write_all_notifying(&mut cw, &data, &progress).await.is_err() {
                         break;
                     }
@@ -647,10 +633,9 @@ async fn relay_ws_vless(
                         progress.notify_one();
                         let tail = &header_buf[consumed..];
                         if !tail.is_empty() {
-                            watchdog
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .record_down(tail.len(), Instant::now());
+                            if watchdog.lock().record_down_cleared(tail.len(), Instant::now()) {
+                                stall_notify.notify_one();
+                            }
                             if write_all_notifying(&mut cw, tail, &progress).await.is_err() {
                                 break;
                             }
@@ -663,25 +648,13 @@ async fn relay_ws_vless(
         }
     };
 
-    let guard = async {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            let now = Instant::now();
-            let (stalled, down_bytes) = {
-                let g = watchdog.lock().unwrap_or_else(|p| p.into_inner());
-                (g.is_stalled(now), g.bytes_down)
-            };
-            if stalled {
-                record_stall("vless-ws", target_label, down_bytes);
-                break;
-            }
-            if down_bytes >= EARLY_WINDOW_BYTES {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+    let guard = wait_for_stall(
+        &watchdog,
+        &stall_notify,
+        EARLY_WINDOW_BYTES,
+        "vless-ws",
+        target_label,
+    );
 
     tokio::select! {
         _ = up => {},

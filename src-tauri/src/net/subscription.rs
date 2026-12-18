@@ -218,11 +218,8 @@ pub async fn fetch_subscription(
             ));
         }
         let hop_port = current_url.port_or_known_default().unwrap_or(443);
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
         let bare_host = hop_host.trim_start_matches('[').trim_end_matches(']');
-        if bare_host.parse::<IpAddr>().is_err() {
+        let pinned_addrs: Option<Vec<SocketAddr>> = if bare_host.parse::<IpAddr>().is_err() {
             let ips = tokio::time::timeout(
                 remaining,
                 doh::resolve_host_prefer_doh(
@@ -247,23 +244,25 @@ pub async fn fetch_subscription(
                     "подписка разрешилась в локальный или приватный IP",
                 ));
             }
-            let addrs: Vec<SocketAddr> = public_ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, hop_port))
-                .collect();
-            builder = builder.resolve_to_addrs(&hop_host, &addrs);
-        }
+            Some(
+                public_ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, hop_port))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let remaining_http = FETCH_TIMEOUT.saturating_sub(started.elapsed());
         if remaining_http.is_zero() {
             return Err(UiError::new("SUB_FETCH_FAILED", "таймаут загрузки подписки"));
         }
-        let client = builder
-            .timeout(remaining_http)
-            .connect_timeout(Duration::from_secs(10).min(remaining_http))
-            .build()
-            .map_err(|e| UiError::internal(e.to_string()))?;
+        let client = crate::net::http_client::direct_client_pinned(
+            pinned_addrs.as_deref().map(|addrs| (hop_host.as_str(), addrs)),
+        )?;
         let mut req = client
             .get(current_url.as_str())
+            .timeout(remaining_http)
             .header(reqwest::header::USER_AGENT, ua_hdr.clone());
         if send_hwid && same_https_origin(&original, &current_url) {
             req = req

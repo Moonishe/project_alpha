@@ -1,7 +1,7 @@
 //! Audio/video transcription via Groq's OpenAI-compatible Whisper endpoint.
 //!
-//! Reuses `tauri_plugin_http::reqwest` (no new crates) with a small RFC 2046
-//! `multipart/form-data` encoder. Media is resolved through `chats::message_file`
+//! Uses the shared Rust HTTP client with a small RFC 2046 `multipart/form-data`
+//! encoder. Media is resolved through `chats::message_file`
 //! and streamed into a single pre-sized upload buffer bounded to 24 MiB.
 
 use std::path::Path;
@@ -206,6 +206,9 @@ async fn build_multipart_from_reader<R: tokio::io::AsyncRead + Unpin>(
         ));
     }
 
+    if actual_len as u64 != expected_len {
+        return Err(UiError::new("MEDIA_CHANGED", "media size changed during transcription read"));
+    }
     write_multipart_suffix(&mut body, boundary, model, language);
     Ok(body)
 }
@@ -494,7 +497,11 @@ async fn post_groq_multipart(
             ));
         }
     }
-    let mut resp_bytes = Vec::new();
+    let initial_cap = response
+        .content_length()
+        .unwrap_or(4096)
+        .min(MAX_RESPONSE_BYTES as u64) as usize;
+    let mut resp_bytes = Vec::with_capacity(initial_cap);
     while let Some(chunk) = response
         .chunk()
         .await
@@ -663,6 +670,22 @@ mod tests {
 
         let _ = tokio::fs::remove_file(&audio_path).await;
         let _ = tokio::fs::remove_file(&empty_path).await;
+    }
+
+    #[tokio::test]
+    async fn reader_rejects_media_changed_during_read() {
+        for len in [3, 5] {
+            let result = build_multipart_from_reader(
+                RepeatReader { byte: 0, remaining: len },
+                4,
+                "boundary",
+                "voice.ogg",
+                "audio/ogg",
+                "model",
+                None,
+            ).await;
+            assert_eq!(result.unwrap_err().code, "MEDIA_CHANGED");
+        }
     }
 
     #[tokio::test]

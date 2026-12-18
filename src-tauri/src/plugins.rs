@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::write_private_json;
@@ -428,7 +428,7 @@ impl PluginStore {
     }
 
     pub fn list(&self) -> Result<PluginRegistrySnapshot, UiError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let reg = self.read_registry_locked()?;
         Ok(self.snapshot_locked(&reg))
     }
@@ -443,7 +443,7 @@ impl PluginStore {
         let author = clip_str(&input.author, 64, "Unknown");
         let description = clip_str(&input.description, 280, "");
 
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
 
         let existing_idx = reg.plugins.iter().position(|p| p.id == id);
@@ -501,12 +501,12 @@ impl PluginStore {
         if let Some(rev) = old_rev {
             let _ = fs::remove_file(self.script_path_for(&id, rev));
         }
-        Ok(self.to_record_locked(&meta))
+        Ok(Self::record_from_script(&meta, input.source, None))
     }
 
     pub fn toggle(&self, id: &str, enabled: bool) -> Result<PluginRecord, UiError> {
         let id = validate_plugin_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
@@ -523,7 +523,7 @@ impl PluginStore {
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<PluginRecord, UiError> {
         let id = validate_plugin_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
@@ -536,7 +536,7 @@ impl PluginStore {
 
     pub fn set_grants(&self, id: &str, grants: Vec<String>) -> Result<PluginRecord, UiError> {
         let id = validate_plugin_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
@@ -562,7 +562,7 @@ impl PluginStore {
                 "setting key must be 1..=96 characters",
             ));
         }
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
@@ -584,7 +584,7 @@ impl PluginStore {
 
     pub fn reset_settings(&self, id: &str) -> Result<PluginRecord, UiError> {
         let id = validate_plugin_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
@@ -597,7 +597,7 @@ impl PluginStore {
 
     pub fn remove(&self, id: &str) -> Result<bool, UiError> {
         let id = validate_plugin_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Ok(false);
@@ -625,7 +625,7 @@ impl PluginStore {
     }
 
     pub fn set_safe_mode(&self, safe_mode: bool) -> Result<PluginRegistrySnapshot, UiError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         reg.safe_mode = safe_mode;
         self.write_registry_locked(&reg)?;
@@ -634,7 +634,7 @@ impl PluginStore {
 
     pub fn record_strike(&self, id: &str, reason: &str) -> Result<PluginRecord, UiError> {
         let id = validate_plugin_id(id)?;
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let mut reg = self.read_registry_locked()?;
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
@@ -651,7 +651,7 @@ impl PluginStore {
     }
 
     pub fn export_backup(&self) -> Result<String, UiError> {
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let reg = self.read_registry_locked()?;
         let mut plugins = Vec::with_capacity(reg.plugins.len());
         for meta in &reg.plugins {
@@ -722,7 +722,12 @@ impl PluginStore {
                     ));
                 }
                 validate_setting_value(value)?;
-                clean_settings.insert(clean_key.to_owned(), value.clone());
+                if clean_settings.insert(clean_key.to_owned(), value.clone()).is_some() {
+                    return Err(UiError::new(
+                        "PLUGIN_BACKUP_INVALID",
+                        "duplicate setting key after trimming whitespace",
+                    ));
+                }
             }
             if clean_settings.len() > MAX_SETTINGS_PER_PLUGIN {
                 return Err(UiError::new(
@@ -756,7 +761,7 @@ impl PluginStore {
             validated.push((meta, p.source.clone()));
         }
 
-        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock.lock();
         let old_reg = self.read_registry_locked()?;
         let max_old_rev = old_reg.plugins.iter().map(|p| p.script_rev).max().unwrap_or(0);
         let mut new_reg = RegistryFile {
@@ -924,6 +929,22 @@ mod tests {
         assert_eq!(intact.plugins[0].id, "alpha_1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_rejects_colliding_normalized_keys_before_replacing_installed_plugins() {
+        let (dir, store) = temp_store("key_collision");
+        store.install(sample_input("original")).unwrap();
+        let before = store.export_backup().unwrap();
+        let mut backup: PluginBackupFile = serde_json::from_str(&before).unwrap();
+        let plugin = &mut backup.plugins[0];
+        plugin.id = "replacement".to_owned();
+        plugin.settings.insert("theme".into(), serde_json::json!(1));
+        plugin.settings.insert(" theme ".into(), serde_json::json!(2));
+        let result = store.import_backup(&serde_json::to_string(&backup).unwrap());
+        let unchanged = store.export_backup().unwrap() == before;
+        let _ = fs::remove_dir_all(&dir);
+        assert!(result.is_err() && unchanged);
     }
 
     #[test]

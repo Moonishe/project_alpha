@@ -6,11 +6,11 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use hmac::{Hmac, KeyInit, Mac};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::Sha256;
@@ -219,6 +219,24 @@ impl SecurityStore {
     }
 
     fn validate_and_mark_pinned(&self, file: &SecurityFile) -> Result<(), UiError> {
+        for slot in &file.hidden_slots {
+            crate::tg::validate_slot(slot).map_err(|_| {
+                UiError::new(
+                    "SECURITY_CORRUPT",
+                    "security.json contains an invalid account slot",
+                )
+            })?;
+        }
+        if file
+            .safe_slot
+            .as_deref()
+            .is_some_and(|slot| crate::tg::validate_slot(slot).is_err())
+        {
+            return Err(UiError::new(
+                "SECURITY_CORRUPT",
+                "security.json contains an invalid safe account slot",
+            ));
+        }
         Self::validate_pin_pairs(file)?;
         if file.pin_hash.is_some() {
             let _ = self.ensure_provisioned_marker(false)?;
@@ -242,15 +260,13 @@ impl SecurityStore {
         Ok(())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<SecurityFile>> {
-        self.cached
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Option<SecurityFile>> {
+        self.cached.lock()
     }
 
-    fn ensure_loaded_locked(&self, guard: &mut Option<SecurityFile>) -> SecurityFile {
+    fn ensure_loaded_locked<'a>(&self, guard: &'a mut Option<SecurityFile>) -> &'a SecurityFile {
         if let Some(file) = guard {
-            return file.clone();
+            return file;
         }
         let loaded = match fs::read(&self.path) {
             Ok(raw) => match serde_json::from_slice::<SecurityFile>(&raw)
@@ -295,7 +311,7 @@ impl SecurityStore {
                 SecurityFile::default()
             }
         };
-        guard.insert(loaded).clone()
+        guard.insert(loaded)
     }
 
     fn reject_if_corrupt(&self) -> Result<(), UiError> {
@@ -368,7 +384,7 @@ impl SecurityStore {
     pub fn status(&self) -> SecurityStatus {
         let mut guard = self.lock();
         let file = self.ensure_loaded_locked(&mut guard);
-        self.status_from(&file)
+        self.status_from(file)
     }
 
     pub fn is_revealed(&self) -> bool {
@@ -385,7 +401,7 @@ impl SecurityStore {
         if self.revealed.load(Ordering::Acquire) || file.pin_hash.is_none() {
             return SlotVisibility::AllVisible;
         }
-        SlotVisibility::MaskSpecific(file.hidden_slots.into_iter().collect())
+        SlotVisibility::MaskSpecific(file.hidden_slots.iter().cloned().collect())
     }
 
     pub fn is_slot_hidden_now(&self, slot: &str) -> bool {
@@ -415,7 +431,7 @@ impl SecurityStore {
     pub fn hidden_and_safe_slots(&self) -> (Vec<String>, Option<String>) {
         let mut guard = self.lock();
         let file = self.ensure_loaded_locked(&mut guard);
-        (file.hidden_slots, file.safe_slot)
+        (file.hidden_slots.clone(), file.safe_slot.clone())
     }
 
     fn ceil_secs(d: Duration) -> u64 {
@@ -427,13 +443,13 @@ impl SecurityStore {
     fn checked_attempt<T>(
         &self,
         check: impl FnOnce(&SecurityFile) -> (bool, T),
-    ) -> Result<(std::sync::MutexGuard<'_, Option<SecurityFile>>, SecurityFile, T), UiError> {
+    ) -> Result<(MutexGuard<'_, Option<SecurityFile>>, SecurityFile, T), UiError> {
         const MAX_DELAY: Duration = Duration::from_secs(30);
 
-        let mut deadline = self.attempt_gate.lock().unwrap_or_else(|p| p.into_inner());
-        let (generation, snapshot) = {
+        let mut deadline = self.attempt_gate.lock();
+        let (generation, snapshot, delay) = {
             let mut guard = self.lock();
-            let mut f = self.ensure_loaded_locked(&mut guard);
+            let mut f = self.ensure_loaded_locked(&mut guard).clone();
             self.reject_if_corrupt()?;
 
             let now = Instant::now();
@@ -462,6 +478,7 @@ impl SecurityStore {
                 }
             }
 
+            let mut delay = Duration::ZERO;
             if f.pin_hash.is_some() || f.panic_pin_hash.is_some() {
                 f.failed_attempts = f.failed_attempts.saturating_add(1);
                 let secs = if f.failed_attempts < 5 {
@@ -469,7 +486,7 @@ impl SecurityStore {
                 } else {
                     (2u64 << (f.failed_attempts - 5).min(4)).min(30)
                 };
-                let delay = Duration::from_secs(secs);
+                delay = Duration::from_secs(secs);
                 f.cooldown_until_unix = if secs == 0 {
                     0
                 } else {
@@ -479,12 +496,12 @@ impl SecurityStore {
                 *deadline = (secs != 0).then(|| now + delay);
             }
 
-            (self.generation.load(Ordering::Relaxed), f)
+            (self.generation.load(Ordering::Relaxed), f, delay)
         };
 
         let (authenticated, value) = check(&snapshot);
         let mut guard = self.lock();
-        let mut f = self.ensure_loaded_locked(&mut guard);
+        let mut f = self.ensure_loaded_locked(&mut guard).clone();
         self.reject_if_corrupt()?;
         if self.generation.load(Ordering::Relaxed) != generation {
             return Err(UiError::new(
@@ -499,6 +516,16 @@ impl SecurityStore {
                 f = self.save_locked(&mut guard, f)?;
             }
             *deadline = None;
+        } else if !delay.is_zero() {
+            // Reserve the attempt on disk before checking, then start the actual
+            // cooldown after the check. Slow verification must not consume it.
+            *deadline = Some(Instant::now() + delay);
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let until = Self::ceil_secs(wall + delay);
+            if until > f.cooldown_until_unix {
+                f.cooldown_until_unix = until;
+                f = self.save_locked(&mut guard, f)?;
+            }
         }
         Ok((guard, f, value))
     }
@@ -506,7 +533,7 @@ impl SecurityStore {
     fn current_pin_locked(
         &self,
         pin: Option<&str>,
-    ) -> Result<(std::sync::MutexGuard<'_, Option<SecurityFile>>, SecurityFile), UiError> {
+    ) -> Result<(MutexGuard<'_, Option<SecurityFile>>, SecurityFile), UiError> {
         let (mut guard, mut file, result) = self.checked_attempt(|f| {
             let result = verify_existing_pin_if_set(f, pin);
             (result.is_ok(), result)
@@ -532,7 +559,7 @@ impl SecurityStore {
         let file = self.ensure_loaded_locked(&mut guard);
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.revealed.store(false, Ordering::Release);
-        self.status_from(&file)
+        self.status_from(file)
     }
 
     pub fn set_pin(
@@ -648,7 +675,7 @@ impl SecurityStore {
             self.reject_if_corrupt()?;
             return Ok(PinVerifyResult {
                 outcome: PinOutcome::Invalid,
-                status: self.status_from(&file),
+                status: self.status_from(file),
                 wiped_slots: Vec::new(),
                 failed_slots: Vec::new(),
             });
@@ -714,7 +741,7 @@ impl SecurityStore {
 
     pub fn remove_wiped_hidden_slots(&self, wiped_slots: &[String]) -> Result<(), UiError> {
         let mut guard = self.lock();
-        let mut file = self.ensure_loaded_locked(&mut guard);
+        let mut file = self.ensure_loaded_locked(&mut guard).clone();
         self.reject_if_corrupt()?;
         file.hidden_slots.retain(|slot| !wiped_slots.iter().any(|w| w == slot));
         if file
@@ -739,7 +766,7 @@ impl SecurityStore {
         hide_settings_when_masked: bool,
     ) -> Result<SecurityStatus, UiError> {
         let mut guard = self.lock();
-        let mut file = self.ensure_loaded_locked(&mut guard);
+        let mut file = self.ensure_loaded_locked(&mut guard).clone();
         self.reject_if_corrupt()?;
         let has_pin = file.pin_hash.is_some() && file.pin_salt.is_some();
         if has_pin && !self.revealed.load(Ordering::Acquire) {
@@ -748,16 +775,22 @@ impl SecurityStore {
                 "сначала разблокируйте скрытые аккаунты PIN-кодом",
             ));
         }
-        let mut cleaned = Vec::new();
+        let mut cleaned = Vec::with_capacity(hidden_slots.len());
         for slot in hidden_slots {
             let trimmed = slot.trim();
-            if !trimmed.is_empty() && !cleaned.iter().any(|s| s == trimmed) {
+            crate::tg::validate_slot(trimmed)?;
+            if !cleaned.iter().any(|existing| existing == trimmed) {
                 cleaned.push(trimmed.to_owned());
             }
         }
-        let clean_safe = safe_slot
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && !cleaned.iter().any(|h| h == s));
+        let clean_safe = match safe_slot {
+            Some(slot) => {
+                let trimmed = slot.trim();
+                crate::tg::validate_slot(trimmed)?;
+                (!cleaned.iter().any(|hidden| hidden == trimmed)).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
         file.hidden_slots = cleaned;
         file.safe_slot = clean_safe;
         file.auto_hide_timeout_sec = auto_hide_timeout_sec.clamp(0, 3600);
@@ -932,6 +965,52 @@ mod tests {
     }
 
     #[test]
+    fn invalid_persisted_slot_ids_fail_closed_without_overwriting() {
+        let dir = test_dir("invalid-slot");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"hiddenSlots":["../outside"],"safeSlot":"42"}"#).unwrap();
+
+        let store = SecurityStore::new(dir.clone());
+        assert!(store.status().has_pin);
+        assert!(!store.status().revealed);
+        assert!(store.is_slot_hidden_now("42"));
+        assert!(
+            store
+                .set_hidden_config(vec![], None, 60, true, true)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            br#"{"hiddenSlots":["../outside"],"safeSlot":"42"}"#
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_persisted_safe_slot_fails_closed_without_overwriting() {
+        let dir = test_dir("invalid-safe-slot");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let raw = br#"{"hiddenSlots":["42"],"safeSlot":"../outside"}"#;
+        fs::write(&path, raw).unwrap();
+
+        let store = SecurityStore::new(dir.clone());
+        assert!(store.status().has_pin);
+        assert!(!store.status().revealed);
+        assert!(store.is_slot_hidden_now("42"));
+        assert!(
+            store
+                .set_hidden_config(vec![], None, 60, true, true)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clear_pin_atomically_unhides_slots_and_clears_safe_slot() {
         let dir = test_dir("clear-pin-unhide");
         let _ = fs::remove_dir_all(&dir);
@@ -990,6 +1069,24 @@ mod tests {
         assert!(reloaded.status().has_pin);
         assert!(reloaded.is_slot_hidden_now("slot1"));
         assert!(reloaded.set_pin(None, "9999").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rate_limit_interval_starts_after_verification() {
+        let dir = test_dir("rate-limit-interval");
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+        for _ in 0..4 {
+            drop(store.checked_attempt(|_| (false, ())).unwrap());
+        }
+        let (guard, _, finished) = store.checked_attempt(|_| (false, Instant::now())).unwrap();
+        let returned = Instant::now();
+        drop(guard);
+        let deadline = (*store.attempt_gate.lock())
+            .expect("a failed fifth attempt must start the cooldown");
+        assert!(deadline >= finished + Duration::from_secs(2));
+        assert!(deadline <= returned + Duration::from_secs(2));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1068,6 +1165,43 @@ mod tests {
             .remove_wiped_hidden_slots(&["hidden1".to_string()])
             .unwrap();
         assert_eq!(reloaded.status().safe_slot, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_hidden_config_rejects_invalid_slot_ids_without_changing_saved_config() {
+        let dir = test_dir("hidden-config-slot-validation");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store
+            .set_hidden_config(
+                vec!["hidden-1".into()],
+                Some("safe_1".into()),
+                60,
+                true,
+                false,
+            )
+            .unwrap();
+        let before = store.hidden_and_safe_slots();
+
+        for invalid in ["", "  ", "..", "hidden/1", "hidden\\\\1"] {
+            let err = store
+                .set_hidden_config(vec![invalid.into()], None, 60, true, false)
+                .unwrap_err();
+            assert_eq!(err.code, "SLOT_INVALID", "hidden slot {invalid:?}");
+            assert_eq!(store.hidden_and_safe_slots(), before);
+        }
+
+        for invalid in ["", "..", "safe/1", "safe\\\\1"] {
+            let err = store
+                .set_hidden_config(vec!["hidden-1".into()], Some(invalid.into()), 60, true, false)
+                .unwrap_err();
+            assert_eq!(err.code, "SLOT_INVALID", "safe slot {invalid:?}");
+            assert_eq!(store.hidden_and_safe_slots(), before);
+        }
+
+        let reloaded = SecurityStore::new(dir.clone());
+        assert_eq!(reloaded.hidden_and_safe_slots(), before);
         let _ = fs::remove_dir_all(&dir);
     }
 
