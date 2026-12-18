@@ -33,6 +33,8 @@ export default defineConfig(() => ({
   },
   build: {
     target: "es2022",
+    // Keep standard filters for WebView2 and prefixed filters for older WebKit.
+    cssTarget: ["chrome105", "safari16"],
     sourcemap: false,
   },
 }));

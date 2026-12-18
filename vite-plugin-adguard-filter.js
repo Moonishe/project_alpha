@@ -33,15 +33,9 @@ export function stripFilterComments(text) {
 }
 
 /**
- * Vite plugin serving the comment-stripped filter for the `?raw` import of the
- * bundled AdGuard list. `enforce: "pre"` makes its load hook win over
- * vite:asset's own ?raw handler, in both `vite build` and vitest (each config
- * wires the plugin in). Only the one asset path above is targeted; every other
- * `?raw` import (e.g. Main.svelte?raw in tests) passes through untouched.
- *
- * The full ~184 KB raw text (with ~1300 comments) never reaches the runtime or
- * the bundle — only the ~107 KB stripped list does. The static import stays
- * synchronous so getTrackingCleaner()/cleanUrlForOpen() keep their contract.
+ * Only the bundled filter is transformed. Tests can still read the exact
+ * stripped rules with ?raw. The app reads the header without expanding the
+ * repeated option name until a synchronous lookup or update needs the rules.
  */
 export function adguardFilterPlugin() {
   let root = process.cwd();
@@ -56,16 +50,26 @@ export function adguardFilterPlugin() {
     load(id) {
       const q = id.indexOf("?");
       if (q < 0) return null;
-      if (!/(^|&)raw(&|$)/.test(id.slice(q + 1))) return null;
       const file = id.slice(0, q).replace(/\\/g, "/");
       if (!file.endsWith("/" + ASSET_RELPATH)) return null;
+      const query = new URLSearchParams(id.slice(q + 1));
+      if (!query.has("raw") && !query.has("rules")) return null;
       // Always read the known project-relative asset, regardless of whether
       // the resolved id is absolute or root-relative.
       const abs = resolve(root, ASSET_RELPATH);
       this.addWatchFile(abs);
       const stripped = stripFilterComments(readFileSync(abs, "utf-8"));
+      let value = JSON.stringify(stripped);
+      if (query.has("rules")) {
+        // Fall back to literal text if a future list uses the marker itself.
+        const header = stripped.match(/^[ \t]*!\s*TimeUpdated:.*$/m)?.[0] ?? "";
+        if (!stripped.includes("\t")) {
+          value = JSON.stringify(stripped.replaceAll("$removeparam=", "\t")) + '.replaceAll("\\t", "$removeparam=")';
+        }
+        value = `{ header: ${JSON.stringify(header)}, text: () => ${value} }`;
+      }
       return {
-        code: `export default ${JSON.stringify(stripped)}`,
+        code: `export default ${value}`,
         map: { mappings: "" },
         moduleType: "js",
       };

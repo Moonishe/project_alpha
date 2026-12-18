@@ -3,9 +3,11 @@
  * Release orchestration for Moonishe/project_alpha (Ellada ecosystem).
  *
  * Commands:
+ *   npm run build:msi [-- --dry-run]  (local Windows installer only)
  *   node scripts/release.mjs prepare --channel <unstable|stable>
  *   node scripts/release.mjs publish --channel <unstable|stable> --release-id <id>
  */
+import { localMsiConfig } from "./local-msi.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -67,8 +69,8 @@ function compareSemver(a, b) {
     const sb = pb.pre[i];
     if (sa === undefined) return -1;
     if (sb === undefined) return 1;
-    const na = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null;
-    const nb = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null;
+    const na = /^\d+$/.test(sa) ? BigInt(sa) : null;
+    const nb = /^\d+$/.test(sb) ? BigInt(sb) : null;
     if (na !== null && nb !== null) {
       if (na !== nb) return na > nb ? 1 : -1;
     } else if (na !== null) {
@@ -629,8 +631,29 @@ function cmdPublish(rawChannel, releaseId) {
   }
 }
 
+function cmdLocalMsi(args) {
+  if (args.length && (args.length !== 1 || args[0] !== "--dry-run")) {
+    throw new Error("Usage: npm run build:msi [-- --dry-run]");
+  }
+  const { semver } = validateVersions(readJson("release.json").semver.includes("-") ? "unstable" : "stable");
+  const config = localMsiConfig(semver);
+  if (args.length) {
+    console.log(JSON.stringify(config));
+    return;
+  }
+  if (process.platform !== "win32") throw new Error("MSI packaging requires Windows");
+  const cli = fileURLToPath(import.meta.resolve("@tauri-apps/cli/tauri.js"));
+  execFileSync(process.execPath, [
+    cli, "build", "--no-sign", "--bundles", "msi", "--config", JSON.stringify(config), "--", "--locked",
+  ], {
+    cwd: ROOT, stdio: "inherit",
+  });
+}
+
 const { cmd, flags } = parseArgs(process.argv.slice(2));
-if (cmd === "prepare") {
+if (cmd === "local-msi") {
+  cmdLocalMsi(process.argv.slice(3));
+} else if (cmd === "prepare") {
   cmdPrepare(flags.channel);
 } else if (cmd === "publish") {
   cmdPublish(flags.channel, flags["release-id"]);

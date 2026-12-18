@@ -145,10 +145,21 @@ cd src-tauri && cargo test               # unit tests
 cd src-tauri && cargo test -- --ignored  # also talks to Telegram's servers
 ```
 
-**Demo mode** shows the real interface on made-up chats, for screenshots and
-recordings without an account: run `npm run dev` and open
-<http://localhost:1420/demo/>. `?scene=chat|context|menu|light|contacts|typing|list`
-picks what is shown. It is not part of the app build.
+**Demo mode** uses sample data and works without signing in to Telegram.
+Run `npm run dev` and open the [chat](http://localhost:1420/demo/), the
+[left menu](http://localhost:1420/demo/?scene=menu) or one of these profiles.
+
+- In [Anna’s profile](http://localhost:1420/demo/?scene=profile&peer=1001), open
+  the photo, use the arrow keys and click the backdrop to close it. Select the
+  first gift, click the sender’s name and go back to return to the open gift.
+- In the [group](http://localhost:1420/demo/?scene=profile&peer=1002) or
+  [channel](http://localhost:1420/demo/?scene=profile&peer=-1001004), click the
+  pulse icon on the right, select a colored day and jump to the chat. The app
+  counts messages available on this device over the past 365 days.
+
+Select a scene with `?scene=chat|context|menu|light|contacts|typing|list|profile`.
+Append `&theme=light` for light mode or `&glass=off` to test without blur.
+The app build excludes demo mode.
 
 ```
 src/                 Svelte 5 frontend (no SvelteKit, no UI kit)

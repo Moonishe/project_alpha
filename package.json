@@ -6,17 +6,19 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "check": "svelte-check --tsconfig ./tsconfig.json && node scripts/verify-telegram-errors.mjs",
     "precheck": "node scripts/merge-bindings.mjs",
-    "test": "vitest run",
+    "test": "vitest run --maxWorkers=4",
+    "test:release-config": "node --test scripts/local-msi.test.mjs",
     "types": "node scripts/gen-types.mjs && node scripts/merge-bindings.mjs",
+    "build:msi": "node scripts/release.mjs local-msi",
     "tauri": "tauri"
   },
   "license": "MIT",
   "dependencies": {
     "@tauri-apps/api": "^2",
-    "@tauri-apps/plugin-http": "^2.9.0",
-    "@tauri-apps/plugin-opener": "^2"
+    "@tauri-apps/plugin-opener": "^2",
+    "lottie-web": "5.13.0"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.1.2",

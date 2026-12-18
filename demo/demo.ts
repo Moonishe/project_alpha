@@ -1,6 +1,12 @@
 // Demo mode: answers every backend command with made-up data, so the real
 // interface can be shown without an account. Nothing here talks to Telegram.
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { demoProfile, demoSong, eveningPortrait, portrait, showcase, summerPortrait } from "./profile";
+import { localToday } from "../src/lib/activityCalendar";
+
+function profileGiftItems(collectionId?: unknown) {
+  return demoProfile.gifts.filter(g => collectionId == null || (g.artwork === "planet" ? 1 : 2) === collectionId);
+}
 
 const now = Math.floor(Date.now() / 1000);
 const min = 60;
@@ -34,6 +40,28 @@ function avatar(a: string, b: string): string {
 const ME = { id: 1000, name: "Демо", username: "project_alpha_demo", phone: null, photoId: "p1000" };
 const SAVED = 1000;
 const ANNA = 1001;
+
+const demoStickerSet = {
+  id: "demo-sticker-pack",
+  accessHash: "0",
+  title: "Демо-пак",
+  shortName: "demo_pack",
+  count: 3,
+};
+const demoStickerItems = [
+  { docId: "demo-sticker-fox", alt: "Лиса", mimeType: "image/webp", width: 512, height: 512, animated: false, video: false },
+  { docId: "demo-sticker-star", alt: "Звезда", mimeType: "image/webp", width: 512, height: 512, animated: false, video: false },
+  { docId: "demo-sticker-heart", alt: "Сердце", mimeType: "image/webp", width: 512, height: 512, animated: false, video: false },
+];
+const demoSavedGifs = [
+  { docId: "demo-gif-wave", mimeType: "image/gif", width: 640, height: 360 },
+];
+const demoPickerThumbs: Record<string, string> = {
+  "demo-sticker-fox": picture("#fb923c", "#db2777", 180, 180, '<text x="90" y="120" text-anchor="middle" font-size="82">🦊</text>'),
+  "demo-sticker-star": picture("#38bdf8", "#6366f1", 180, 180, '<text x="90" y="120" text-anchor="middle" font-size="82">⭐</text>'),
+  "demo-sticker-heart": picture("#fb7185", "#be123c", 180, 180, '<text x="90" y="120" text-anchor="middle" font-size="82">💖</text>'),
+  "demo-gif-wave": picture("#06b6d4", "#8b5cf6", 320, 180, '<text x="160" y="112" text-anchor="middle" font-size="58">👋</text>'),
+};
 
 type Row = Record<string, unknown>;
 
@@ -171,7 +199,7 @@ const groupChat: Row[] = [
   { ...message(1002, false, "Память в трее 5,7 МБ, проверил", now - 18 * min), senderId: 1003, senderName: "Максим Котов" },
 ];
 
-const channelPost = {
+const channelPost: Row = {
   ...message(-1001004, false, "Вышел Rust 1.95: что нового в async и стабилизация pin-эргономики", now - 2 * hour, {
     comments: true,
     repliesCount: 3,
@@ -180,7 +208,7 @@ const channelPost = {
   senderId: -1001004,
   senderName: "Rust по-русски",
 };
-const channelAdPost = {
+const channelAdPost: Row = {
   ...message(-1001004, false, "#реклама Скидка 30% на облачный CI для Rust-проектов по промокоду ALPHA", now - 90 * min, {
     forwards: 85,
   }),
@@ -209,7 +237,12 @@ const channelComments: Row[] = [
 
 const images: Record<string, string> = {
   p1000: avatar("#5a4ff0", "#2fd2c6"),
-  p1001: avatar("#f78fb3", "#c56cf0"),
+  p1001: portrait,
+  summerPortrait, eveningPortrait,
+  previous1: picture("#52639b", "#eeab8e", 850, 850),
+  previous2: picture("#38716d", "#87d3ae", 920, 920),
+  previous3: picture("#475698", "#ed598e", 960, 960),
+  design: picture("#e27f90", "#6556d0", 140, 140),
   p1002: avatar("#2a8cf0", "#2fd2c6"),
   p1003: avatar("#f7b731", "#fa8231"),
   p1004: avatar("#e15f41", "#c44569"),
@@ -221,7 +254,13 @@ const images: Record<string, string> = {
 };
 const photo = picture("#607995", "#a9b8ce");
 
+let demoRevision = 0;
 const demoSettings: Row = {
+  accountPrivacy: {},
+  spoilerChatsBySlot: {},
+  autoTranslateChatsBySlot: {},
+  streamerMode: false,
+  markReadAfterSend: false,
   ghostRead: false,
   ghostTyping: false,
   ghostOnline: false,
@@ -235,6 +274,7 @@ const demoSettings: Row = {
   unlimitedPins: false,
   showSeconds: true,
   lazyAccounts: false,
+  autoMuteNewChats: false,
   proxyUrl: "",
   deviceModel: "",
   systemVersion: "",
@@ -266,7 +306,7 @@ const demoAccounts: Row[] = [
 
 let demoUpdateChannel: "stable" | "unstable" = "unstable";
 
-const info: Row = {
+const info = {
   id: ANNA,
   kind: "user",
   title: "Анна Морозова",
@@ -277,6 +317,7 @@ const info: Row = {
   members: null,
   online: null,
   birthday: "14.03",
+  showcase,
   commonChats: 2,
   inviteLink: null,
   muted: false,
@@ -284,8 +325,10 @@ const info: Row = {
     { kind: "photo", count: 24 },
     { kind: "file", count: 6 },
     { kind: "link", count: 11 },
+    { kind: "audio", count: 4 },
+    { kind: "voice", count: 8 },
   ],
-};
+} satisfies Row;
 
 let demoLocalChannels: Row[] = [
   {
@@ -302,6 +345,49 @@ let demoLocalChannels: Row[] = [
   },
 ];
 
+const histories = new Map<number, Row[]>([
+  [ANNA, annaChat],
+  [1002, groupChat],
+  [-1001004, channelChat],
+  [-1009999, channelComments],
+]);
+const demoBlocked = new Set<number>();
+let blockRevision = 1;
+
+// Keep simulated attachments, activity and jump targets in sync without
+// adding hundreds of old messages to the initial render of the chat.
+const sampleMessages = new Map<number, Row>();
+function sharedExamples(kind: string) {
+  const count = info.media.find(row => row.kind === (kind === "media" ? "photo" : kind))?.count ?? 0;
+  const base = 6000 + ["media", "file", "link", "audio", "voice"].indexOf(kind) * 100;
+  return Array.from({ length: count }, (_, i) => {
+    const id = base - i;
+    const track = demoProfile.tracks[i % demoProfile.tracks.length];
+    const file = ["Макеты профиля.fig", "Обзор проекта.pdf", "Палитра.zip", "Оформление_чата_и_меню_версия_4.fig"][i % 4];
+    const link = ["https://telegram.org/", "https://github.com/telegramdesktop/tdesktop", "https://github.com/Ajaxy/telegram-tt"][i % 3];
+    const extra = kind === "media" ? { kind: "photo", imageW: 400, imageH: 400 }
+      : kind === "link" ? { kind: "text" }
+      : kind === "file" ? { kind, fileName: file, fileSize: (i + 1) * 123400, exportProtected: i === 2 }
+      : { kind, playable: true, fileSize: 768044, duration: track.duration,
+          fileName: kind === "voice" ? "" : track.artist + " — " + track.title + ".wav" };
+    const row = message(ANNA, i % 2 === 0, kind === "link" ? "Посмотри, что нашла " + link : "", now - i * day, { ...extra, id });
+    sampleMessages.set(id, row);
+    return row;
+  });
+}
+function demoActivity(seed: number) {
+  return Array.from({ length: 365 }, (_, i) => {
+    const date = new Date(now * 1000);
+    date.setDate(date.getDate() - (364 - i));
+    const n = Math.abs(seed) + i;
+    const noise = Math.sin(n * 12.9898) * 43758.5453;
+    const sample = (noise - Math.floor(noise)) * (0.78 + 0.22 * Math.cos(n / 11));
+    const level = i === 364 ? 3 : [0.17, 0.34, 0.50, 0.69].filter(t => sample >= t).length;
+    const value = level === 0 ? 0 : level === 1 ? 1 : Math.round(Math.pow(2.4, level - 1) + n % level);
+    return { date: localToday(date), value, level };
+  });
+}
+
 mockIPC((cmd, args) => {
   const a = (args ?? {}) as Record<string, unknown>;
   switch (cmd) {
@@ -314,16 +400,37 @@ mockIPC((cmd, args) => {
     case "load_dialogs":
       return { dialogs, done: true };
     case "cached_history":
-    case "history":
-      if (a.beforeId) return [];
-      if (a.peerId === ANNA) return [...annaChat].reverse();
-      if (a.peerId === 1002) return [...groupChat].reverse();
-      if (a.peerId === -1001004) return [...channelChat].reverse();
-      return [];
+    case "history": {
+      const limit = Number(a.limit) || 50;
+      const messages = [...(histories.get(Number(a.peerId)) ?? [])]
+        .reverse()
+        .filter((message) => a.beforeId == null || Number(message.id) < Number(a.beforeId))
+        .slice(0, limit);
+      if (cmd === "cached_history") return messages;
+      return {
+        messages,
+        serverHeadId: messages[0]?.id ?? null,
+        nextBeforeId: messages.length === limit ? messages.at(-1)?.id : null,
+      };
+    }
     case "peer_presence":
       return (dialogs.find((d) => d.id === a.peerId)?.presence as Row) ?? null;
     case "chat_receipts":
       return a.peerId === ANNA ? [{ maxId: readReceiptMsgId, at: t0 + 5 * min }] : [];
+    case "sticker_sets_list":
+      return [{ ...demoStickerSet }];
+    case "sticker_set_items":
+      return a.setId === demoStickerSet.id ? demoStickerItems.map((item) => ({ ...item })) : [];
+    case "saved_gifs_list":
+      return demoSavedGifs.map((item) => ({ ...item }));
+    case "picker_media_thumb":
+      return demoPickerThumbs[String(a.docId)] ?? null;
+    case "picker_media_thumbs_cached": {
+      const docIds = Array.isArray(a.docIds) ? a.docIds.filter((id): id is string => typeof id === "string") : [];
+      return Object.fromEntries(docIds.flatMap((id) => demoPickerThumbs[id] ? [[id, demoPickerThumbs[id]]] : []));
+    }
+    case "picker_media_animation":
+      return null;
     case "list_local_message_pins":
       return [];
     case "inspect_round_video":
@@ -371,16 +478,80 @@ mockIPC((cmd, args) => {
     case "join_channel":
       demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);
       return { joined: true, canPost: false, isPublic: true, username: "rust_ru", isLocal: false };
-    case "peer_info":
-      return a.peerId === ANNA ? info : { ...info, id: a.peerId, title: "Демо", media: [] };
+    case "contact_last_seen":
+      return a.peerId === ANNA ? { kind: "online", at: now + 300 } : null;
+    case "profile_common_groups":
+      return { groups: [{ id: -37, title: "Дизайн-ревью", photoId: null }, { id: -1000000000038, title: "Книжный клуб", photoId: null }], nextMaxId: null };
+    case "profile_gift_collections":
+      return ["Космос", "Самоцветы"].map((title, i) => {
+        const items = profileGiftItems(i + 1);
+        return { id: i + 1, title, count: items.length, icon: items[0]?.artwork ?? null, animation: items[0]?.animation ?? null };
+      });
+    case "profile_gifts": {
+      const items = profileGiftItems(a.collectionId);
+      if (a.byValue) items.reverse();
+      return { gifts: items, total: items.length, nextOffset: null };
+    }
+    case "profile_music":
+      return { tracks: demoProfile.tracks, total: demoProfile.tracks.length, nextOffset: null };
+    case "profile_artwork":
+      return a.animation ? demoProfile.animation(String(a.documentId)) : demoProfile.artwork(String(a.documentId));
+    case "profile_music_url":
+      return demoSong(String(a.documentId));
+    case "peer_info": {
+      if (a.peerId === ANNA) return info;
+      const peer = dialogs.find((d) => d.id === a.peerId);
+      return {
+        id: a.peerId,
+        title: peer?.title || (a.peerId === SAVED ? "Избранное" : "Демо"),
+        kind: peer?.kind ?? "user",
+        photoId: peer?.photoId ?? null,
+        username: a.peerId === 1003 ? "max_kotov" : null,
+        phone: null, about: "", birthday: null, commonChats: null,
+        members: peer?.kind === "group" ? 3 : null,
+        online: null, inviteLink: null, muted: Boolean(peer?.muted),
+        media: [], telegramWarnings: null,
+      };
+    }
+    case "chat_activity": {
+      const peer = Number(a.peerId);
+      const history = histories.get(peer);
+      if (!history?.length) return [];
+      return demoActivity(peer).filter(row => row.level).map(row => {
+        const existing = history.find(m => localToday(new Date(Number(m.date) * 1000)) === row.date);
+        const messageId = Number(existing?.id ?? 10000 + Math.floor(Date.parse(row.date) / 86400000));
+        if (!existing) sampleMessages.set(messageId, {
+          ...history[0], id: messageId, date: new Date(row.date + "T12:00:00").getTime() / 1000,
+          text: "Из истории чата за " + row.date,
+        });
+        return { date: row.date, count: row.value, messageId };
+      });
+    }
+    case "public_activity": {
+      const waka = a.provider === "wakatime";
+      const days = demoActivity(waka ? 31 : 5).map(d => waka ? { ...d, value: d.value * 920 } : d);
+      return { provider: a.provider, username: a.username, days, total: days.reduce((sum, d) => sum + d.value, 0),
+        week: waka ? { totalSeconds: 91260, languages: [
+          { name: "Rust", percent: 54.5 }, { name: "Svelte", percent: 30 }, { name: "TypeScript", percent: 15.5 },
+        ] } : null };
+    }
+    case "messages_around": {
+      const target = sampleMessages.get(Number(a.messageId));
+      return target?.peerId === a.peerId ? [target] : [];
+    }
     case "shared_media":
-      if (a.kind === "pinned") return a.peerId === ANNA ? [annaChat[4]] : [];
-      return a.kind === "media" && !a.beforeId
-        ? Array.from({ length: 9 }, (_, i) => ({
-            ...message(ANNA, i % 2 === 0, "", now - i * day, { kind: "photo", imageW: 400, imageH: 400 }),
-            id: 5000 + i,
-          }))
-        : [];
+      if (a.peerId !== ANNA) return [];
+      if (a.kind === "pinned") return [annaChat[4]];
+      return !a.beforeId ? sharedExamples(String(a.kind)) : [];
+    case "profile_photos": {
+      const current = a.peerId === ME.id ? ME.photoId : dialogs.find((d) => d.id === a.peerId)?.photoId;
+      const history = a.peerId === ANNA ? ["summerPortrait", "eveningPortrait"] : ["previous1", "previous2"];
+      const photos = current ? [current, ...history, "previous3"].map((id, i) => ({
+        id, date: now - (3 + i * 105) * day,
+      })) : [];
+      return { photos, total: photos.length, nextCursor: null };
+    }
+    case "profile_photo":
     case "avatar":
       return images[String(a.photoId)] ?? "";
     case "message_image":
@@ -391,6 +562,10 @@ mockIPC((cmd, args) => {
           )
         : photo;
     case "message_file":
+      if (["voice", "audio"].includes(String(sampleMessages.get(Number(a.messageId))?.kind))) {
+        const index = (100 - Number(a.messageId) % 100) % 100;
+        return demoSong(demoProfile.tracks[index % demoProfile.tracks.length].id);
+      }
       return photo;
     case "contacts":
       return dialogs
@@ -413,15 +588,65 @@ mockIPC((cmd, args) => {
       return demoAccounts;
     case "get_settings":
       return { ...demoSettings };
+    case "toggle_spoiler_chat":
+    case "toggle_chat_auto_translate": {
+      const key = cmd === "toggle_spoiler_chat" ? "spoilerChatsBySlot" : "autoTranslateChatsBySlot";
+      const bySlot = { ...demoSettings[key] as Record<string, number[]> };
+      const slot = String(a.slot);
+      const peers = new Set(bySlot[slot]);
+      const peer = Number(a.peerId);
+      if (a.enabled) peers.add(peer);
+      else peers.delete(peer);
+      if (peers.size) bySlot[slot] = [...peers];
+      else delete bySlot[slot];
+      demoSettings[key] = bySlot;
+      demoSettings.revision = ++demoRevision;
+      return { ...demoSettings };
+    }
+    case "toggle_account_ghost":
+    case "set_account_privacy":
+    case "clear_account_privacy": {
+      const slot = String(a.slot);
+      const profiles = { ...demoSettings.accountPrivacy as Record<string, Row> };
+      if (cmd === "clear_account_privacy") {
+        delete profiles[slot];
+      } else if (cmd === "set_account_privacy") {
+        const profile = a.profile as Row;
+        const field = a.field;
+        const base = profiles[slot] ?? demoSettings;
+        profiles[slot] = typeof field === "string" ? {
+          ghostRead: base.ghostRead, ghostTyping: base.ghostTyping, ghostOnline: base.ghostOnline,
+          markReadAfterSend: base.markReadAfterSend, saveDeleted: base.saveDeleted,
+          saveTtl: base.saveTtl, cacheRemovedChats: base.cacheRemovedChats,
+          spoilerChatIds: base.spoilerChatIds ?? [],
+          [field]: profile[field],
+        } : { ...profile };
+      } else {
+        const base = profiles[slot] ?? demoSettings;
+        const enabled = !(base.ghostRead || base.ghostTyping || base.ghostOnline);
+        profiles[slot] = {
+          ghostRead: enabled, ghostTyping: enabled, ghostOnline: enabled,
+          markReadAfterSend: base.markReadAfterSend, saveDeleted: base.saveDeleted,
+          saveTtl: base.saveTtl, cacheRemovedChats: base.cacheRemovedChats,
+          spoilerChatIds: base.spoilerChatIds ?? [],
+        };
+      }
+      demoSettings.accountPrivacy = profiles;
+      demoSettings.revision = ++demoRevision;
+      return { ...demoSettings };
+    }
     case "set_setting":
-      if (typeof a.key === "string" && a.key in demoSettings && typeof a.value === "boolean") {
+      if (typeof a.key === "string" && typeof a.value === "boolean") {
+        demoSettings.revision = ++demoRevision;
         demoSettings[a.key] = a.value;
       }
       return { ...demoSettings };
     case "set_proxy":
+      demoSettings.revision = ++demoRevision;
       demoSettings.proxyUrl = String(a.url ?? "");
       return { ...demoSettings };
     case "set_device_fingerprint":
+      demoSettings.revision = ++demoRevision;
       demoSettings.deviceModel = String(a.deviceModel ?? "");
       demoSettings.systemVersion = String(a.systemVersion ?? "");
       demoSettings.appVersion = String(a.appVersion ?? "");
@@ -464,8 +689,10 @@ mockIPC((cmd, args) => {
       return [];
     case "outgoing_staging_generation":
       return "0";
+    case "staging_generation":
+      return 0;
     case "stage_file":
-      return undefined;
+      return 0;
     case "submit_outgoing":
     case "send_message": {
       const peerId = Number(a.peerId ?? ANNA);
@@ -473,13 +700,11 @@ mockIPC((cmd, args) => {
       const sent = message(peerId, true, String(a.text ?? submission?.body ?? submission?.markdown ?? submission?.caption ?? ""), Math.floor(Date.now() / 1000), {
         replyToId: typeof a.replyTo === "number" ? a.replyTo : null,
       });
+      const history = histories.get(peerId) ?? [];
+      history.push(sent);
+      histories.set(peerId, history);
       if (peerId === -1009999) {
-        channelComments.push(sent);
         channelPost.repliesCount = Number(channelPost.repliesCount ?? 0) + 1;
-      } else if (peerId === ANNA) {
-        annaChat.push(sent);
-      } else if (peerId === 1002) {
-        groupChat.push(sent);
       }
       return cmd === "submit_outgoing" ? { queued: false, messages: [sent] } : sent;
     }
@@ -508,13 +733,14 @@ mockIPC((cmd, args) => {
       return [];
     case "folders":
       return [
-        { id: 1, title: "Личные", emoticon: null, contacts: true, nonContacts: true, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [], exclude: [] },
-        { id: 2, title: "Пк/Телефончи", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1008, -1001004], exclude: [] },
-        { id: 3, title: "Нейронки", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1006, 1008], exclude: [] },
-        { id: 4, title: "Работа", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1003], exclude: [] },
+        { id: 1, title: "Личные", emoticon: null, contacts: true, nonContacts: true, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [], exclude: [], pinnedPeers: [] },
+        { id: 2, title: "Пк/Телефончи", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1008, -1001004], exclude: [], pinnedPeers: [] },
+        { id: 3, title: "Нейронки", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1006, 1008], exclude: [], pinnedPeers: [] },
+        { id: 4, title: "Работа", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1003], exclude: [], pinnedPeers: [] },
       ];
     case "search_chat":
-      return annaChat.filter((m) => String(m.text).toLowerCase().includes(String(a.query).toLowerCase())).reverse();
+      return (histories.get(Number(a.peerId)) ?? [])
+        .filter((m) => String(m.text).toLowerCase().includes(String(a.query).toLowerCase())).reverse();
     case "search_global":
       return annaChat
         .filter((m) => String(m.text).toLowerCase().includes(String(a.query).toLowerCase()))
@@ -545,7 +771,16 @@ mockIPC((cmd, args) => {
     case "scam_registry_status":
       return { entryCount: 0, updatedAt: null };
     case "moderation_blocked_peers":
-      return [];
+      return { peers: [...demoBlocked], revision: blockRevision, ready: true };
+    case "moderation_set_peer_blocked":
+      if (a.blocked) demoBlocked.add(Number(a.peerId));
+      else demoBlocked.delete(Number(a.peerId));
+      return { peers: [...demoBlocked], revision: ++blockRevision, ready: true };
+    case "moderation_blocked_details":
+      return [...demoBlocked].map((id) => ({
+        id, name: dialogs.find((d) => d.id === id)?.title ?? "Демо",
+        username: null, isBot: false, blockedDate: now,
+      }));
     case "app_passcode_status":
       return {
         enabled: false,
@@ -651,6 +886,10 @@ mockIPC((cmd, args) => {
         tertiaryMetricLabel: "Issues",
         tertiaryMetricValue: 2,
       };
+    case "filter_preset_packs":
+      return [];
+    case "filter_match_batch":
+      throw new Error("Проверка правил доступна в настольном приложении");
     case "set_typing":
     case "set_active_chat":
     case "set_unread":
@@ -668,6 +907,15 @@ mockIPC((cmd, args) => {
 ) => path;
 
 const params = new URLSearchParams(location.search);
+// Optional ?perf=200 or ?perf=5000 query flag appends synthetic dialogs for repeatable list benchmarks.
+const extra = Number(params.get("perf"));
+if (extra === 200 || extra === 5000) {
+  for (let i = 0; i < extra; i++) {
+    dialogs.push(dialog(10000 + i, "user", "Диалог " + i, "Сообщение " + i, now - 2 * day - i, false, 0, {
+      unread: i % 5, presence: { kind: "offline", at: now - 2 * day },
+    }));
+  }
+}
 const scene = params.get("scene") ?? "chat";
 const glassParam = params.get("glass");
 const foldersParam = params.get("folders");
@@ -692,30 +940,48 @@ if (!settings.groqApiKey) {
   settings.groqApiKey = "gsk_demo_preview";
 }
 const { chooseTheme } = await import("../src/lib/theme");
-chooseTheme(scene === "light" ? "light" : "dark");
+chooseTheme(scene === "light" || params.get("theme") === "light" ? "light" : "dark");
 
 await import("../src/main");
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// Scenes for screenshots: ?scene=chat | context | menu | light | contacts | list
-async function openAnna() {
-  for (let i = 0; i < 100; i++) {
-    const row = [...document.querySelectorAll<HTMLButtonElement>(".dialog")].find((b) =>
-      b.textContent?.includes("Анна Морозова"),
-    );
-    if (row) {
-      row.click();
-      return;
-    }
-    await wait(50);
-  }
+// Scenes for screenshots: ?scene=chat | context | menu | light | contacts | list | profile
+// The first Vite transform of Chat can take longer than five seconds.
+// Observe the actual scene instead of polling while the app is still loading.
+function waitForScene<T>(read: () => T | undefined): Promise<T | undefined> {
+  const ready = read();
+  if (ready !== undefined) return Promise.resolve(ready);
+  return new Promise((resolve) => {
+    const finish = (result: T | undefined) => {
+      clearTimeout(timer);
+      observer.disconnect();
+      resolve(result);
+    };
+    const observer = new MutationObserver(() => {
+      const result = read();
+      if (result !== undefined) finish(result);
+    });
+    const timer = setTimeout(() => finish(undefined), 45_000);
+    observer.observe(document.getElementById("app")!, { childList: true, subtree: true, characterData: true });
+  });
 }
 
-if (scene !== "list") await openAnna();
-for (let i = 0; i < 100 && document.querySelectorAll(".message").length < 5; i++) await wait(50);
+if (scene !== "list") {
+  const samplePeer = scene === "profile" ? dialogs.find(d => d.id === Number(params.get("peer"))) : null;
+  const row = await waitForScene(() =>
+    [...document.querySelectorAll<HTMLButtonElement>(".dialog")].find((b) => b.textContent?.includes(String(samplePeer?.title || "Анна Морозова"))),
+  );
+  if (row) {
+    row.click();
+    await waitForScene(() => document.querySelectorAll(".message").length >= (samplePeer ? 1 : 5) ? true : undefined);
+  }
+}
 await wait(400);
-if (scene === "context") {
+if (scene === "profile") {
+  const peer = await waitForScene(() => document.querySelector<HTMLButtonElement>('button.peer[aria-label="Информация о чате"]') ?? undefined);
+  peer?.click();
+} else if (scene === "context") {
   const bubbles = [...document.querySelectorAll<HTMLElement>(".message")];
   const target = bubbles[bubbles.length - 3];
   const box = target?.getBoundingClientRect();

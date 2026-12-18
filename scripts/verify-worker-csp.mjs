@@ -11,7 +11,8 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { createRequire, stripTypeScriptTypes } from "node:module";
+import { createRequire } from "node:module";
+import { build } from "vite";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -48,19 +49,32 @@ function loadProductionCsp() {
   return csp;
 }
 
-function loadSandboxModuleJs() {
-  const tsSource = fs.readFileSync(
-    path.join(rootDir, "src", "lib", "plugins", "sandbox.ts"),
-    "utf8",
-  );
-  // Strip TypeScript types using Node 24's built-in stripper so the browser loads the exact production module.
-  return stripTypeScriptTypes(tsSource, { mode: "strip" });
+async function loadSandboxModuleJs() {
+  // Bundle the same module graph as the app, including the shared menu rules.
+  // Keep the browser probe in memory and leave the release dist/ untouched.
+  const result = await build({
+    root: rootDir,
+    configFile: false,
+    publicDir: false,
+    logLevel: "error",
+    build: {
+      write: false,
+      minify: false,
+      lib: { entry: path.join(rootDir, "src/lib/plugins/sandbox.ts"), formats: ["es"] },
+    },
+  });
+  const files = [result].flat().flatMap((bundle) => bundle.output);
+  const entry = files.find((file) => file.type === "chunk" && file.isEntry);
+  if (!entry || entry.imports.length || entry.dynamicImports.length) {
+    throw new Error("The plugin host probe needs one self-contained ES module");
+  }
+  return entry.code;
 }
 
 async function main() {
   const { chromium } = loadPlaywright();
   const prodCsp = loadProductionCsp();
-  const sandboxJs = loadSandboxModuleJs();
+  const sandboxJs = await loadSandboxModuleJs();
 
   const clientJs = `
 import { PluginSandboxHost, isSandboxDisposedError } from "/sandbox.js";
@@ -70,7 +84,7 @@ const PROBE_PLUGIN = {
   grantedPermissions: ["ui", "messages.send", "menus"],
   settings: { greeting: "hello" },
   source: \`
-    sdk.registerMenu({ id: "m1", label: "Probe", location: "message" });
+    sdk.registerMenu({ id: "m1", label: "Probe", location: "message", when: { hasText: true } });
     return {
       onSendMessage(ctx) {
         const proto = Object.getPrototypeOf(self);
@@ -91,6 +105,7 @@ const PROBE_PLUGIN = {
           text: JSON.stringify({
             input: ctx.text,
             greeting: sdk.getSetting("greeting", ""),
+            apiVersion: sdk.apiVersion,
             leakedSelf,
             leakedProto,
             evalErr,
@@ -204,6 +219,7 @@ window.__runHostChecks = async () => {
 
     assert(cspRes.syncErrors.length === 0, "syncPlugins reported errors under production CSP");
     assert(cspRes.syncMenus.length === 1 && cspRes.syncMenus[0].id === "m1", "menu registration failed");
+    assert(cspRes.parsed.apiVersion === 2 && cspRes.syncMenus[0].when?.hasText === true, "conditional v2 menu failed");
     assert(cspRes.parsed.input === "ping" && cspRes.parsed.greeting === "hello", "hook round-trip failed");
     assert(cspRes.parsed.leakedSelf.length === 0, `leaked globals on self: ${cspRes.parsed.leakedSelf}`);
     assert(cspRes.parsed.leakedProto.length === 0, `leaked globals on proto: ${cspRes.parsed.leakedProto}`);
@@ -223,6 +239,7 @@ window.__runHostChecks = async () => {
     console.log("PASS verify-worker-csp:", JSON.stringify({
       browser: executablePath ? path.basename(executablePath) : "playwright-chromium",
       productionHostExercised: true,
+      conditionalMenuApiVersion: cspRes.parsed.apiVersion,
       cspEnforcedEvalBlock: true,
       noCspControlVerified: true,
       leakedGlobals: 0,

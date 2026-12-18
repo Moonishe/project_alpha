@@ -4,6 +4,13 @@ node_modules
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 
+# Local agent diagnostics and test reports
+.codex-*.log
+.vitest/
+.playwright-mcp/
+__pycache__/
+*.py[cod]
+
 # Secrets and local account data: never commit these
 .env
 .env.*

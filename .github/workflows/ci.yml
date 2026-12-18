@@ -51,6 +51,12 @@ jobs:
       - name: Frontend tests
         run: npm test
 
+      - name: Verify local MSI configuration
+        run: npm run test:release-config
+
+      - name: Verify minified glass styles
+        run: node --test scripts/glass-build.test.mjs
+
       # Also produces dist/, which the Tauri build script embeds.
       - name: Frontend build
         run: npm run build
