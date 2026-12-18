@@ -21,8 +21,8 @@
 </script>
 
 <div class="stage">
-  {@render top?.()}
   <section class="wrap">
+    {@render top?.()}
     <div class="card glass-panel-static" class:wide>
       <div class="card-welcome-beam" aria-hidden="true"></div>
       <header class="card-bar">
@@ -77,7 +77,9 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: calc(24px + var(--login-top-offset, 0px)) 20px 24px;
+    gap: 12px;
+    padding: 24px 20px;
+    scroll-padding-block: 16px;
   }
 
   .card {
@@ -223,7 +225,32 @@
     border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
   }
 
+  :global(:root[data-icon-pack="hellas"]) .card-bar {
+    --bronze: #eac080;
+    position: relative;
+    padding-bottom: 22px;
+    background: linear-gradient(110deg, rgb(26 91 142 / 30%), rgb(32 68 107 / 8%) 86%);
+    border-color: transparent;
+  }
+
+  :global(:root[data-theme="light"][data-icon-pack="hellas"]) .card-bar {
+    --bronze: #93602a;
+    background: linear-gradient(110deg, rgb(229 242 255 / 92%), rgb(254 249 239 / 72%));
+  }
+
+  :global(:root[data-icon-pack="hellas"]) .card-bar::after {
+    content: "";
+    position: absolute;
+    inset: auto 12px 1px;
+    height: 9px;
+    background: linear-gradient(to right, transparent, var(--bronze) 12% 88%, transparent);
+    mask: url("../assets/hellas-meander.svg") center / 15px 9px repeat-x;
+    opacity: 0.76;
+    pointer-events: none;
+  }
+
   .brand {
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     gap: 10px;
@@ -237,11 +264,14 @@
   }
 
   .bar-right {
+    min-width: 0;
+    max-width: 100%;
     display: inline-flex;
     align-items: center;
   }
 
   .card-body {
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 16px;
@@ -277,7 +307,12 @@
   }
 
   @media (max-width: 560px) {
+    .wrap {
+      padding: 12px;
+    }
+
     .card-bar {
+      gap: 10px 12px;
       padding: 14px 16px;
     }
 

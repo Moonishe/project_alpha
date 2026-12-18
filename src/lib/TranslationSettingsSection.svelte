@@ -1,15 +1,19 @@
 <script lang="ts">
+  import { tick } from "svelte";
+  import { rangeFill } from "./rangeFill";
   import Icon from "./Icon.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
   import { api, describeError, type AppSettings } from "./ipc";
 
   let {
     privacy,
+    open = true,
     onprivacyUpdated,
     ontoggleSetting,
     onclearCache,
   }: {
     privacy: AppSettings | null;
+    open?: boolean;
     onprivacyUpdated?: (next: AppSettings) => void;
     ontoggleSetting?: (key: string, value: boolean, event?: Event) => void;
     onclearCache?: () => Promise<number>;
@@ -21,11 +25,30 @@
   let deeplKey = $state("");
   let showDeeplKey = $state(false);
   let llmProvider = $state("openai");
+  const hasBaseUrl = $derived(llmProvider === "custom" || llmProvider === "openai" || llmProvider === "gemini");
   let llmBaseUrl = $state("");
   let llmModel = $state("");
   let llmApiKeys = $state("");
+  let showLlmKeys = $state(false);
+  let llmKeysTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let llmSystemPrompt = $state("");
   let llmTempTenths = $state(3);
+
+  const llmKeyCount = $derived(
+    llmApiKeys
+      .split(/[,\r\n]+/)
+      .map((k) => k.trim())
+      .filter(Boolean).length,
+  );
+
+  $effect(() => {
+    if (!open || provider !== "llm") {
+      showLlmKeys = false;
+    }
+    if (!open || provider !== "deepl") {
+      showDeeplKey = false;
+    }
+  });
 
   type LlmProviderDraft = { keys: string; model: string; baseUrl: string };
   let llmDrafts: Record<string, LlmProviderDraft> = {};
@@ -108,6 +131,7 @@
 
   function handleLlmProviderChange(e: Event) {
     trDirty = true;
+    showLlmKeys = false;
     const prevProvider = llmProvider;
     const nextProvider = (e.currentTarget as HTMLSelectElement).value;
     llmDrafts[prevProvider] = {
@@ -185,7 +209,12 @@
     <div class="pref-grid-2">
       <label class="pref-stack">
         <span class="pref-title">Движок перевода</span>
-        <select class="os-select" bind:value={provider} disabled={saving || !privacy} aria-label="Движок перевода">
+        <select class="os-select" bind:value={provider} disabled={saving || !privacy} aria-label="Движок перевода"
+          data-search-notes={[
+            provider === "deepl" ? "" : "DeepL Auth Key Ключ DeepL Показать DeepL ключ",
+            provider === "llm" ? "" : "LLM Провайдер Base URL (опционально) API-ключи Модель LLM System Prompt (опционально) Температура LLM OpenRouter OpenAI Google Gemini DeepSeek",
+          ].join(" ")}
+          data-search-hint="Поля ключей и модели зависят от движка перевода. Выберите DeepL API или LLM.">
           <option value="google">Google Translate</option>
           <option value="telegram">Telegram (встроенный)</option>
           <option value="yandex">Яндекс Переводчик</option>
@@ -260,6 +289,8 @@
             disabled={saving}
             onchange={handleLlmProviderChange}
             aria-label="LLM Провайдер"
+            data-search-notes={hasBaseUrl ? undefined : "Base URL (опционально)"}
+            data-search-hint="Поле Base URL доступно для OpenAI, Google Gemini и Custom OpenAI URL."
           >
             <option value="openai">OpenAI</option>
             <option value="gemini">Google Gemini</option>
@@ -275,18 +306,57 @@
         </label>
       </div>
 
-      {#if llmProvider === "custom" || llmProvider === "openai" || llmProvider === "gemini"}
+      {#if hasBaseUrl}
         <label class="pref-stack">
           <span class="pref-title">Base URL (опционально)</span>
           <input class="os-input" type="text" bind:value={llmBaseUrl} disabled={saving} placeholder="https://api.openai.com/v1/chat/completions" />
         </label>
       {/if}
 
-      <label class="pref-stack">
-        <span class="pref-title">API-ключи</span>
+      <div class="pref-stack">
+        <div class="tr-key-head">
+          <label class="pref-title" for={showLlmKeys ? "tr-llm-keys" : undefined}>API-ключи</label>
+          <button
+            type="button"
+            class="ghost tr-vis-btn"
+            aria-pressed={showLlmKeys}
+            aria-label={showLlmKeys ? "Скрыть API-ключи LLM" : "Показать или изменить API-ключи LLM"}
+            disabled={saving}
+            onclick={() => {
+              showLlmKeys = !showLlmKeys;
+              if (showLlmKeys) {
+                void tick().then(() => llmKeysTextareaEl?.focus());
+              }
+            }}
+          >
+            <PasswordEyeIcon revealed={showLlmKeys} size={14} />
+            <span>{showLlmKeys ? "Скрыть" : "Показать / Изменить"}</span>
+          </button>
+        </div>
         <span class="pref-note">Через запятую или с новой строки — автоматическая ротация при 401/429</span>
-        <textarea class="os-input tr-area" rows="2" bind:value={llmApiKeys} disabled={saving} placeholder="sk-..., sk-..."></textarea>
-      </label>
+        {#if showLlmKeys}
+          <textarea
+            id="tr-llm-keys"
+            bind:this={llmKeysTextareaEl}
+            class="os-input tr-area"
+            rows="2"
+            bind:value={llmApiKeys}
+            disabled={saving}
+            placeholder="sk-..., sk-..."
+            autocomplete="off"
+            spellcheck="false"
+          ></textarea>
+        {:else}
+          <div class="os-input tr-keys-masked" aria-label="Скрытые API-ключи LLM">
+            {#if llmKeyCount > 0}
+              <span class="tr-keys-dots" aria-hidden="true">••••••••••••</span>
+              <span class="tr-keys-count">сохранено ключей: {llmKeyCount}</span>
+            {:else}
+              <span class="tr-keys-empty">API-ключи не заданы</span>
+            {/if}
+          </div>
+        {/if}
+      </div>
 
       <label class="pref-stack">
         <span class="pref-title">System Prompt (опционально)</span>
@@ -298,7 +368,7 @@
           <span class="pref-title">Температура</span>
           <span class="tr-range-val">{(llmTempTenths / 10).toFixed(1)}</span>
         </div>
-        <input class="os-range" type="range" min="0" max="20" step="1" bind:value={llmTempTenths} disabled={saving} aria-label="Температура LLM" />
+        <input class="os-range" type="range" min="0" max="20" step="1" bind:value={llmTempTenths} disabled={saving} aria-label="Температура LLM" use:rangeFill={llmTempTenths} aria-valuetext="{(llmTempTenths / 10).toFixed(1)}" />
       </div>
     {/if}
 
@@ -310,6 +380,16 @@
         {clearingCache ? "Очистка…" : "Очистить кэш"}
       </button>
     </div>
+
+    <label class="pref-row compact" data-search-notes="AI редактура исправление тон emoji Ollama LLM">
+      <span class="pref-copy">
+        <span class="pref-title">AI-редактура черновика</span>
+        <span class="pref-note">По вашему запросу отправляет текст настроенному выше LLM. Результат сначала показывается для проверки. По умолчанию выключено.</span>
+      </span>
+      <input type="checkbox" class="sr-only-input" checked={privacy?.aiComposeEnabled ?? false} disabled={!privacy || !ontoggleSetting}
+        onchange={(event) => ontoggleSetting?.("aiComposeEnabled", event.currentTarget.checked, event)} />
+      <span class="os-switch" class:on={privacy?.aiComposeEnabled} aria-hidden="true"></span>
+    </label>
 
     {#if error}
       <p class="tr-err" role="alert">{error}</p>
@@ -369,7 +449,7 @@
     </div>
 
     <div class="ghost-subhead">Обработка голоса</div>
-    <div class="pref-grid-3">
+    <div class="pref-grid-3 voice-effects">
       <label class="pref-row compact">
         <span class="pref-copy"><span class="pref-title">Шумоподавление (NS)</span></span>
         <input
@@ -445,6 +525,12 @@
 </div>
 
 <style>
+  @container settings-stage (max-width: 49em) {
+    .voice-effects { grid-template-columns: minmax(0, 1fr); }
+    .voice-effects > .pref-row { border-right: none; }
+    .voice-effects > .pref-row + .pref-row { border-top: 1px solid var(--hairline); }
+  }
+
   .tr-head {
     display: flex;
     align-items: center;
@@ -475,6 +561,31 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .tr-key-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tr-keys-masked {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 36px;
+    box-sizing: border-box;
+    color: var(--text-dim);
+  }
+  .tr-keys-dots {
+    letter-spacing: 0.14em;
+    color: var(--text);
+  }
+  .tr-keys-count,
+  .tr-keys-empty {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .tr-key-row .os-input {
     flex: 1 1 160px;

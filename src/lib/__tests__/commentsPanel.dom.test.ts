@@ -1,7 +1,7 @@
 import { flushSync, mount, tick, unmount } from "svelte";
 import { describe, expect, it, vi } from "vitest";
 import CommentsPanel from "../CommentsPanel.svelte";
-import type { Message } from "../ipc";
+import type { Message, RepliesPage } from "../ipc";
 import { onTestCleanup } from "../test-setup/cleanup";
 import { makeMessage } from "../test-setup/fixtures";
 
@@ -18,7 +18,7 @@ function mountPanel(
   overrides: Partial<{
     post: Message;
     loadThread: () => Promise<ThreadPayload>;
-    loadMore: (discussionPeerId: number, topMsgId: number, beforeId: number) => Promise<Message[]>;
+    loadMore: (discussionPeerId: number, topMsgId: number, beforeId: number) => Promise<Message[] | RepliesPage>;
     sendComment: (
       discussionPeerId: number,
       topMsgId: number,
@@ -104,6 +104,34 @@ function press(target: Element, key: string, shiftKey = false): KeyboardEvent {
 }
 
 describe("CommentsPanel", () => {
+  it("keeps the increment from a send completed while older comments are loading", async () => {
+    let finish!: (page: RepliesPage) => void;
+    const pending = new Promise<RepliesPage>((resolve) => { finish = resolve; });
+    const loadMore = vi.fn(() => pending);
+    const { target } = mountPanel({
+      post: makeMessage(500, { repliesCount: 100 }),
+      loadThread: async () => ({
+        discussionPeerId: 77, topMsgId: 10, replies: [makeMessage(50)], hasMore: true,
+      }),
+      loadMore,
+    });
+    await settle();
+    target.querySelector<HTMLButtonElement>(".load-more-btn")!.click();
+    expect(loadMore).toHaveBeenCalledOnce();
+    const input = target.querySelector<HTMLTextAreaElement>(".composer-input")!;
+    input.value = "New comment";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    press(input, "Enter");
+    await settle();
+    const count = () => target.querySelector(".comments-count")?.textContent;
+    expect(count()).toContain("101 комментарий");
+    finish({ rows: [makeMessage(40)], total: 100, nextOffsetId: null, hasMore: false });
+    await settle();
+    expect(target.querySelectorAll(".comment-row")).toHaveLength(3);
+    expect(count()).toContain("101 комментарий");
+  });
+
   it("loads initial thread, reverses to chronological order, shows post summary and comments", async () => {
     const newest = makeMessage(12, { senderName: "Bob", senderId: 2, text: "Second reply" });
     const oldest = makeMessage(10, { senderName: "Alice", senderId: 1, text: "First reply" });
@@ -291,6 +319,37 @@ describe("CommentsPanel", () => {
     press(textarea, "Escape");
     expect(view.onclose).toHaveBeenCalledTimes(1);
     expect(outer).not.toHaveBeenCalled();
+  });
+
+  it("retries an initial error in place and does not stack repeated requests", async () => {
+    const loadThread = vi.fn().mockRejectedValueOnce(new Error("No network"))
+      .mockResolvedValueOnce({ discussionPeerId: 777, topMsgId: 50, replies: [makeMessage(12)], hasMore: false });
+    const view = mountPanel({ loadThread });
+    await settle();
+    const retry = view.target.querySelector<HTMLButtonElement>(".comments-list .load-more-btn")!;
+    expect(retry?.textContent).toContain("Повторить");
+    retry.click();
+    retry.click();
+    await settle();
+    expect(loadThread).toHaveBeenCalledTimes(2);
+    expect(view.target.querySelector(".comments-list")?.textContent).toContain("message 12");
+    expect(view.target.querySelector<HTMLTextAreaElement>(".composer-input")?.disabled).toBe(false);
+  });
+
+  it("leaves Escape to higher overlays and active IME composition", async () => {
+    const { onclose } = mountPanel();
+    await settle();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true }));
+    const confirm = document.createElement("div");
+    confirm.className = "confirm";
+    confirm.style.zIndex = "100";
+    document.body.append(confirm);
+    try {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      expect(onclose).not.toHaveBeenCalled();
+    } finally {
+      confirm.remove();
+    }
   });
 
   it("shows error gracefully when loadThread or sendComment rejects", async () => {

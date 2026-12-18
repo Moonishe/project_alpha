@@ -1,4 +1,9 @@
 import { settings, type OverscrollPreset } from "../settings.svelte";
+import {
+  isEcoOrIdle as isEcoMode,
+  isReducedMotion as prefersReducedMotion,
+  subscribeMotionPolicy,
+} from "./motionPolicy";
 import { stepScalar } from "./spring";
 
 export type OverscrollOptions = {
@@ -42,6 +47,17 @@ const FLING_VEL_THRESHOLD = 260;
 const FLING_VEL_SCALE = 0.22;
 const FLING_VEL_CAP = 520;
 const FLING_COOLDOWN_MS = 160;
+const USER_FLING_WINDOW_MS = 350;
+const KEYBOARD_SCROLL_KEYS = new Set([
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "ArrowUp",
+  "ArrowDown",
+  " ",
+  "Spacebar",
+]);
 
 /** Resolves spring, resistance, fling, and depth-zoom physics for an overscroll preset. */
 export function resolveOverscrollPhysics(
@@ -116,24 +132,6 @@ function nowMs(): number {
     : Date.now();
 }
 
-function prefersReducedMotion(): boolean {
-  if (typeof document !== "undefined" && document.documentElement.dataset.reducedMotion === "true") {
-    return true;
-  }
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  try {
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  } catch {
-    return false;
-  }
-}
-
-function isEcoMode(): boolean {
-  if (typeof document === "undefined") return false;
-  const ds = document.documentElement.dataset;
-  return ds.eco === "true" || ds.bgIdle === "true";
-}
-
 /** Smooth asymptotic rubber-band resistance inspired by iOS UIScrollView. */
 export function rubberBandOffset(rawDelta: number, maxPull = DEFAULT_MAX_PULL): number {
   if (!Number.isFinite(rawDelta) || rawDelta === 0 || maxPull <= 0) return 0;
@@ -157,9 +155,12 @@ export function overscroll(
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let lastTime = -1;
   let touchY: number | null = null;
+  let touchMoved = false;
   let lastScrollTop = scroller ? scroller.scrollTop : 0;
   let lastScrollAt = nowMs();
   let lastFlingAt = -Infinity;
+  let lastUserScrollInputAt = -Infinity;
+  let lastUserScrollDir = 0;
 
   function getPhysics(): OverscrollPhysics {
     const preset = options.preset ?? settings?.overscrollPreset ?? "default";
@@ -214,6 +215,9 @@ export function overscroll(
     offset = 0;
     velocity = 0;
     targetOffset = 0;
+    touchMoved = false;
+    lastUserScrollInputAt = -Infinity;
+    lastUserScrollDir = 0;
     if (appliedTransform) {
       if (node.style.transform) node.style.transform = "";
       if (node.style.transformOrigin) node.style.transformOrigin = "";
@@ -291,6 +295,9 @@ export function overscroll(
     const maxScroll = readMaxScroll(scroller);
     if (maxScroll <= 2) return;
 
+    lastUserScrollInputAt = nowMs();
+    lastUserScrollDir = Math.sign(event.deltaY);
+
     const maxPull = options.maxPull ?? physics.maxPull;
     if (maxPull <= 0) return;
     const dy = event.deltaY * physics.intensity;
@@ -333,6 +340,7 @@ export function overscroll(
     const physics = getPhysics();
     if (options.disabled || physics.maxPull <= 0 || event.touches.length !== 1) return;
     touchY = event.touches[0].clientY;
+    touchMoved = false;
     if (idleTimer !== null) {
       clearTimeout(idleTimer);
       idleTimer = null;
@@ -351,8 +359,14 @@ export function overscroll(
     const maxPull = options.maxPull ?? physics.maxPull;
     if (maxPull <= 0) return;
     const y = event.touches[0].clientY;
-    const dy = (y - touchY) * physics.intensity;
+    const rawDy = y - touchY;
+    const dy = rawDy * physics.intensity;
     touchY = y;
+    if (Math.abs(rawDy) >= 0.5) {
+      touchMoved = true;
+      lastUserScrollInputAt = nowMs();
+      lastUserScrollDir = rawDy > 0 ? -1 : 1;
+    }
     const atTop = scroller.scrollTop <= 1;
     const atBottom = scroller.scrollTop >= maxScroll - 2;
 
@@ -373,8 +387,19 @@ export function overscroll(
   }
 
   function onTouchEnd(): void {
+    if (touchMoved) {
+      lastUserScrollInputAt = nowMs();
+      touchMoved = false;
+    }
     touchY = null;
     if (rawPull !== 0 || Math.abs(offset) >= SETTLE_PX) releasePull();
+  }
+
+  function onKeyDown(event: KeyboardEvent): void {
+    if (KEYBOARD_SCROLL_KEYS.has(event.key)) {
+      lastUserScrollInputAt = -Infinity;
+      lastUserScrollDir = 0;
+    }
   }
 
   function onScroll(): void {
@@ -397,6 +422,7 @@ export function overscroll(
       return;
     }
     if (touchY !== null || rawPull !== 0) return;
+    if (now - lastUserScrollInputAt > USER_FLING_WINDOW_MS) return;
     const maxScroll = scroller.scrollHeight - scroller.clientHeight;
     if (maxScroll <= 2) return;
     if (now - lastFlingAt < FLING_COOLDOWN_MS) return;
@@ -408,19 +434,25 @@ export function overscroll(
       prevScrollTop > 1 &&
       scrollTop <= 1 &&
       scrollVel < -FLING_VEL_THRESHOLD &&
+      lastUserScrollDir <= 0 &&
       options.allowTop !== false
     ) {
       velocity += physics.fling * Math.min(FLING_VEL_CAP, Math.abs(scrollVel) * FLING_VEL_SCALE);
       lastFlingAt = now;
+      lastUserScrollInputAt = -Infinity;
+      lastUserScrollDir = 0;
       scheduleFrame();
     } else if (
       prevScrollTop < maxScroll - 2 &&
       scrollTop >= maxScroll - 2 &&
       scrollVel > FLING_VEL_THRESHOLD &&
+      lastUserScrollDir >= 0 &&
       options.allowBottom !== false
     ) {
       velocity -= physics.fling * Math.min(FLING_VEL_CAP, Math.abs(scrollVel) * FLING_VEL_SCALE);
       lastFlingAt = now;
+      lastUserScrollInputAt = -Infinity;
+      lastUserScrollDir = 0;
       scheduleFrame();
     }
   }
@@ -429,6 +461,9 @@ export function overscroll(
     if (!target) return;
     cachedMaxScroll = -1;
     cachedMaxScrollAt = 0;
+    touchMoved = false;
+    lastUserScrollInputAt = -Infinity;
+    lastUserScrollDir = 0;
     prevOverscrollY = target.style.overscrollBehaviorY;
     if (!target.style.overscrollBehaviorY) {
       target.style.overscrollBehaviorY = "contain";
@@ -440,6 +475,7 @@ export function overscroll(
     target.addEventListener("touchmove", onTouchMove, { passive: true });
     target.addEventListener("touchend", onTouchEnd, { passive: true });
     target.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    target.addEventListener("keydown", onKeyDown, { passive: true });
     target.addEventListener("scroll", onScroll, { passive: true });
   }
 
@@ -454,6 +490,7 @@ export function overscroll(
     target.removeEventListener("touchmove", onTouchMove);
     target.removeEventListener("touchend", onTouchEnd);
     target.removeEventListener("touchcancel", onTouchEnd);
+    target.removeEventListener("keydown", onKeyDown);
     target.removeEventListener("scroll", onScroll);
   }
 
@@ -465,23 +502,7 @@ export function overscroll(
       snapZero();
     }
   };
-  let rootObserver: MutationObserver | null = null;
-  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
-    rootObserver = new MutationObserver(onRestrictionChange);
-    rootObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-reduced-motion", "data-motion", "data-eco", "data-bg-idle"],
-    });
-  }
-  let reducedMql: MediaQueryList | null = null;
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    try {
-      reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
-      reducedMql.addEventListener?.("change", onRestrictionChange);
-    } catch {
-      reducedMql = null;
-    }
-  }
+  const stopMotionPolicy = subscribeMotionPolicy(onRestrictionChange);
 
   return {
     update(next: OverscrollOptions = {}) {
@@ -497,8 +518,7 @@ export function overscroll(
       if (options.disabled || getPhysics().maxPull <= 0) snapZero();
     },
     destroy() {
-      rootObserver?.disconnect();
-      reducedMql?.removeEventListener?.("change", onRestrictionChange);
+      stopMotionPolicy();
       activeOverscrollResets.delete(snapZero);
       unbindScroller(scroller);
       snapZero();

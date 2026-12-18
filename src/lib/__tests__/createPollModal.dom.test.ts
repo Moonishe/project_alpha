@@ -7,6 +7,27 @@ describe("CreatePollModal", () => {
     cleanup();
   });
 
+  it("links validation feedback to the question or option that receives focus", async () => {
+    render(CreatePollModal, { props: { onsubmit: vi.fn(), onclose: vi.fn() } });
+    const question = screen.getByPlaceholderText("Задайте вопрос…");
+    const second = screen.getByPlaceholderText("Вариант 2");
+    const submit = screen.getByRole("button", { name: "Создать" });
+    await fireEvent.click(submit);
+    expect(document.activeElement).toBe(question);
+    expect(question.getAttribute("aria-invalid")).toBe("true");
+    expect(question.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+    await fireEvent.input(question, { target: { value: "Когда?" } });
+    expect(question.hasAttribute("aria-invalid")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await fireEvent.input(screen.getByPlaceholderText("Вариант 1"), { target: { value: "Сегодня" } });
+    await fireEvent.click(submit);
+    expect(document.activeElement).toBe(second);
+    expect(second.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+    expect(second.getAttribute("aria-invalid")).toBe("true");
+    await fireEvent.click(screen.getByRole("button", { name: "Добавить вариант" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("validates minimum options, supports quiz mode, and submits trimmed payload", async () => {
     const onsubmit = vi.fn();
     const onclose = vi.fn();

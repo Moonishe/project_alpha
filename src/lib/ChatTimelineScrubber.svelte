@@ -1,18 +1,13 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
-    buildTimelineMarkers,
     formatScrubberDate,
+    projectTimelineMarkers,
     ratioToItemIndex,
+    timelineMarkerRows,
+    type TimelineItemLike,
   } from "./timelineScrubber";
   import { liquidGlass } from "./liquidGlass";
-
-  type TimelineItemLike = {
-    first: {
-      id: number;
-      date: number;
-      reactions?: readonly unknown[];
-    };
-  };
 
   let {
     items,
@@ -38,21 +33,24 @@
 
   let railEl = $state<HTMLDivElement>();
   let hovering = $state(false);
+  let focused = $state(false);
   let dragging = $state(false);
   let dragPointerId = $state<number | null>(null);
   let dragRatio = $state(1);
+  let scrubRaf = 0;
+  let pendingClientY: number | null = null;
 
   const clampedRatio = $derived(
     dragging ? dragRatio : Math.min(1, Math.max(0, Number.isFinite(scrollRatio) ? scrollRatio : 1)),
   );
-  const shown = $derived(items.length > 0 && (visible || hovering || dragging));
+  const shown = $derived(items.length > 0 && (visible || hovering || focused || dragging));
+  const markerRows = $derived(shown ? timelineMarkerRows(items, pinnedId, localPinIds) : null);
   const markers = $derived(
-    shown ? buildTimelineMarkers(items, pinnedId, localPinIds, 32, cumHeights, totalHeight) : [],
+    markerRows ? projectTimelineMarkers(items, markerRows, 32, cumHeights, totalHeight) : [],
   );
   const activeIdx = $derived(ratioToItemIndex(clampedRatio, items.length, cumHeights, totalHeight));
-  const dateLabel = $derived(
-    items[activeIdx] ? formatScrubberDate(items[activeIdx].first.date) : "",
-  );
+  const activeDate = $derived(items[activeIdx]?.first.date);
+  const dateLabel = $derived(activeDate === undefined ? "" : formatScrubberDate(activeDate));
 
   function ratioFromClientY(clientY: number): number {
     if (!railEl) return 1;
@@ -65,6 +63,14 @@
     return Math.min(1, Math.max(0, (clientY - (rect.top + THUMB_HALF_PX)) / usable));
   }
 
+  function cancelPendingScrub() {
+    if (scrubRaf !== 0) {
+      cancelAnimationFrame(scrubRaf);
+      scrubRaf = 0;
+    }
+    pendingClientY = null;
+  }
+
   function scrubAtClientY(clientY: number) {
     const r = ratioFromClientY(clientY);
     dragRatio = r;
@@ -72,9 +78,11 @@
   }
 
   function handlePointerDown(event: PointerEvent) {
-    if (!event.isPrimary || event.button !== 0 || items.length === 0) return;
+    if (dragging || !event.isPrimary || event.button !== 0 || items.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
+    railEl?.focus({ preventScroll: true });
+    cancelPendingScrub();
     dragging = true;
     dragPointerId = event.pointerId;
     (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
@@ -84,12 +92,32 @@
   function handlePointerMove(event: PointerEvent) {
     if (!dragging || (dragPointerId !== null && event.pointerId !== dragPointerId)) return;
     event.preventDefault();
-    scrubAtClientY(event.clientY);
+    pendingClientY = event.clientY;
+    if (scrubRaf === 0) {
+      scrubRaf = requestAnimationFrame(() => {
+        scrubRaf = 0;
+        const y = pendingClientY;
+        pendingClientY = null;
+        if (dragging && y !== null) {
+          scrubAtClientY(y);
+        }
+      });
+    }
   }
 
   function finishDrag(event: PointerEvent) {
     if (!dragging || (dragPointerId !== null && event.pointerId !== dragPointerId)) return;
-    const target = event.currentTarget as HTMLElement | null;
+    const finalY = pendingClientY;
+    cancelPendingScrub();
+    if (finalY !== null && items.length > 0) {
+      scrubAtClientY(finalY);
+    }
+    cancelDrag();
+  }
+
+  function cancelDrag() {
+    cancelPendingScrub();
+    const target = railEl;
     const pid = dragPointerId;
     dragging = false;
     dragPointerId = null;
@@ -98,22 +126,35 @@
     }
   }
 
+  onDestroy(cancelPendingScrub);
+
   $effect(() => {
-    if (items.length === 0 && (dragging || dragPointerId !== null)) {
-      dragging = false;
-      dragPointerId = null;
+    if (items.length === 0) {
+      focused = false;
+      hovering = false;
+      return cancelDrag();
     }
+    if (!dragging) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") cancelDrag();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   });
 
   function handleKeydown(event: KeyboardEvent) {
     if (items.length === 0) return;
     let idx = activeIdx;
-    if (event.key === "ArrowUp") idx = Math.max(0, idx - 1);
-    else if (event.key === "ArrowDown") idx = Math.min(items.length - 1, idx + 1);
+    const jump = Math.max(1, Math.round(items.length / 10));
+    if (event.key === "ArrowUp" || event.key === "ArrowLeft") idx = Math.max(0, idx - 1);
+    else if (event.key === "ArrowDown" || event.key === "ArrowRight") idx = Math.min(items.length - 1, idx + 1);
+    else if (event.key === "PageUp") idx = Math.max(0, idx - jump);
+    else if (event.key === "PageDown") idx = Math.min(items.length - 1, idx + jump);
     else if (event.key === "Home") idx = 0;
     else if (event.key === "End") idx = items.length - 1;
     else return;
     event.preventDefault();
+    event.stopPropagation();
     onscrub(idx);
   }
 </script>
@@ -126,8 +167,8 @@
   class:dragging
   onpointerenter={() => (hovering = true)}
   onpointerleave={() => (hovering = false)}
-  onfocusin={() => (hovering = true)}
-  onfocusout={() => (hovering = false)}
+  onfocusin={() => (focused = true)}
+  onfocusout={() => (focused = false)}
 >
   <div
     class="timeline-rail"
@@ -139,6 +180,7 @@
     aria-valuemin={0}
     aria-valuemax={Math.max(0, items.length - 1)}
     aria-valuenow={activeIdx}
+    aria-valuetext={dateLabel ? `${dateLabel}, ${activeIdx + 1} из ${items.length}` : undefined}
     onkeydown={handleKeydown}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
@@ -155,7 +197,7 @@
       ></span>
     {/each}
     <span class="timeline-thumb" style:top="calc(11px + (100% - 22px) * {clampedRatio.toFixed(4)})"></span>
-    {#if (dragging || hovering) && dateLabel}
+    {#if (dragging || hovering || focused) && dateLabel}
       <div
         class="timeline-date-pill glass-surface"
         style:top="clamp(14px, calc(11px + (100% - 22px) * {clampedRatio.toFixed(4)}), calc(100% - 14px))"
@@ -200,6 +242,14 @@
     background: rgb(255 255 255 / 7%);
     border: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
     cursor: ns-resize;
+    touch-action: none;
+  }
+
+  /* Use the full wrapper width for touch and pen without expanding the track. */
+  .timeline-rail::before {
+    content: "";
+    position: absolute;
+    inset: 0 -8px;
     touch-action: none;
   }
 

@@ -7,8 +7,13 @@
     subscribeMediaInvalidation,
   } from "./ipc";
   import { settings } from "./settings.svelte";
+  import { pageVisible } from "./viewport.svelte";
   import { safeInitial } from "./textSanitize";
   import Icon from "./Icon.svelte";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
 
   let {
     peerId,
@@ -36,8 +41,13 @@
   let retriedError = false;
   let lastSourceKey = "";
   let lastAssetUrl: string | undefined;
+  const showPhoto = $derived(!masked && !saved && !!photoId && settings.avatars);
+  // Keep mounted photos in place across minimize/restore. Only pending or
+  // newly mounted rows need to observe window visibility.
+  const deferLoad = $derived(!src && !pageVisible());
 
   $effect(() => {
+    if (!showPhoto) return;
     const effectiveSlot = slot ?? getCurrentAccountSlot();
     return subscribeMediaInvalidation((invSlot) => {
       if (rootEl && !rootEl.isConnected) return;
@@ -48,7 +58,8 @@
     });
   });
 
-  function handleImgError() {
+  function handleImgError(event: Event) {
+    if (!(event.currentTarget instanceof HTMLImageElement) || event.currentTarget.parentElement !== rootEl) return;
     if (retriedError) {
       src = null;
       return;
@@ -69,50 +80,40 @@
   $effect(() => {
     void reloadTick;
     const effectiveSlot = slot ?? getCurrentAccountSlot();
-    const sourceKey = `${effectiveSlot}|${peerId}|${photoId ?? ""}|${size}|${saved}|${settings.avatars}`;
+    const sourceKey = `${effectiveSlot}|${peerId}|${photoId ?? ""}|${size}|${saved}|${settings.avatars}|${masked}`;
     if (sourceKey !== lastSourceKey) {
       lastSourceKey = sourceKey;
       retriedError = false;
       lastAssetUrl = undefined;
     }
     src = null;
-    if (saved || !photoId || !settings.avatars) return;
-    let current = true;
-    let release: (() => void) | null = null;
+    if (!showPhoto || !photoId || deferLoad) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     const dpr = typeof devicePixelRatio === "number" ? devicePixelRatio : 1;
-    avatarUrl(peerId, photoId, effectiveSlot)
-      .then((url) => {
-        if (!current) return null;
-        lastAssetUrl = url;
-        return acquireSizedAvatar(url, size * dpr, effectiveSlot);
-      })
-      .then(
-        (avatar) => {
-          if (!avatar) return;
-          if (!current) {
-            // The effect died while the shared blob was being resolved: drop the
-            // reference immediately, or it would keep the entry alive forever.
-            avatar.release();
-            return;
-          }
-          release = avatar.release;
-          src = avatar.url;
-        },
-        () => {},
-      );
+    let release: (() => void) | undefined;
+    void avatarUrl(peerId, photoId, effectiveSlot).then(async (url) => {
+      if (signal.aborted) return;
+      lastAssetUrl = url;
+      const avatar = await acquireSizedAvatar(url, size * dpr, effectiveSlot, signal);
+      if (signal.aborted) return avatar.release();
+      release = avatar.release;
+      src = avatar.url;
+    }).catch(() => {});
     return () => {
-      current = false;
-      release?.();
-      release = null;
+      if (release) release();
+      else controller.abort();
     };
   });
 
   const initial = $derived(safeInitial(title));
-  const color = $derived(saved ? "#4c9ffe" : COLORS[Math.abs(peerId) % COLORS.length]);
+  const color = $derived(masked ? "#4b627b" : saved ? "#4c9ffe" : COLORS[Math.abs(peerId) % COLORS.length]);
 </script>
 
 <span class="avatar" bind:this={rootEl} style:width="{size}px" style:height="{size}px" style:background={color}>
-  {#if src}
+  {#if masked}
+    <Icon name="chat" size={Math.round(size * 0.5)} tone="solid" animate={false} />
+  {:else if src}
     <img {src} alt="" draggable="false" decoding="async" onerror={handleImgError} />
   {:else if saved}
     <Icon name="bookmark" size={Math.round(size * 0.46)} filled tone="solid" />

@@ -289,6 +289,8 @@ describe("readOutbox in the open chat", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
     await settle();
+    await fireEvent.click(screen.getByRole("button", { name: /^Аккаунты/, expanded: false }));
+    await settle();
     await fireEvent.click(screen.getByRole("button", { name: /Bob/ }));
     await settle();
     await fireEvent.click(dialogRow("Alice"));

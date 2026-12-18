@@ -28,23 +28,30 @@ export function recordRecentChat(slot: string, peerId: number): void {
   }
 }
 
-export function clearRecentChats(slot: string): void {
+export function clearRecentChats(slot: string): boolean {
   try {
     localStorage.removeItem(recentChatsKey(slot));
+    return true;
   } catch {
-    // Local storage can be unavailable.
+    return false;
   }
 }
 
-export function prioritizeRecentChats<T extends { id: number }>(dialogs: readonly T[], recentIds: readonly number[]): T[] {
-  if (!recentIds.length) return [...dialogs];
-  const remaining = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
-  const recent: T[] = [];
-  for (const id of recentIds) {
-    const dialog = remaining.get(id);
-    if (!dialog) continue;
-    recent.push(dialog);
-    remaining.delete(id);
+export function prioritizeRecentChats<T extends { id: number }>(
+  dialogs: readonly T[], recentIds: readonly number[], limit = dialogs.length,
+): T[] {
+  if (limit <= 0) return [];
+  if (!recentIds.length) return dialogs.slice(0, limit);
+  // Only keep recent visits and enough ordinary rows to fill this page.
+  // Repeated IDs retain the first position and the last value, as in a Map.
+  const recent = new Map<number, T | undefined>();
+  for (const id of recentIds) recent.set(id, undefined);
+  const ordinary = new Map<number, T>();
+  for (const dialog of dialogs) {
+    if (recent.has(dialog.id)) recent.set(dialog.id, dialog);
+    else if (ordinary.size < limit || ordinary.has(dialog.id)) ordinary.set(dialog.id, dialog);
   }
-  return [...recent, ...remaining.values()];
+  return [...recent.values(), ...ordinary.values()]
+    .filter((dialog): dialog is T => dialog !== undefined)
+    .slice(0, limit);
 }

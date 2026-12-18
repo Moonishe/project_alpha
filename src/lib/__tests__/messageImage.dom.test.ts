@@ -9,7 +9,7 @@ import { render } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import MessageImage from "../MessageImage.svelte";
 import { makeMessage } from "../test-setup/fixtures";
-import { stubCommand } from "../test-setup/tauri";
+import { callsOf, stubCommand } from "../test-setup/tauri";
 import { settings } from "../settings.svelte";
 
 // A controllable IntersectionObserver: the global stub is inert, so record
@@ -61,6 +61,35 @@ beforeEach(() => {
 });
 
 describe("MessageImage loop memory", () => {
+  it("pauses a distant placeholder without changing the prefetch margin", () => {
+    const view = render(MessageImage, { props: { message: makeMessage(100, { kind: "photo" }) } });
+    const skeleton = view.container.querySelector<HTMLElement>(".img-skeleton")!;
+    fire("0px", false);
+    expect(skeleton.style.animationPlayState).toBe("paused");
+    fire("0px", true);
+    expect(skeleton.style.animationPlayState).toBe("");
+    expect(ios.some((io) => io.opts.rootMargin === "400px" && io.targets.length)).toBe(true);
+    view.unmount();
+    expect(ios.find((io) => io.opts.rootMargin === "0px")?.targets).toHaveLength(0);
+  });
+
+  it("releases the GIF decoder and yields its autoplay slot behind the screen mask", async () => {
+    const previous = settings.streamerMode;
+    try {
+      render(MessageImage, { props: { message: makeMessage(101, { kind: "gif", playable: true }) } });
+      fire("100px", true);
+      await vi.waitFor(() => expect(document.querySelector("video")).not.toBeNull());
+      const video = document.querySelector("video")!;
+      settings.streamerMode = true;
+      flushSync();
+      expect.soft(video.pause).toHaveBeenCalled();
+      expect.soft(video.getAttribute("src")).toBeNull();
+      expect.soft(document.querySelector("video")).toBeNull();
+    } finally {
+      settings.streamerMode = previous;
+    }
+  });
+
   it("reports the position of the currently mounted GIF when its bubble opens", async () => {
     const onopen = vi.fn();
     render(MessageImage, { props: { message: makeMessage(201, { kind: "gif", playable: true }), onopen } });
@@ -96,6 +125,63 @@ describe("MessageImage loop memory", () => {
     // Back near the viewport: reload the loop.
     fire("100px", true);
     await vi.waitFor(() => expect(document.querySelector("video")).not.toBeNull());
+  });
+
+  it("defers new posters and loops while hidden and resumes without another scroll", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    try {
+      stubCommand("message_image", () => "asset://preview.jpg");
+      const view = render(MessageImage, { props: { message: makeMessage(311, { kind: "gif", playable: true }) } });
+      fire("100px", true);
+      fire("400px", true);
+      flushSync();
+      expect.soft(callsOf("message_file")).toHaveLength(0);
+      expect.soft(callsOf("message_image")).toHaveLength(0);
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(view.container.querySelector("video")).not.toBeNull());
+      expect(callsOf("message_file")).toHaveLength(1);
+      expect(callsOf("message_image")).toHaveLength(1);
+    } finally {
+      visibility.mockRestore();
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+
+  it("cancels a pending loop in the paused margin when the page is hidden", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    let finish!: (url: string) => void;
+    const first = new Promise<string>((resolve) => { finish = resolve; });
+    stubCommand("message_file", () => first);
+    stubCommand("cancel_download", () => true);
+    try {
+      const view = render(MessageImage, { props: { message: makeMessage(312, { kind: "gif", playable: true }) } });
+      fire("100px", true);
+      flushSync();
+      expect(callsOf("message_file")).toHaveLength(1);
+      fire("100px", false);
+      flushSync();
+      expect(callsOf("cancel_download")).toHaveLength(0);
+      visibility.mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      flushSync();
+      expect(callsOf("cancel_download")).toHaveLength(1);
+      finish("asset://old.mp4");
+      stubCommand("message_file", () => "asset://new.mp4");
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      flushSync();
+      expect(callsOf("message_file")).toHaveLength(1);
+      fire("100px", true);
+      await vi.waitFor(() => expect(view.container.querySelector("video")?.src).toContain("new.mp4"));
+      expect(callsOf("message_file")).toHaveLength(2);
+    } finally {
+      finish("asset://old.mp4");
+      visibility.mockRestore();
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
   });
 
   it("pauses looping media when the page is hidden", async () => {

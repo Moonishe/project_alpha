@@ -1,0 +1,64 @@
+/* Alpha icon feedback. Artwork is at rest until its own control is used. */
+.ox-icon[data-alpha-motion] {
+  --alpha-time: calc(var(--alpha-duration, 180ms) * var(--anim-speed-scale, 1));
+  --alpha-ease: cubic-bezier(.2, .7, .25, 1);
+  --alpha-state: none;
+  --alpha-part-state: none;
+}
+
+.ox-icon[data-alpha-motion] .alpha-motion,
+.ox-icon[data-alpha-motion] .alpha-part {
+  transform-box: view-box;
+  transform-origin: 12px 12px;
+}
+
+.ox-icon[data-alpha-motion] .alpha-motion,
+.ox-icon-pack[data-alpha-motion]:not(.loading) {
+  transform: var(--alpha-state);
+  transition: transform var(--alpha-time) var(--alpha-ease);
+}
+
+.ox-icon[data-alpha-motion] .alpha-part {
+  transform: var(--alpha-part-state);
+  transition: transform var(--alpha-time) var(--alpha-ease);
+}
+
+:where(button, a, [role="button"], [role="tab"], [role="radio"], [role="menuitem"], label.pref-row, .drawer-nav-item):is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"], [aria-expanded="true"], [aria-current="page"], .on, .active):not(:disabled, [aria-disabled="true"]) .ox-icon[data-alpha-motion] {
+  --alpha-state: var(--alpha-selected, none);
+  --alpha-part-state: var(--alpha-part-selected, none);
+}
+
+:where(button, a, [role="button"], [role="tab"], [role="radio"], [role="menuitem"], label.pref-row, .drawer-nav-item):focus-visible:not(:disabled, [aria-disabled="true"]) .ox-icon[data-alpha-motion] {
+  --alpha-state: var(--alpha-hover, none);
+  --alpha-part-state: var(--alpha-part-hover, none);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :where(button, a, [role="button"], [role="tab"], [role="radio"], [role="menuitem"], label.pref-row, .drawer-nav-item):hover:not(:disabled, [aria-disabled="true"]) .ox-icon[data-alpha-motion] {
+    --alpha-state: var(--alpha-hover, none);
+    --alpha-part-state: var(--alpha-part-hover, none);
+  }
+}
+
+:where(button, a, [role="button"], [role="tab"], [role="radio"], [role="menuitem"], label.pref-row, .drawer-nav-item):active:not(:disabled, [aria-disabled="true"], :root[data-press-style="off"] *) .ox-icon[data-alpha-motion] {
+  --alpha-state: var(--alpha-press, none);
+  --alpha-part-state: var(--alpha-part-press, none);
+  --alpha-time: var(--dur-press, 80ms);
+}
+
+/* Keep user and OS preferences effective even when changed with icons mounted. */
+:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])
+  .ox-icon[data-alpha-motion] :is(.alpha-motion, .alpha-part),
+:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])
+  .ox-icon-pack[data-alpha-motion] {
+  transition: none !important;
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ox-icon[data-alpha-motion] :is(.alpha-motion, .alpha-part),
+  .ox-icon-pack[data-alpha-motion] {
+    transition: none !important;
+    transform: none !important;
+  }
+}

@@ -80,6 +80,23 @@ it("retries a transient Windows tray error with the latest appearance", async ()
   expect(invoke).toHaveBeenCalledTimes(2);
 });
 
+it("retries an exhausted tray write on the next settings change and then stays idle", async () => {
+  const { applyVisualSettings, settings } = await import("./settings.svelte");
+  const error = new Error("Explorer is restarting");
+  invoke.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+  applyVisualSettings("dark");
+  await vi.runAllTimersAsync();
+  expect(invoke).toHaveBeenCalledTimes(3);
+  settings.stickerSizePx = 148;
+  applyVisualSettings("dark");
+  await vi.runAllTimersAsync();
+  expect(invoke).toHaveBeenCalledTimes(4);
+  expect(invoke.mock.calls[3]).toEqual(invoke.mock.calls[0]);
+  applyVisualSettings("dark");
+  await vi.runAllTimersAsync();
+  expect(invoke).toHaveBeenCalledTimes(4);
+});
+
 it("discards a failed write when the user has already selected a different tray icon", async () => {
   let rejectFirst!: (error: Error) => void;
   invoke.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectFirst = reject; }));

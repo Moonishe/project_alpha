@@ -9,7 +9,7 @@ import { clearSlotWebData } from "../slotWipe";
 
 const hoisted = vi.hoisted(() => ({
   api: {
-    history: vi.fn(),
+    historyPage: vi.fn(),
     forwardMessages: vi.fn(),
     channelFeed: vi.fn(),
     listLocalChannels: vi.fn(),
@@ -25,7 +25,7 @@ vi.mock("../ipc", async () => {
     ...actual,
     api: {
       ...actual.api,
-      history: hoisted.api.history,
+      historyPage: hoisted.api.historyPage,
       forwardMessages: hoisted.api.forwardMessages,
       channelFeed: hoisted.api.channelFeed,
       listLocalChannels: hoisted.api.listLocalChannels,
@@ -205,10 +205,14 @@ describe("Wave 6 audit regression fixes (#019, #020, #031, #032, #033, #048, #07
 
   it("#031: MirrorModal records only confirmed forwardedSourceIds and reports skipped messages", async () => {
     const dialogs = [makeDialog({ id: 10, title: "Src" }), makeDialog({ id: 20, title: "Dst" })];
-    hoisted.api.history.mockResolvedValueOnce([
-      makeMessage({ id: 102, peerId: 10, text: "ok" }),
-      makeMessage({ id: 101, peerId: 10, text: "skipped poll" }),
-    ]);
+    hoisted.api.historyPage.mockResolvedValueOnce({
+      messages: [
+        makeMessage({ id: 102, peerId: 10, text: "ok" }),
+        makeMessage({ id: 101, peerId: 10, text: "skipped poll" }),
+      ],
+      serverHeadId: 102,
+      nextBeforeId: null,
+    });
     hoisted.api.forwardMessages.mockResolvedValueOnce({
       rows: [makeMessage({ id: 900, peerId: 20, text: "ok" })],
       skipped: 1,
@@ -219,11 +223,26 @@ describe("Wave 6 audit regression fixes (#019, #020, #031, #032, #033, #048, #07
       props: { dialogs, accountSlot: "s1", onclose: vi.fn() },
     });
 
-    await fireEvent.click(getByText("Начать"));
+    const selects = document.querySelectorAll<HTMLSelectElement>("select");
+    for (const [sel, val] of [[selects[0], "10"], [selects[1], "20"]] as const) {
+      sel.selectedIndex = Array.from(sel.options).findIndex((o) => o.value === val);
+      const orig = sel.querySelector.bind(sel);
+      const spy = vi.spyOn(sel, "querySelector").mockImplementation((s: string) =>
+        s === ":checked" ? sel.options[sel.selectedIndex] : orig(s));
+      await fireEvent.change(sel);
+      spy.mockRestore();
+    }
+
+    await fireEvent.click(getByText("Подготовить"));
+    await waitFor(() => {
+      expect(getByText(/Копировать 2 сообщ\. в «Dst»/)).toBeTruthy();
+    });
+    await fireEvent.click(getByText(/Копировать 2 сообщ\. в «Dst»/));
     await waitFor(() => {
       expect(getByText(/скопировано 1 сообщ\. \(пропущено 1\)/i)).toBeTruthy();
     });
 
+    expect(hoisted.api.historyPage).toHaveBeenCalledWith(10, null, 100, "s1");
     const saved = MirrorDedupStore.parse(localStorage.getItem("project_alpha:mirror:s1:10->20"));
     expect(saved.has(102)).toBe(true);
     expect(saved.has(101)).toBe(false);

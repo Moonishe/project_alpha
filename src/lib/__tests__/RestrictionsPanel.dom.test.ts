@@ -40,6 +40,54 @@ describe("channel restrictions", () => {
     expect(callsOf("moderation_restrictions")).toHaveLength(2);
   });
 
+  it("explicitly refreshes the first page and drops identities after permission is revoked", async () => {
+    const responses: RestrictionsPage[] = [
+      { permitted: true, rows: [first], nextOffset: 50 },
+      { permitted: false, rows: [], nextOffset: null },
+    ];
+    stubCommand("moderation_restrictions", () => responses.shift());
+    render(RestrictionsPanel, { props: { slot: "1", peerId: -1000000001234 } });
+    await fireEvent.click(screen.getByRole("button", { name: /Ограничения участников/ }));
+    expect(await screen.findByText(/Модератор/)).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Обновить список" }));
+    expect(await screen.findByText(/Список доступен администраторам/)).toBeTruthy();
+    expect(screen.queryByRole("list")).toBeNull();
+    expect(callsOf("moderation_restrictions")[1].args[0]).toMatchObject({ offset: 0 });
+  });
+
+  it("retries a failed refresh from offset zero instead of fetching an older page", async () => {
+    stubCommand("moderation_restrictions", () => ({ permitted: true, rows: [first], nextOffset: 50 }));
+    render(RestrictionsPanel, { props: { slot: "1", peerId: -1000000001234 } });
+    await fireEvent.click(screen.getByRole("button", { name: /Ограничения участников/ }));
+    expect(await screen.findByText(/Модератор/)).toBeTruthy();
+    stubCommand("moderation_restrictions", () => { throw new Error("offline"); });
+    await fireEvent.click(screen.getByRole("button", { name: "Обновить список" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Повторить" }));
+    expect(callsOf("moderation_restrictions")[2].args[0]).toMatchObject({ offset: 0 });
+  });
+
+  it("clears rows and restarts pagination on a new peer", async () => {
+    stubCommand("moderation_restrictions", () => ({ permitted: true, rows: [first], nextOffset: 50 }));
+    const view = render(RestrictionsPanel, { props: { slot: "1", peerId: -1000000001234 } });
+    await fireEvent.click(screen.getByRole("button", { name: /Ограничения участников/ }));
+    expect(await screen.findByText(/Модератор/)).toBeTruthy();
+    await view.rerender({ peerId: -1000000005678 });
+    expect(screen.queryByRole("list")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: /Ограничения участников/ }));
+    expect(callsOf("moderation_restrictions")[1].args[0]).toMatchObject({ peerId: -1000000005678, offset: 0 });
+  });
+
+  it("rejects stale actions even after returning to the same account", async () => {
+    stubCommand("moderation_restrictions", () => ({ permitted: true, rows: [first], nextOffset: 50 }));
+    render(RestrictionsPanel, { props: { slot: "1", peerId: -1000000001234 } });
+    await fireEvent.click(screen.getByRole("button", { name: /Ограничения участников/ }));
+    expect(await screen.findByText(/Модератор/)).toBeTruthy();
+    activateAccount("2");
+    activateAccount("1");
+    await fireEvent.click(screen.getByRole("button", { name: "Показать ещё" }));
+    expect(callsOf("moderation_restrictions")).toHaveLength(1);
+  });
+
   it("shows no identities when the server denies permission", async () => {
     stubCommand("moderation_restrictions", (): RestrictionsPage => ({ permitted: false, rows: [], nextOffset: null }));
     render(RestrictionsPanel, { props: { slot: "1", peerId: -1000000001234 } });

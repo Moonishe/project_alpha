@@ -641,4 +641,39 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
       setSpy.mockRestore();
     }
   });
+
+  it("serializes overlapping setSafeMode transitions so the later snapshot wins", async () => {
+    await pluginEngine.init();
+    await pluginEngine.toggle("inline-calc", true);
+    const { api } = await import("../../ipc");
+    const callOrder: boolean[] = [];
+    let resolveFirst!: (snap: { safeMode: boolean; plugins: typeof pluginEngine.plugins }) => void;
+    const safeSpy = vi.spyOn(api, "pluginsSetSafeMode").mockImplementation((next) => {
+      callOrder.push(next);
+      if (callOrder.length === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve({
+        safeMode: next,
+        plugins: pluginEngine.plugins.map((p) => ({ ...p })),
+      });
+    });
+    try {
+      const p1 = pluginEngine.setSafeMode(true);
+      const p2 = pluginEngine.setSafeMode(false);
+      await vi.waitFor(() => expect(callOrder).toEqual([true]));
+      resolveFirst({
+        safeMode: true,
+        plugins: pluginEngine.plugins.map((p) => ({ ...p })),
+      });
+      await Promise.all([p1, p2]);
+      expect(callOrder).toEqual([true, false]);
+      expect(pluginEngine.safeMode).toBe(false);
+      expect(pluginEngine.hasSendHooks).toBe(true);
+    } finally {
+      safeSpy.mockRestore();
+    }
+  });
 });

@@ -19,6 +19,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 import {
   accountJobIsCurrent,
   activateAccount,
+  api,
   avatarUrl,
   forgetMediaUrls,
   messageFileUrl,
@@ -32,6 +33,16 @@ beforeEach(() => {
 });
 
 describe("account operation registry", () => {
+  it("pins local chat activity to the slot that requested it, including channel IDs", async () => {
+    activateAccount("222");
+    const days = [{ date: "2026-11-21", count: 3, messageId: 12 }];
+    tauri.invoke.mockResolvedValueOnce(days);
+    expect(await api.chatActivity(-1000000012345, "111")).toEqual(days);
+    expect(tauri.invoke).toHaveBeenCalledExactlyOnceWith("chat_activity", {
+      slot: "111", peerId: -1000000012345,
+    });
+  });
+
   it("invalidates an in-flight job on switch", () => {
     activateAccount("111");
     const job = startAccountJob();

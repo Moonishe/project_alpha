@@ -14,7 +14,7 @@ import StoriesViewerModal from "../StoriesViewerModal.svelte";
 import ChatComposerBanner from "../ChatComposerBanner.svelte";
 import PasswordEyeIcon from "../PasswordEyeIcon.svelte";
 import { makeDialog } from "../test-setup/fixtures";
-import { resetTauriMock, stubCommand } from "../test-setup/tauri";
+import { callsOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
 import type { PeerStoryGroup } from "../ipc";
 
 async function settle(): Promise<void> {
@@ -34,6 +34,7 @@ afterEach(() => {
   vi.useRealTimers();
   document.querySelectorAll(".lock-overlay, .security-curtain").forEach((el) => el.remove());
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe("UI Polish Round 2 regressions", () => {
@@ -146,6 +147,45 @@ describe("UI Polish Round 2 regressions", () => {
     await settle();
     expect(ev.defaultPrevented).toBe(false);
     expect(onopenchat).not.toHaveBeenCalled();
+  });
+
+  it.each(["photo", "video"] as const)("ignores late %s events after navigating away from a story", async (kind) => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    stubCommand("story_media", "/tmp/photo.jpg");
+    stubCommand("stories_mark_read", true);
+    const groups: PeerStoryGroup[] = [{
+      peerId: 500, title: "Alice", username: null, maxReadId: 0, unreadCount: 2,
+      items: [1, 2].map((id) => ({
+        id, peerId: 500, date: 1, expireDate: 2, kind: id === 1 ? kind : "photo" as const, caption: String(id),
+        duration: 0, pinned: false, closeFriends: false, noforwards: false, out: false, viewsCount: null,
+      })),
+    }];
+    const view = render(StoriesViewerModal, { props: { groups, initialPeerId: 500, slot: "acc1", onclose: vi.fn() } });
+    await settle();
+    const image = () => view.container.querySelector<HTMLImageElement>("img.stories-media")!;
+    const first = view.container.querySelector<HTMLElement>(".stories-media")!;
+    // The DOM shim keeps paused=true when play() is mocked. Both events should
+    // represent actual playback so only ownership decides which one is accepted.
+    if (first instanceof HTMLVideoElement) vi.spyOn(first, "paused", "get").mockReturnValue(false);
+    await fireEvent.click(view.getByLabelText("Следующая Story"));
+    await settle();
+    expect(first.isConnected).toBe(false);
+    await fireEvent(first, new Event(kind === "photo" ? "load" : "playing"));
+    await fireEvent.error(first);
+    expect(callsOf("stories_mark_read")).toHaveLength(0);
+    expect(image()?.alt).toBe("2");
+    const second = image();
+    view.unmount();
+    const reopened = render(StoriesViewerModal, { props: { groups, initialPeerId: 500, slot: "acc1", onclose: vi.fn() } });
+    await settle();
+    await fireEvent.load(second);
+    expect(callsOf("stories_mark_read")).toHaveLength(0);
+    const current = reopened.container.querySelector<HTMLElement>(".stories-media")!;
+    if (current instanceof HTMLVideoElement) vi.spyOn(current, "paused", "get").mockReturnValue(false);
+    await fireEvent(current, new Event(kind === "photo" ? "load" : "playing"));
+    expect(callsOf("stories_mark_read")).toHaveLength(1);
   });
 
   it("holds StoriesViewerModal photo auto-advance until img onload fires", async () => {

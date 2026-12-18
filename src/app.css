@@ -962,8 +962,8 @@
   box-shadow:
     var(--glass-shadow),
     inset 0 0 0 1px var(--hairline);
-  backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 [data-eco="true"] .glass-panel-static,
@@ -972,8 +972,8 @@
   background-image: none !important;
   border-color: var(--hairline);
   box-shadow: var(--surface-shadow, var(--glass-shadow));
-  backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 [data-eco="true"] .glass-surface::after,
@@ -999,7 +999,12 @@
   border-color: var(--border);
 }
 
-@media (prefers-reduced-transparency: reduce) {
+/* Zero transparency is independent of motion quality and energy saving. */
+:root[data-glass-transparency="0"] :is(.glass-surface, .glass-panel, .glass-panel-static) {
+  background-color: var(--glass-panel-solid) !important;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
   :root,
   :root[data-glass],
   :root[data-theme],
@@ -1022,8 +1027,8 @@
     background: var(--glass-panel-solid) !important;
     background-image: none !important;
     box-shadow: var(--glass-shadow);
-    backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 
   .glass-surface::after,
@@ -1231,8 +1236,8 @@ button.ghost.danger:active:not(:disabled) {
   border-radius: var(--radius-sm);
   background: transparent;
   box-shadow: none;
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   color: var(--text);
   font-size: var(--fs-sm);
   font-weight: 500;
@@ -1344,8 +1349,8 @@ summary:focus-visible {
     transparent 86%,
     rgb(0 0 0 / 10%) 100%
   );
-  backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
   box-shadow:
     0 2px 6px rgb(0 0 0 / 22%),
     var(--glass-shadow),
@@ -1412,7 +1417,7 @@ summary:focus-visible {
   opacity: var(--glass-chromatic-glare-opacity, 0.86);
 }
 
-/* Static crystal panel (0 backdrop-filter) for Sidebar, Docked InfoPanel & Modals */
+/* Base surface for persistent columns and the opaque fallback for sheets. */
 .glass-panel-static {
   background: var(--glass-panel-solid);
   background-image: var(--theme-glass-tint-static, var(--theme-glass-tint, none)), linear-gradient(
@@ -1422,8 +1427,8 @@ summary:focus-visible {
     transparent 84%,
     rgb(0 0 0 / 10%) 100%
   );
-  backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
   border: 1px solid var(--contour-edge);
   box-shadow:
     var(--surface-shadow, var(--glass-shadow)),
@@ -1439,6 +1444,43 @@ summary:focus-visible {
     transparent 82%,
     rgb(15 25 40 / 4%) 100%
   );
+}
+
+/* Sheets float over actual content. Sample the backdrop once, at the outer
+   edge. Persistent columns instead let the static workspace colour through. */
+@media (prefers-reduced-transparency: no-preference) and (forced-colors: none) {
+  :root[data-hq="true"]:not([data-eco="true"]) .layout.floating {
+    background-image:
+      radial-gradient(ellipse 48% 82% at 0 0, var(--irid-cyan), transparent 80%),
+      radial-gradient(ellipse 56% 68% at 100% 100%, var(--irid-violet), transparent 80%),
+      radial-gradient(ellipse 60% 78% at 100% 0, color-mix(in srgb, var(--accent) 14%, transparent), transparent 82%);
+  }
+  :root[data-hq="true"]:not([data-eco="true"]) .layout.floating > :is(aside, .dock).glass-panel-static {
+    background-color: var(--glass-bg-panel);
+    background-image: var(--theme-glass-tint-static, none), linear-gradient(148deg,
+      rgb(255 255 255 / 5%), transparent 30%, transparent 80%, rgb(255 255 255 / 2%));
+  }
+  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    :root[data-theme="light"][data-hq="true"]:not([data-eco="true"]) {
+      /* Resolve against the parent's tokens before overriding --text-dim. */
+      --glass-sheet-caption: color-mix(in srgb, var(--text-dim) 75%, var(--text));
+    }
+    :root[data-theme="light"][data-hq="true"]:not([data-eco="true"]) .glass-panel-static.glass-sheet {
+      --text-dim: var(--glass-sheet-caption);
+    }
+    :root[data-hq="true"]:not([data-eco="true"]) .glass-panel-static.glass-sheet {
+      background-color: rgb(var(--glass-rgb) / max(var(--glass-sheet-min, 0), var(--glass-drawer-alpha)));
+      background-image: var(--theme-glass-tint-panel, none), linear-gradient(145deg,
+        rgb(255 255 255 / 8%), transparent 30%, transparent 72%, rgb(255 255 255 / 3%));
+      -webkit-backdrop-filter: var(--glass-panel-blur) !important;
+      backdrop-filter: var(--glass-panel-blur) !important;
+      box-shadow: var(--glass-shadow), inset 0 1px 0 var(--contour-top), inset 0 -1px 0 var(--contour-bottom);
+    }
+    :root:has(.viewer[aria-modal="true"]) .panel.glass-panel-static.glass-sheet {
+      -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
+    }
+  }
 }
 
 /* Elevated frosted / refracted panel for Drawer, Overlay InfoPanel, Modals */
@@ -1457,8 +1499,8 @@ summary:focus-visible {
     transparent 86%,
     rgb(0 0 0 / 10%) 100%
   );
-  backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
   -webkit-backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
+  backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
   box-shadow:
     var(--glass-shadow),
     0 0 0 0.5px var(--glass-outer-stroke, rgb(0 0 0 / 34%)),
@@ -1883,7 +1925,7 @@ button.pref-row:active:not(:disabled),
 
 .range-control-row .os-range {
   flex: 1;
-  min-width: 140px;
+  min-width: min(140px, 100%);
 }
 
 .sr-only-input:focus-visible + .os-switch {
@@ -1960,10 +2002,18 @@ button.pref-row:active:not(:disabled),
 }
 
 .os-range {
+  --range-thumb: 20px;
+  --range-accent: var(--accent);
+  --range-rest: color-mix(in srgb, var(--text) 20%, transparent);
+  /* The centre of the native thumb only travels between the two half-width insets. */
+  --range-stop: calc(var(--range-thumb) / 2 + (100% - var(--range-thumb)) * var(--range-fill, 0));
+  --range-track: linear-gradient(to right, var(--range-accent) var(--range-stop), var(--range-rest) var(--range-stop));
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
-  height: 18px;
+  min-width: 0;
+  height: 26px;
+  touch-action: pan-y;
   margin: 0;
   padding: 0;
   background: transparent;
@@ -1976,25 +2026,26 @@ button.pref-row:active:not(:disabled),
 .os-range::-webkit-slider-runnable-track {
   height: 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--text) 14%, transparent);
-  border: 0.5px solid var(--contour-edge);
-  box-shadow: inset 0 1px 2px rgb(0 0 0 / 22%);
+  background: var(--range-track);
+  border: 0;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .os-range::-moz-range-track {
   height: 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--text) 14%, transparent);
-  border: 0.5px solid var(--contour-edge);
-  box-shadow: inset 0 1px 2px rgb(0 0 0 / 22%);
+  background: var(--range-track);
+  border: 0;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .os-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 20px;
-  height: 14px;
-  margin-top: -4.5px;
+  box-sizing: border-box;
+  width: var(--range-thumb);
+  height: 16px;
+  margin-top: -5px;
   border-radius: 999px;
   background: linear-gradient(160deg, rgb(255 255 255 / 96%), rgb(232 240 252 / 86%));
   border: 1px solid rgb(255 255 255 / 92%);
@@ -2019,8 +2070,9 @@ button.pref-row:active:not(:disabled),
 }
 
 .os-range::-moz-range-thumb {
-  width: 20px;
-  height: 14px;
+  box-sizing: border-box;
+  width: var(--range-thumb);
+  height: 16px;
   border-radius: 999px;
   background: linear-gradient(160deg, rgb(255 255 255 / 96%), rgb(232 240 252 / 86%));
   border: 1px solid rgb(255 255 255 / 92%);
@@ -2034,13 +2086,17 @@ button.pref-row:active:not(:disabled),
     box-shadow 180ms ease;
 }
 
+.os-range:focus-visible {
+  outline: none;
+}
+
 .os-range:focus-visible::-webkit-slider-thumb {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring, var(--accent));
   outline-offset: 2px;
 }
 
 .os-range:focus-visible::-moz-range-thumb {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring, var(--accent));
   outline-offset: 2px;
 }
 
@@ -2054,14 +2110,33 @@ button.pref-row:active:not(:disabled),
   border-color: var(--hairline);
 }
 
-:root[data-theme="light"] .os-range::-webkit-slider-runnable-track {
-  background: color-mix(in srgb, var(--text) 14%, transparent);
-  box-shadow: inset 0 1px 2px rgb(15 23 42 / 12%);
+.os-range:disabled::-webkit-slider-thumb {
+  cursor: not-allowed;
 }
 
-:root[data-theme="light"] .os-range::-moz-range-track {
-  background: color-mix(in srgb, var(--text) 14%, transparent);
-  box-shadow: inset 0 1px 2px rgb(15 23 42 / 12%);
+.os-range:disabled::-moz-range-thumb {
+  cursor: not-allowed;
+}
+
+.os-range:dir(rtl) {
+  --range-track: linear-gradient(to left, var(--range-accent) var(--range-stop), var(--range-rest) var(--range-stop));
+}
+
+@media (forced-colors: active) {
+  .os-range {
+    --range-accent: Highlight;
+    --range-rest: CanvasText;
+  }
+  .os-range::-webkit-slider-runnable-track {
+    forced-color-adjust: none;
+  }
+  .os-range::-moz-range-track {
+    forced-color-adjust: none;
+  }
+  .os-range:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
 
 :root[data-theme="light"] .os-range::-webkit-slider-thumb {
@@ -2079,7 +2154,7 @@ button.pref-row:active:not(:disabled),
     inset 0 1px 0.5px #ffffff;
 }
 
-@container settings-stage (max-width: 600px) {
+@container settings-stage (max-width: 600px) or (max-width: 40em) {
   .pref-grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2098,7 +2173,7 @@ button.pref-row:active:not(:disabled),
   }
 }
 
-@container settings-stage (max-width: 440px) {
+@container settings-stage (max-width: 440px) or (max-width: 29em) {
   .pref-grid-2,
   .pref-grid-3 {
     grid-template-columns: 1fr;
@@ -2194,6 +2269,8 @@ button.pref-row:active:not(:disabled),
   }
 }
 
+/* A masked chat still intersects the viewport while its content is hidden. */
+:is(.layout[inert], .chat.masked) .messages :is(.img-skeleton, .spoiler:not(.shown)),
 [data-scrolling="1"] *,
 [data-scrolling="1"] *::before,
 [data-scrolling="1"] *::after {
@@ -2287,12 +2364,13 @@ button.pref-row:active:not(:disabled),
 ),
 .smooth-collapse:not(.open),
 .smooth-collapse:not(.open) * {
-  backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 :root:has(
   [aria-modal="true"],
+  .drawer,
   .settings-overlay,
   .photo-picker,
   .viewer[aria-modal="true"],
@@ -2302,8 +2380,9 @@ button.pref-row:active:not(:disabled),
   .layout > aside .glass-surface,
   .layout > aside .fold-nav,
   .layout > aside .fold-nav-exit,
-  .chat > header.glass-surface,
-  .chat > header .glass-surface,
+  .chat .chat-header-slot > header.glass-surface,
+  .chat .chat-header-slot > header .glass-surface,
+  .chat .reveal-state.glass-surface,
   .chat .select-bar.glass-surface,
   .chat .chat-search.glass-surface,
   .chat .pinned.glass-surface,
@@ -2322,8 +2401,12 @@ button.pref-row:active:not(:disabled),
   .plugins-modal *,
   .hidden-pin-backdrop *
 )) {
-  backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root:has([aria-modal="true"], .drawer, .settings-overlay) .chat .spoiler:not(.shown, [aria-modal="true"] *) {
+  animation-play-state: paused;
 }
 
 [data-hold-desc-scope="true"] [data-has-hold-desc="true"] {
@@ -2351,52 +2434,21 @@ button.pref-row:active:not(:disabled),
   transition: transform calc(var(--hold-desc-duration, 510ms) * var(--anim-speed-scale, 1)) linear, opacity 100ms ease;
 }
 
-/* Streamer / Privacy Mode (Ctrl+Shift+P): instant next-frame masking of personal details & previews */
-:root[data-streamer-mode="true"] :is(
-  .dialog .title,
-  .dialog .preview,
-  .dialog .av,
-  .dialog .avatar,
-  .chat-head .title,
-  .chat-head .sub,
-  .chat-head .av,
-  .chat-head .avatar,
-  .msg .body,
-  .msg .sender,
-  .msg .av,
-  .msg .media,
-  .panel .title,
-  .panel .av,
-  .panel .bio,
-  .panel .handle,
-  .phone-toggle-btn,
-  .account-contact-row,
-  .hero-id-pill,
-  .drawer-id-pill,
-  .stories-modal .stories-stage,
-  .stories-modal .stories-title,
-  .channel-feed-modal .feed-body,
-  .picker .row,
-  .comments-panel .body,
-  .streamer-mask
-) {
-  filter: blur(7px) saturate(0.6);
-  user-select: none;
+/* Identity-bearing controls render neutral text through screenMask().
+   Keep portals mounted, including file captions and unsaved editors. */
+:root[data-streamer-mode="true"] :is(.info-overlays-portal[inert], .chat-overlays-portal[inert], .stories-modal, .qr-profile-modal, .streamer-mask),
+:root[data-streamer-mode="true"] :is(.info-overlays-portal[inert], .chat-overlays-portal[inert], .stories-modal, .qr-profile-modal, .streamer-mask) * {
+  visibility: hidden !important;
+  transition: none !important;
+  pointer-events: none !important;
 }
-
-:root[data-streamer-mode="true"] :is(
-  .dialog:hover .title,
-  .dialog:hover .preview,
-  .account-contact-row:hover,
-  .phone-toggle-btn:hover
-) {
-  filter: blur(7px) saturate(0.6);
+/* Preserve the query without painting a contact's name in the WebView. */
+:root[data-streamer-mode="true"] :is(input.search, .qs-search input, .fm-modal input[type="search"], #folder-title-input) {
+  -webkit-text-security: disc;
 }
-
-:root[data-streamer-mode="true"] .stories-strip {
-  display: none !important;
+:root[data-streamer-mode="true"] :is(input.search, .qs-search input, .fm-modal input[type="search"], #folder-title-input)::placeholder {
+  -webkit-text-security: none;
 }
-
 
 [data-hold-desc-scope="true"] [data-has-hold-desc="true"][data-holding="true"]:is(.glass-surface, .glass-shine-host, .glass-panel, .glass-specular) {
   outline: 1.5px solid color-mix(in srgb, var(--accent) 65%, transparent);
@@ -2664,6 +2716,24 @@ button.pref-row:active:not(:disabled),
   }
 }
 
+/* Cover scoped transitions too. Keyframe timelines are handled separately
+   because some controls rely on animationend to clean up transient state. */
+:root[data-reduced-motion="true"],
+:root[data-reduced-motion="true"] *,
+:root[data-reduced-motion="true"] *::before,
+:root[data-reduced-motion="true"] *::after {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  :root *,
+  :root *::before,
+  :root *::after {
+    transition: none !important;
+  }
+}
+
 /* Individual CSS `scale` composes cleanly without clobbering `transform: translate(...)`.
    All exclusions stay inside `:where()` so specificity is identical (0-1-0 on `:active`),
    and wider controls cleanly override with `--press-scale-lg`. */
@@ -2757,30 +2827,49 @@ button.pref-row:active:not(:disabled),
 @keyframes ui-dialog-in {
   from {
     opacity: 0;
-    scale: 0.968;
+    translate: 0 6px;
+    scale: 0.98;
   }
   to {
     opacity: 1;
-    scale: 1;
+    translate: none;
+    scale: none;
   }
 }
 
-/* Specificity 0-0-0 via outer `:where()` so component-scoped entrance animations always win. */
+/* Keep the viewport and the lock screen stationary. Some dialog roles live on
+   the full-screen wrapper and expose a separate panel and scrim. Component
+   transitions take priority over these zero-specificity defaults. */
 @supports (scale: 1) {
-  :where(:root:not([data-reduced-motion="true"]) .modal-backdrop),
-  :where(:root:not([data-reduced-motion="true"]) .backdrop) {
-    animation: ui-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) var(--ease-ui) both;
+  :where(.modal-backdrop, .backdrop, .revisions-backdrop) {
+    animation: ui-backdrop-in var(--dur-ui) var(--ease-ui) backwards;
   }
 
-  :where(:root:not([data-reduced-motion="true"]) [role="dialog"][aria-modal="true"]:not(.viewer)) {
+  :where(
+    [role="dialog"][aria-modal="true"]:not(.viewer, .lock-overlay, .comments-panel, .rich-editor, .gift-checkout, .revisions, .link-modal, .whats-new-err-backdrop),
+    .revisions > .revisions-box,
+    .link-modal > .link-modal-box,
+    .whats-new-err-backdrop > .whats-new-err-card
+  ) {
     animation: ui-dialog-in var(--dur-modal) var(--ease-out-expo) backwards;
   }
 }
 
+:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"]) :where(
+  .modal-backdrop, .backdrop, .revisions-backdrop, .comments-backdrop, .editor-backdrop, .gift-backdrop,
+  .net-backdrop, .iv-backdrop, .dlp-backdrop, .qrp-backdrop, .stories-backdrop,
+  [aria-modal="true"], .revisions-box, .link-modal-box, .whats-new-err-card, .lock-card, .comments-box,
+  .rich-editor > form, .gift-checkout > form
+) {
+  /* Preserve the timeline so waking the app does not replay mounted dialogs. */
+  animation-duration: 0s !important;
+  animation-delay: 0s !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  :where(.modal-backdrop, .backdrop),
-  :where([role="dialog"][aria-modal="true"]) {
-    animation: none !important;
+  :where(.modal-backdrop, .backdrop, .revisions-backdrop, [aria-modal="true"], .revisions-box, .link-modal-box, .whats-new-err-card) {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
   }
 }
 

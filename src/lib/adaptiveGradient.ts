@@ -86,26 +86,32 @@ function mixSrgb(a: Rgb01, b: Rgb01, weightB: number): Rgb01 {
   ];
 }
 
-/**
- * Shared glass surface/elevated alpha formula matching `applyVisualSettings()`.
- */
+/** Shared by the live surfaces and contrast preview. Ease into true opacity
+ * below the first slider stop, keeping the other presets unchanged. */
 export function computeGlassSurfaceAlphas(
   tier: "realistic" | "natural" | "soft",
   transparencyPct: number,
   theme: GradientTheme,
-): { surfaceAlpha: number; elevatedAlpha: number } {
+) {
   const isLight = theme === "light";
   const t = clamp(transparencyPct / 100, 0, 1);
-  const surfaceMin =
-    tier === "realistic" ? (isLight ? 0.24 : 0.13) : tier === "natural" ? (isLight ? 0.44 : 0.30) : (isLight ? 0.70 : 0.64);
-  const surfaceMax =
-    tier === "realistic" ? (isLight ? 0.78 : 0.68) : tier === "natural" ? (isLight ? 0.88 : 0.84) : (isLight ? 0.96 : 0.94);
-  const elevatedMin =
-    tier === "realistic" ? (isLight ? 0.62 : 0.50) : tier === "natural" ? (isLight ? 0.76 : 0.66) : (isLight ? 0.90 : 0.88);
-  const elevatedMax = 0.96;
+  const opaque = Math.max(0, 1 - t * 5) ** 2;
+  const alpha = (max: number, min: number) => {
+    const base = max + (min - max) * t;
+    return base + (1 - base) * opaque;
+  };
+  const realistic = tier === "realistic";
+  const natural = tier === "natural";
+  const surfaceMin = realistic ? (isLight ? 0.24 : 0.13) : natural ? (isLight ? 0.44 : 0.30) : (isLight ? 0.70 : 0.64);
+  const surfaceMax = realistic ? (isLight ? 0.78 : 0.68) : natural ? (isLight ? 0.88 : 0.84) : (isLight ? 0.96 : 0.94);
+  const panelMin = realistic ? (isLight ? 0.46 : 0.36) : natural ? (isLight ? 0.60 : 0.50) : (isLight ? 0.82 : 0.78);
+  const elevatedMin = realistic ? (isLight ? 0.62 : 0.50) : natural ? (isLight ? 0.76 : 0.66) : (isLight ? 0.90 : 0.88);
+  const drawerMin = realistic ? (isLight ? 0.70 : 0.60) : natural ? (isLight ? 0.82 : 0.74) : 0.90;
   return {
-    surfaceAlpha: surfaceMax + (surfaceMin - surfaceMax) * t,
-    elevatedAlpha: elevatedMax + (elevatedMin - elevatedMax) * t,
+    surfaceAlpha: alpha(surfaceMax, surfaceMin),
+    panelAlpha: alpha(0.94, panelMin),
+    elevatedAlpha: alpha(0.96, elevatedMin),
+    drawerAlpha: alpha(0.96, drawerMin),
   };
 }
 

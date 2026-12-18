@@ -22,29 +22,12 @@
     }
   }
 
-  type RevocableBox = { fn: ((...args: never[]) => void) | null };
-
   /** Holds slow async continuations behind revocable wrappers at module scope
    * so clearing them on unmount severs pending IPC promises from the Chat
    * instance closure. */
   function createRevocableScope() {
-    const pending = new Set<RevocableBox>();
     const revokers = new Set<() => void>();
     let active = true;
-
-    function revocable<Args extends unknown[]>(
-      fn: (...args: Args) => void,
-    ): (...args: Args) => void {
-      if (!active) return () => {};
-      const box: RevocableBox = { fn: fn as unknown as (...args: never[]) => void };
-      pending.add(box);
-      return (...args: Args) => {
-        const target = box.fn as ((...args: Args) => void) | null;
-        box.fn = null;
-        pending.delete(box);
-        if (active && target) target(...args);
-      };
-    }
 
     function revocablePromise<T>(promise: Promise<T>): Promise<T> {
       if (!active) return new Promise<T>(() => {});
@@ -75,35 +58,57 @@
 
     function revokeAll() {
       active = false;
-      for (const box of pending) {
-        box.fn = null;
-      }
-      pending.clear();
       for (const revoke of revokers) {
         revoke();
       }
       revokers.clear();
     }
 
-    return { revocable, revocablePromise, revokeAll };
+    return { revocablePromise, revokeAll };
   }
 </script>
 
 <script lang="ts">
   import { hiddenByBlockList } from "../lib/moderation";
-  import { blockedPeersFor } from "../lib/moderation.svelte";
+  import { blockedPeersFor, blockedPeersReady } from "../lib/moderation.svelte";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
+  import { replacement, wholeCharacters } from "../lib/composerEdits";
+  import { createComposerEditing } from "./chat/composerEditing.svelte";
+  import { createChatTranslations } from "./chat/chatTranslations.svelte";
   import EphemeralChatOverlay from "../lib/EphemeralChatOverlay.svelte";
   import ChatPinsDrawer from "../lib/ChatPinsDrawer.svelte";
   import ChatComposerBanner from "../lib/ChatComposerBanner.svelte";
+  import ComposerSelectionMenu from "../lib/ComposerSelectionMenu.svelte";
+  import ChatComposer from "./chat/ChatComposer.svelte";
+  import AlbumMosaic from "./chat/AlbumMosaic.svelte";
+  import ReactionBar from "./chat/ReactionBar.svelte";
+  import MessageBubble from "./chat/MessageBubble.svelte";
+  import MessageReplyQuote from "./chat/MessageReplyQuote.svelte";
+  import MessageBubbleChrome from "./chat/MessageBubbleChrome.svelte";
+  import { ChatRenderCache } from "./chat/ChatRenderCache";
+  import LinkPreviewBar from "../lib/LinkPreviewBar.svelte";
+  import MessageSummary from "../lib/MessageSummary.svelte";
+  import AiTextTools from "../lib/AiTextTools.svelte";
+  import { firstPreviewUrl, previewDefaults, previewForText } from "../lib/linkPreview";
+  import type { LinkPreviewOptions } from "../lib/ipc";
   import MessageInfoModal, { type MessageInfoViewState } from "../lib/MessageInfoModal.svelte";
+  import ServiceMediaCard from "./chat/ServiceMediaCard.svelte";
+  import { createMessageSeenQueries } from "../lib/messageSeen";
   import { forumApi, forumDraftKey, GENERAL_TOPIC_ID, type ForumTopic } from "../lib/forum";
   import { tick, flushSync, onDestroy, untrack } from "svelte";
+  import type { MessageJump } from "../lib/messageJump";
+  import { runHistoryPageFlight } from "../lib/historyFlight";
+  import { chatHistoryChanged } from "../lib/chatActivityUpdates";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { allowedLinkHref } from "../lib/richText";
   import { EST_ROW_H, OVERSCAN_PX } from "../lib/windowing";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
   import { progressMotion } from "../lib/progressMotion";
-  import { smoothWheel } from "../lib/smoothScroll";
+  import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
+  import { notifySmoothScrollShift, smoothWheel } from "../lib/smoothScroll";
+  import { pageVisible } from "../lib/viewport.svelte";
+  import { DialogMediaPreloader, mediaPreloadEligible } from "../lib/dialogMediaPreloader";
+  import { canReadUnderGhost } from "../lib/ghostReadExceptions.svelte";
   import { updater } from "../lib/updater.svelte";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
@@ -142,12 +147,13 @@
     markupLoss,
     messageFileUrl,
     messageImageUrl,
-    textUrlTargetOk,
+    preloadMessageImageUrl,
     escapeLinkLabel,
     type AccountJob,
     type AppSettings,
     type ApproxActivity,
     type ChannelStatus,
+    type LocalChannelRow,
     type ChatUiEvent,
     type Dialog,
     type DraftUpdate,
@@ -157,13 +163,12 @@
     type Message,
     type MessageReactionEntry,
     type MessageTechnicalDetails,
+    type AiTextResult,
     type PinnedSummary,
     type QuotePreview,
     type ReadParticipant,
     type Revision,
-    type TranslatedMessage,
     type GithubLookupResult,
-    type TranslatedPoll,
     type TypingAction,
     type WikiLookupResult,
     typingText,
@@ -173,7 +178,8 @@
   import CustomEmoji from "../lib/CustomEmoji.svelte";
   import { settings as prefs, saveSettings, visualTransition } from "../lib/settings.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
-  import { allowMessageCacheLoad, beginMessageCacheEviction } from "../lib/messageMediaCache.svelte";
+  import { canReplaceMessageMedia } from "../lib/mediaEditing";
+  import { allowMessageCacheLoad, beginMessageCacheEviction, messageCacheState } from "../lib/messageMediaCache.svelte";
   import type { ViewerState } from "../lib/MediaViewer.svelte";
   import { portalToOverlays } from "../lib/portal";
   import { lazyComponent } from "../lib/lazy.svelte";
@@ -190,14 +196,27 @@
     type ComposerLookupCommand,
   } from "../lib/quickLookup";
   import RichMessageBlocks from "../lib/RichMessageBlocks.svelte";
-  import { outboxApi, type QueueEntry } from "../lib/outbox";
+  import { outboxApi, OutboxConfirmations, type QueueEntry } from "../lib/outbox";
+  import {
+    beginOutgoingRetry,
+    endOutgoingRetry,
+    failedOutgoingForScope,
+    findFailedOutgoing,
+    recordFailedOutgoing,
+    removeFailedOutgoing,
+    sameOutgoingScope,
+    type FailedOutgoingRecord,
+    type OutgoingScope,
+  } from "../lib/failedOutgoing.svelte";
   import type { RichDocument } from "../lib/richMessage";
   import NeuralText from "../lib/NeuralText.svelte";
   import UndoSendBar from "../lib/UndoSendBar.svelte";
   import InlineKeyboard from "../lib/InlineKeyboard.svelte";
   import { localIsoDate, toLocalDateTimeInput } from "../lib/chatSchedule";
+  import { chatDayWindow } from "../lib/chatDayWindow";
   import Confirm from "../lib/Confirm.svelte";
   import Icon from "../lib/Icon.svelte";
+  import InlineBotOverlay from "../lib/InlineBotOverlay.svelte";
   import { formatLookerStatus, getLookerEntry } from "../lib/theLooker.svelte";
   import { extractCurrencyMatches } from "../lib/currencyLens";
   import { openCurrencyPopover } from "../lib/currencyPopoverState.svelte";
@@ -213,19 +232,24 @@
   const ScheduleSendModalLazy = lazyComponent(() => import("../lib/ScheduleSendModal.svelte"));
   const VoiceRecorderLazy = lazyComponent(() => import("../lib/VoiceRecorder.svelte"));
   import { getRecentToastAnchor, showToast, type ToastAnchor } from "../lib/notify.svelte";
-  import { closeMenu, closeMenuForOwner, openMenu, type MenuItem, type MenuQuickAction } from "../lib/menu.svelte";
+  import { createChatPreferences } from "../lib/chatPreferences";
+  import { screenMask } from "../lib/streamer";
+  import { buildMenuQuickActions, closeMenu, closeMenuForOwner, contextMenu, openMenu, type MenuItem } from "../lib/menu.svelte";
   import { offWindowStrippedIds } from "../lib/ramLighten";
-  import { foreignLayerOpen, modalOpen, trapFocusInContainer } from "../lib/overlay";
+  import { ariaModalOpen, foreignLayerOpen, modalOpen, notifyOverlayMutationSubscribers, subscribeOverlayMutations, trapFocusInContainer } from "../lib/overlay";
   import {
     cleanTextUrls,
     cleanUrlForOpen,
-    getTrackingCleaner,
-    setTrackingSettings,
-  } from "../lib/urlCleaner";
+    cleanTrackingUrl,
+    getUrlCleanerForOpen,
+  } from "../lib/urlCleanerLazy";
+  import { setTrackingSettings } from "../lib/trackingSettings";
   import { answerPercent, pollPreviewVisible } from "../lib/poll";
   import { liquidGlass, overscroll, squish } from "../lib/liquidGlass";
   import { floatingWindow } from "../lib/floatingWindow";
   import { collapseSpamItems, type SpamCollapsedItem } from "../lib/antiSpam";
+  import { type ChatItem as Item } from "../lib/chatTimeline";
+  import { createIdleTimer } from "../lib/idleTimer";
   import { applyDeletedReplyQuote } from "../lib/deletedReplyQuote";
   import TextFilePreview from "../lib/TextFilePreview.svelte";
   import { isTextPreviewableFile } from "../lib/textPreview";
@@ -246,9 +270,13 @@
     getPeerKeyFingerprint,
     hasP2pEnvelopePrefix,
     hasPeerKey,
+    hasQueuedKeyOffer,
     isPeerKeyVerified,
+    markKeyOfferQueued,
     markOwnKeyOfferSent,
     parseP2pEnvelope,
+    reconcileDeliveredP2pMessages,
+    syncQueuedKeyOfferWithOutbox,
     verifyPeerKey,
   } from "../lib/p2pCrypto";
   import { formatChatDay } from "../lib/chatDay";
@@ -259,6 +287,7 @@
     sanitizeDetailsExport,
   } from "../lib/messageDetails";
   import {
+    assessLinkForOpen,
     assessWebLink,
     openCheckedLink,
     describeLinkReasons,
@@ -267,27 +296,43 @@
     type LinkOpenRequest,
   } from "../lib/linkGuard";
   import { roundPlayback } from "../lib/roundPlayback.svelte";
+  import { claimChatPlayback, releaseChatPlayback } from "../lib/chatPlayback";
   import { saveSettings as savePrefs } from "../lib/settings.svelte";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
   const InstantViewModalLazy = lazyComponent(() => import("../lib/InstantViewModal.svelte"));
 
   let {
     dialog,
     slot,
     onread,
+    readBlocked = false,
+    localChannel = false,
+    savedLocalChannel = undefined,
+    onlocalchannelchange = undefined,
+    paneKey = null,
+    onlocalview = undefined,
     onsent,
     oninfo,
     onforward,
     onopenchat,
+    onopenprofile,
     now,
     typing = null,
     otherUnreadCount = 0,
     onnextunread,
     initialDraft = "",
     ondraft,
+    onacceptdraft,
     jumpTo = null,
     onjumped,
     appSettings = null,
-    onsettingsUpdated,
+    chatPreferences = createChatPreferences(
+      () => !destroyed,
+      (saved) => { localTranslationEnabled = Boolean(saved.autoTranslateChatsBySlot?.[accountSlot]?.includes(peerId)); },
+      () => !masked,
+    ),
     onclean,
     forumTopic = null,
     onforum,
@@ -300,20 +345,22 @@
   }: {
     /** Live app settings from Main; null keeps the open() snapshot. */
     appSettings?: AppSettings | null;
-    onsettingsUpdated?: (next: AppSettings) => void;
+    chatPreferences?: ReturnType<typeof createChatPreferences>;
     onopensettings?: (tab: SettingsTab) => void;
     mentionLookup?: ReadonlyMap<string, MentionAvatarInfo> | null;
     selfName?: string;
     selfUsername?: string | null;
     /** Scroll to this message once the history is loaded. */
-    jumpTo?: number | null;
-    onjumped: () => void;
+    jumpTo?: MessageJump | null;
+    onjumped: (request: MessageJump) => void;
     /** Unsent text left in this chat earlier. */
     initialDraft?: string;
     /** Legacy text first while Main migrates; the second argument is the immutable captured draft payload. */
-    ondraft: (text: string, update?: DraftUpdate & { topicId?: number }) => void;
+    ondraft: (text: string, update?: DraftUpdate) => void;
+    onacceptdraft?: (update: DraftUpdate) => void;
     /** Open another chat: by @username (mentions, t.me links) or by ID. */
     onopenchat: (target: { username?: string; id?: number }) => void;
+    onopenprofile?: (id: number) => void;
     /** The user wants to forward these messages of this chat. */
     onforward: (ids: number[], dropAuthor?: boolean) => void;
     dialog: Dialog;
@@ -328,6 +375,18 @@
     /** Jump to the next unread dialog. */
     onnextunread?: () => void;
     onread: (peerId: number) => void;
+    /** Main can cover the chat before the overlay exists in the DOM. */
+    readBlocked?: boolean;
+    /** A device-local preview must never send a Telegram read receipt. */
+    localChannel?: boolean;
+    /** The local list can change while its channel is still open in this pane. */
+    savedLocalChannel?: boolean;
+    onlocalchannelchange?: (
+      dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "read", added?: LocalChannelRow,
+    ) => void;
+    paneKey?: string | null;
+    /** Reports the highest message ID actually visible at the bottom of the viewport in Ghost Mode. */
+    onlocalview?: (peerId: number, maxId: number) => void;
     onsent: (message: Message) => void;
     oninfo: () => void;
     onclean?: () => void;
@@ -337,11 +396,18 @@
     onforumread?: (topicId: number, maxId: number) => void;
   } = $props();
 
+  // The selected chat can change before Svelte replaces the bound instance.
+  // svelte-ignore state_referenced_locally
+  export const mountedPaneKey = paneKey;
+
   // Main keys the mounted chat by account, peer and topic.
   // svelte-ignore state_referenced_locally
   const topicId = forumTopic?.id ?? null;
   const scopeUnread = $derived(forumTopic?.unread ?? dialog.unread);
-  let topicNextBeforeId: number | null = null;
+  // Live deliveries and retained messages can sit outside the contiguous
+  // server page. Only the server cursor tells us where to resume paging.
+  let historyBeforeId: number | null = null;
+  let historyHeadId: number | null = null;
   let topicReadSent = 0;
 
   const PAGE = 50;
@@ -349,8 +415,10 @@
   // copy is the account every send from this mounted chat must keep using.
   // svelte-ignore state_referenced_locally
   const accountSlot = slot;
+  // svelte-ignore state_referenced_locally
+  const peerId = dialog.id;
   const menuOwner = Symbol("chat");
-  const { revocable, revocablePromise, revokeAll } = createRevocableScope();
+  const { revocablePromise, revokeAll } = createRevocableScope();
 
   /** How the backend names a custom emoji reaction: this, then its document ID. */
   const CUSTOM = "custom:";
@@ -362,7 +430,7 @@
    * fetched at all and are counted together as one sparkle.
    */
   function shownReactions(list: Message["reactions"]): Message["reactions"] {
-    if (prefs.customEmoji) return list;
+    if (!list.length || prefs.customEmoji) return list;
     const plain = list.filter((reaction) => reaction.emoji && !reaction.emoji.startsWith(CUSTOM));
     const custom = list.filter((reaction) => !reaction.emoji || reaction.emoji.startsWith(CUSTOM));
     if (custom.length === 0) return plain;
@@ -376,59 +444,8 @@
     ];
   }
 
-  function aggregateReactions(parts: Message[]): {
-    list: Message["reactions"];
-    targetByEmoji: Map<string, Message>;
-  } {
-    const byEmoji = new Map<
-      string,
-      {
-        emoji: string;
-        count: number;
-        mine: boolean;
-        recentByPeer: Map<number, { peerId: number; date: number }>;
-      }
-    >();
-    const targetByEmoji = new Map<string, Message>();
-    for (const part of parts) {
-      for (const r of part.reactions) {
-        let entry = byEmoji.get(r.emoji);
-        if (!entry) {
-          entry = {
-            emoji: r.emoji,
-            count: 0,
-            mine: false,
-            recentByPeer: new Map(),
-          };
-          byEmoji.set(r.emoji, entry);
-          targetByEmoji.set(r.emoji, part);
-        } else if (r.mine) {
-          targetByEmoji.set(r.emoji, part);
-        }
-        entry.count += r.count;
-        entry.mine = entry.mine || r.mine;
-        for (const rec of r.recent ?? []) {
-          const prev = entry.recentByPeer.get(rec.peerId);
-          if (!prev || rec.date > prev.date) {
-            entry.recentByPeer.set(rec.peerId, { peerId: rec.peerId, date: rec.date });
-          }
-        }
-      }
-    }
-    const list: Message["reactions"] = [];
-    for (const entry of byEmoji.values()) {
-      const recent = [...entry.recentByPeer.values()]
-        .sort((a, b) => b.date - a.date)
-        .slice(0, 3);
-      list.push({
-        emoji: entry.emoji,
-        count: entry.count,
-        mine: entry.mine,
-        ...(recent.length > 0 ? { recent } : {}),
-      });
-    }
-    return { list, targetByEmoji };
-  }
+  const renderCache = new ChatRenderCache();
+  const aggregateReactions = (parts: Message[]) => renderCache.aggregateReactions(parts);
   /** Start fetching older messages this close to the top, in pixels. */
   const LOAD_MARGIN = 300;
   /** Closer than this to the end counts as "at the bottom". Small: a wide margin
@@ -439,37 +456,33 @@
 
   // Oldest first, the order they are drawn in.
   let messages = $state.raw<Message[]>([]);
-  let freshMsgIds = $state.raw(new Set<number>());
-  const freshTimers = new Map<number, ReturnType<typeof setTimeout>>();
-
-  function markFreshMessage(id: number) {
-    if (destroyed) return;
-    if (typeof document !== "undefined" && document.documentElement.dataset.eco === "true") return;
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
-      return;
+  // Consumed once on row mount. A backfill, a virtual remount or a delayed
+  // outbox acknowledgement must never replay a bubble's entrance.
+  const arrivals = new Map<number, { at: number; typing: boolean; finish?: () => void }>();
+  const MAX_ARRIVALS = 4;
+  function queueArrival(message: Message, typeText = false) {
+    if (
+      destroyed || !atBottom || message.id <= (messages.at(-1)?.id ?? 0) ||
+      Math.abs(Date.now() / 1000 - message.date) > 15 || !isUiMotionAllowed()
+    ) return;
+    if (arrivals.size >= MAX_ARRIVALS) {
+      const oldest = arrivals.keys().next().value;
+      if (oldest !== undefined) {
+        arrivals.get(oldest)?.finish?.();
+        arrivals.delete(oldest);
+      }
     }
-    const existing = freshTimers.get(id);
-    if (existing !== undefined) clearTimeout(existing);
-    const next = new Set(freshMsgIds);
-    next.add(id);
-    freshMsgIds = next;
-    freshTimers.set(
-      id,
-      setTimeout(() => {
-        freshTimers.delete(id);
-        if (destroyed || !freshMsgIds.has(id)) return;
-        const copy = new Set(freshMsgIds);
-        copy.delete(id);
-        freshMsgIds = copy;
-      }, 320),
-    );
+    const typing = typeText && !message.edited && !message.entities.length && shouldAnimateTyping(message);
+    arrivals.set(message.id, { at: performance.now(), typing });
   }
   let saveDeleted = $state(false);
   let saveTtl = $state(false);
   /** Ghost read: burning an INCOMING ephemeral still sends a read receipt
    * (the deliberate exception that starts the server's destroy timer), so
    * the burn Confirm must warn about it when this is on. */
-  let ghostRead = $state(false);
+  let ghostProfile = $state(false);
+  const ghostRead = $derived(ghostProfile && !canReadUnderGhost(accountSlot, peerId));
+  let ghostReadOnVoice = $state(false);
   let stripOnPaste = $state(true);
   /** Show the original date in forward headers (dateOfForwardedMsg). */
   let dateOfForwardedMsg = $state(true);
@@ -484,8 +497,9 @@
     if (eff) {
       saveDeleted = eff.saveDeleted;
       saveTtl = eff.saveTtl;
-      ghostRead = eff.ghostRead;
+      ghostProfile = eff.ghostRead;
     }
+    ghostReadOnVoice = appSettings.ghostReadOnVoice;
     stripOnPaste = appSettings.stripTrackingOnPaste;
     dateOfForwardedMsg = appSettings.dateOfForwardedMsg;
     showResultsBeforeVoting = appSettings.showResultsBeforeVoting;
@@ -496,25 +510,52 @@
    *  can lag: a chat opened from search starts as a stub with readOutbox 0. */
   let readBox = $state(0);
   let approxActivity = $state<ApproxActivity | null>(null);
-  let translations = $state<Record<number, TranslatedMessage>>({});
-  let translatingIds = $state<Record<number, boolean>>({});
-  let pollTranslations = $state<Record<number, TranslatedPoll>>({});
-  let translatingPollIds = $state<Record<number, boolean>>({});
-  let autoTranslateOverride = $state<boolean | null>(null);
+  const chatTranslations = createChatTranslations({
+    peerId: () => peerId,
+    slot: () => accountSlot,
+    mountJob: () => mountJob,
+    destroyed: () => destroyed,
+    isCurrent: (job) => jobLive(job),
+    messageById: (id) => messageById(id),
+    revocablePromise,
+  });
+  const {
+    translations,
+    translatingIds,
+    pollTranslations,
+    translatingPollIds,
+    autoTranslateTried,
+    translateReqVersions,
+    pollTranslateReqVersions,
+    autoTranslationRequests,
+  } = chatTranslations;
+  const summaryRequested = new SvelteSet<number>();
+  const messageSummaryCache = {
+    generation: 0,
+    values: new Map<string, AiTextResult>(),
+    pending: new Map<string, Promise<AiTextResult>>(),
+  };
+  let aiToolsOpen = $state(false);
+  let localTranslationEnabled = $state<boolean>();
   const autoTranslateEnabled = $derived(
-    autoTranslateOverride ?? Boolean(appSettings?.autoTranslateChatsBySlot?.[accountSlot]?.includes(dialog.id)),
+    chatPreferences.pending("translate", accountSlot, peerId) ?? localTranslationEnabled ??
+    Boolean(appSettings?.autoTranslateChatsBySlot?.[accountSlot]?.includes(peerId)),
   );
-  const autoTranslateTried = new Set<number>();
-  let autoTranslateGen = 0;
-  let autoTranslateActive = 0;
-  const autoTranslateQueue: Array<{ msg: Message; gen: number; reqPeer: number; reqSlot: string }> = [];
   let pendingMediaConfirm = $state<{
     files: File[];
     caption: string;
     asPhoto: boolean;
     kind: "sticker" | "gif";
   } | null>(null);
-  let adminConfirm = $state<{ kind: "ban" | "purge"; userId: number; label: string } | null>(null);
+  let adminConfirm = $state<{ kind: "kick" | "ban" | "purge"; userId: number; label: string } | null>(null);
+  type GroupAdminRightsState =
+    | { status: "idle" }
+    | { status: "loading" }
+    | { status: "error" }
+    | { status: "ready"; canMute: boolean; canKick: boolean; canBan: boolean; canPurge: boolean };
+  let groupAdminRights = $state<GroupAdminRightsState>({ status: "idle" });
+  let groupAdminRightsGen = 0;
+  let pendingMemberMenu: { items: MenuItem[]; userId: number; label: string } | null = null;
   let cachedSelfId = $state<number | null>(null);
   let avatarHoldTimer: ReturnType<typeof setTimeout> | null = null;
   let peerTint = $state("#65aadd");
@@ -547,18 +588,18 @@
   });
 
   $effect(() => {
-    updater.setVoiceRecordingActive(recording);
-    return () => {
-      updater.setVoiceRecordingActive(false);
-    };
-  });
-
-  $effect(() => {
-    return updater.registerDraftFlusher(() => {
-      if (draft.trim().length > 0) {
-        ondraft(draft);
-      }
+    if (!recording) return;
+    const release = updater.holdVoiceRecording();
+    let active = true;
+    void VoiceRecorderLazy.load().then((component) => {
+      if (!active || component) return;
+      recording = false;
+      showToast("Не удалось открыть диктофон. Попробуйте записать ещё раз.", "error");
     });
+    return () => {
+      active = false;
+      release();
+    };
   });
 
   $effect(() => {
@@ -590,10 +631,9 @@
   $effect(() => {
     if (commentsPost) void CommentsPanelLazy.load();
     if (fullAudioOpen && activeAudioMessage && activeAudioPlayer) void FullAudioPlayerModalLazy.load();
-    if (recording) void VoiceRecorderLazy.load();
     if (emojiOpen) void EmojiPickerLazy.load();
     if (photoPickerOpen) void PhotoPickerModalLazy.load();
-    if (picked) void SendFilesLazy.load();
+    if (picked || mediaReplacement) void SendFilesLazy.load();
     if (richEditorOpen) void RichEditorModalLazy.load();
     if (scheduleOpen) void ScheduleSendModalLazy.load();
     if (pollModalOpen) void CreatePollModalLazy.load();
@@ -609,12 +649,30 @@
 
   function startAvatarHold(event: PointerEvent, userId: number, label: string) {
     if (event.button !== 0) return;
+    avatarHoldOpened = false;
     cancelAvatarHold();
-    const synth = { clientX: event.clientX, clientY: event.clientY } as MouseEvent;
+    const synth = new MouseEvent("contextmenu", { clientX: event.clientX, clientY: event.clientY, cancelable: true });
     avatarHoldTimer = setTimeout(() => {
       avatarHoldTimer = null;
+      avatarHoldOpened = true;
       openMemberAdminMenu(synth, userId, label);
     }, 500);
+  }
+
+  let avatarHoldOpened = false;
+  function openSenderProfile(event: MouseEvent, id: number | null) {
+    event.stopPropagation();
+    if (avatarHoldOpened) {
+      avatarHoldOpened = false;
+      return;
+    }
+    if (id === null || !Number.isSafeInteger(id) || id === 0) return;
+    if (onopenprofile) onopenprofile(id);
+    else onopenchat({ id });
+  }
+
+  export function focusComposer() {
+    if (!masked && !updater.editingPausedForInstall) input?.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -625,210 +683,91 @@
     });
   });
 
+  const translationScope = $derived(JSON.stringify([
+    accountSlot, dialog.id, topicId, appSettings?.translationProvider, appSettings?.translationTargetLang,
+    appSettings?.translationKeepMarkdown,
+    appSettings?.translationProvider === "llm" && [appSettings.llmProvider, appSettings.llmModel,
+      appSettings.llmBaseUrl, appSettings.llmSystemPrompt, appSettings.llmTemperatureTenths],
+  ]));
+  const clearTranslationState = chatTranslations.clear;
+  const forgetTextTranslation = chatTranslations.forgetText;
+  const forgetPollTranslation = chatTranslations.forgetPoll;
+  const itemTranslation = chatTranslations.itemTranslation;
+  const translateSingleMessage = chatTranslations.translateMessage;
+  const translateSinglePoll = chatTranslations.translatePoll;
   let lastResetKey = "";
   $effect(() => {
-    const resetKey = `${accountSlot}:${peerId}:${topicId ?? "all"}`;
+    const resetKey = [slot, dialog.id, forumTopic?.id ?? "all"].join(":");
     if (resetKey === lastResetKey) return;
+    clearMediaReplacement();
+    if (lastResetKey) {
+      deletedDuringLoadIds.clear();
+      pageChanges.clear();
+      outboxMutations.clear();
+    }
     lastResetKey = resetKey;
     cancelAvatarHold();
-    translations = {};
-    translatingIds = {};
-    pollTranslations = {};
-    translatingPollIds = {};
-    autoTranslateOverride = null;
-    autoTranslateTried.clear();
-    translateReqVersions.clear();
-    pollTranslateReqVersions.clear();
-    deletedDuringLoadIds.clear();
-    autoTranslateGen += 1;
-    autoTranslateQueue.length = 0;
     pendingMediaConfirm = null;
     adminConfirm = null;
+    groupAdminRights = { status: "idle" };
+    groupAdminRightsGen += 1;
+    pendingMemberMenu = null;
     pickedCaption = "";
   });
 
-  const hasTranslations = $derived(Object.keys(translations).length > 0);
-  const translateReqVersions = new Map<number, number>();
-  const pollTranslateReqVersions = new Map<number, number>();
-  let autoTranslateToggleSeq = 0;
+  $effect(() => {
+    void translationScope;
+    clearTranslationState();
+  });
 
-  function itemTranslation(parts: Message[], fallbackId: number): TranslatedMessage | undefined {
-    if (!hasTranslations) return undefined;
-    for (const part of parts) {
-      const tr = translations[part.id];
-      if (tr) return tr;
+  function refreshDerivedSource(before: Message, after: Message | undefined) {
+    if (!after) forgetRegex(before.id);
+    else if ((before.text !== after.text || before.outgoing !== after.outgoing) && regexBatches.has(before.id)) {
+      // Invalidate the old request, but don't briefly reveal a hidden row during a recheck.
+      regexBatches.set(before.id, null);
+      if (after.outgoing || !after.text.trim()) regexHiddenReasons.delete(before.id);
+      else hasRegexEdits = true;
     }
-    return translations[fallbackId];
-  }
-
-  async function translateSingleMessage(msg: Message, force = false) {
-    if (!msg.text?.trim() || translatingIds[msg.id]) return;
-    const reqPeer = peerId;
-    const reqSlot = accountSlot;
-    const reqEditVer = editVersions.get(msg.id) ?? 0;
-    const reqText = msg.text;
-    const ver = (translateReqVersions.get(msg.id) ?? 0) + 1;
-    translateReqVersions.set(msg.id, ver);
-    translatingIds = { ...translatingIds, [msg.id]: true };
-    try {
-      const res = await api.translateMessage(reqPeer, msg.id, { slot: reqSlot, force });
-      const liveMsg = messages.find((m) => m.id === msg.id);
-      const stillMatches =
-        (editVersions.get(msg.id) ?? 0) === reqEditVer &&
-        (!liveMsg || liveMsg.text === reqText);
-      if (
-        peerId === reqPeer &&
-        accountSlot === reqSlot &&
-        translateReqVersions.get(msg.id) === ver &&
-        stillMatches
-      ) {
-        translations = { ...translations, [msg.id]: res };
-      }
-    } catch (err) {
-      const liveMsg = messages.find((m) => m.id === msg.id);
-      const stillMatches =
-        (editVersions.get(msg.id) ?? 0) === reqEditVer &&
-        (!liveMsg || liveMsg.text === reqText);
-      if (
-        peerId === reqPeer &&
-        accountSlot === reqSlot &&
-        translateReqVersions.get(msg.id) === ver &&
-        stillMatches
-      ) {
-        showToast(describeError(err));
-      }
-    } finally {
-      if (translateReqVersions.get(msg.id) === ver) {
-        const next = { ...translatingIds };
-        delete next[msg.id];
-        translatingIds = next;
-      }
-    }
-  }
-
-  async function translateSinglePoll(msg: Message) {
-    if (pollTranslations[msg.id]) {
-      const next = { ...pollTranslations };
-      delete next[msg.id];
-      pollTranslations = next;
+    if (!after || (!before.deleted && after.deleted)) {
+      previewRevisions.delete(before.id);
+      forgetTextTranslation(before.id);
+      forgetPollTranslation(before.id);
       return;
     }
-    if (translatingPollIds[msg.id]) return;
-    const reqPeer = peerId;
-    const reqSlot = accountSlot;
-    const job = startAccountJob(reqSlot);
-    const ver = (pollTranslateReqVersions.get(msg.id) ?? 0) + 1;
-    pollTranslateReqVersions.set(msg.id, ver);
-    translatingPollIds = { ...translatingPollIds, [msg.id]: true };
-    try {
-      const res = await api.translatePoll(reqPeer, msg.id, reqSlot);
-      if (!destroyed && jobLive(job) && peerId === reqPeer && accountSlot === reqSlot && pollTranslateReqVersions.get(msg.id) === ver) {
-        pollTranslations = { ...pollTranslations, [msg.id]: res };
-      }
-    } catch (err) {
-      if (!destroyed && jobLive(job) && peerId === reqPeer && accountSlot === reqSlot) showToast(describeError(err));
-    } finally {
-      if (pollTranslateReqVersions.get(msg.id) === ver) {
-        const next = { ...translatingPollIds };
-        delete next[msg.id];
-        translatingPollIds = next;
-      }
+    // The server page can replace a cached edit without emitting an edit event.
+    // A vote or a view counter, on the other hand, does not change the source.
+    if (before.text !== after.text || before.entities.length !== after.entities.length ||
+        before.entities.some((e, i) => {
+          const next = after.entities[i];
+          return next.kind !== e.kind || next.offset !== e.offset || next.length !== e.length || next.target !== e.target;
+        })) forgetTextTranslation(before.id);
+    const a = before.poll, b = after.poll;
+    if (a && (a.pollId !== b?.pollId || a.question !== b.question || a.solution !== b.solution ||
+        a.answers.length !== b.answers.length || a.answers.some((entry, i) => entry.text !== b.answers[i].text))) {
+      forgetPollTranslation(before.id);
     }
   }
 
-  async function toggleChatAutoTranslate() {
-    const target = !autoTranslateEnabled;
-    const seq = ++autoTranslateToggleSeq;
-    const reqPeer = peerId;
-    const reqSlot = accountSlot;
-    autoTranslateOverride = target;
-    try {
-      const updated = await api.toggleChatAutoTranslate(reqPeer, target, reqSlot);
-      if (destroyed || peerId !== reqPeer || accountSlot !== reqSlot || seq !== autoTranslateToggleSeq) return;
-      autoTranslateOverride = null;
-      onsettingsUpdated?.(updated);
-      showToast(target ? "Автоперевод чата включён" : "Автоперевод чата выключен");
-    } catch (err) {
-      if (!destroyed && peerId === reqPeer && accountSlot === reqSlot && seq === autoTranslateToggleSeq) {
-        autoTranslateOverride = !target;
-        showToast(describeError(err));
-      }
+  function prepareDerivedHead(next: Message[]) {
+    if (!regexBatches.size && !previewRevisions.size && !translateReqVersions.size && !pollTranslateReqVersions.size &&
+        !autoTranslateTried.size && !translations.size && !pollTranslations.size) return;
+    let j = 0;
+    for (const row of messages) {
+      while (j < next.length && next[j].id < row.id) j++;
+      const updated = next[j]?.id === row.id ? next[j] : undefined;
+      if (updated !== row) refreshDerivedSource(row, updated);
     }
   }
 
-  function pumpAutoTranslateQueue() {
-    while (autoTranslateActive < 3 && autoTranslateQueue.length > 0) {
-      const job = autoTranslateQueue.shift()!;
-      if (job.gen !== autoTranslateGen || peerId !== job.reqPeer || accountSlot !== job.reqSlot) {
-        autoTranslateTried.delete(job.msg.id);
-        continue;
-      }
-      if (translatingIds[job.msg.id]) {
-        continue;
-      }
-      const ver = (translateReqVersions.get(job.msg.id) ?? 0) + 1;
-      const reqEditVer = editVersions.get(job.msg.id) ?? 0;
-      const reqText = job.msg.text;
-      translateReqVersions.set(job.msg.id, ver);
-      autoTranslateActive += 1;
-      void api
-        .translateMessage(job.reqPeer, job.msg.id, { slot: job.reqSlot })
-        .then((res) => {
-          const liveMsg = messages.find((m) => m.id === job.msg.id);
-          const stillMatches =
-            (editVersions.get(job.msg.id) ?? 0) === reqEditVer &&
-            (!liveMsg || liveMsg.text === reqText);
-          if (
-            job.gen !== autoTranslateGen ||
-            peerId !== job.reqPeer ||
-            accountSlot !== job.reqSlot ||
-            translateReqVersions.get(job.msg.id) !== ver ||
-            !stillMatches
-          ) {
-            return;
-          }
-          translations = { ...translations, [job.msg.id]: res };
-        })
-        .catch(() => {
-          // Allow manual retry without thrashing auto-translate.
-        })
-        .finally(() => {
-          autoTranslateActive -= 1;
-          pumpAutoTranslateQueue();
-        });
-    }
+
+  function toggleChatAutoTranslate() {
+    if (masked || !jobLive(mountJob)) return;
+    return chatPreferences.set("translate", accountSlot, peerId, !autoTranslateEnabled);
   }
 
   $effect(() => {
-    const enabled = autoTranslateEnabled;
-    const reqPeer = peerId;
-    const reqSlot = accountSlot;
-    if (!enabled) {
-      autoTranslateGen += 1;
-      for (const item of autoTranslateQueue) autoTranslateTried.delete(item.msg.id);
-      autoTranslateQueue.length = 0;
-      return;
-    }
-    const gen = autoTranslateGen;
-    const tailGroups = grouped.slice(-15);
-    const visibleParts = tailGroups.flatMap((g) => g.parts);
-    const candidates = visibleParts
-      .slice(-15)
-      .filter(
-        (m) =>
-          !m.outgoing &&
-          !m.deleted &&
-          Boolean(m.text?.trim()) &&
-          !autoTranslateTried.has(m.id) &&
-          !untrack(() => Boolean(translations[m.id])),
-      );
-    if (candidates.length === 0) return;
-    if (autoTranslateTried.size > 500) autoTranslateTried.clear();
-    for (const msg of candidates) {
-      autoTranslateTried.add(msg.id);
-      autoTranslateQueue.push({ msg, gen, reqPeer, reqSlot });
-    }
-    pumpAutoTranslateQueue();
+    void translationScope;
+    chatTranslations.queueLatest(grouped, autoTranslateEnabled, mountJob);
   });
 
   async function runMemberAdminAction(
@@ -855,6 +794,7 @@
         if (!destroyed && jobLive(job)) showToast(`${label}: заблокирован`);
       } else {
         await api.deleteUserMessages(reqPeer, userId, reqSlot);
+        chatHistoryChanged(reqSlot, reqPeer, "removed");
         if (!destroyed && jobLive(job)) showToast(`${label}: сообщения удалены`);
       }
     } catch (err) {
@@ -862,47 +802,162 @@
     }
   }
 
-  function openMemberAdminMenu(event: MouseEvent, userId: number, label: string) {
-    if (destroyed || dialog.kind !== "group" || !Number.isSafeInteger(userId) || userId <= 0) return;
-    if (userId === dialog.id || (cachedSelfId !== null && userId === cachedSelfId)) return;
-    openMenu(
-      event,
-      [
-        {
-          label: `Замутить ${label} (1 ч)`,
-          icon: "chat-muted",
-          action: () => void runMemberAdminAction("mute1h", userId, label),
+  function buildMemberAdminMenuItems(
+    userId: number,
+    label: string,
+    rights: GroupAdminRightsState,
+  ): MenuItem[] {
+    const items: MenuItem[] = [
+      {
+        label: `Профиль ${label}`,
+        icon: "user",
+        action: () => {
+          if (onopenprofile) onopenprofile(userId);
+          else onopenchat({ id: userId });
         },
-        {
-          label: "Замутить (24 ч)",
-          icon: "chat-muted",
-          action: () => void runMemberAdminAction("mute24h", userId, label),
-        },
-        {
+      },
+    ];
+    if (rights.status === "ready") {
+      const modItems: MenuItem[] = [];
+      if (rights.canMute) {
+        modItems.push(
+          {
+            label: `Замутить ${label} (1 ч)`,
+            icon: "chat-muted",
+            action: () => void runMemberAdminAction("mute1h", userId, label),
+          },
+          {
+            label: "Замутить (24 ч)",
+            icon: "chat-muted",
+            action: () => void runMemberAdminAction("mute24h", userId, label),
+          },
+        );
+      }
+      if (rights.canKick) {
+        modItems.push({
           label: "Исключить (кик)",
           icon: "leave",
-          action: () => void runMemberAdminAction("kick", userId, label),
-        },
-        {
+          danger: true,
+          action: () => {
+            adminConfirm = { kind: "kick", userId, label };
+          },
+        });
+      }
+      if (rights.canBan) {
+        modItems.push({
           label: "Забанить",
           icon: "ban",
           danger: true,
           action: () => {
             adminConfirm = { kind: "ban", userId, label };
           },
-        },
-        {
+        });
+      }
+      if (rights.canPurge) {
+        modItems.push({
           label: "Удалить все сообщения участника",
           icon: "clear",
           danger: true,
           action: () => {
             adminConfirm = { kind: "purge", userId, label };
           },
-        },
-      ],
-      null,
-      menuOwner,
-    );
+        });
+      }
+      if (modItems.length > 0) {
+        modItems[0] = { ...modItems[0], separator: true };
+        items.push(...modItems);
+      } else {
+        items.push({
+          label: "Нет прав модерации",
+          icon: "shield",
+          disabled: true,
+          separator: true,
+          action: () => {},
+        });
+      }
+    } else if (rights.status === "error") {
+      items.push({
+        label: "Права модерации недоступны",
+        icon: "alert-circle",
+        disabled: true,
+        separator: true,
+        action: () => {},
+      });
+    } else {
+      items.push({
+        label: "Проверка прав…",
+        icon: "clock",
+        disabled: true,
+        separator: true,
+        action: () => {},
+      });
+    }
+    return items;
+  }
+
+  function refreshPendingMemberMenu(rights: GroupAdminRightsState) {
+    const pending = pendingMemberMenu;
+    pendingMemberMenu = null;
+    if (!pending || contextMenu.items !== pending.items) return;
+    const updated = buildMemberAdminMenuItems(pending.userId, pending.label, rights);
+    const synth = new MouseEvent("contextmenu", {
+      clientX: contextMenu.x,
+      clientY: contextMenu.y,
+      cancelable: true,
+    });
+    openMenu(synth, updated, null, menuOwner);
+  }
+
+  function ensureGroupAdminRights() {
+    if (dialog.kind !== "group" || groupAdminRights.status === "loading" || groupAdminRights.status === "ready") {
+      return;
+    }
+    const reqPeer = peerId;
+    const reqSlot = accountSlot;
+    const job = startAccountJob(reqSlot);
+    const gen = ++groupAdminRightsGen;
+    groupAdminRights = { status: "loading" };
+    void api
+      .peerInfo(reqPeer, reqSlot)
+      .then((info) => {
+        if (destroyed || !jobLive(job) || peerId !== reqPeer || accountSlot !== reqSlot || groupAdminRightsGen !== gen) {
+          return;
+        }
+        const flags = info.technical?.flags ?? [];
+        const isSupergroup = info.technical?.peerType === "channel";
+        const isCreator = flags.includes("creator");
+        const canRestrict = isCreator || flags.includes("restrictMembers");
+        const next: GroupAdminRightsState = {
+          status: "ready",
+          canMute: isSupergroup && canRestrict,
+          canKick: isCreator || (isSupergroup && canRestrict),
+          canBan: isSupergroup && canRestrict,
+          canPurge: isSupergroup && canRestrict,
+        };
+        groupAdminRights = next;
+        refreshPendingMemberMenu(next);
+      })
+      .catch(() => {
+        if (destroyed || !jobLive(job) || peerId !== reqPeer || accountSlot !== reqSlot || groupAdminRightsGen !== gen) {
+          return;
+        }
+        const next: GroupAdminRightsState = { status: "error" };
+        groupAdminRights = next;
+        refreshPendingMemberMenu(next);
+      });
+  }
+
+  function openMemberAdminMenu(event: MouseEvent, userId: number, label: string) {
+    if (destroyed || dialog.kind !== "group" || !Number.isSafeInteger(userId) || userId <= 0) return;
+    if (userId === dialog.id || (cachedSelfId !== null && userId === cachedSelfId)) return;
+    const shouldFetch = groupAdminRights.status === "idle" || groupAdminRights.status === "error";
+    const displayState: GroupAdminRightsState = shouldFetch ? { status: "loading" } : groupAdminRights;
+    const items = buildMemberAdminMenuItems(userId, label, displayState);
+    openMenu(event, items, null, menuOwner);
+    if (shouldFetch || groupAdminRights.status === "loading") {
+      pendingMemberMenu = { items: contextMenu.items, userId, label };
+      if (shouldFetch) ensureGroupAdminRights();
+    }
   }
 
   async function openMentionUsernameAdminMenu(event: MouseEvent, username: string, label: string) {
@@ -951,6 +1006,7 @@
   });
   /** Sorted suffix-min receipt index for O(log N) per-message read timestamp lookup. */
   let receiptsAsc = $state.raw<{ maxId: number; minAt: number }[]>([]);
+  let receiptLoadStart: number | null = null;
 
   function buildReceiptsAsc(rows: { maxId: number; at: number }[]): { maxId: number; minAt: number }[] {
     if (rows.length === 0) return [];
@@ -984,15 +1040,80 @@
   let loadingOlder = $state(false);
   /** The server has nothing older than what is shown. */
   let reachedStart = $state(false);
-  // Tracks live edits landing DURING the head history request so the stale
-  // snapshot cannot roll them back (a second edit keeps edited=true, so a
-  // boolean heuristic cannot establish recency — the id set does).
-  let headRefreshPending = false;
-  let liveEditedIds = new Set<number>();
+  // A live update can arrive even before the cache returns. Keep only the
+  // latest value per field until the current head request settles. Edits have
+  // no topic id, so only apply them to rows confirmed by this chat's page.
+  type HeadChange = {
+    edit?: Message;
+    reactions?: Message["reactions"];
+    forwards?: number;
+    mediaPath?: string | null;
+    deletedAt?: number;
+    delivered?: boolean;
+  };
+  let headChanges: Map<number, HeadChange> | null = null;
+
+  function noteHeadChange(id: number, change: HeadChange) {
+    if (headChanges) headChanges.set(id, { ...headChanges.get(id), ...change });
+    // A delivery already lives in messages. Other events may target rows not
+    // mounted yet by an older, around or gap page still in flight.
+    if (!pendingPages || change.delivered) return;
+    const previous = pageChanges.get(id);
+    if (!previous && pageChanges.size >= 2048) {
+      // Bound memory if a request stalls. Refetch invalidated snapshots.
+      pageChanges.clear();
+      pageGeneration++;
+    }
+    pageChanges.set(id, { ...previous, ...change, deletedAt: previous?.deletedAt ?? change.deletedAt });
+  }
+
+  function applyHistoryChange(row: Message, change?: HeadChange): Message {
+    if (!change) return row;
+    const updated = change.edit ? mergeEditedMessage(row, change.edit) : row;
+    return {
+      ...updated,
+      reactions: change.reactions ?? updated.reactions,
+      forwards: change.forwards ?? updated.forwards,
+      mediaPath: change.mediaPath === undefined ? updated.mediaPath : change.mediaPath,
+      deleted: updated.deleted || change.deletedAt !== undefined,
+      deletedAt: updated.deletedAt ?? change.deletedAt ?? null,
+    };
+  }
+
+  function mergeHead(page: Message[], keepOlder = false): Message[] {
+    // An already retained row can be absent from memory when a deletion
+    // is replayed on startup. Preserve its local chip from the cache.
+    const visiblePage = deletedDuringLoadIds.size
+      ? page.filter((row) => row.deleted || !deletedDuringLoadIds.has(row.id))
+      : page;
+    const rows = mergeHistoryPage(messages, visiblePage);
+    const first = page[0]?.id;
+    if (first !== undefined && (keepOlder || headChanges?.size || burning.size)) {
+      const present = new Set(rows.map((m) => m.id));
+      for (const m of messages) {
+        if (!present.has(m.id) && (burning.has(m.id) || (keepOlder && m.id < first) || headChanges?.get(m.id)?.delivered)) {
+          rows.push(m);
+        }
+      }
+      if (rows.length > present.size) rows.sort((a, b) => a.id - b.id);
+    }
+    if (!headChanges?.size) return rows;
+    return rows.map((row) => applyHistoryChange(row, headChanges?.get(row.id)));
+  }
+
   let headScroll: { top: number; moved: boolean } | null = null;
   let error = $state("");
   // svelte-ignore state_referenced_locally
   let draft = $state(initialDraft);
+  let previewChoice = $state.raw<LinkPreviewOptions | null>(null);
+  let savedPreviewChoice: LinkPreviewOptions | null = null;
+  let editPreviewChanged = $state(false);
+  const previewUrl = $derived(appSettings?.disableLinkPreviews ? null : firstPreviewUrl(draft));
+  const draftPreview = $derived(previewUrl ? (previewChoice?.url === previewUrl ? previewChoice : previewDefaults(previewUrl)) : null);
+  function changeDraftPreview(choice: LinkPreviewOptions) {
+    previewChoice = choice;
+    if (editing) { editPreviewChanged = true; editRevision++; }
+  }
   /** First unread message when the chat was opened, marked with a divider. */
   let unreadFrom = $state<number | null>(null);
   let sending = $state(false);
@@ -1051,6 +1172,21 @@
   let lookupCard = $state<LookupCardState | null>(null);
   let lookupInputEl = $state<HTMLInputElement | null>(null);
   let lookupSeq = 0;
+  let lookupDraft = "";
+
+  // An old card must never replace or send a newer draft.
+  $effect(() => {
+    if (lookupCard && draft !== lookupDraft) {
+      lookupSeq += 1;
+      lookupCard = null;
+    }
+  });
+
+  function changeLookupFields(fields: Partial<Pick<LookupCardState, "lang" | "query">>) {
+    if (!lookupCard) return;
+    lookupSeq += 1;
+    lookupCard = { ...lookupCard, ...fields, loading: false, error: "", wiki: null, github: null };
+  }
 
   const betterPreviewMatch = $derived.by(() => {
     if (!prefs.betterPreviews || !draft || skipBetterPreviewDraft === draft) return null;
@@ -1059,6 +1195,7 @@
   });
 
   function openLookupPrompt(kind: "wiki" | "github", prefill = "", autoRun = false) {
+    lookupDraft = draft;
     const query = prefill.trim();
     const lang = lookupCard?.lang || "ru";
     lookupSeq += 1;
@@ -1107,6 +1244,7 @@
   }
 
   async function runComposerLookup(cmd: ComposerLookupCommand) {
+    lookupDraft = draft;
     const seq = ++lookupSeq;
     const source = cmd.kind === "wiki" ? "Wikipedia" : "GitHub";
     const query = cmd.kind === "wiki" ? cmd.query : cmd.target;
@@ -1174,8 +1312,9 @@
     lookupCard = null;
     if (!formatted) return;
     draft = formatted;
-    draftRevision += 1;
     if (sendImmediately) {
+      // Capture the same revision the editor publishes after inserting the card.
+      flushSync();
       void send();
     } else {
       void tick().then(() => input?.focus());
@@ -1190,28 +1329,145 @@
   /** The round video note currently playing (only one at a time). */
   let roundActive = $state<number | null>(null);
   let instantViewUrl = $state<string | null>(null);
-  let launchedMsgIds = $state.raw<Set<number>>(new Set());
-  const launchTimers = new Set<number>();
   const markedVoiceReadIds = new Set<number>();
   const failedStreamKeys = new Set<string>();
-  let regexHiddenReasons = $state.raw<Map<number, string>>(new Map());
-  let regexBatchSeq = 0;
+  const regexHiddenReasons = new SvelteMap<number, string>();
+  // A null token marks an edited message that was already checked or queued.
+  const regexBatches = new Map<number, { pending: boolean } | null>();
+  let hasRegexEdits = false;
   let lastRegexRuleKey = "";
-  const regexEvalCache = new Map<number, { text: string; reason: string | null }>();
 
-  function markJustSent(msgId: number) {
-    if (msgId <= 0) return;
-    const next = new Set(launchedMsgIds);
-    next.add(msgId);
-    launchedMsgIds = next;
-    const t = window.setTimeout(() => {
-      launchTimers.delete(t);
-      if (destroyed || !launchedMsgIds.has(msgId)) return;
-      const cleaned = new Set(launchedMsgIds);
-      cleaned.delete(msgId);
-      launchedMsgIds = cleaned;
-    }, 420);
-    launchTimers.add(t);
+  function forgetRegex(id: number) {
+    if (regexBatches.delete(id)) regexHiddenReasons.delete(id);
+  }
+
+  function evictMessageMetadataById(id: number, msgPeerId = peerId) {
+    rowHeights.delete(id);
+    previewRevisions.delete(id);
+    forgetRegex(id);
+    forgetTextTranslation(id);
+    forgetPollTranslation(id);
+    autoTranslateTried.delete(id);
+    autoTranslationRequests.delete(id);
+    markedVoiceReadIds.delete(id);
+    const key = `${accountSlot}:${msgPeerId}:${id}`;
+    failedStreamKeys.delete(key);
+    if (roundDeviceTags.has(key)) {
+      const nextTags = new Map(roundDeviceTags);
+      nextTags.delete(key);
+      roundDeviceTags = nextTags;
+    }
+    if (transcripts.has(id)) {
+      const nextTranscripts = new Map(transcripts);
+      nextTranscripts.delete(id);
+      transcripts = nextTranscripts;
+    }
+    if (transcribingIds.has(id)) {
+      const nextBusy = new Set(transcribingIds);
+      nextBusy.delete(id);
+      transcribingIds = nextBusy;
+    }
+    if (revealedAdIds.has(id)) {
+      const next = new Set(revealedAdIds);
+      next.delete(id);
+      revealedAdIds = next;
+    }
+    if (revealedPluginIds.has(id)) {
+      const next = new Set(revealedPluginIds);
+      next.delete(id);
+      revealedPluginIds = next;
+    }
+    if (liveStreamIds.has(id)) {
+      const next = new Set(liveStreamIds);
+      next.delete(id);
+      liveStreamIds = next;
+    }
+    if (id !== activeAudioId && id in audio) delete audio[id];
+    if (id in saves && !saves[id]?.busy) delete saves[id];
+  }
+
+  function pruneMetadataToLiveMessages(liveMessages: readonly Message[]) {
+    if (
+      !markedVoiceReadIds.size && !failedStreamKeys.size && !roundDeviceTags.size &&
+      !transcripts.size && !transcribingIds.size && !revealedAdIds.size &&
+      !revealedPluginIds.size && !liveStreamIds.size && !autoTranslateTried.size &&
+      !autoTranslationRequests.size && !previewRevisions.size && !regexBatches.size &&
+      !translations.size && !pollTranslations.size
+    ) return;
+    const liveIds = new Set<number>();
+    for (let i = 0; i < liveMessages.length; i++) liveIds.add(liveMessages[i].id);
+    for (const id of markedVoiceReadIds) if (!liveIds.has(id)) markedVoiceReadIds.delete(id);
+    for (const k of failedStreamKeys) {
+      const id = Number(k.slice(k.lastIndexOf(":") + 1));
+      if (!liveIds.has(id)) failedStreamKeys.delete(k);
+    }
+    if (roundDeviceTags.size) {
+      let nextTags: Map<string, RoundClientTag> | null = null;
+      for (const k of roundDeviceTags.keys()) {
+        const id = Number(k.slice(k.lastIndexOf(":") + 1));
+        if (!liveIds.has(id)) {
+          nextTags ??= new Map(roundDeviceTags);
+          nextTags.delete(k);
+        }
+      }
+      if (nextTags) roundDeviceTags = nextTags;
+    }
+    if (transcripts.size) {
+      let nextTr: Map<number, { text: string; open: boolean }> | null = null;
+      for (const id of transcripts.keys()) {
+        if (!liveIds.has(id)) {
+          nextTr ??= new Map(transcripts);
+          nextTr.delete(id);
+        }
+      }
+      if (nextTr) transcripts = nextTr;
+    }
+    if (transcribingIds.size) {
+      let nextBusy: Set<number> | null = null;
+      for (const id of transcribingIds) {
+        if (!liveIds.has(id)) {
+          nextBusy ??= new Set(transcribingIds);
+          nextBusy.delete(id);
+        }
+      }
+      if (nextBusy) transcribingIds = nextBusy;
+    }
+    if (revealedAdIds.size) {
+      let next: Set<number> | null = null;
+      for (const id of revealedAdIds) {
+        if (!liveIds.has(id)) {
+          next ??= new Set(revealedAdIds);
+          next.delete(id);
+        }
+      }
+      if (next) revealedAdIds = next;
+    }
+    if (revealedPluginIds.size) {
+      let next: Set<number> | null = null;
+      for (const id of revealedPluginIds) {
+        if (!liveIds.has(id)) {
+          next ??= new Set(revealedPluginIds);
+          next.delete(id);
+        }
+      }
+      if (next) revealedPluginIds = next;
+    }
+    if (liveStreamIds.size) {
+      let next: Set<number> | null = null;
+      for (const id of liveStreamIds) {
+        if (!liveIds.has(id)) {
+          next ??= new Set(liveStreamIds);
+          next.delete(id);
+        }
+      }
+      if (next) liveStreamIds = next;
+    }
+    for (const id of autoTranslateTried) if (!liveIds.has(id)) autoTranslateTried.delete(id);
+    for (const id of autoTranslationRequests.keys()) if (!liveIds.has(id)) autoTranslationRequests.delete(id);
+    for (const id of previewRevisions.keys()) if (!liveIds.has(id)) previewRevisions.delete(id);
+    for (const id of regexBatches.keys()) if (!liveIds.has(id)) forgetRegex(id);
+    for (const id of translations.keys()) if (!liveIds.has(id)) forgetTextTranslation(id);
+    for (const id of pollTranslations.keys()) if (!liveIds.has(id)) forgetPollTranslation(id);
   }
 
   $effect(() => {
@@ -1224,74 +1480,87 @@
     if (audioEl) audioEl.playbackRate = playbackRate;
   });
 
-  // Rust linear-time regex spam/ad filter evaluation (memoized per rule set + (id, text)).
-  $effect(() => {
+  // Evaluate only the last 200 eligible messages, oldest first. A batch token
+  // is enough to reject stale replies after edits, rule changes or eviction.
+  // Neither the cache nor the response callback retains message bodies.
+  $effect(() => checkRegexMessages(mountJob));
+  function checkRegexMessages(job: AccountJob, retryPending = false) {
     const presetIds = prefs.adRegexPresets ?? [];
     const customRules = prefs.adRegexCustom ?? [];
-    if (
-      isChatFilterExcluded(dialog.kind, prefs) ||
-      (presetIds.length === 0 && customRules.length === 0) ||
-      typeof window === "undefined" ||
-      !("__TAURI_INTERNALS__" in window)
-    ) {
-      lastRegexRuleKey = "";
-      regexEvalCache.clear();
-      if (regexHiddenReasons.size > 0) regexHiddenReasons = new Map();
-      return;
-    }
-    const ruleKey = `${presetIds.join(",")}\0${customRules.join("\0")}`;
+    const enabled = (presetIds.length || customRules.length) &&
+      !isChatFilterExcluded(dialog.kind, prefs) && typeof window !== "undefined" &&
+      "__TAURI_INTERNALS__" in window;
+    const ruleKey = enabled ? JSON.stringify([presetIds, customRules]) : "";
     if (ruleKey !== lastRegexRuleKey) {
       lastRegexRuleKey = ruleKey;
-      regexEvalCache.clear();
+      regexBatches.clear();
+      regexHiddenReasons.clear();
     }
-    const recent = messages.filter((m) => !m.outgoing && m.text.trim().length > 0).slice(-200);
-    const toEval = recent.filter((m) => regexEvalCache.get(m.id)?.text !== m.text);
-    if (toEval.length === 0) {
-      // Rebuild from memoized map only if size/entries drifted (preserves older hidden IDs).
-      const next = new Map<number, string>();
-      for (const [id, entry] of regexEvalCache) {
-        if (entry.reason) next.set(id, entry.reason);
-      }
-      if (next.size !== regexHiddenReasons.size) {
-        regexHiddenReasons = next;
-      }
-      return;
-    }
-    const seq = ++regexBatchSeq;
-    api
-      .filterMatchBatch(presetIds, customRules, toEval.map((m) => m.text))
-      .then((res) => {
-        if (seq !== regexBatchSeq || destroyed || ruleKey !== lastRegexRuleKey) return;
-        for (let i = 0; i < toEval.length; i += 1) {
-          const msg = toEval[i];
-          const hit = res.matches.find((h) => h.index === i);
-          const reason = hit?.matched
-            ? hit.packId
-              ? `Фильтр (${hit.packId}): ${hit.rule ?? ""}`
-              : `Фильтр: ${hit.rule ?? ""}`
-            : null;
-          regexEvalCache.set(msg.id, { text: msg.text, reason });
-        }
-        const merged = new Map<number, string>();
-        for (const [id, entry] of regexEvalCache) {
-          if (entry.reason) merged.set(id, entry.reason);
-        }
-        regexHiddenReasons = merged;
-      })
-      .catch(() => {
-        if (seq === regexBatchSeq && !destroyed && regexHiddenReasons.size > 0) {
-          regexHiddenReasons = new Map();
-        }
-      });
-  });
+    if (!enabled || !messages.length || !jobLive(job)) return;
 
-  // Pause the voice player when the window is hidden (rounds pause themselves).
+    let ids: number[] = [];
+    let texts: string[] = [];
+    // Older rows only need work after an edit or an interrupted request.
+    const includeOlder = hasRegexEdits || retryPending;
+    hasRegexEdits = false;
+    for (let i = messages.length - 1, left = 200; i >= 0 && (left > 0 || includeOlder); i--) {
+      const m = messages[i];
+      if (m.outgoing || !m.text.trim()) continue;
+      const recent = left-- > 0;
+      const previous = regexBatches.get(m.id);
+      const shouldCheck = previous === undefined ? recent : previous === null || (retryPending && previous.pending);
+      if (!shouldCheck) continue;
+      if (ids.length === 200) {
+        matchRegexBatch(job, presetIds, customRules, ids, texts);
+        ids = [];
+        texts = [];
+      }
+      ids.push(m.id);
+      texts.push(m.text);
+    }
+    if (ids.length) matchRegexBatch(job, presetIds, customRules, ids, texts);
+  }
+
+  function matchRegexBatch(job: AccountJob, presetIds: string[], customRules: string[], ids: number[], texts: string[]) {
+    const batch = { pending: true };
+    for (const id of ids) regexBatches.set(id, batch);
+    ids.reverse();
+    revocablePromise(api.filterMatchBatch(presetIds, customRules, texts.reverse())).then(
+      ({ matches }) => {
+        if (!jobLive(job)) return;
+        batch.pending = false;
+        if (regexHiddenReasons.size) {
+          for (const id of ids) if (regexBatches.get(id) === batch) regexHiddenReasons.delete(id);
+        }
+        for (const hit of matches) {
+          const id = ids[hit.index];
+          if (!hit.matched || regexBatches.get(id) !== batch) continue;
+          regexHiddenReasons.set(id, hit.packId
+            ? `Фильтр (${hit.packId}): ${hit.rule ?? ""}`
+            : `Фильтр: ${hit.rule ?? ""}`);
+        }
+      },
+      () => {
+        if (!jobLive(job)) return;
+        for (const id of ids) if (regexBatches.get(id) === batch) forgetRegex(id);
+      },
+    );
+  }
+
+  // A pending download can outlive the element that should have been paused.
+  // Withdraw the request too. Reopening the chat requires a fresh play gesture.
   $effect(() => {
-    const update = () => {
-      if (document.visibilityState !== "visible") audioEl?.pause();
-    };
-    document.addEventListener("visibilitychange", update);
-    return () => document.removeEventListener("visibilitychange", update);
+    const covered = masked;
+    if (!covered && pageVisible()) return;
+    untrack(() => {
+      pauseAudio();
+      if (covered) {
+        fullAudioOpen = false;
+        roundActive = null;
+        viewer = null;
+        releaseViewerFlight();
+      }
+    });
   });
 
   /** Quick reactions offered in the message menu. */
@@ -1313,8 +1582,11 @@
   /** A voice note is being recorded: the recorder replaces the footer. */
   let recording = $state(false);
   /** What was typed before editing began; restored afterwards. */
-  let savedDraft = "";
+  let savedDraft = $state("");
+  // Re-opening the same row starts a new editing session even if the text matches.
+  let editRevision = 0;
   let confirmDel = $state<{
+    job: AccountJob;
     ids: number[];
     checkbox: string;
     secondCheckbox: string;
@@ -1337,19 +1609,58 @@
   let channelStatus = $state<ChannelStatus | null>(null);
   let channelJoinBusy = $state(false);
   let localChannelBusy = $state(false);
+  const channelBusy = $derived(channelJoinBusy || localChannelBusy);
+  const isSavedLocally = $derived(savedLocalChannel ?? channelStatus?.isLocal ?? false);
+
+  async function changeChannelSubscription(join: boolean) {
+    const status = channelStatus;
+    if (!status || status.joined || !status.isPublic || channelBusy || masked || !jobLive(mountJob)) return;
+    const wasSaved = isSavedLocally;
+    if (!join && !wasSaved && !status.username) return;
+    const target = dialog;
+    const job = mountJob;
+    const notify = onlocalchannelchange;
+    const current = () => jobLive(job) && peerId === target.id;
+    channelJoinBusy = join;
+    localChannelBusy = !join;
+    try {
+      if (join) {
+        const next = await api.joinChannel(target.id, job.slot);
+        if (!accountJobIsCurrent(job)) return;
+        if (next.joined) notify?.(target, job.slot, "joined");
+        if (!current()) return;
+        channelStatus = next;
+        if (next.joined) showToast("Вы подписались на канал");
+      } else {
+        let added: LocalChannelRow | undefined;
+        if (wasSaved) await api.removeLocalChannel(target.id, job.slot);
+        else if (status.username) added = (await api.addLocalChannel(status.username, job.slot)).channel;
+        if (!accountJobIsCurrent(job)) return;
+        notify?.(target, job.slot, wasSaved ? "removed" : "added", added);
+        if (!current()) return;
+        channelStatus = { ...(channelStatus ?? status), isLocal: !wasSaved };
+        showToast(wasSaved ? "Удалено из локальных каналов" : "Добавлено в локальные каналы");
+      }
+    } catch (err) {
+      if (current() && !masked) error = describeError(err);
+    } finally {
+      if (current()) channelJoinBusy = localChannelBusy = false;
+    }
+  }
   let undoSendJob = $state<{
     mode: "delayed" | "revoke";
     text: string;
     reply: Message | null;
     source: string;
     sentIds: number[];
+    linkPreview?: LinkPreviewOptions;
     remainingMs: number;
     totalMs: number;
   } | null>(null);
   const pendingUndoDraft = $derived(undoSendJob?.mode === "delayed" ? undoSendJob.source : "");
   let undoSendTimer: ReturnType<typeof setInterval> | null = null;
   /** Burn confirmation for self-destructing messages (irreversible). */
-  let confirmBurn = $state<{ ids: number[] } | null>(null);
+  let confirmBurn = $state<{ job: AccountJob; ids: number[] } | null>(null);
   /** Edit confirmation for a message whose formatting the draft cannot keep
    * (N-07): entering edit mode would silently drop those entities. */
   let confirmEdit = $state.raw<Message | null>(null);
@@ -1361,7 +1672,7 @@
   const burnSendsReceipt = $derived.by(() => {
     const job = confirmBurn;
     if (!ghostRead || !job) return false;
-    return messages.some((message) => !message.outgoing && job.ids.includes(message.id));
+    return job.ids.some((id) => messageById(id)?.outgoing === false);
   });
   /** AyuMode edit history overlay. Raw so a late fetch result can be dropped
    * by identity when the user closed the overlay meanwhile (as the viewer). */
@@ -1381,10 +1692,22 @@
   }
   /** Active channel post comments panel. */
   let commentsPost = $state.raw<Message | null>(null);
+  let discussionGeneration = 0;
+
+  function openDiscussion(post: Message | null) {
+    discussionGeneration++;
+    commentsPost = post;
+  }
+
+  function currentThread(job: AccountJob, generation: number, postId: number) {
+    return jobLive(job) && generation === discussionGeneration && commentsPost?.id === postId &&
+      dialog.id === peerId && slot === accountSlot;
+  }
 
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
   let input = $state<HTMLTextAreaElement>();
+  let inlineBotOverlay = $state<InlineBotOverlay>();
   let searchBtnEl = $state<HTMLButtonElement>();
   const sendMode = $derived(draft.trim() !== "" || Boolean(editing));
   let topChromeEl = $state<HTMLDivElement>();
@@ -1394,8 +1717,6 @@
 
   // This component is re-created per chat (`{#key}` in Main), so the props
   // read here never change during its lifetime.
-  // svelte-ignore state_referenced_locally
-  const peerId = dialog.id;
   // svelte-ignore state_referenced_locally
   const showSenders = dialog.kind === "group";
   const showAvatarColumn = $derived(
@@ -1443,12 +1764,12 @@
     approxFetchKey = key;
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
-    api.userApproxActivity(peerId, accountSlot).then(
-      revocable((res) => {
+    revocablePromise(api.userApproxActivity(peerId, accountSlot)).then(
+      (res) => {
         if (jobLive(job) && res && res.at > 0 && (!approxActivity || res.at >= approxActivity.at)) {
           approxActivity = res;
         }
-      }),
+      },
       () => {},
     );
   });
@@ -1549,27 +1870,11 @@
     }
   }
 
-  /** A bubble: one message, or several that form an album. */
-  type Item = {
-    key: number;
-    first: Message;
-    parts: Message[];
-    text: string;
-    /** Drawn on the right: own messages, and everything in «Избранное». */
-    out: boolean;
-    /** First bubble of a multi-message same-sender run. */
-    head: boolean;
-    /** Continues the run of the previous bubble (small gap above). */
-    joined: boolean;
-    /** Last of its run: gets the tail corner. */
-    tail: boolean;
-  };
 
   // Same reasoning as above: constant for the lifetime of the component.
   // svelte-ignore state_referenced_locally
   const saved = dialog.kind === "saved";
-  /** Longest pause inside one run of a group member's messages, in seconds. */
-  const RUN_GAP = 300;
+
   /** Name colours by sender, Telegram's order, tuned for the dark background. */
   const NAME_COLORS = ["#ff7a7a", "#ffa94d", "#b794f6", "#6fd388", "#4fd1d9", "#6ab3f3", "#ff85b8"];
   /** Darkened light-theme palette so sender names clear 4.5:1 on white bubbles. */
@@ -1605,60 +1910,22 @@
     return (message.deleted && !!message.mediaPath) || !!message.ephemeral;
   }
 
-  /** Has a bubble to join to a run (stickers and service lines do not). */
-  function bubbled(message: Message): boolean {
-    return message.kind !== "service" && !(message.kind === "sticker" && hasImage(message));
-  }
-
-  function continues(prev: Item, next: Item): boolean {
-    const a = prev.parts[prev.parts.length - 1];
-    const b = next.first;
-    if (!bubbled(a) || !bubbled(b) || prev.out !== next.out) return false;
-    if (dayKey(a.date) !== dayKey(b.date)) return false;
-    if (showSenders && !next.out) return a.senderId === b.senderId && b.date - a.date <= RUN_GAP;
-    return true;
-  }
-
+  // Keep only this pane's current rows. Messages are replaced on edits and
+  // reactions. Off-screen thumbnail release never changes the grouping.
   const grouped = $derived.by(() => {
-    const result: Item[] = [];
     const hideFrom = appSettings?.hideBlockedMessages ? blockedPeersFor(accountSlot) : null;
     const hideReplies = appSettings?.hideBlockedReplies ?? false;
-    for (const message of messages) {
-      if (hideFrom && hiddenByBlockList(
-        message,
-        hideFrom,
-        hideReplies,
-        hideReplies && message.replyToId !== null
-          ? quoteForBlockList(message.replyToId, byId.get(message.replyToId))
-          : undefined,
-      )) continue;
-      const last = result[result.length - 1];
-      if (last && message.groupedId && last.first.groupedId === message.groupedId) {
-        last.parts.push(message);
-        if (message.text) last.text = last.text ? `${last.text}\n${message.text}` : message.text;
-      } else {
-        result.push({
-          key: message.id,
-          first: message,
-          parts: [message],
-          text: message.text,
-          out: saved || message.outgoing,
-          head: false,
-          joined: false,
-          tail: true,
-        });
-      }
-    }
-    for (let i = 1; i < result.length; i++) {
-      if (continues(result[i - 1], result[i])) {
-        result[i].joined = true;
-        result[i - 1].tail = false;
-      }
-    }
-    for (const item of result) {
-      item.head = !item.joined && !item.tail;
-    }
-    return result;
+    const visible = hideFrom?.size
+      ? messages.filter((message) => !hiddenByBlockList(
+          message,
+          hideFrom,
+          hideReplies,
+          hideReplies && message.replyToId !== null
+            ? quoteForBlockList(message.replyToId, messageById(message.replyToId))
+            : undefined,
+        ))
+      : messages;
+    return renderCache.groups(visible, saved, showSenders);
   });
 
   const viewerMedia = $derived(
@@ -1675,17 +1942,18 @@
   );
 
   const chatFilterExcluded = $derived(isChatFilterExcluded(dialog.kind, prefs));
-  const items = $derived(
-    collapseSpamItems(
-      grouped,
-      prefs.antiSpamCollapse && !chatFilterExcluded,
-      expandedSpamKeys,
-      {
-        smartFlood: prefs.smartFloodCollapse && !chatFilterExcluded,
-        isGroup: dialog.kind === "group" || dialog.kind === "channel",
-      },
-    ),
-  );
+  let previousExactRows: Item[] | undefined;
+  const items = $derived.by(() => {
+    const previousExact = previousExactRows;
+    previousExactRows = undefined;
+    if (chatFilterExcluded) return grouped;
+    const smartFlood = prefs.smartFloodCollapse;
+    const isGroup = dialog.kind === "group" || dialog.kind === "channel";
+    if (!prefs.antiSpamCollapse && !(smartFlood && isGroup)) return grouped;
+    const rows = collapseSpamItems(grouped, prefs.antiSpamCollapse, expandedSpamKeys, { smartFlood, isGroup, previousExact });
+    if (!(smartFlood && isGroup) && !expandedSpamKeys.size) previousExactRows = rows;
+    return rows;
+  });
 
   const radarCompiled = $derived(
     prefs.keywordRadarEnabled
@@ -1724,13 +1992,13 @@
   function applyInlineMath(suffix = "") {
     const match = inlineMathHint;
     if (!match) return;
-    draft = `${draft.slice(0, match.start)}${match.value}${suffix}${draft.slice(match.end)}`;
+    insertAtRange(match.start, match.end, match.value + suffix);
   }
 
   // Wave 3C: live onComposerChange plugin hook (strictly idle when no active plugin declares it).
   let lastPluginComposerDraft: string | null = null;
   $effect(() => {
-    if (!pluginEngine.hasComposerHooks) {
+    if (richEditorOpen || !pluginEngine.hasComposerHooks) {
       lastPluginComposerDraft = null;
       return;
     }
@@ -1778,13 +2046,43 @@
   let winTop = $state(0);
   let winHeight = $state(800);
   const rowH = (key: number) => rowHeights.get(key) ?? EST_ROW_H;
-  // Rebuild the prefix when items or measured heights change. Batch writes
-  // to the height map so publishing a measurement does not copy the cache.
+  // Rebuild the prefix only when row structure (item count/keys/part counts)
+  // or measured row heights change; edits, reactions and read-receipts that
+  // preserve layout geometry reuse the existing prefix-height array.
+  let prevLayoutKeys: number[] = [];
+  let prevLayoutPartCounts: number[] = [];
+  let prevLayoutHeightRev = -1;
+  let prevLayout: { cum: Float64Array; total: number } | null = null;
   const layout = $derived.by(() => {
-    void rowHeightsRevision;
+    const rev = rowHeightsRevision;
+    if (
+      prevLayout !== null &&
+      rev === prevLayoutHeightRev &&
+      items.length === prevLayoutKeys.length
+    ) {
+      let same = true;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].key !== prevLayoutKeys[i] || items[i].parts.length !== prevLayoutPartCounts[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prevLayout;
+    }
     const cum = new Float64Array(items.length + 1);
-    for (let i = 0; i < items.length; i++) cum[i + 1] = cum[i] + rowH(items[i].key);
-    return { cum, total: cum[items.length] };
+    const keys = new Array<number>(items.length);
+    const partCounts = new Array<number>(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      keys[i] = item.key;
+      partCounts[i] = item.parts.length;
+      cum[i + 1] = cum[i] + rowH(item.key);
+    }
+    prevLayoutKeys = keys;
+    prevLayoutPartCounts = partCounts;
+    prevLayoutHeightRev = rev;
+    prevLayout = { cum, total: cum[items.length] };
+    return prevLayout;
   });
   /** First index i with cum[i] >= value (cum.length when none). cum is
    *  non-decreasing, so this is a binary search — O(log N) per scroll tick. */
@@ -1798,53 +2096,66 @@
     }
     return lo;
   }
+  // During a live append, mount the new tail on the first flush. Leave winTop
+  // at the actual position for the read and upward-scroll guards until tick().
+  let renderTail = $state(false);
+  const tailTop = $derived(Math.max(0, layout.total + topInset + bottomInset - winHeight));
+  const renderTop = $derived(renderTail ? tailTop : winTop);
   // Primitive window edges: Svelte 5 skips the windowed/#each recompute while
   // these numbers are unchanged, so a scroll inside the window stays cheap.
   const winStart = $derived(
-    Math.min(items.length, Math.max(0, lowerBound(layout.cum, Math.max(0, winTop - OVERSCAN_PX)) - 1)),
+    Math.min(items.length, Math.max(0, lowerBound(layout.cum, Math.max(0, renderTop - OVERSCAN_PX)) - 1)),
   );
   const winEnd = $derived(
-    Math.min(items.length, Math.max(winStart, lowerBound(layout.cum, winTop + winHeight + OVERSCAN_PX))),
+    Math.min(items.length, Math.max(winStart, lowerBound(layout.cum, renderTop + winHeight + OVERSCAN_PX))),
   );
-  const windowed = $derived.by(() => ({
-    start: winStart,
-    end: winEnd,
-    topPad: layout.cum[winStart],
-    bottomPad: Math.max(0, layout.total - layout.cum[winEnd]),
-    list: items.slice(winStart, winEnd),
-  }));
+  // Reserve plugin work for the viewport first. Avoid extra searches when no hooks run.
+  const visibleStart = $derived(pluginEngine.hasRenderHooks ? Math.max(0, lowerBound(layout.cum, renderTop) - 1) : 0);
+  const visibleEnd = $derived(pluginEngine.hasRenderHooks ? lowerBound(layout.cum, renderTop + winHeight) : 0);
+  const visibleRows = $derived(items.slice(winStart, winEnd));
+  const mediaPreloader = new DialogMediaPreloader((target, signal) =>
+    preloadMessageImageUrl(target.peerId, target.messageId, signal, target.slot));
+  let preloadOnline = $state(typeof navigator === "undefined" || navigator.onLine);
+  $effect(() => {
+    const update = () => { preloadOnline = navigator.onLine; };
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => { window.removeEventListener("online", update); window.removeEventListener("offline", update); };
+  });
+  $effect(() => {
+    const privacy = effectivePrivacy(appSettings, accountSlot);
+    const enabled = appSettings !== null && prefs.autoloadImages && pageVisible() && preloadOnline && Boolean(accountSlot)
+      && !privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline;
+    const before = items.slice(Math.max(0, winStart - 6), winStart).flatMap(row => row.parts).slice(-6).reverse();
+    const after = items.slice(winEnd, winEnd + 12).flatMap(row => row.parts).slice(0, 12);
+    const targets = [...after, ...before].filter(row => mediaPreloadEligible(row)
+      && messageCacheState(accountSlot, peerId, row.id) === null)
+      .map(row => ({ slot: accountSlot, peerId, messageId: row.id }));
+    mediaPreloader.update(targets, enabled);
+  });
+  onDestroy(() => mediaPreloader.dispose());
+  const topPad = $derived(layout.cum[winStart]);
+  const bottomPad = $derived(Math.max(0, layout.total - layout.cum[winEnd]));
 
   let floatingDayVisible = $state(false);
   let floatingDayHovered = $state(false);
   let floatingDayFocused = $state(false);
-  let floatingDayTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function clearFloatingDayTimer() {
-    if (floatingDayTimer !== null) {
-      clearTimeout(floatingDayTimer);
-      floatingDayTimer = null;
-    }
-  }
-
-  function scheduleFloatingDayHide() {
-    clearFloatingDayTimer();
-    floatingDayTimer = setTimeout(() => {
-      floatingDayTimer = null;
-      if (!floatingDayHovered && !floatingDayFocused) floatingDayVisible = false;
-    }, 1500);
-  }
+  const floatingDayTimer = createIdleTimer(1500, () => {
+    if (!floatingDayHovered && !floatingDayFocused) floatingDayVisible = false;
+  });
 
   function showFloatingDay() {
     if (items.length === 0) {
       floatingDayVisible = false;
-      clearFloatingDayTimer();
+      floatingDayTimer.cancel();
       return;
     }
     floatingDayVisible = true;
-    scheduleFloatingDayHide();
+    floatingDayTimer.schedule();
   }
 
-  const floatingDayInfo = $derived.by(() => {
+  // Keep date formatting and the popover stable while a row slides past.
+  const floatingTimestamp = $derived.by(() => {
     if (items.length === 0) return null;
     const topInsetPx = topInset > 0 ? topInset : (topChromeEl?.offsetHeight ?? 0);
     const probe = Math.max(0, winTop + topInsetPx);
@@ -1853,12 +2164,12 @@
       items.length - 1,
       Math.max(0, lb > 0 && (lb >= layout.cum.length || layout.cum[lb] > probe) ? lb - 1 : lb),
     );
-    const msg = items[idx].first;
-    return {
-      label: formatChatDay(formatDay(msg.date), msg.date, prefs.chatWeekdayMode),
-      dayKey: dayKey(msg.date),
-      date: msg.date,
-    };
+    return items[idx].first.date;
+  });
+  const floatingDayInfo = $derived.by(() => {
+    const date = floatingTimestamp;
+    if (date === null) return null;
+    return { label: formatChatDay(formatDay(date), date, prefs.chatWeekdayMode), dayKey: dayKey(date), date };
   });
 
   let dateJumpOpen = $state(false);
@@ -1942,27 +2253,17 @@
 
   function jumpToDate(target: Date) {
     dateJumpOpen = false;
-    if (items.length === 0) return;
-    const start = new Date(target.getFullYear(), target.getMonth(), target.getDate(), 0, 0, 0, 0);
-    const startUnix = Math.floor(start.getTime() / 1000);
-    const targetKey = start.toDateString();
-    let idx = items.findIndex((it) => dayKey(it.first.date) === targetKey);
-    if (idx < 0) idx = items.findIndex((it) => it.first.date >= startUnix);
-    if (idx < 0) idx = items.length - 1;
-    const targetItem = items[idx];
-    if (!targetItem) return;
-    if (scroller) {
-      const topInsetPx = topInset > 0 ? topInset : (topChromeEl?.offsetHeight ?? 0);
-      const offset = Math.max(0, layout.cum[idx] - topInsetPx - 8);
-      winTop = offset;
-      flushSync();
-      if (typeof scroller.scrollTo === "function") {
-        scroller.scrollTo({ top: offset, behavior: "smooth" });
-      } else {
-        setScrollTop(scroller, offset);
-      }
-    }
-    void revealMessage(targetItem.first.id);
+    if (!jobLive(mountJob) || masked) return;
+    const start = new Date(target.getFullYear(), target.getMonth(), target.getDate());
+    const key = start.toDateString();
+    const index = items.findIndex((item) => dayKey(item.first.date) === key);
+    const loaded = items[index]?.first;
+    const previous = items[index - 1]?.parts.at(-1);
+    // The first loaded row may be the tail of a busy day, including after a jump.
+    const hasBoundary = loaded && (loaded.id <= 1 || (previous
+      ? ![...gapBeforeIds].some(([cursor, stop]) => cursor > previous.id && stop < loaded.id)
+      : reachedStart));
+    void revealMessage(hasBoundary ? loaded.id : start);
   }
 
   function jumpToIsoDate(iso: string) {
@@ -1976,7 +2277,11 @@
 
   function jumpPresetDays(daysAgo: number, monthsAgo = 0) {
     const d = new Date(now * 1000);
-    if (monthsAgo > 0) d.setMonth(d.getMonth() - monthsAgo);
+    if (monthsAgo > 0) {
+      const day = d.getDate();
+      d.setMonth(d.getMonth() - monthsAgo, 1);
+      d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+    }
     if (daysAgo > 0) d.setDate(d.getDate() - daysAgo);
     jumpToDate(d);
   }
@@ -2005,7 +2310,8 @@
   let lightenEnd = -1;
   let lightenLen = 0;
   $effect(() => {
-    const { start, end } = windowed;
+    const start = winStart;
+    const end = winEnd;
     if (messages.length <= LIGHTEN_MIN_ROWS) return;
     if (
       lightenStart >= 0 &&
@@ -2018,7 +2324,7 @@
     lightenStart = start;
     lightenEnd = end;
     lightenLen = messages.length;
-    const list = windowed.list;
+    const list = visibleRows;
     if (list.length === 0) return;
     const firstParts = list[0].parts;
     const lastParts = list[list.length - 1].parts;
@@ -2034,13 +2340,16 @@
         if (release.has(message.id)) message.stripped = null;
       }
     }
-    if (rowHeights.size > 1600) {
-      const liveKeys = new Set(untrack(() => items).map((it) => it.key));
-      for (const key of rowHeights.keys()) {
-        if (!liveKeys.has(key)) rowHeights.delete(key);
-      }
-    }
+    if (rowHeights.size > 1600) untrack(pruneRowHeights);
   });
+
+  function pruneRowHeights() {
+    const liveKeys = new Set<number>();
+    for (const item of items) liveKeys.add(item.key);
+    for (const key of rowHeights.keys()) {
+      if (!liveKeys.has(key)) rowHeights.delete(key);
+    }
+  }
 
   /** Border-box height of a measured row. contentRect.height is the content-box
    *  (excludes the bubble padding/margin), which drifted the windowing model. */
@@ -2073,7 +2382,7 @@
   let rowObserver: ResizeObserver | null = null;
   let rowFlushRaf = 0;
   const pendingRowSizes = new Map<HTMLElement, number>();
-  let scrollIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  const observedRowSizes = new WeakMap<HTMLElement, number>();
 
   function cancelPendingRowFlush() {
     if (rowFlushRaf) {
@@ -2089,47 +2398,64 @@
   function flushRowMeasurements() {
     rowFlushRaf = 0;
     if (destroyed || pendingRowSizes.size === 0) return;
-    const changedEls: HTMLElement[] = [];
+    const wasAtBottom = pinnedToBottom;
+    const heightDeltas = new Map<HTMLElement, number>();
+    let changed = false;
     for (const [el, size] of pendingRowSizes) {
-      if (el.isConnected && recordRowHeight(el, size)) changedEls.push(el);
+      const previous = observedRowSizes.get(el);
+      if (el.isConnected) observedRowSizes.set(el, size);
+      if (el.isConnected && recordRowHeight(el, size)) {
+        changed = true;
+        // A newly mounted row replaces an estimate, but has not physically
+        // grown since its first paint. Only compensate subsequent resizes.
+        heightDeltas.set(el, previous === undefined ? 0 : size - previous);
+      }
+      else pendingRowSizes.delete(el);
     }
-    pendingRowSizes.clear();
-    if (changedEls.length === 0) return;
-    const wasAtBottom = atBottom;
-    const anchor = firstVisibleRow();
-    const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+    if (!changed) return;
+    let anchor: HTMLElement | null = null;
+    let anchorTop = 0;
     let changedAboveAnchor = false;
-    if (!wasAtBottom && anchor) {
-      for (const el of changedEls) {
-        if (el !== anchor && el.getBoundingClientRect().top < anchorTop) {
-          changedAboveAnchor = true;
+    if (!wasAtBottom && content && scroller) {
+      const viewportTop = scroller.getBoundingClientRect().top + topInset;
+      let earlierShift = 0;
+      for (const el of content.querySelectorAll<HTMLElement>("[data-row-key]")) {
+        const rect = el.getBoundingClientRect();
+        const ownShift = heightDeltas.get(el) ?? 0;
+        // Reconstruct visibility before these resizes. A large image can grow
+        // across the viewport edge, so its new position cannot select the anchor.
+        if (rect.bottom - earlierShift - ownShift > viewportTop) {
+          anchor = el;
+          anchorTop = rect.top - earlierShift;
           break;
         }
+        if (heightDeltas.has(el)) changedAboveAnchor = true;
+        earlierShift += ownShift;
       }
     }
-    if (rowHeights.size > items.length + 200) {
-      const liveKeys = new Set(items.map((it) => it.key));
-      for (const key of rowHeights.keys()) {
-        if (!liveKeys.has(key)) rowHeights.delete(key);
-      }
-    }
+    pendingRowSizes.clear();
+    if (rowHeights.size > items.length + 200) pruneRowHeights();
     rowHeightsRevision += 1;
-    // Only force synchronous layout + scrollTop compensation when pinned to bottom
+    // Only force synchronous layout + scrollTop compensation when strictly pinned to bottom
     // or a row strictly above the visible anchor changed height; rows mounting inside
     // or below the viewport during active scroll update asynchronously without jank.
     if (!wasAtBottom && !changedAboveAnchor) return;
     flushSync();
-    const liveAtBottom = scroller
-      ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < BOTTOM_MARGIN
-      : false;
-    if (wasAtBottom && liveAtBottom && scroller && scroller.scrollHeight > scroller.clientHeight) {
+    if (wasAtBottom && pinnedToBottom && scroller && scroller.scrollHeight > scroller.clientHeight) {
       setScrollTop(scroller, scroller.scrollHeight);
       winTop = scroller.scrollTop;
       atBottom = true;
+      pinnedToBottom = true;
     } else if (anchor?.isConnected && scroller) {
+      // ResizeObserver runs after the browser has already laid out the new
+      // row heights. Include that earlier movement as well as spacer changes
+      // from the window flush; otherwise an image above the viewport jumps it.
       const delta = anchor.getBoundingClientRect().top - anchorTop;
       if (Math.abs(delta) >= 1) {
-        setScrollTop(scroller, Math.max(0, scroller.scrollTop + delta));
+        const before = scroller.scrollTop;
+        setScrollTop(scroller, Math.max(0, before + delta));
+        const appliedDelta = scroller.scrollTop - before;
+        if (appliedDelta !== 0) notifySmoothScrollShift(scroller, appliedDelta);
         winTop = scroller.scrollTop;
       }
     }
@@ -2148,11 +2474,8 @@
   }
   onDestroy(() => {
     cancelPendingRowFlush();
-    if (scrollIdleTimer !== null) {
-      clearTimeout(scrollIdleTimer);
-      scrollIdleTimer = null;
-    }
-    clearFloatingDayTimer();
+    bottomPinTimer.cancel();
+    floatingDayTimer.cancel();
     rowObserver?.disconnect();
     rowObserver = null;
     if (scrollRaf) {
@@ -2166,8 +2489,37 @@
   function observeRow(el: HTMLElement) {
     const obs = ensureRowObserver();
     obs.observe(el);
+    const key = Number(el.dataset.rowKey);
+    const arrival = arrivals.get(key);
+    if (arrival && !arrival.finish) {
+      const bubble = el.querySelector<HTMLElement>(".msg-bubble-col");
+      if (bubble && performance.now() - arrival.at < 500 && isUiMotionAllowed()) {
+        const finish = (event?: AnimationEvent) => {
+          if (event && event.target !== bubble) return;
+          bubble.removeEventListener("animationend", finish);
+          bubble.removeEventListener("animationcancel", finish);
+          delete bubble.dataset.arrival;
+          arrival.finish = undefined;
+          arrivals.delete(key);
+        };
+        arrival.finish = finish;
+        bubble.dataset.arrival = "true";
+        bubble.addEventListener("animationend", finish);
+        bubble.addEventListener("animationcancel", finish);
+        if (arrival.typing) enqueueTypingAnimation(key);
+      } else {
+        arrivals.delete(key);
+      }
+    }
     return {
       destroy() {
+        arrival?.finish?.();
+        if (arrival?.typing && liveStreamIds.has(key)) {
+          const remaining = new Set(liveStreamIds);
+          remaining.delete(key);
+          liveStreamIds = remaining;
+        }
+        pendingRowSizes.delete(el);
         obs.unobserve(el);
       },
     };
@@ -2186,11 +2538,8 @@
     return `${formatCount(n)} ${word}`;
   }
 
-  function cleanOutgoingText(text: string): string {
-    if (!prefs.cleanUrlsOnSend || !text) return text;
-    const cleaner = getTrackingCleaner();
-    if (!cleaner) return text;
-    return cleanTextUrls(text, cleaner.clean);
+  function cleanOutgoingText(text: string): string | Promise<string> {
+    return prefs.cleanUrlsOnSend ? cleanTextUrls(text) : text;
   }
 
   type LinkGuardPrompt = {
@@ -2211,23 +2560,6 @@
   let openLinkSeq = 0;
   let linkAuditModal = $state.raw<LinkAuditEntry[] | null>(null);
   let linkAuditBoxEl = $state<HTMLDivElement>();
-
-  function preservesCanonicalTarget(originalHref: string, cleanedHref: string): boolean {
-    try {
-      const original = new URL(originalHref);
-      const cleaned = new URL(cleanedHref);
-      return (
-        original.protocol === cleaned.protocol &&
-        original.hostname === cleaned.hostname &&
-        original.port === cleaned.port &&
-        original.pathname === cleaned.pathname &&
-        original.username === cleaned.username &&
-        original.password === cleaned.password
-      );
-    } catch {
-      return false;
-    }
-  }
 
   function resolveLinkGuard(allow: boolean) {
     const pending = pendingLinkGuard;
@@ -2273,6 +2605,7 @@
       linkGuardReturn = null;
       if (ret?.isConnected) void tick().then(() => ret.focus());
     }
+    notifyOverlayMutationSubscribers();
   });
 
   $effect(() => {
@@ -2283,12 +2616,13 @@
       resolveLinkGuard(false);
       linkAuditModal = null;
       pinsDrawerOpen = false;
+      pinsDrawerError = null;
       serverPinnedTotal = 0;
       clearRevealShowTimer();
       clearFloodRetryTimer();
       dateJumpOpen = false;
       dateJumpCustom = "";
-      composerHasSelection = false;
+      composerEditing.composerHasSelection = false;
     };
   });
 
@@ -2332,17 +2666,16 @@
       mode: prefs.linkGuardMode,
       allowlist: prefs.linkGuardAllowlist,
     };
-    const initialDecision = assessWebLink(req, linkOpts);
-    if (initialDecision.kind === "reject") return;
-
-    const cleaned = cleanUrlForOpen(initialDecision.href);
-    const candidateHref = preservesCanonicalTarget(initialDecision.href, cleaned)
-      ? cleaned
-      : initialDecision.href;
-    const decision = assessWebLink(
-      { href: candidateHref, label: req.label },
-      linkOpts,
-    );
+    let clean = getUrlCleanerForOpen(req.href);
+    try {
+      if (typeof clean !== "function") clean = await clean;
+    } catch {
+      if (jobLive(job) && openLinkSeq === seq) showToast("Не удалось очистить ссылку", "error");
+      return;
+    }
+    if (!jobLive(job) || peerId !== targetPeer || accountSlot !== targetSlot || openLinkSeq !== seq) return;
+    const decision = assessLinkForOpen(req, linkOpts, clean);
+    if (decision.kind === "reject") return;
 
     await openCheckedLink(
       decision,
@@ -2393,20 +2726,20 @@
     if (!content) return;
     const topEl = topChromeEl;
     const bottomEl = bottomChromeEl;
-    const hasRealTop = !!topEl && topEl.getBoundingClientRect().height > 0;
-    const hasRealBottom = !!bottomEl && bottomEl.getBoundingClientRect().height > 0;
-    if (hasRealTop) topInset = Math.round(topEl.getBoundingClientRect().height);
-    if (hasRealBottom) bottomInset = Math.round(bottomEl.getBoundingClientRect().height);
+    const topHeight = topEl?.getBoundingClientRect().height ?? 0;
+    const bottomHeight = bottomEl?.getBoundingClientRect().height ?? 0;
+    if (topHeight > 0) topInset = Math.round(topHeight);
+    if (bottomHeight > 0) bottomInset = Math.round(bottomHeight);
 
     let chromeRaf = 0;
-    let pendingTop = topInset;
-    let pendingBottom = bottomInset;
+    let pendingTop = untrack(() => topInset);
+    let pendingBottom = untrack(() => bottomInset);
     const applyChromeInsets = () => {
       chromeRaf = 0;
       const deltaTop = pendingTop - topInset;
       const bottomChanged = pendingBottom !== bottomInset;
       if (Math.abs(deltaTop) <= 0.5 && !bottomChanged) return;
-      const wasAtBottom = atBottom;
+      const wasAtBottom = pinnedToBottom && !bottomPinSuppressed;
       const wasAtTop = scroller ? scroller.scrollTop <= 2 : false;
       topInset = pendingTop;
       bottomInset = pendingBottom;
@@ -2417,7 +2750,10 @@
           winTop = scroller.scrollTop;
           atBottom = true;
         } else if (deltaTop !== 0 && !wasAtTop) {
-          setScrollTop(scroller, Math.max(0, scroller.scrollTop + deltaTop));
+          const before = scroller.scrollTop;
+          setScrollTop(scroller, Math.max(0, before + deltaTop));
+          const appliedDelta = scroller.scrollTop - before;
+          if (appliedDelta !== 0) notifySmoothScrollShift(scroller, appliedDelta);
           syncScrollWindow(scroller);
         }
       }
@@ -2450,7 +2786,10 @@
         if (!scroller) return;
         const prevHeight = lastScrollHeight || scroller.scrollHeight;
         lastScrollHeight = scroller.scrollHeight;
-        if (!atBottom || scroller.scrollHeight <= scroller.clientHeight) return;
+        if (bottomPinSuppressed || !pinnedToBottom || scroller.scrollHeight <= scroller.clientHeight) {
+          pendingBottomPin = false;
+          return;
+        }
         // A window shift / row measurement also resizes the content. Only re-pin
         // when the previous geometry said we were at the end; otherwise this is
         // not "stuck to the bottom" and pinning would trap the user there.
@@ -2459,7 +2798,7 @@
           pendingBottomPin = false;
           return;
         }
-        if (scrollIdleTimer !== null) {
+        if (bottomPinTimer.pending) {
           pendingBottomPin = true;
           return;
         }
@@ -2508,6 +2847,8 @@
     for (const r of incoming) map.set(`${r.peerId}\0${r.emoji}`, r);
     return [...map.values()];
   }
+
+  const messageSeenQueries = createMessageSeenQueries();
 
   /** Opens the extended message-info card and lazily fetches read/reaction details (Screen 1 + #044). */
   async function openMessageInfo(msg: Message) {
@@ -2578,8 +2919,8 @@
       }
     } else if (msg.outgoing && dialog.kind === "group") {
       tasks.push(
-        api
-          .messageReadParticipants(capturedPeer, msg.id, capturedSlot)
+        messageSeenQueries
+          .read(capturedSlot, capturedPeer, msg.id)
           .then((list) => {
             participants = list;
           })
@@ -2761,6 +3102,7 @@
   });
 
   async function view(message: Message, thumbnail: string, resumeAt?: number) {
+    if (masked) return;
     const preserved = message.deleted && !!message.mediaPath;
     if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
     // One sound at a time: opening the fullscreen viewer silences the inline
@@ -2864,30 +3206,36 @@
     audioFlight = null;
   }
 
+  // A click, a pending fetch and even a play event can all precede a failed
+  // decode. Only the media element's playing event confirms consumption.
+  function markVoicePlaying(message: Message) {
+    const job = mountJob;
+    if (masked || (message.kind === "voice" && !pageVisible()) ||
+        !jobLive(job) || message.peerId !== peerId || message.outgoing || message.deleted ||
+        (ghostRead && !ghostReadOnVoice) ||
+        (message.kind !== "voice" && message.kind !== "round") || markedVoiceReadIds.has(message.id) ||
+        !("__TAURI_INTERNALS__" in window)) return;
+    markedVoiceReadIds.add(message.id);
+    void api.markVoiceRead(message.peerId, message.id, accountSlot).catch(() => {
+      if (jobLive(job)) markedVoiceReadIds.delete(message.id);
+    });
+  }
+
+  function stopAudioLoad() {
+    releaseAudioFlight();
+    if (activeAudioId !== null && audio[activeAudioId]?.loading) delete audio[activeAudioId];
+  }
+
   async function play(message: Message, startAt?: number) {
+    if (masked || !pageVisible() || !jobLive(mountJob) || message.peerId !== peerId) return;
     const preserved = message.deleted && !!message.mediaPath;
     if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
-    if (
-      !message.outgoing &&
-      !preserved &&
-      !markedVoiceReadIds.has(message.id) &&
-      (message.kind === "voice" || message.kind === "round") &&
-      typeof window !== "undefined" &&
-      "__TAURI_INTERNALS__" in window
-    ) {
-      markedVoiceReadIds.add(message.id);
-      void api.markVoiceRead(message.peerId, message.id, accountSlot).catch(() => {
-        markedVoiceReadIds.delete(message.id);
-      });
-    }
     const current = audio[message.id];
     if (current?.loading) return;
+    claimChatPlayback(stopPanePlayback);
+    pauseAudio();
     roundActive = null;
     roundPlayback.stopForExternalAudio();
-    // Switching players pauses the previous one (its element unmounts).
-    if (activeAudioId !== null && activeAudioId !== message.id && audio[activeAudioId]) {
-      audio[activeAudioId].playing = false;
-    }
     if (current?.src) {
       // Re-activate the cached player: its element unmounted when another
       // message took over the single shared player.
@@ -2914,7 +3262,6 @@
     activeAudioKind = message.kind;
     activeAudioId = message.id;
     const job = startAccountJob(accountSlot);
-    releaseAudioFlight();
     try {
       let src: string;
       if (preserved) {
@@ -2949,23 +3296,48 @@
 
   /** Play/pause the shared player for a voice/audio message. */
   function toggleSound(file: Message) {
+    if (masked || !pageVisible() || !jobLive(mountJob) || file.peerId !== peerId) return;
     const player = audio[file.id];
     if (activeAudioId === file.id && audioEl && player?.src) {
       if (audioEl.paused) {
+        claimChatPlayback(stopPanePlayback);
         roundActive = null;
         roundPlayback.stopForExternalAudio();
-        audioEl.play().catch(() => {});
+        const el = audioEl;
+        player.playing = true;
+        el.play().catch(() => {
+          if (el === audioEl && el.paused) player.playing = false;
+        });
       } else {
-        audioEl.pause();
+        pauseAudio();
       }
     } else {
       void play(file);
     }
   }
 
+  function handleAudioError(el: HTMLAudioElement, file: Message) {
+    if (destroyed || audioEl !== el || activeAudioId !== file.id || !audio[file.id]) return;
+    const player = audio[file.id];
+    stopAudio();
+    invalidateMessageMedia(file.peerId, file.id, accountSlot);
+    audio[file.id] = { ...player, src: "", loading: false, playing: false, error: "Не удалось воспроизвести" };
+  }
+
+  function handleAudioEnd(el: HTMLAudioElement, id: number) {
+    if (destroyed || audioEl !== el || activeAudioId !== id || !audio[id]) return;
+    audio[id].playing = false;
+    audio[id].position = 0;
+    el.currentTime = 0;
+  }
+
   function trackAudioMount(el: HTMLAudioElement, id: number) {
     return {
       destroy() {
+        // DOM removal alone does not stop a detached media element or release its buffer.
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
         queueMicrotask(() => {
           if (destroyed) return;
           if (activeAudioId === id && audio[id] && audioEl !== el && !audioEl) {
@@ -2978,6 +3350,7 @@
 
   /** Scrub to a position; loads the file first if this player is not active. */
   function seekSound(file: Message, seconds: number) {
+    if (masked || !pageVisible() || !Number.isFinite(seconds)) return;
     const player = audio[file.id];
     if (player) player.position = seconds;
     if (activeAudioId === file.id && audioEl && player?.src) {
@@ -3010,7 +3383,6 @@
       if (destroyed || !jobLive(job) || peerId !== startPeer || topicId !== startTopic) return;
       for (const row of result.rows) {
         append(row);
-        markJustSent(row.id);
         onsent(row);
       }
       const skipNote = result.skipped > 0 ? ` (пропущено: ${result.skipped})` : "";
@@ -3026,27 +3398,25 @@
 
   const MAX_DICTATION_BYTES = 24 * 1024 * 1024;
   async function dictateVoice(blob: Blob) {
+    recording = false;
     const apiKey = (prefs.groqApiKey ?? "").trim();
     if (!apiKey) {
       showToast("Укажите Groq API key в Настройках для голосовой диктовки", "error");
-      return;
+      return false;
     }
-    if (blob.size === 0) {
-      recording = false;
-      return;
-    }
+    if (blob.size === 0) return false;
     if (blob.size > MAX_DICTATION_BYTES) {
       showToast("Запись превышает лимит диктовки 24 МБ", "error");
-      return;
+      return false;
     }
-    recording = false;
     const job = startAccountJob(accountSlot);
-    const startPeer = peerId;
-    const startTopic = topicId;
     const startEditingId = editing?.id ?? null;
+    const current = () => !destroyed && jobLive(job) && slot === accountSlot && dialog.id === peerId &&
+      (forumTopic?.id ?? null) === topicId && (editing?.id ?? null) === startEditingId;
     showToast("Распознаю речь (Groq)…");
     try {
       const buf = new Uint8Array(await blob.arrayBuffer());
+      if (!current()) return false;
       let bin = "";
       const chunk = 0x8000;
       for (let i = 0; i < buf.length; i += chunk) {
@@ -3060,34 +3430,44 @@
         prefs.groqModel || "whisper-large-v3-turbo",
         prefs.groqLanguage && prefs.groqLanguage !== "auto" ? prefs.groqLanguage : null,
       );
-      if (
-        destroyed ||
-        !jobLive(job) ||
-        peerId !== startPeer ||
-        topicId !== startTopic ||
-        (editing?.id ?? null) !== startEditingId
-      ) {
-        return;
-      }
+      if (!current()) return false;
       const clean = transcript.trim();
       if (!clean) {
         showToast("Речь не распознана");
-        return;
+        return false;
       }
       draft = draft.trim() ? `${draft.trimEnd()} ${clean}` : clean;
       draftRevision += 1;
       await tick();
-      input?.focus();
+      if (current()) input?.focus();
+      return true;
     } catch (err) {
-      if (!destroyed && jobLive(job)) showToast(describeError(err), "error");
+      if (current()) showToast(describeError(err), "error");
+      return false;
     }
+  }
+
+  function pauseAudio() {
+    stopAudioLoad();
+    cancelAudioFade?.();
+    cancelAudioFade = null;
+    const player = activeAudioId !== null ? audio[activeAudioId] : undefined;
+    if (player) {
+      player.playing = false;
+      if (audioEl && audioEl.currentTime > 0) player.position = audioEl.currentTime;
+    }
+    audioEl?.pause();
+  }
+
+  function stopPanePlayback() {
+    stopAudio();
+    roundActive = null;
   }
 
   /** Silence the voice player when a round video starts (one sound at a time). */
   function stopAudio() {
-    releaseAudioFlight();
-    if (activeAudioId !== null && audio[activeAudioId]) audio[activeAudioId].playing = false;
-    audioEl?.pause();
+    releaseChatPlayback(stopPanePlayback);
+    pauseAudio();
     activeAudioId = null;
     fullAudioOpen = false;
     roundPlayback.stopForExternalAudio();
@@ -3228,17 +3608,33 @@
     revealItemInDir(path).catch((err) => (error = describeError(err)));
   }
 
-  const byId = $derived(new Map(messages.map((message) => [message.id, message])));
+  function messageById(id: number): Message | undefined {
+    const index = historyIndex(messages, id);
+    return index < 0 ? undefined : messages[index];
+  }
+
+  function patchMessage(id: number, patch: Pick<Message, "reactions"> | Pick<Message, "repliesCount">) {
+    const index = historyIndex(messages, id);
+    if (index < 0) return;
+    const next = messages.slice();
+    next[index] = { ...next[index], ...patch };
+    messages = next;
+  }
+
+  // Only the pins drawer consumes a complete index. Inline quotes look up
+  // the sorted history directly, without building a map on each delivery.
+  function pinMessageIndex() {
+    const index = new Map<number, Message>();
+    for (const message of messages) index.set(message.id, message);
+    return index;
+  }
   const activeAudioMessage = $derived(
-    activeAudioId !== null ? (byId.get(activeAudioId) ?? null) : null,
+    activeAudioId !== null ? (messageById(activeAudioId) ?? null) : null,
   );
   const activeAudioPlayer = $derived(
     activeAudioId !== null ? (audio[activeAudioId] ?? null) : null,
   );
-  const activeAudioItemIndex = $derived.by(() => {
-    if (activeAudioId === null) return -1;
-    return items.findIndex((it) => it.key === activeAudioId || it.parts.some((p) => p.id === activeAudioId));
-  });
+  const activeAudioItemIndex = $derived(activeAudioId === null ? -1 : rowIndexOf(activeAudioId));
   const activeAudioInWindow = $derived.by(() => {
     if (activeAudioId === null) return false;
     const idx = activeAudioItemIndex;
@@ -3307,7 +3703,7 @@
 
   function activeWindowQuoteIds(): Set<number> {
     const ids = new Set<number>();
-    for (const item of windowed.list) {
+    for (const item of visibleRows) {
       for (const message of item.parts) {
         if (message.replyToId != null) ids.add(message.replyToId);
       }
@@ -3367,6 +3763,12 @@
         for (const row of rows ?? []) byPreviewId.set(row.id, row);
 
         const missTime = Date.now();
+        // Misses are inserted in response order. Retire expired entries even
+        // when the corresponding reply has already left the history window.
+        for (const [id, at] of quoteMisses) {
+          if (missTime - at < QUOTE_MISS_TTL_MS) break;
+          quoteMisses.delete(id);
+        }
         let nextRows: Map<number, QuotePreview> | null = null;
         let nextAuthors: Map<number, QuoteAuthor> | null = null;
         const trackAuthors = Boolean(appSettings?.hideBlockedMessages && appSettings.hideBlockedReplies);
@@ -3411,12 +3813,12 @@
     void quoteRefreshTick;
     const nowMs = Date.now();
     let queuedAny = false;
-    for (const item of windowed.list) {
+    for (const item of visibleRows) {
       for (const message of item.parts) {
         const id = message.replyToId;
         if (
           id == null ||
-          byId.has(id) ||
+          messageById(id) ||
           quoteRows.has(id) ||
           quoteInFlight.has(id) ||
           quoteQueued.has(id)
@@ -3498,21 +3900,33 @@
   }
 
   function beginEdit(message: Message) {
-    if (!editing) savedDraft = draft;
+    aiToolsOpen = false;
+    clearMediaReplacement();
+    editRevision++;
+    if (!editing) { savedDraft = draft; savedPreviewChoice = previewChoice; }
     replyTo = null;
     editing = message;
     draft = toMarkup(message.text, message.entities);
+    const url = firstPreviewUrl(draft);
+    previewChoice = url ? { ...previewDefaults(url), disabled: !message.web, aboveText: message.invertMedia ?? false } : null;
+    editPreviewChanged = false;
     input?.focus();
   }
 
   function cancelCompose() {
-    if (editing) draft = savedDraft;
+    aiToolsOpen = false;
+    clearMediaReplacement();
+    if (editing) { draft = savedDraft; previewChoice = savedPreviewChoice; }
+    editPreviewChanged = false;
     editing = null;
     replyTo = null;
   }
 
-  type RevealState = { id: number; fromPin: boolean; loading: boolean; error: string };
+  type RevealState = { target: number | Date; fromPin: boolean; loading: boolean; error: string };
   let revealState = $state.raw<RevealState | null>(null);
+  // The initial viewport can briefly show the tail before a requested jump.
+  // Wait for the destination or for the user to dismiss a failed jump.
+  const navigatingHistory = $derived(jumpTo !== null || revealState !== null);
   let pinReturn = $state.raw<{ anchor: ViewportAnchor; job: AccountJob } | null>(null);
   let revealShowTimer: ReturnType<typeof setTimeout> | null = null;
   let revealSeq = 0;
@@ -3527,21 +3941,24 @@
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let flashEl: HTMLElement | null = null;
 
+  function clearMessageFlash() {
+    if (flashTimer !== null) {
+      clearTimeout(flashTimer);
+      flashTimer = null;
+    }
+    flashEl?.classList.remove("flash");
+    flashEl = null;
+  }
+
   function scrollLoadedMessage(id: number): boolean {
-    const target = items.find((item) => item.parts.some((part) => part.id === id));
+    const target = items[rowIndexOf(id)];
     const element = target && content?.querySelector<HTMLElement>(`[data-key="${target.key}"]`);
     if (!element) return false;
     // Instant (not smooth): revealMessage re-windows around the post-scroll
     // scrollTop synchronously; a smooth animation would land against the
     // model-height layout and then be re-windowed around the pre-scroll position.
     element.scrollIntoView({ block: "center", behavior: "auto" });
-    if (flashTimer !== null) {
-      clearTimeout(flashTimer);
-      flashTimer = null;
-    }
-    if (flashEl && flashEl !== element) {
-      flashEl.classList.remove("flash");
-    }
+    clearMessageFlash();
     flashEl = element;
     element.classList.add("flash");
     flashTimer = setTimeout(() => {
@@ -3558,24 +3975,105 @@
     const row = firstVisibleRow();
     if (!row) return null;
     const viewport = scroll.getBoundingClientRect();
-    const top = row.getBoundingClientRect().top;
+    const top = messageTop(row, row.getBoundingClientRect());
     if (top >= viewport.top + scroll.clientHeight - bottomInset) return null;
-    const item = windowed.list.find((item) => item.key === Number(row.dataset.rowKey));
+    const item = visibleRows.find((item) => item.key === Number(row.dataset.rowKey));
     if (!item || item.first.id <= 0) return null;
     return { id: item.first.id, offset: top - viewport.top - topInset };
   }
 
+  async function loadDayWindow(start: number, isCurrent: () => boolean) {
+    const inScope = (row: Message) => row.peerId === peerId &&
+      (topicId === null || (row.topicId ?? GENERAL_TOPIC_ID) === topicId);
+    try {
+      // Telegram returns a window straddling local midnight, newest first.
+      const rows = await revocablePromise(topicId === null
+        ? api.messagesAround(peerId, 0, PAGE, accountSlot, start)
+        : forumApi.history(accountSlot, peerId, topicId, PAGE, null, null, start).then((page) => page.messages));
+      return rows.filter(inScope);
+    } catch (err) {
+      if (!isCurrent()) return [];
+      const upper = messages.find((m) => m.id > 0 && m.date >= start)?.id;
+      if (upper === undefined) throw err;
+      // An offline cache can be sparse. Only reveal the exact hit so scrolling
+      // can still fill both sides without assuming the interval was fetched.
+      const cached = await chatDayWindow(start, upper, async (before) => {
+        // A hidden row cannot establish the day's boundary. Preserve the raw
+        // cursor even if every result on this page has disappeared.
+        for (;;) {
+          const rows = await revocablePromise(api.cachedHistory(peerId, before, PAGE, accountSlot, topicId));
+          const messages = rows.filter((row) => inScope(row) && (row.deleted || !deletedDuringLoadIds.has(row.id)));
+          const nextBeforeId = rows.length === PAGE ? rows[PAGE - 1].id : null;
+          if (messages.length || nextBeforeId === null || nextBeforeId >= before || !isCurrent()) {
+            return { messages, nextBeforeId };
+          }
+          before = nextBeforeId;
+        }
+      }, isCurrent);
+      const hit = visibleHistoryPage(cached).find((m) => dayKey(m.date) === dayKey(start));
+      if (!hit) throw err;
+      return [hit];
+    }
+  }
+
+  // A sparse cache is not a continuous history page. Read only the requested
+  // row. Topic history already has its own scoped fallback in forum.rs.
+  async function cachedJump(id: number, isCurrent: () => boolean): Promise<Message | null> {
+    const allowed = () => isCurrent() && !masked && !appSettings?.streamerMode &&
+      (!pluginEngine.hasMessageFilters || chatFilterExcluded) &&
+      (!channelStatus || channelStatus.joined || channelStatus.isPublic);
+    if (!allowed() || topicId !== null || !Number.isInteger(id) || id < 1 || id > 0x7fffffff) return null;
+    const before = id < 0x7fffffff ? id + 1 : null;
+    const [row] = await revocablePromise(api.cachedHistory(peerId, before, 1, accountSlot));
+    if (!isCurrent() || !row || row.id !== id || row.peerId !== peerId || row.topicId != null ||
+        row.deleted || row.deletedAt != null || row.ephemeral || deletedDuringLoadIds.has(id)) return null;
+
+    const settings = appSettings ?? await revocablePromise(api.getSettings());
+    if (!isCurrent() || !settings || settings.streamerMode || masked) return null;
+    const reply = row.replyToId;
+    let quote = reply == null ? undefined : quoteForBlockList(reply, messageById(reply));
+    if (settings.hideBlockedMessages && settings.hideBlockedReplies && !row.outgoing &&
+        blockedPeersFor(accountSlot).size && reply != null && !quote) {
+      quote = (await revocablePromise(api.quotePreviews(peerId, [reply], accountSlot))).find((q) => q.id === reply);
+      if (!isCurrent() || !quote) return null;
+    }
+    const rules = () => !chatFilterExcluded && !row.outgoing && row.text.trim() &&
+      (prefs.adRegexPresets.length || prefs.adRegexCustom.length)
+      ? JSON.stringify([prefs.adRegexPresets, prefs.adRegexCustom]) : "";
+    const checked = rules();
+    if (checked) {
+      const { matches } = await revocablePromise(api.filterMatchBatch(prefs.adRegexPresets, prefs.adRegexCustom, [row.text]));
+      if (!matches.some((m) => m.index === 0 && !m.matched)) return null;
+    }
+    // A filter or block list can change while the local lookups are pending.
+    const current = appSettings ?? settings;
+    if (!allowed() || current.streamerMode || rules() !== checked || isAdMessage(row, dialog, prefs).isAd) return null;
+    if (current.hideBlockedMessages && !row.outgoing) {
+      const peers = blockedPeersFor(accountSlot);
+      if (!blockedPeersReady(accountSlot) || (peers.size && current.hideBlockedReplies && reply != null && !quote) ||
+          hiddenByBlockList(row, peers, current.hideBlockedReplies, quote)) return null;
+    }
+    return row;
+  }
+
   /** Reveals a loaded message or jumps/pages back to it, with an honest Retry state. */
-  async function revealMessage(id: number, fromPin = false) {
+  async function revealMessage(target: number | Date, fromPin = false) {
+    const offsetDate = typeof target === "number" ? undefined : Math.floor(target.getTime() / 1000);
+    let id = typeof target === "number" ? target : 0;
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
     if (!fromPin || (pinReturn && !jobLive(pinReturn.job))) pinReturn = null;
     const origin = fromPin ? pinReturn?.anchor ?? capturePinReturn() : null;
     const seq = ++revealSeq;
     clearRevealShowTimer();
-    const state: RevealState = { id, fromPin, loading: true, error: "" };
+    if (offsetDate !== undefined) {
+      clearMessageFlash();
+      revealState = null;
+    }
+    const state: RevealState = { target, fromPin, loading: true, error: "" };
     let bannerShown = false;
-    const isCurrent = () => jobLive(job) && seq === revealSeq && (!bannerShown || revealState === state);
+    const isCurrent = () => jobLive(job) && seq === revealSeq && (!bannerShown || revealState === state) &&
+      paneKey === mountedPaneKey && slot === accountSlot && dialog.id === peerId && (forumTopic?.id ?? null) === topicId;
 
     const scrollToTarget = () => {
       // The target can be the 2nd+ photo of an album: the row key is the first
@@ -3588,6 +4086,7 @@
       // Re-window around the target's model offset so its row mounts without
       // rendering the whole history; scrollLoadedMessage centres the real
       // element and onscroll() re-windows around the live scrollTop.
+      resetBottomPin();
       winTop = Math.max(0, layout.cum[targetIndex]);
       flushSync();
       if (!isCurrent()) {
@@ -3601,11 +4100,6 @@
       onscroll();
       if (found) {
         revealState = null;
-        bottomPinToken += 1;
-        if (bottomPinRaf) {
-          cancelAnimationFrame(bottomPinRaf);
-          bottomPinRaf = 0;
-        }
         if (fromPin) {
           pinReturn = origin ? { anchor: origin, job } : null;
         }
@@ -3614,7 +4108,7 @@
       }
     };
 
-    if (messages.some((message) => message.id === id)) {
+    if (offsetDate === undefined && messageById(id)) {
       revealState = null;
       scrollToTarget();
       return;
@@ -3622,7 +4116,7 @@
 
     revealShowTimer = setTimeout(() => {
       revealShowTimer = null;
-      if (jobLive(job) && seq === revealSeq) {
+      if (isCurrent()) {
         bannerShown = true;
         revealState = state;
       }
@@ -3630,49 +4124,93 @@
 
     try {
       let aroundLoaded = false;
+      let dateError: unknown;
+      let offlineError: unknown;
+      pendingPages++;
       try {
-        const aroundRaw = await revocablePromise(topicId === null
-          ? api.messagesAround(peerId, id, PAGE, accountSlot)
-          : forumApi.history(accountSlot, peerId, topicId, PAGE, null, id).then((page) => page.messages));
-        if (!isCurrent()) return;
+        let generation: number;
+        let aroundRaw: Message[];
+        do {
+          generation = pageGeneration;
+          if (offsetDate !== undefined) {
+            aroundRaw = await loadDayWindow(offsetDate, isCurrent);
+          } else if (topicId !== null) {
+            const page = await revocablePromise(forumApi.history(accountSlot, peerId, topicId, PAGE, null, id));
+            aroundRaw = page.messages.filter((row) => row.peerId === peerId && (row.topicId ?? GENERAL_TOPIC_ID) === topicId);
+          } else {
+            try {
+              aroundRaw = await revocablePromise(api.messagesAround(peerId, id, PAGE, accountSlot));
+            } catch (err) {
+              // Never substitute local history for a refused or empty RPC.
+              if (errorCode(err) !== "NETWORK") throw err;
+              offlineError = err;
+              const row = await cachedJump(id, isCurrent);
+              if (!row || generation !== pageGeneration) throw err;
+              aroundRaw = [row];
+            }
+          }
+          if (!isCurrent()) return;
+        } while (generation !== pageGeneration);
         if (Array.isArray(aroundRaw) && aroundRaw.length > 0) {
-          const around = [...aroundRaw].reverse().filter((m) => !deletedDuringLoadIds.has(m.id));
+          const around = visibleHistoryPage(aroundRaw);
+          // A retained delete or edit can arrive during the cache/filter reads.
+          if (offlineError && (!around.length || around[0].deleted ||
+              pageChanges.get(id)?.edit || headChanges?.get(id)?.edit)) throw offlineError;
           if (around.length === 0) {
             aroundLoaded = false;
           } else {
+            if (offsetDate !== undefined) {
+              const key = dayKey(offsetDate);
+              id = around.find((m) => m.id > 0 && dayKey(m.date) === key)?.id ?? 0;
+            }
             // #059: Only skip older-history fallback when the target ID is actually present!
-            aroundLoaded = around.some((m) => m.id === id);
-            const prevOldestId = messages.length > 0 ? messages[0].id : null;
-            const aroundMaxId = around[around.length - 1]?.id ?? null;
-            if (
-              prevOldestId !== null &&
-              aroundMaxId !== null &&
-              aroundMaxId < prevOldestId &&
-              !around.some((m) => m.id >= prevOldestId)
-            ) {
-              gapBeforeIds.add(prevOldestId);
+            aroundLoaded = id > 0 && around.some((m) => m.id === id);
+            if (aroundLoaded) {
+              const cursor = historyBeforeId ?? messages[0]?.id;
+              const aroundMaxId = around[around.length - 1].id;
+              if (cursor !== undefined) rememberHistoryGap(cursor, aroundMaxId);
+              if (historyBeforeId !== null && around[0].id < historyBeforeId) historyBeforeId = around[0].id;
+              messages = mergeOlderRows(around);
             }
-            const mergedMap = new Map<number, Message>();
-            for (const m of messages) mergedMap.set(m.id, m);
-            for (const m of around) {
-              const prev = mergedMap.get(m.id);
-              mergedMap.set(m.id, prev ? mergeEditedMessage(prev, m) : m);
-            }
-            messages = [...mergedMap.values()].sort((a, b) => a.id - b.id);
           }
         }
-      } catch {
+      } catch (err) {
+        if (offlineError) throw offlineError;
+        if (offsetDate === undefined && ["CHANNEL_PRIVATE", "CHAT_FORBIDDEN", "USER_BANNED_IN_CHANNEL",
+          "PEER_UNKNOWN", "MESSAGE_ID_INVALID", "AUTH_KEY_UNREGISTERED", "FLOOD_WAIT", "NETWORK"].includes(errorCode(err) ?? "")) throw err;
+        if (offsetDate !== undefined) dateError = err;
         // Fall back to paging older history when messages_around is unavailable or fails.
+      } finally {
+        finishHistoryPage(job);
       }
 
+      if (!aroundLoaded && offsetDate !== undefined) {
+        if (!isCurrent()) return;
+        // An incomplete day is still usable if neither source could fill it.
+        const key = dayKey(offsetDate);
+        const loaded = items.find((item) => dayKey(item.first.date) === key);
+        if (!loaded) {
+          if (dateError) throw dateError;
+          revealState = { ...state, loading: false, error: "Сообщений за выбранный день не найдено." };
+          return;
+        }
+        id = loaded.first.id;
+        aroundLoaded = true;
+      }
       if (!aroundLoaded) {
-        while (isCurrent() && !messages.some((message) => message.id === id) && !reachedStart) {
-          const previousFirst = messages[0]?.id;
-          await revocablePromise(loadOlder());
-          if (!isCurrent()) return;
-          if (!messages.some((message) => message.id === id) && messages[0]?.id === previousFirst && !reachedStart) {
-            break; // A shared/already-finished page made no progress: do not spin.
+        while (isCurrent() && !messageById(id)) {
+          // A jump or resync can leave a gap even when the oldest section
+          // starts at the beginning of the chat. Search the right range.
+          const gap = [...gapBeforeIds].find(([cursor, stopAt]) => id < cursor && id > stopAt);
+          if (gap) {
+            await fillHistoryGap(gap[0]);
+            if (gapBeforeIds.has(gap[0])) break;
+            continue;
           }
+          if (reachedStart || (historyBeforeId !== null && id >= historyBeforeId)) break;
+          const previousCursor: number | null = historyBeforeId;
+          await revocablePromise(loadOlder());
+          if (historyBeforeId === previousCursor) break;
         }
       }
       if (!isCurrent()) return;
@@ -3688,14 +4226,22 @@
     }
   }
 
-  const reactionVersions = new Map<number, number>();
-  const editVersions = new Map<number, number>();
+  // Only a pending local command can race a server update. Never retain an
+  // ID merely because another member edited or reacted to an old message.
+  const pendingReactions = new Map<number, symbol>();
+  let pendingEditId: number | null = null;
+  // File bytes can change without changing the displayed name or size.
+  const previewRevisions = new SvelteMap<number, number>();
+  let nextPreviewRevision = 0;
   let reactionBurst = $state<{ msgId: number; emoji: string; seq: number } | null>(null);
   let reactionBurstSeq = 0;
   let reactionBurstTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Sets (or, if already chosen, removes) the own reaction; shown at once. */
-  function react(target: Message, emoji: string) {
+  function react(snapshot: Message, emoji: string) {
+    // A menu can outlive an edit, a removal or a reaction from another device.
+    const target = messageById(snapshot.id);
+    if (!target || target.deleted || target.id <= 0 || target.peerId !== peerId) return;
     const job = startAccountJob(accountSlot);
     if (!jobLive(job)) return;
     const old = target.reactions;
@@ -3705,8 +4251,9 @@
     // the server's reaction dictionaries today; `react` strips it on send
     // anyway, see actions.rs).
     const next = old.some((r) => r.mine && r.emoji === emoji) ? "" : emoji;
-    const version = (reactionVersions.get(target.id) ?? 0) + 1;
-    reactionVersions.set(target.id, version);
+    const token = Symbol();
+    pendingReactions.set(target.id, token);
+    const finish = () => pendingReactions.get(target.id) === token && pendingReactions.delete(target.id);
     let reactions = old
       .map((r) => (r.mine ? { ...r, count: r.count - 1, mine: false } : r))
       .filter((r) => r.count > 0);
@@ -3714,19 +4261,20 @@
       reactions = reactions.some((r) => r.emoji === next)
         ? reactions.map((r) => (r.emoji === next ? { ...r, count: r.count + 1, mine: true } : r))
         : [...reactions, { emoji: next, count: 1, mine: true }];
+    }
+    if (next && isUiMotionAllowed()) {
       const seq = ++reactionBurstSeq;
       reactionBurst = { msgId: target.id, emoji: next, seq };
       if (reactionBurstTimer !== null) clearTimeout(reactionBurstTimer);
       reactionBurstTimer = setTimeout(() => {
         if (reactionBurst?.seq === seq) reactionBurst = null;
         reactionBurstTimer = null;
-      }, 520);
+      }, uiMotionDuration(480) + 40);
     }
-    const set = (value: Message["reactions"]) =>
-      (messages = messages.map((m) => (m.id === target.id ? { ...m, reactions: value } : m)));
+    const set = (value: Message["reactions"]) => patchMessage(target.id, { reactions: value });
     set(reactions);
-    api.react(peerId, target.id, next, accountSlot, topicId).catch((err) => {
-      if (!jobLive(job) || reactionVersions.get(target.id) !== version) return;
+    revocablePromise(api.react(peerId, target.id, next, accountSlot, topicId)).then(finish, (err) => {
+      if (!finish() || !jobLive(job) || messageById(target.id)?.reactions !== reactions) return;
       set(old);
       // A rejected reaction is a small, recoverable miss (a premium-only or
       // custom pill, a chat that forbids it): a red banner used to stay under
@@ -3821,7 +4369,7 @@
     } catch (err) {
       if (jobLive(job)) showToast(describeError(err));
     } finally {
-      if (inlineBusyKey === reqKey) inlineBusyKey = null;
+      if (jobLive(job) && inlineBusyKey === reqKey) inlineBusyKey = null;
     }
   }
 
@@ -3833,8 +4381,8 @@
     quiz: boolean;
     correctOption: number | null;
   }) {
-    if (pollBusy || destroyed) return;
-    const job = startAccountJob(accountSlot);
+    if (pollBusy || masked || forumTopic?.closed) return;
+    const job = mountJob;
     if (!jobLive(job)) return;
     pollBusy = true;
     try {
@@ -3851,7 +4399,7 @@
       onsent(sent);
       await scrollToBottom(job);
     } catch (err) {
-      if (jobLive(job)) showToast(describeError(err));
+      if (jobLive(job)) throw new Error(describeError(err));
     } finally {
       if (jobLive(job)) pollBusy = false;
     }
@@ -3862,12 +4410,38 @@
   /** Puts an emoji where the cursor is in the input. */
   async function insertEmoji(emoji: string) {
     const field = input;
-    const start = field?.selectionStart ?? draft.length;
-    const end = field?.selectionEnd ?? draft.length;
-    draft = draft.slice(0, start) + emoji + draft.slice(end);
+    if (!field) return;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const keepFocus = prefs.emojiKeepOpen && active?.closest(".emoji-panel");
+    if (!insertAtRange(field.selectionStart, field.selectionEnd, emoji)) return;
+    if (keepFocus) active?.focus({ preventScroll: true });
     await tick();
-    field?.focus();
-    field?.setSelectionRange(start + emoji.length, start + emoji.length);
+    if (masked || !jobLive(mountJob) || input !== field) return;
+    if (keepFocus && emojiOpen) {
+      if (active?.isConnected) active.focus({ preventScroll: true });
+      else keepFocus.querySelector<HTMLElement>("button[data-emoji]")?.focus({ preventScroll: true });
+    } else if (!emojiOpen) field.focus({ preventScroll: true });
+  }
+
+  async function sendInlineBotResult(queryId: string, result: import("../lib/ipc").InlineBotResult) {
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
+    if (!jobLive(job) || sending || p2pBusy || forumTopic?.closed || masked || editing || updater.editingPausedForInstall) return;
+    const source = draft, revision = draftRevision, reply = replyTo;
+    sending = true;
+    try {
+      const sent = await api.sendInlineBotResult(scope.slot, scope.peerId, queryId, result.id, reply?.id ?? null, scope.topicId);
+      if (!jobLive(job)) return;
+      consumeDraft({ source, revision });
+      if (replyTo === reply) replyTo = null;
+      append(sent);
+      onsent(sent);
+      await scrollToBottom(job);
+    } catch (cause) {
+      if (jobLive(job)) throw new Error(describeError(cause));
+    } finally {
+      if (jobLive(job)) sending = false;
+    }
   }
 
   async function sendPickerDocument(docId: string, label: string) {
@@ -3920,6 +4494,7 @@
   let searchHitIndex = $state(0);
   let searchResultsHidden = $state(false);
   let searchBusy = $state(false);
+  let searchRestart = $state(0);
   let searchEveryTopic = $state(false);
   // Filter both ordinary and paged forum matches through the active account's block list.
   const searchResults = $derived.by(() => {
@@ -3951,6 +4526,7 @@
   let searchInput = $state<HTMLInputElement>();
 
   $effect(() => {
+    void searchRestart;
     const needle = searchQuery.trim();
     const forumSearch = topicId !== null || onforumresult !== undefined;
     const inTopic = searchEveryTopic ? null : topicId;
@@ -4056,10 +4632,62 @@
   }
 
   async function openSearch() {
+    if (masked) return;
     if (selecting) clearSelection();
     searchOpen = true;
+    searchResultsHidden = false;
     await tick();
     searchInput?.focus();
+  }
+
+  /** Bind the action to the visit that opened the menu, including a forum topic. */
+  function chatPluginItems(item?: Item): MenuItem[] {
+    if (item && !canCopyItem(item)) return [];
+    const location = item ? "message" : "chat_header";
+    const chatKind = dialog.kind === "saved" ? "user" : dialog.kind;
+    const first = item?.first;
+    const scope = first ? { kind: first.kind, outgoing: first.outgoing } : undefined;
+    const actions = pluginEngine.getMenuItems(location, {
+      chatKind, ...scope, ...(item && { hasText: Boolean(item.text.trim()) }),
+    });
+    if (!actions.length) return [];
+    const job = startAccountJob(accountSlot);
+    const peer = peerId;
+    const topic = topicId;
+    const current = () => jobLive(job) && accountSlot === job.slot && peerId === peer && topicId === topic;
+    return actions.map((pm) => ({
+      label: pm.label,
+      icon: pm.icon || "puzzle",
+      danger: pm.danger,
+      action: async () => {
+        if (!current()) return;
+        const source = draft;
+        const revision = draftRevision;
+        const allowDraft = !editing;
+        try {
+          const result = await pluginEngine.invokeMenuItem(pm.pluginId, pm.id, {
+            location, peerId: peer, chatKind, slot: job.slot, ...scope,
+            ...(item && first && { messageId: first.id, text: maskItemSpoilers(item), senderName: first.senderName }),
+          });
+          if (!result || !current()) return;
+          if (result.copyText) {
+            await copyToClipboard(result.copyText, result.toast || "Скопировано");
+            if (!current()) return;
+          }
+          if (typeof result.insertDraft === "string" && allowDraft && !editing &&
+              draft === source && draftRevision === revision && result.insertDraft !== draft) {
+            lastPluginComposerDraft = result.insertDraft;
+            draft = result.insertDraft;
+            await tick();
+            if (!current()) return;
+            if (!editing && draft === result.insertDraft) input?.focus();
+          }
+          if (result.toast && !result.copyText) showToast(result.toast);
+        } catch (err) {
+          if (current()) showToast(describeError(err));
+        }
+      },
+    }));
   }
 
   function openHeaderMenu(event: MouseEvent) {
@@ -4080,6 +4708,11 @@
         : []),
       { label: "Информация о чате", icon: "info", action: () => oninfo() },
     ];
+    const extensions = chatPluginItems();
+    if (extensions.length) {
+      extensions[0].separator = true;
+      items.push(...extensions);
+    }
     openMenu(event, items, null, menuOwner);
   }
 
@@ -4163,7 +4796,7 @@
     const under = document.elementFromPoint(dragPointer.x, dragPointer.y);
     const row = under?.closest("[data-row-key]") as HTMLElement | null;
     if (!row) return;
-    const index = items.findIndex((it) => it.key === Number(row.dataset.rowKey));
+    const index = rowIndexOf(Number(row.dataset.rowKey));
     if (index < 0) return;
     const lo = Math.min(dragAnchor, index);
     const hi = Math.max(dragAnchor, index);
@@ -4249,7 +4882,7 @@
     // gutter at its left edge starts a selection drag.
     const inGutter = event.clientX - rect.left <= 44;
     if (!selecting && !inGutter) return;
-    dragAnchor = items.findIndex((it) => it.key === Number(row.dataset.rowKey));
+    dragAnchor = rowIndexOf(Number(row.dataset.rowKey));
     if (dragAnchor < 0) return;
     dragPointer = { x: event.clientX, y: event.clientY };
     dragRange = null;
@@ -4271,8 +4904,8 @@
     if (msgEl) {
       const key = msgEl.dataset.key;
       const mid = msgEl.dataset.mid ? Number(msgEl.dataset.mid) : NaN;
-      const owningItem = key ? windowed.list.find((it) => String(it.key) === key) : undefined;
-      const owningMsg = Number.isFinite(mid) ? messages.find((m) => m.id === mid) : undefined;
+      const owningItem = key ? visibleRows.find((it) => String(it.key) === key) : undefined;
+      const owningMsg = Number.isFinite(mid) ? messageById(mid) : undefined;
       if (owningItem?.parts.some((p) => p.exportProtected) || owningMsg?.exportProtected) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -4298,25 +4931,32 @@
 
   let copySeq = 0;
 
-  async function copyToClipboard(text: string, toastMsg = "Текст скопирован", anchor?: ToastAnchor | null) {
+  async function copyToClipboard(text: string | Promise<string>, toastMsg = "Текст скопирован", anchor?: ToastAnchor | null) {
     const resolvedAnchor = anchor ?? getRecentToastAnchor();
     const duration = resolvedAnchor ? 1450 : 2400;
     const seq = ++copySeq;
-    let finalText = text;
+    const job = startAccountJob(accountSlot);
+    const current = () => jobLive(job) && seq === copySeq;
+    if (!current()) return false;
     try {
+      let finalText = typeof text === "string" ? text : await text;
+      if (!current()) return false;
       if (pluginEngine.hasCopyHooks) {
         const hookRes = await pluginEngine.runCopyText({ text: finalText, peerId });
-        if (destroyed || seq !== copySeq) return;
+        if (!current()) return false;
         if (hookRes.toast) showToast(hookRes.toast, "info", duration, resolvedAnchor);
-        if (hookRes.action === "block") return;
+        if (hookRes.action === "block") return false;
         if (hookRes.action === "modify" && typeof hookRes.text === "string") {
           finalText = hookRes.text;
         }
       }
       await navigator.clipboard.writeText(finalText);
-      if (!destroyed && seq === copySeq) showToast(toastMsg, "ok", duration, resolvedAnchor);
+      if (!current()) return false;
+      showToast(toastMsg, "ok", duration, resolvedAnchor);
+      return true;
     } catch {
-      if (!destroyed && seq === copySeq) showToast("Не удалось скопировать", "error", duration, resolvedAnchor);
+      if (current()) showToast("Не удалось скопировать", "error", duration, resolvedAnchor);
+      return false;
     }
   }
 
@@ -4378,25 +5018,40 @@
     selected = next;
   }
 
+  // One pending action per message. A second request could carry a different
+  // keep-local choice while the first is still waiting for Telegram.
+  let deletingIds = new Set<number>();
+
+  function deletionPending(id: number) {
+    return deletingIds.has(id) || burning.has(id);
+  }
+
+  function canStartDelete(ids: number[]): boolean {
+    if (!ids.length) return false;
+    if (!ids.some(deletionPending)) return true;
+    showToast("Сообщения уже удаляются");
+    return false;
+  }
+
+  function trackDelete(ids: number[]) {
+    const pending = deletingIds;
+    ids.forEach(id => pending.add(id));
+    return () => ids.forEach(id => pending.delete(id));
+  }
+
   function deleteSelected() {
-    const own = selectedItems.every((item) => item.parts.every((part) => part.outgoing));
-    const checkbox =
-      !hasOwnMessageIds(peerId) && own && !saved
-        ? dialog.kind === "user"
-          ? "Удалить также у собеседника"
-          : "Удалить также у всех"
-        : "";
-    confirmDel = {
-      ids: selectedIds(),
-      checkbox,
-      secondCheckbox: "Оставить у себя локально",
-      secondChecked: saveDeleted || prefs.keepLocallyPeers.includes(peerId),
-    };
+    const ids = selectedIds();
+    if (!canStartDelete(ids)) return;
+    confirmDelete(ids, selectedItems.every(item => item.parts.every(part => part.outgoing)));
     clearSelection();
   }
 
   function askDelete(item: Item) {
-    const own = item.parts.every((part) => part.outgoing);
+    const ids = item.parts.map(part => part.id);
+    if (canStartDelete(ids)) confirmDelete(ids, item.parts.every(part => part.outgoing));
+  }
+
+  function confirmDelete(ids: number[], own: boolean) {
     const checkbox =
       !hasOwnMessageIds(peerId) && own && !saved
         ? dialog.kind === "user"
@@ -4404,7 +5059,8 @@
           : "Удалить также у всех"
         : "";
     confirmDel = {
-      ids: item.parts.map((part) => part.id),
+      job: startAccountJob(accountSlot),
+      ids,
       checkbox,
       secondCheckbox: "Оставить у себя локально",
       secondChecked: saveDeleted || prefs.keepLocallyPeers.includes(peerId),
@@ -4412,17 +5068,20 @@
   }
 
   async function doDelete(checked: boolean, keepLocallyChecked = false) {
-    const job = startAccountJob(accountSlot);
     const confirmation = confirmDel;
     confirmDel = null;
-    if (!confirmation || !jobLive(job)) return;
+    if (!confirmation || !jobLive(confirmation.job) || !canStartDelete(confirmation.ids)) return;
+    const { job } = confirmation;
     const forEveryone = hasOwnMessageIds(peerId) || (confirmation.checkbox !== "" && checked);
     const keepLocally = confirmation.secondCheckbox ? keepLocallyChecked : saveDeleted;
-    const keepLocallyParam = keepLocally !== saveDeleted ? keepLocally : undefined;
+    // The backend settings can lag behind the checkbox shown in this confirmation.
+    const keepLocallyParam = confirmation.secondCheckbox ? keepLocallyChecked : undefined;
+    const finish = trackDelete(confirmation.ids);
     try {
       // The captured slot binds the RPC to this chat's account even if the
       // window switches while the delete is in flight (N-02/N-11).
       await api.deleteMessages(peerId, confirmation.ids, forEveryone, accountSlot, keepLocallyParam);
+      chatHistoryChanged(accountSlot, peerId, "removed");
       if (!jobLive(job)) return;
       if (keepLocally && !prefs.keepLocallyPeers.includes(peerId)) {
         prefs.keepLocallyPeers = [peerId, ...prefs.keepLocallyPeers].slice(0, 500);
@@ -4434,21 +5093,24 @@
       applyDeletion(confirmation.ids, keepLocally);
       if (!keepLocally) {
         const gone = new Set(confirmation.ids);
+        if (mediaReplacement && gone.has(mediaReplacement.target.id)) clearMediaReplacement();
         if (replyTo && gone.has(replyTo.id)) replyTo = null;
         if (editing && gone.has(editing.id)) cancelCompose();
       }
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
+    } finally {
+      finish();
     }
   }
 
   /** Burns the confirmed self-destructing messages; the server then removes
    * them (the deletion event mirrors the local state, as with any delete). */
   async function doBurn() {
-    const job = startAccountJob(accountSlot);
     const confirmation = confirmBurn;
-    if (!confirmation || !jobLive(job)) return;
     confirmBurn = null;
+    if (!confirmation || !jobLive(confirmation.job) || !canStartDelete(confirmation.ids)) return;
+    const { job } = confirmation;
     // Only successfully burned ids leave the UI: a failed burn stays on
     // the server, and hiding it would be a lie until the next sync.
     confirmation.ids.forEach((id) => burning.add(id));
@@ -4469,37 +5131,28 @@
     // One synchronous publish block: account epoch cannot change between the
     // guard and these mutations, so no result can leak into a new chat.
     if (!jobLive(job)) return;
-    const burnedIds = new Set(burned.map((b) => b.id));
-    confirmation.ids.forEach((id) => {
-      if (!burnedIds.has(id)) burning.delete(id);
-    });
-    if (burned.length > 0) {
-      if (saveTtl) {
-        // The media was preserved: keep the rows as chips carrying the file
-        // path, so the kept media stays openable even with saveDeleted off.
-        const deletedAt = Math.floor(Date.now() / 1000);
-        const paths = new Map(burned.map((b) => [b.id, b.path]));
-        messages = messages.map((message) =>
-          paths.has(message.id)
-            ? {
-                ...message,
-                deleted: true,
-                deletedAt: message.deletedAt ?? deletedAt,
-                mediaPath: paths.get(message.id) ?? message.mediaPath,
-              }
-            : message,
-        );
-        burned.forEach((b) => burning.delete(b.id));
-      } else {
-        burned.forEach((b) => burning.delete(b.id));
-        applyDeletion(burned.map((b) => b.id));
+    // The backend reads settings independently for each RPC. Reuse the live
+    // event path so history, selections and quotes observe the same decision.
+    const events: ChatUiEvent[] = [];
+    const kept: number[] = [];
+    const removed: number[] = [];
+    for (const { id, path } of burned) {
+      if (path === null) removed.push(id);
+      else {
+        events.push({ type: "mediaPreserved", peerId, id, path });
+        kept.push(id);
       }
     }
+    if (kept.length) events.push({ type: "deleted", peerId, ids: kept, keepLocally: true });
+    if (removed.length) events.push({ type: "deleted", peerId, ids: removed, keepLocally: false });
+    // Retain the pending marker until the explicit removal has superseded
+    // any provisional chip from an early server update.
+    if (events.length) receiveBatch(events);
+    confirmation.ids.forEach((id) => burning.delete(id));
   }
 
   let chatModalInvoker: HTMLElement | null = null;
   let revisionsBoxEl = $state<HTMLDivElement>();
-  let messageInfoBoxEl = $state<HTMLDivElement>();
   let linkModalEl = $state<HTMLDivElement>();
 
   function trapChatModalTab(event: KeyboardEvent, container?: HTMLElement) {
@@ -4514,23 +5167,13 @@
   }
 
   $effect(() => {
-    if (!revisionsOverlay && !messageInfo && !linkAuditModal) return;
+    if (!revisionsOverlay && !linkAuditModal) return;
     if (!chatModalInvoker && document.activeElement instanceof HTMLElement) {
       chatModalInvoker = document.activeElement;
     }
-    const targetEl = revisionsOverlay
-      ? revisionsBoxEl
-      : messageInfo
-        ? messageInfoBoxEl
-        : linkAuditBoxEl;
+    const targetEl = revisionsOverlay ? revisionsBoxEl : linkAuditBoxEl;
     if (targetEl && !targetEl.contains(document.activeElement)) {
-      void tick().then(() =>
-        (revisionsOverlay
-          ? revisionsBoxEl
-          : messageInfo
-            ? messageInfoBoxEl
-            : linkAuditBoxEl)?.focus(),
-      );
+      void tick().then(() => (revisionsOverlay ? revisionsBoxEl : linkAuditBoxEl)?.focus());
     }
   });
 
@@ -4567,6 +5210,8 @@
   let pinsDrawerOpen = $state(false);
   let pinsDrawerLoading = $state(false);
   let pinsDrawerLoadingMore = $state(false);
+  let pinsDrawerError = $state<string | null>(null);
+  let pinsDrawerFailedReset = $state(true);
   let confirmClearLocalPins = $state(false);
 
   const localPinnedIds = $derived(new Set(localPins.map((p) => p.messageId)));
@@ -4607,7 +5252,7 @@
     let bestLocal: Message | null = null;
     let bestLocalAt = -1;
     for (const lp of locals) {
-      const msg = lp.message ?? byId.get(lp.messageId) ?? null;
+      const msg = lp.message ?? messageById(lp.messageId) ?? null;
       if (!msg) continue;
       const ts = lp.pinnedAt || msg.date;
       if (bestLocal === null || ts > bestLocalAt) {
@@ -4620,32 +5265,34 @@
     return bestLocalAt >= serverPin.date ? bestLocal : serverPin;
   }
 
-  async function fetchServerPinnedSummary(): Promise<PinnedSummary> {
+  async function fetchServerPinnedSummary(isCurrent: () => boolean): Promise<PinnedSummary> {
     if (topicId !== null) {
-      const { total, rows } = await api.forumTopicPins(accountSlot, peerId, topicId, null, 1);
+      const { total, rows } = await revocablePromise(api.forumTopicPins(accountSlot, peerId, topicId, null, 1));
       return { total, latest: rows[0] ?? null };
     }
     try {
-      const summary = await api.pinnedSummary(peerId, accountSlot);
+      const summary = await revocablePromise(api.pinnedSummary(peerId, accountSlot));
       if (summary && typeof summary === "object" && typeof summary.total === "number") {
         return summary;
       }
     } catch {
       // Older backends or unit test mocks without pinned_summary fall back to sharedMedia.
     }
-    const list = await api.sharedMedia(peerId, "pinned", null, 1, accountSlot);
+    if (!isCurrent()) return { total: 0, latest: null };
+    const list = await revocablePromise(api.sharedMedia(peerId, "pinned", null, 1, accountSlot));
     return { total: list.length, latest: list[0] ?? null };
   }
 
   function loadPinned(job = startAccountJob(accountSlot)) {
     if (!pinScopeLive(job)) return;
     const generation = ++pinSummaryGeneration;
-    Promise.allSettled([
-      fetchServerPinnedSummary(),
+    const isCurrent = () => pinScopeLive(job) && generation === pinSummaryGeneration;
+    revocablePromise(Promise.allSettled([
+      fetchServerPinnedSummary(isCurrent),
       topicId === null ? api.listLocalMessagePins(peerId, accountSlot) : Promise.resolve([]),
-    ]).then(
-      revocable(([serverRes, localRes]) => {
-        if (!pinScopeLive(job) || generation !== pinSummaryGeneration) return;
+    ])).then(
+      ([serverRes, localRes]) => {
+        if (!isCurrent()) return;
         if (serverRes.status === "fulfilled") {
           const total = Math.max(0, serverRes.value.total ?? 0);
           const latest = serverRes.value.latest ?? null;
@@ -4671,7 +5318,7 @@
           setPinnedCache(pinCacheKey, nextPinned);
           pinnedHidden = false;
         }
-      }),
+      },
     );
   }
 
@@ -4689,9 +5336,11 @@
       // #052: Always invalidate in-flight loadPinned() for EVERY chat scope on drawer reset.
       pinSummaryGeneration++;
       pinsDrawerLoading = true;
+      pinsDrawerError = null;
     } else {
       if (pinsDrawerLoadingMore || serverPinnedComplete) return;
       pinsDrawerLoadingMore = true;
+      pinsDrawerError = null;
     }
     const generation = ++pinDrawerGeneration;
     const current = () =>
@@ -4708,7 +5357,7 @@
                 .sharedMedia(capturedPeerId, "pinned", beforeId, 20, accountSlot)
                 .then((rows) => ({ rows, total: null as number | null, nextBeforeId: null as number | null }))
             : api.forumTopicPins(accountSlot, capturedPeerId, capturedTopicId, beforeId, 20),
-          reset && capturedTopicId === null ? fetchServerPinnedSummary() : Promise.resolve(null),
+          reset && capturedTopicId === null ? fetchServerPinnedSummary(current) : Promise.resolve(null),
           reset && capturedTopicId === null
             ? api.listLocalMessagePins(capturedPeerId, accountSlot)
             : Promise.resolve(localPins),
@@ -4747,8 +5396,12 @@
       const nextPinned = pickNewestPinned(serverPins[0] ?? summary?.latest ?? null, localPins);
       pinned = nextPinned;
       setPinnedCache(capturedCacheKey, nextPinned);
-    } catch {
-      // Keep existing state on transient error.
+      pinsDrawerError = null;
+    } catch (err) {
+      if (current()) {
+        pinsDrawerError = describeError(err);
+        pinsDrawerFailedReset = reset;
+      }
     } finally {
       if (current()) {
         pinsDrawerLoading = false;
@@ -4901,7 +5554,7 @@
         viewer = null;
       }
       for (const id of affectedIds) {
-        if (byId.get(id)?.mediaPath) continue;
+        if (messageById(id)?.mediaPath) continue;
         if (activeAudioId === id) stopAudio();
         delete audio[id];
       }
@@ -4915,6 +5568,14 @@
     } finally {
       finish(affectedIds);
     }
+  }
+
+  function canCopyItem(item: Item) {
+    return !item.parts.some((p) => p.exportProtected || p.deleted || p.ephemeral);
+  }
+
+  function canRepeatHere() {
+    return !dialog.archived && !forumTopic?.closed && (dialog.kind !== "channel" || Boolean(channelStatus?.canPost));
   }
 
   function messageMenu(event: MouseEvent, item: Item) {
@@ -4941,8 +5602,9 @@
     };
 
     // Group 1: Core message actions
-    const coreGroup: MenuItem[] = [{ label: "Ответить", icon: "reply", action: () => startReply(first) }];
+    const coreGroup: MenuItem[] = [{ quickId: "reply", label: "Ответить", icon: "reply", action: () => startReply(first) }];
     coreGroup.push({
+      quickId: "forward",
       label: "Переслать",
       icon: "forward",
       action: () => onforward(item.parts.map((part) => part.id), false),
@@ -4953,12 +5615,11 @@
         delayMs: 450,
       },
     });
-    const canExportItem = !item.parts.some((p) => p.exportProtected || p.deleted || p.ephemeral);
-    const canPostHere = dialog.kind !== "channel" || Boolean(channelStatus?.canPost);
-    if (canExportItem && canPostHere && !dialog.archived) {
+    const canExportItem = canCopyItem(item);
+    if (canExportItem && canRepeatHere()) {
       coreGroup.push({
         label: "Повторить как копию",
-        icon: "copy",
+        icon: "refresh",
         action: () => void repeatItemAsCopy(item.parts.map((part) => part.id)),
       });
     }
@@ -5007,23 +5668,25 @@
       const textMsg = item.parts.find((p) => Boolean(p.text?.trim())) ?? first;
       if (canExportItem) {
         coreGroup.push({
+          quickId: "copy",
           label: "Копировать текст",
           icon: "copy",
           action: () => void copyToClipboard(maskItemSpoilers(item), "Текст скопирован"),
         });
       }
       coreGroup.push({
-        label: translations[textMsg.id] ? "Скрыть перевод" : "Перевести",
-        icon: "sparkle",
+        label: translations.has(textMsg.id) ? "Скрыть перевод" : "Перевести",
+        icon: "languages",
         action: () => {
-          if (translations[textMsg.id]) {
-            const next = { ...translations };
-            delete next[textMsg.id];
-            translations = next;
-          } else {
+          if (!translations.delete(textMsg.id)) {
             void translateSingleMessage(textMsg);
           }
         },
+      });
+      if (canExportItem && !masked) coreGroup.push({
+        label: summaryRequested.has(textMsg.id) ? "Скрыть пересказ" : "Пересказать кратко",
+        icon: "filter-lines",
+        action: () => { if (!summaryRequested.delete(textMsg.id)) summaryRequested.add(textMsg.id); },
       });
     }
     if (targetPart.kind === "photo" && !targetPart.deleted && !targetPart.exportProtected) {
@@ -5034,7 +5697,7 @@
       });
     }
     if (first.outgoing && !first.deleted && item.parts.length === 1 && (first.kind === "text" || Boolean(first.text))) {
-      coreGroup.push({ label: "Изменить", icon: "edit", action: () => startEdit(first) });
+      coreGroup.push({ quickId: "edit", label: "Изменить", icon: "edit", action: () => startEdit(first) });
     }
     const targetPinned = pinned?.id === targetPart.id || serverPinById.has(targetPart.id);
     const canLocalPin = topicId === null && !targetPart.deleted && !targetPart.ephemeral;
@@ -5047,6 +5710,7 @@
         }
       : undefined;
     coreGroup.push({
+      quickId: "pin",
       label: targetPinned ? "Открепить" : "Закрепить",
       icon: targetPinned ? "unpin" : "pin-shared",
       action: () => pinMessage(targetPart, !targetPinned),
@@ -5078,13 +5742,13 @@
       if (!cacheTarget.deleted && cacheTarget.id > 0) {
         toolsGroup.push({
           label: "Очистить кэш файла",
-          icon: "delete",
+          icon: "clear",
           action: () => void evictMessageCache(cacheTarget, false),
         });
         if (cacheTarget.groupedId) {
           toolsGroup.push({
             label: "Очистить кэш альбома",
-            icon: "delete",
+            icon: "layers",
             action: () => void evictMessageCache(cacheTarget, true),
           });
         }
@@ -5113,7 +5777,7 @@
       });
       toolsGroup.push({
         label: "Открыть ссылку",
-        icon: "link",
+        icon: "open",
         action: () => {
           if (link.kind === "mention") onopenchat({ username: link.username });
           else if (link.kind === "mentionId") onopenchat({ id: link.id });
@@ -5126,7 +5790,7 @@
       const cachedTr = transcripts.get(transcribable.id);
       toolsGroup.push({
         label: "Расшифровать (Groq)",
-        icon: "quote",
+        icon: "transcript",
         action: () => void runTranscribe(transcribable),
       });
       if (cachedTr) {
@@ -5174,15 +5838,20 @@
     if (messageLinks.length > 0) {
       toolsGroup.push({
         label: "Проверить ссылки",
-        icon: "link",
-        action: () => {
+        icon: "shield",
+        action: async () => {
+          const job = startAccountJob(accountSlot);
           const linkOpts = { mode: prefs.linkGuardMode, allowlist: prefs.linkGuardAllowlist };
-          const cleaner = getTrackingCleaner();
-          linkAuditModal = messageLinks.map((req) => ({
-            request: req,
-            decision: assessWebLink(req, linkOpts),
-            cleanedHref: cleaner ? cleaner.clean(req.href) : cleanUrlForOpen(req.href),
-          }));
+          try {
+            const entries = await Promise.all(messageLinks.map(async (req) => ({
+              request: req,
+              decision: assessWebLink(req, linkOpts),
+              cleanedHref: await cleanTrackingUrl(req.href),
+            })));
+            if (jobLive(job)) linkAuditModal = entries;
+          } catch {
+            if (jobLive(job)) showToast("Не удалось очистить ссылки", "error");
+          }
         },
       });
       if (!item.parts.some((p) => p.exportProtected)) {
@@ -5190,13 +5859,10 @@
           label: "Копировать очищенные ссылки",
           icon: "copy",
           action: () => {
-            const cleaner = getTrackingCleaner();
-            const cleaned = messageLinks.map((req) =>
-              cleaner ? cleaner.clean(req.href) : cleanUrlForOpen(req.href),
-            );
+            const cleaned = Promise.all(messageLinks.map((req) => cleanTrackingUrl(req.href)));
             void copyToClipboard(
-              cleaned.join("\n"),
-              cleaned.length === 1 ? "Ссылка скопирована" : "Очищенные ссылки скопированы",
+              cleaned.then((links) => links.join("\n")),
+              messageLinks.length === 1 ? "Ссылка скопирована" : "Очищенные ссылки скопированы",
             );
           },
         });
@@ -5206,11 +5872,11 @@
 
     // Group 3: Selection and inspection (Screen 1 + #043)
     const inspectGroup: MenuItem[] = [
-      { label: "Выделить", icon: "select", action: () => toggleSelect(item) },
+      { quickId: "select", label: "Выделить", icon: "select", action: () => toggleSelect(item) },
     ];
     if (targetPart.edited || item.parts.some((part) => part.edited)) {
       const editedPart = targetPart.edited ? targetPart : (item.parts.find((part) => part.edited) ?? targetPart);
-      inspectGroup.push({ label: "История правок", icon: "edit", action: () => openRevisions(editedPart) });
+      inspectGroup.push({ label: "История правок", icon: "clock", action: () => openRevisions(editedPart) });
     }
     inspectGroup.push({
       label: "Информация о сообщении",
@@ -5221,7 +5887,7 @@
     if (roundPart && prefs.roundClientDetails) {
       inspectGroup.push({
         label: "Откуда записан кружок",
-        icon: "info",
+        icon: "video",
         action: async () => {
           const targetPeer = peerId;
           const slot = accountSlot;
@@ -5246,10 +5912,15 @@
       const targetPeer = peerId;
       const targetSlot = accountSlot;
       const sourceMsgId = videoPart.id;
+      const targetTopic = topicId;
+      const roundJob = startAccountJob(targetSlot);
+      const isRoundTarget = () => jobLive(roundJob) && accountSlot === targetSlot &&
+        peerId === targetPeer && topicId === targetTopic;
       inspectGroup.push({
         label: "Отправить как кружок (ffmpeg)",
         icon: "video",
         action: async () => {
+          if (!isRoundTarget()) return;
           showToast("Конвертация видео в кружок…");
           try {
             const sent = await api.sendVideoAsRound(
@@ -5259,15 +5930,15 @@
               null,
               false,
               targetSlot,
-              topicId ?? undefined,
+              targetTopic ?? undefined,
             );
-            if (!destroyed && dialog.id === targetPeer) {
+            if (isRoundTarget()) {
               append(sent);
               onsent(sent);
               showToast("Кружок отправлен", "ok");
             }
           } catch (err) {
-            showToast(describeError(err));
+            if (isRoundTarget()) showToast(describeError(err));
           }
         },
       });
@@ -5276,65 +5947,22 @@
 
     // Group 4: Destructive actions
     const dangerGroup: MenuItem[] = [
-      { label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) },
+      { quickId: "delete", label: "Удалить", icon: "delete", danger: true, action: () => askDelete(item) },
     ];
     const burnable = item.parts.filter(
       (part) => part.ephemeral && !part.deleted && (part.outgoing || dialog.kind !== "channel"),
     );
-    if (burnable.length > 0) {
+    if (burnable.length > 0 && !burnable.some(part => deletionPending(part.id))) {
       dangerGroup.push({
         label: "Сжечь сейчас",
         icon: "delete",
         danger: true,
-        action: () => (confirmBurn = { ids: burnable.map((part) => part.id) }),
+        action: () => (confirmBurn = {
+          job: startAccountJob(accountSlot), ids: burnable.map((part) => part.id),
+        }),
       });
     }
-    pushGroup(dangerGroup);
-
-    const pluginMenuItems = pluginEngine.getMenuItems("message");
-    if (pluginMenuItems.length > 0) {
-      const pluginGroup: MenuItem[] = pluginMenuItems.map((pm) => ({
-        label: pm.label,
-        icon: (pm.icon as MenuItem["icon"]) || "sparkle",
-        danger: pm.danger,
-        action: () => {
-          const targetPeer = peerId;
-          const targetSlot = accountSlot;
-          const capturedDraft = draft;
-          const capturedRev = draftRevision;
-          void pluginEngine
-            .invokeMenuItem(pm.pluginId, pm.id, {
-              peerId: targetPeer,
-              messageId: first.id,
-              chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
-              text: item.text,
-              senderName: first.senderName,
-              slot: targetSlot,
-            })
-            .then(async (res) => {
-              if (!res || destroyed || peerId !== targetPeer || accountSlot !== targetSlot) return;
-              if (res.copyText) await copyToClipboard(res.copyText, "Скопировано");
-              if (
-                typeof res.insertDraft === "string" &&
-                draft === capturedDraft &&
-                draftRevision === capturedRev
-              ) {
-                lastPluginComposerDraft = res.insertDraft;
-                draft = res.insertDraft;
-                await tick();
-                input?.focus();
-              }
-              if (res.toast) showToast(res.toast);
-            })
-            .catch((err) => {
-              if (!destroyed && peerId === targetPeer && accountSlot === targetSlot) {
-                showToast(describeError(err));
-              }
-            });
-        },
-      }));
-      pushGroup(pluginGroup);
-    }
+    pushGroup(chatPluginItems(item));
 
     if (item.text && !item.parts.some((p) => p.exportProtected)) {
       const selectedStr = selectionInsideRow ? (window.getSelection?.()?.toString() ?? "").trim() : "";
@@ -5344,7 +5972,7 @@
       pushGroup([
         {
           label: "Команды (Wiki / GitHub)",
-          icon: "search",
+          icon: "command",
           action: () => {},
           submenu: [
             {
@@ -5362,50 +5990,25 @@
       ]);
     }
 
+    pushGroup(dangerGroup);
+
     const target = item.parts.find((part) => part.reactions.length > 0) ?? first;
-    const quick = quickReactions();
-    const canEditMsg =
-      first.outgoing && !first.deleted && item.parts.length === 1 && (first.kind === "text" || Boolean(first.text));
-    const quickActions: MenuQuickAction[] = [];
-    for (const actionId of prefs.contextQuickActions) {
-      if (quickActions.length >= 5) break;
-      if (actionId === "reply") {
-        quickActions.push({ id: "reply", label: "Ответить", icon: "reply", action: () => startReply(first) });
-      } else if (actionId === "copy" && item.text && !item.parts.some((p) => p.exportProtected)) {
-        quickActions.push({
-          id: "copy",
-          label: "Копировать",
-          icon: "copy",
-          action: () => void copyToClipboard(maskItemSpoilers(item), "Текст скопирован"),
-        });
-      } else if (actionId === "forward") {
-        quickActions.push({
-          id: "forward",
-          label: "Переслать",
-          icon: "forward",
-          action: () => onforward(item.parts.map((part) => part.id), false),
-        });
-      } else if (actionId === "pin") {
-        quickActions.push({
-          id: "pin",
-          label: targetPinned ? "Открепить" : "Закрепить",
-          icon: targetPinned ? "unpin" : "pin-shared",
-          action: () => pinMessage(targetPart, !targetPinned),
-        });
-      } else if (actionId === "delete") {
-        quickActions.push({
-          id: "delete",
-          label: "Удалить",
-          icon: "delete",
-          danger: true,
-          action: () => askDelete(item),
-        });
-      } else if (actionId === "edit" && canEditMsg) {
-        quickActions.push({ id: "edit", label: "Изменить", icon: "edit", action: () => startEdit(first) });
-      } else if (actionId === "select") {
-        quickActions.push({ id: "select", label: "Выделить", icon: "select", action: () => toggleSelect(item) });
-      }
-    }
+    const quick = target.deleted ? [] : quickReactions();
+    const quickActions = buildMenuQuickActions(items, prefs.contextQuickActions);
+
+    const seenSlot = accountSlot;
+    const seenPeer = peerId;
+    const seenJob = startAccountJob(seenSlot);
+    const seenRow = targetPart.outgoing && dialog.kind === "group" && targetPart.id > 0 &&
+      !targetPart.deleted && !targetPart.ephemeral
+      ? {
+          slot: seenSlot,
+          load: (signal: AbortSignal) => messageSeenQueries.preview(seenSlot, seenPeer, targetPart.id, signal),
+          action: () => {
+            if (jobLive(seenJob) && accountSlot === seenSlot && peerId === seenPeer) void openMessageInfo(targetPart);
+          },
+        }
+      : null;
 
     const repeatHandler =
       prefs.doubleRmbAction !== "none"
@@ -5434,6 +6037,7 @@
       menuOwner,
       quickActions,
       repeatHandler,
+      seenRow,
     );
   }
 
@@ -5443,7 +6047,7 @@
   function executeDoubleRmbAction(item: Item) {
     const rmbAction = prefs.doubleRmbAction;
     if (rmbAction === "reply") startReply(item.first);
-    else if (rmbAction === "copy" && item.text && !item.parts.some((p) => p.exportProtected)) {
+    else if (rmbAction === "copy" && item.text && canCopyItem(item)) {
       void copyToClipboard(maskItemSpoilers(item), "Текст скопирован");
     }
     else if (rmbAction === "forward") onforward(item.parts.map((p) => p.id), false);
@@ -5507,31 +6111,157 @@
     if (headScroll) headScroll.top = scroll.scrollTop;
   }
 
-  function syncScrollWindow(scroll: HTMLElement) {
-    winTop = scroll.scrollTop;
-    winHeight = scroll.clientHeight || winHeight;
-    lastScrollHeight = scroll.scrollHeight;
-    atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < BOTTOM_MARGIN;
+  let pinnedToBottom = false;
+  let bottomPinSuppressed = false;
+  let windowFocused = $state(typeof document === "undefined" ? true : document.hasFocus());
+
+  let overlayRevision = $state(0);
+  let stopOverlaySubscription: (() => void) | null = null;
+
+  function stopWatchingOverlay() {
+    stopOverlaySubscription?.();
+    stopOverlaySubscription = null;
+  }
+
+  function coveredByOverlay(): boolean {
+    return !!scroller?.closest('[hidden], [inert], [aria-hidden="true"]') ||
+      modalOpen() || ariaModalOpen();
+  }
+
+  // Only observe while an otherwise visible receipt is blocked. A menu can
+  // close without any focus, visibility or scroll event reaching the pane.
+  function watchOverlay() {
+    if (stopOverlaySubscription || typeof MutationObserver === "undefined") return;
+    stopOverlaySubscription = subscribeOverlayMutations(() => {
+      if (coveredByOverlay()) return;
+      stopWatchingOverlay();
+      overlayRevision += 1;
+    }, [scroller]) ?? null;
+  }
+
+  // The window subscribes only to the changes that cross the bottom margin.
+  // The exact DOM position is still checked when a live message arrives.
+  export function notificationPane(id = peerId, topic: number | null = topicId): HTMLElement | undefined {
+    if (id !== peerId || topic !== topicId || readBlocked || navigatingHistory || paneKey !== mountedPaneKey || loading || !atBottom ||
+      pinReturn || !jobLive(mountJob) || !scroller?.isConnected || !windowFocused || !pageVisible()) return;
+    return scroller;
+  }
+
+  function visibleTail(watch = false): boolean {
+    if (!notificationPane() || !scroller || !document.hasFocus() || document.visibilityState !== "visible" ||
+      (scroller.scrollTop < winTop && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= BOTTOM_MARGIN)) return false;
+    if (!coveredByOverlay()) return true;
+    if (watch) watchOverlay();
+    return false;
+  }
+
+  // Main also asks the split pane before updating badges and notifications.
+  // A forum event without a topic belongs to General. An unfiltered pane sees all topics.
+  export function isViewingLatest(eventPeerId = peerId, eventTopicId: number | null = topicId): boolean {
+    return eventPeerId === peerId && (topicId === null || (eventTopicId ?? GENERAL_TOPIC_ID) === topicId) &&
+      visibleTail();
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onFocus = () => {
+      windowFocused = true;
+    };
+    const onBlur = () => {
+      windowFocused = false;
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  });
+
+  $effect(() => {
+    void overlayRevision;
+    if (ghostRead) {
+      if (readPending || reading) deferredForException = true;
+      readPending = false;
+    } else if (deferredForException) {
+      // A confirmed peer exception can arrive after history. Simply disabling
+      // ghost mode must not replay private views from an earlier preference.
+      deferredForException = false;
+      if (ghostProfile) readPending = true;
+    }
+    if (readBlocked || navigatingHistory || !windowFocused || !pageVisible() || loading || !atBottom || pinReturn) {
+      stopWatchingOverlay();
+      return;
+    }
+    if (!ghostRead) untrack(() => void flushPendingRead());
+  });
+
+  $effect(() => {
+    void winTop;
+    void overlayRevision;
+    if (localChannel || !onlocalview || !ghostRead || readBlocked || navigatingHistory || loading || !atBottom || pinReturn || !scroller) return;
+    if (!pageVisible() || !windowFocused) return;
+    const lastItem = items[items.length - 1];
+    if (!lastItem) return;
+    const latestId = lastItem.parts.reduce((max, p) => (p.id > max ? p.id : max), lastItem.first.id);
+    if (latestId <= 0) return;
+    const rowKey = String(lastItem.key);
+    const frame = requestAnimationFrame(() => {
+      if (!ghostRead || !scroller || !visibleTail(true)) return;
+      const target = content?.querySelector<HTMLElement>(`[data-row-key="${rowKey}"]`);
+      if (!target) return;
+      const sr = scroller.getBoundingClientRect();
+      const tr = target.getBoundingClientRect();
+      if (tr.height > 0 && tr.top < sr.bottom && tr.bottom > sr.top) {
+        onlocalview(peerId, latestId);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  });
+
+  function syncScrollWindow({ scrollTop, clientHeight, scrollHeight }: HTMLElement) {
+    applyScrollWindow(scrollTop, clientHeight, scrollHeight);
+  }
+
+  function applyScrollWindow(scrollTop: number, clientHeight: number, scrollHeight: number) {
+    winTop = scrollTop;
+    winHeight = clientHeight || winHeight;
+    lastScrollHeight = scrollHeight;
+    const gap = scrollHeight - scrollTop - clientHeight;
+    if (gap > BOTTOM_MARGIN) bottomPinSuppressed = false;
+    pinnedToBottom = !bottomPinSuppressed && !pendingUnreadScroll && gap <= 2;
+    atBottom = gap < BOTTOM_MARGIN;
     if (atBottom) unseen = 0;
   }
 
   let bottomPinToken = 0;
   let bottomPinRaf = 0;
+  let pendingUnreadScroll = false;
 
-  async function scrollToBottom(job?: AccountJob) {
+  function resetBottomPin(live = false) {
+    if (bottomPinRaf) cancelAnimationFrame(bottomPinRaf);
+    bottomPinRaf = 0;
+    renderTail = live;
+    pinnedToBottom = false;
+    pendingBottomPin = false;
+    pendingUnreadScroll = false;
+    bottomPinTimer.cancel();
+    return ++bottomPinToken;
+  }
+
+  async function scrollToBottom(job?: AccountJob, live = false) {
     if (destroyed || (job && !jobLive(job))) return;
-    const token = ++bottomPinToken;
-    if (bottomPinRaf) {
-      cancelAnimationFrame(bottomPinRaf);
-      bottomPinRaf = 0;
-    }
+    bottomPinSuppressed = false;
+    const token = resetBottomPin(live);
     unreadFrom = null;
     revealState = null;
     await tick();
-    if (destroyed || token !== bottomPinToken || (job && !jobLive(job))) return;
+    if (token !== bottomPinToken) return;
+    renderTail = false;
+    if (destroyed || (job && !jobLive(job))) return;
     if (scroller) {
       winHeight = scroller.clientHeight || winHeight;
-      winTop = Math.max(0, layout.total - winHeight);
+      winTop = tailTop;
       flushSync();
       if (destroyed || token !== bottomPinToken || (job && !jobLive(job)) || !scroller) return;
 
@@ -5542,9 +6272,12 @@
           if (recordRowHeight(row, h)) changed = true;
         }
         pendingRowSizes.clear();
-        if (!changed) break;
-        rowHeightsRevision += 1;
-        winTop = Math.max(0, layout.total - (scroller.clientHeight || winHeight));
+        // The note and padding sit outside layout.total. Settle the actual
+        // window before scrolling so removing leading rows can't clamp scrollTop.
+        const bottom = Math.max(0, scroller.scrollHeight - (scroller.clientHeight || winHeight));
+        if (!changed && winTop === bottom) break;
+        if (changed) rowHeightsRevision += 1;
+        winTop = bottom;
         flushSync();
         if (destroyed || token !== bottomPinToken || (job && !jobLive(job)) || !scroller) return;
       }
@@ -5564,23 +6297,46 @@
   /** First index of the row that carries `id` (albums: any part, as in
    *  revealMessage), or -1 when it is not in the loaded page. */
   function rowIndexOf(id: number): number {
-    return items.findIndex((item) => item.key === id || item.parts.some((part) => part.id === id));
+    let low = 0;
+    let high = items.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const item = items[mid];
+      if (id < item.key) high = mid - 1;
+      else if (id > item.parts[item.parts.length - 1].id) low = mid + 1;
+      else return item.key === id || historyIndex(item.parts, id) >= 0 ? mid : -1;
+    }
+    return -1;
   }
 
   type ViewportAnchor = { id: number; offset: number };
 
-  function captureHeadAnchor(scroll: HTMLElement, merged: Message[]): ViewportAnchor | null {
-    const top = scroll.getBoundingClientRect().top + topInset;
-    const survivingIds = new Set(merged.map((message) => message.id));
+  // A day or unread divider can move to a different row on prepend. Anchor
+  // the message itself when it has a box, falling back to the row for services.
+  function messageTop(row: HTMLElement, rect: DOMRect): number {
+    const box = row.querySelector<HTMLElement>("[data-key]")?.getBoundingClientRect();
+    return box?.height ? box.top : rect.top;
+  }
+
+  function captureHeadAnchor(scroll: HTMLElement, merged: Message[], preferFrom?: number | null): ViewportAnchor | null {
+    const viewport = scroll.getBoundingClientRect();
+    const top = viewport.top + topInset;
+    const bottom = viewport.top + scroll.clientHeight - bottomInset;
+    let fallback: ViewportAnchor | null = null;
     for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
       const rect = row.getBoundingClientRect();
       if (rect.bottom <= top) continue;
-      if (rect.top >= top + scroll.clientHeight) break;
-      const item = items.find((item) => item.key === Number(row.dataset.rowKey));
-      const part = item?.parts.find((part) => survivingIds.has(part.id));
-      if (part) return { id: part.id, offset: rect.top - top };
+      if (rect.top >= bottom) break;
+      const item = items[rowIndexOf(Number(row.dataset.rowKey))];
+      const part = item?.parts.find((part) => historyIndex(merged, part.id) >= 0);
+      if (!part) continue;
+      const anchor = { id: part.id, offset: messageTop(row, rect) - top };
+      // A late row inside the incoming page may now be the first visible
+      // item. Keep the original page steady if it is still on screen.
+      if (preferFrom == null || part.id >= preferFrom) return anchor;
+      fallback ??= anchor;
     }
-    return null;
+    return fallback;
   }
 
   function restoreViewport(
@@ -5599,28 +6355,26 @@
     if (anchor && index >= 0) {
       const key = String(items[index].key);
       const viewportTop = scroll.getBoundingClientRect().top + topInset;
-      let changed = false;
-      // Seed the model from the rendered rows before syncing winTop. A large
-      // height change above the anchor can otherwise window it out again
-      // before the ResizeObserver has a chance to measure the new page.
-      for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
-        const rect = row.getBoundingClientRect();
-        if (recordRowHeight(row, rect.height)) changed = true;
-        if (row.dataset.rowKey === key) top = scroll.scrollTop + rect.top - viewportTop - anchor.offset;
-      }
-      if (changed) {
-        rowHeightsRevision += 1;
+      // Short rows bring more unmeasured rows above the anchor into view.
+      // Publish their heights and the matching window position together until
+      // the top spacer settles. Bound the work even for pathological layouts.
+      for (let pass = 0; pass < 6; pass++) {
+        const start = winStart;
+        let changed = false;
+        for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
+          const rect = row.getBoundingClientRect();
+          if (recordRowHeight(row, rect.height)) changed = true;
+          if (row.dataset.rowKey === key) top = scroll.scrollTop + messageTop(row, rect) - viewportTop - anchor.offset;
+        }
+        if (changed) rowHeightsRevision += 1;
+        if (top !== null) winTop = Math.max(0, top);
         flushSync();
         if (!jobLive(job) || scroll !== scroller) return false;
-        for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
-          if (row.dataset.rowKey === key) {
-            top = scroll.scrollTop + row.getBoundingClientRect().top - viewportTop - anchor.offset;
-            break;
-          }
-        }
+        if (winStart === start) break;
       }
     }
     setScrollTop(scroll, Math.max(0, top ?? previousTop));
+    if (top !== null) notifySmoothScrollShift(scroll, scroll.scrollTop - previousTop);
     syncScrollWindow(scroll);
     return top !== null;
   }
@@ -5634,20 +6388,14 @@
     clearRevealShowTimer();
     revealState = null;
     if (origin) {
-      bottomPinToken += 1;
-      if (bottomPinRaf) {
-        cancelAnimationFrame(bottomPinRaf);
-        bottomPinRaf = 0;
-      }
+      resetBottomPin();
       if (scroller && restoreViewport(scroller, origin.anchor, scroller.scrollTop, job)) return;
       if (jobLive(job)) await scrollToBottom(job);
       return;
     }
-    const hadUnseen = unseen > 0;
+    if (unseen > 0 && !reading && !readPending && !ghostRead) readPending = true;
     await scrollToBottom(job);
-    if (jobLive(job) && scroller && atBottom && hadUnseen && !ghostRead) {
-      void markRead();
-    }
+    if (jobLive(job)) void flushPendingRead();
   }
 
   /** The id of the first unread incoming row of `rows` (oldest first): the
@@ -5655,9 +6403,13 @@
    *  oldest — the message the divider is drawn before. */
   function unreadAnchorId(rows: Message[], unread: number): number | null {
     if (unread <= 0) return null;
-    const incoming = rows.filter((message) => !message.outgoing);
-    if (incoming.length === 0) return null;
-    return incoming[Math.max(0, incoming.length - unread)].id;
+    let first: number | null = null;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].outgoing) continue;
+      first = rows[i].id;
+      if (--unread === 0) break;
+    }
+    return first;
   }
 
   /** Re-bases the render window on the unread divider and scrolls there
@@ -5665,22 +6417,33 @@
    *  above the current window, where querySelector finds nothing. The model
    *  offset mounts it first, then the real element position refines it. */
   async function scrollToUnread(job: AccountJob) {
-    await tick();
-    if (destroyed || !jobLive(job) || !scroller) return;
-    const index = unreadFrom === null ? -1 : rowIndexOf(unreadFrom);
-    if (index < 0) return; // Not in the loaded page: keep the current position.
-    const offset = Math.max(0, layout.cum[index] - 12);
-    winTop = offset;
-    flushSync();
-    if (!jobLive(job) || !scroller) return;
-    // The divider's row may be positioned. Measure against the scroller
-    // viewport so the offset includes earlier rows and the day pill above it.
-    const divider = content?.querySelector(".unread-divider")?.getBoundingClientRect();
-    const top = divider && divider.height > 0
-      ? scroller.scrollTop + divider.top - scroller.getBoundingClientRect().top - scroller.clientTop - topInset - 12
-      : offset;
-    setScrollTop(scroller, Math.max(0, top));
-    syncScrollWindow(scroller);
+    if (destroyed || !jobLive(job)) return;
+    const seq = openSeq;
+    const token = resetBottomPin();
+    pendingUnreadScroll = true;
+    try {
+      await tick();
+      if (destroyed || token !== bottomPinToken || seq !== openSeq || !jobLive(job) || !scroller) return;
+      noteHeadScroll();
+      if (headScroll?.moved) return;
+      const index = unreadFrom === null ? -1 : rowIndexOf(unreadFrom);
+      if (index < 0) return; // Not in the loaded page: keep the current position.
+      const offset = Math.max(0, layout.cum[index] - 12);
+      winTop = offset;
+      flushSync();
+      if (destroyed || token !== bottomPinToken || seq !== openSeq || !jobLive(job) || !scroller) return;
+      // The divider's row may be positioned. Measure against the scroller
+      // viewport so the offset includes earlier rows and the day pill above it.
+      const divider = content?.querySelector(".unread-divider")?.getBoundingClientRect();
+      const top = divider && divider.height > 0
+        ? scroller.scrollTop + divider.top - scroller.getBoundingClientRect().top - scroller.clientTop - topInset - 12
+        : offset;
+      setScrollTop(scroller, Math.max(0, top));
+      pendingUnreadScroll = false;
+      syncScrollWindow(scroller);
+    } finally {
+      if (token === bottomPinToken) pendingUnreadScroll = false;
+    }
   }
 
   // An account switch unmounts this chat; in-flight async work must not keep
@@ -5688,9 +6451,15 @@
   let destroyed = false;
   onDestroy(() => {
     // A same-account chat close flushes synchronously. Logout/account switch
-    // invalidates draftJob first, so an unmount cannot resurrect a purged draft.
+    // invalidates mountJob first, so an unmount cannot resurrect a purged draft.
     flushDraft();
     destroyed = true;
+    messageSummaryCache.generation += 1;
+    messageSummaryCache.values.clear();
+    messageSummaryCache.pending.clear();
+    releaseChatPlayback(stopPanePlayback);
+    stopWatchingOverlay();
+    clearTranslationState();
     cancelAudioFade?.();
     cancelAudioFade = null;
     cancelAvatarHold();
@@ -5704,38 +6473,21 @@
       appliedRecordMute = false;
       void setRecordingAudioMute(false).catch(() => {});
     }
-    if (timelineHideTimer !== null) {
-      clearTimeout(timelineHideTimer);
-      timelineHideTimer = null;
-    }
-    if (scrollPauseTimer !== null) {
-      clearTimeout(scrollPauseTimer);
-      scrollPauseTimer = null;
-    }
+    timelineHideTimer.cancel();
+    scrollPauseTimer.cancel();
     scroller?.removeAttribute("data-scrolling");
     if (reactionBurstTimer !== null) {
       clearTimeout(reactionBurstTimer);
       reactionBurstTimer = null;
     }
-    for (const t of freshTimers.values()) clearTimeout(t);
-    freshTimers.clear();
-    for (const t of launchTimers) clearTimeout(t);
-    launchTimers.clear();
-    if (flashTimer !== null) {
-      clearTimeout(flashTimer);
-      flashTimer = null;
-    }
-    flashEl?.classList.remove("flash");
-    flashEl = null;
+    arrivals.clear();
+    clearMessageFlash();
     if (suppressClickTimer !== null) {
       clearTimeout(suppressClickTimer);
       suppressClickTimer = null;
     }
     suppressClick = false;
-    if (bottomPinRaf) {
-      cancelAnimationFrame(bottomPinRaf);
-      bottomPinRaf = 0;
-    }
+    resetBottomPin();
     // A drag in flight must not keep listening on a dead chat. The two
     // `{once}` listeners are removed too: removal without a matching add is
     // harmless, and the pending one would otherwise survive the unmount.
@@ -5762,6 +6514,10 @@
     gapBeforeIds.clear();
     gapFillInFlight.clear();
     messages = [];
+    renderCache.clear();
+    previousExactRows = undefined;
+    regexBatches.clear();
+    regexHiddenReasons.clear();
     quoteRows = new Map();
     quoteAuthors = new Map();
     quoteInFlight.clear();
@@ -5781,14 +6537,36 @@
     searchNextBeforeId = null;
     saves = {};
     richDocumentSaves.clear();
-    failedOutgoing = [];
     outgoingQueue = [];
     outboxLoad += 1;
+    outboxMutations.clear();
     uploads = [];
-    reactionVersions.clear();
-    editVersions.clear();
+    pendingReactions.clear();
+    pendingEditId = null;
+    markedVoiceReadIds.clear();
+    failedStreamKeys.clear();
+    roundDeviceTags = new Map();
+    translations.clear();
+    summaryRequested.clear();
+    messageSummaryCache.generation += 1;
+    messageSummaryCache.values.clear();
+    messageSummaryCache.pending.clear();
+    aiToolsOpen = false;
+    previewChoice = null;
+    savedPreviewChoice = null;
+    editPreviewChanged = false;
+    translatingIds.clear();
+    translateReqVersions.clear();
+    pollTranslations.clear();
+    translatingPollIds.clear();
+    pollTranslateReqVersions.clear();
+    autoTranslateTried.clear();
+    autoTranslationRequests.clear();
+    deletedDuringLoadIds.clear();
+    previewRevisions.clear();
     burning.clear();
-    liveEditedIds.clear();
+    pageChanges.clear();
+    headChanges = null;
     receiptsAsc = [];
     if (undoSendTimer !== null) {
       clearInterval(undoSendTimer);
@@ -5804,24 +6582,112 @@
     return !destroyed && accountJobIsCurrent(job);
   }
 
-  const draftJob = startAccountJob(accountSlot);
+  let mountJob = startAccountJob(accountSlot);
+
+  // Invalidation cancels older async work even when the backend rejects
+  // logout. Rebind the two panes in place so editor state survives the error.
+  export function resumeAfterFailedLogout() {
+    const next = startAccountJob(accountSlot);
+    if (!jobLive(next) || jobLive(mountJob)) return;
+    mountJob = next;
+    clearMediaReplacement();
+    quoteInFlight.clear();
+    quoteRefreshTick++;
+    untrack(() => checkRegexMessages(next, true));
+    chatTranslations.invalidatePending();
+    // Abandoned continuations cannot publish into this epoch or release IDs
+    // claimed by newer operations. Resync reads the committed state instead.
+    deletingIds = new Set();
+    burning.clear();
+    pendingReactions.clear();
+    pendingEditId = null;
+    sending = false;
+    p2pBusy = false;
+    pollBusy = false;
+    voting = {};
+    inlineBusyKey = null;
+    queueAction = null;
+    uploads = [];
+    stopAudioLoad();
+    markedVoiceReadIds.clear();
+    for (const [id, save] of Object.entries(saves)) {
+      if (save.busy) delete saves[Number(id)];
+    }
+    topicReadSent = 0;
+    deferredForException = false;
+    reading = false;
+    stopWatchingOverlay();
+    olderRequest = null;
+    loadingOlder = false;
+    gapFillInFlight.clear();
+    pendingPages = 0;
+    pageChanges.clear();
+    headChanges = null;
+    pinReturn = null;
+    revealState = null;
+    clearRevealShowTimer();
+    pinsDrawerLoading = false;
+    pinsDrawerLoadingMore = false;
+    if (searchOpen && (searchBusy || searchLoadingMore)) searchRestart++;
+    flushDraft();
+    open();
+    if (pinsDrawerOpen) void loadPinsDrawer(true);
+    void refreshOutgoingQueue(true);
+  }
   const composerDraft = $derived(editing ? savedDraft : draft);
+  type DraftSnapshot = { source: string; revision: number };
+
+  // The composer can switch to editing a message while a send is pending.
+  // Only consume the original draft, even if the edit has identical text.
+  function consumeDraft(snapshot: DraftSnapshot | null): boolean {
+    if (!snapshot || draftRevision !== snapshot.revision || composerDraft !== snapshot.source) return false;
+    if (editing) { savedDraft = ""; savedPreviewChoice = null; }
+    else { draft = ""; previewChoice = null; }
+    return true;
+  }
+
   let draftRevision = 0;
+  // Sending an unchanged restored draft takes ownership of its publication.
+  // Simply reopening a chat while another send is pending must not do so.
+  let submittedDraftRevision = -1;
+  // A send can finish after the keyed pane closes. Keep the identity of its
+  // final publication so Main can distinguish an equally worded newer draft.
+  let lastPublishedDraft: DraftUpdate | null = null;
+  function acceptClosedDraft(snapshot: DraftSnapshot | null) {
+    if (destroyed && snapshot && snapshot.revision === draftRevision &&
+        lastPublishedDraft?.text === snapshot.source && accountJobIsCurrent(mountJob)) {
+      onacceptdraft?.(lastPublishedDraft);
+    }
+  }
+
+  // Called if a pending send completes after this chat has already reopened.
+  export function clearRestoredDraft(update: DraftUpdate): boolean {
+    if (update.peerId !== peerId || update.slot !== accountSlot || (update.topicId ?? null) !== topicId) return true;
+    if (!jobLive(mountJob) || draftRevision > 1 || composerDraft !== update.text || pendingUndoDraft || sending) return false;
+    if (editing) { savedDraft = ""; savedPreviewChoice = null; }
+    else { draft = ""; previewChoice = null; }
+    return true;
+  }
+
   let draftPublishRevision = 0;
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
 
   function publishDraft(text: string, revision: number) {
-    if (destroyed || !accountJobIsCurrent(draftJob)) return;
-    const update = { slot: accountSlot, peerId, text, revision, ...(topicId === null ? {} : { topicId }) };
+    if (destroyed || !accountJobIsCurrent(mountJob)) return;
+    const update = { slot: accountSlot, peerId, text, revision, ...(topicId === null ? {} : { topicId }),
+      untouched: draftRevision <= 1 && text === initialDraft && submittedDraftRevision !== draftRevision };
+    lastPublishedDraft = update;
     // Main saves under update.slot/update.peerId: on a fast chat switch the
     // unmount flush lands after open() already moved its mutable fallbacks.
     ondraft(text, update);
   }
 
-  function flushDraft() {
+  export function flushDraft() {
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
-    publishDraft(mergeDrafts(pendingUndoDraft, composerDraft), ++draftPublishRevision);
+    const text = mergeDrafts(pendingUndoDraft, composerDraft);
+    if (!text && draftRevision <= 1) return;
+    publishDraft(text, ++draftPublishRevision);
   }
 
   $effect(() => {
@@ -5830,13 +6696,25 @@
     draftRevision += 1;
   });
 
+  // The local editor may mount before the cloud snapshot. Only hydrate an
+  // untouched, initially empty editor. A deliberate clear is an edit too.
+  $effect(() => {
+    const incoming = initialDraft;
+    if (!incoming) return;
+    untrack(() => {
+      if (draftRevision <= 1 && !draft && !editing && !undoSendJob && jobLive(mountJob)) {
+        draft = incoming;
+      }
+    });
+  });
+
   let draftEffectSeeded = false;
   $effect(() => {
     const text = mergeDrafts(pendingUndoDraft, composerDraft);
     const revision = ++draftPublishRevision;
     if (draftTimer !== null) clearTimeout(draftTimer);
     draftTimer = null;
-    if (destroyed || !accountJobIsCurrent(draftJob)) return;
+    if (destroyed || !accountJobIsCurrent(mountJob)) return;
     if (!draftEffectSeeded) {
       draftEffectSeeded = true;
       // Avoid overwriting a freshly hydrating cloud draft with an untouched empty mount state.
@@ -5853,38 +6731,120 @@
   // drop the row out from under the pending chip.
   let burning = new Set<number>();
 
-  async function markRead() {
-    const job = startAccountJob(accountSlot);
-    // Check immediately before the RPC: an await earlier in open() must not
-    // send a receipt after the window was hidden, Ghost Read enabled, or the account switched.
-    if (ghostRead || !jobLive(job) || document.visibilityState !== "visible" || !document.hasFocus()) return;
-    if (topicId !== null) {
-      const maxId = messages.reduce((maxId, message) => Math.max(maxId, message.id), 0);
-      if (maxId <= Math.max(topicReadSent, forumTopic?.readInboxMaxId ?? 0)) return;
-      topicReadSent = maxId;
-      try {
-        await forumApi.markRead(accountSlot, peerId, topicId, maxId);
-        if (jobLive(job)) onforumread?.(topicId, maxId);
-      } catch {
-        if (topicReadSent === maxId) topicReadSent = 0;
-      }
+  let reading = false;
+  let readPending = false;
+  let deferredForException = false;
+  let readGeneration = 0;
+  let privacyGeneration = 0;
+  $effect(() => {
+    if (ghostRead) {
+      privacyGeneration += 1;
+      if (reading) topicReadSent = 0;
+    }
+  });
+
+  // The local store only has an all-or-nothing counter. A partial or failed
+  // history, a hidden pane and a jump to an older post cannot clear it.
+  let localReadSent = 0;
+  $effect(() => {
+    if (!localChannel || scopeUnread <= 0 || loading || readBlocked || masked || !atBottom || pinReturn || !scroller) return;
+    void winTop;
+    void overlayRevision;
+    const latest = messages.at(-1)?.id ?? 0;
+    if (latest < dialog.lastId || latest <= localReadSent || !visibleTail(true)) return;
+    const job = mountJob;
+    const current = dialog;
+    const slot = accountSlot;
+    const notify = onlocalchannelchange;
+    localReadSent = latest;
+    void api.markLocalChannelRead(current.id, slot).then(() => {
+      if (accountJobIsCurrent(job)) notify?.(current, slot, "read");
+    }, () => {
+      if (jobLive(job) && localReadSent === latest) localReadSent = 0;
+    });
+  });
+
+  function markRead() {
+    if (localChannel) return;
+    readGeneration += 1;
+    if (!jobLive(mountJob)) return;
+    if (ghostRead) {
+      deferredForException = true;
       return;
     }
+    deferredForException = false;
+    readPending = true;
+    void flushPendingRead();
+  }
+
+  // mark_read clears the entire peer. Waiting for the tail prevents a jump
+  // to the first unread divider from acknowledging newer, offscreen pages.
+  async function flushPendingRead() {
+    if (!readPending || localChannel || reading || ghostRead || !visibleTail(true)) return;
+    stopWatchingOverlay();
+    const job = mountJob;
+    const generation = readGeneration;
+    const permission = privacyGeneration;
+    const stillAllowed = () => jobLive(job) && !ghostRead && permission === privacyGeneration;
+    const maxId = messages.at(-1)?.id ?? 0;
+    readPending = false;
+    if (topicId !== null && maxId <= Math.max(topicReadSent, forumTopic?.readInboxMaxId ?? 0)) return;
+    reading = true;
     try {
-      await api.markRead(peerId, accountSlot);
-      if (!jobLive(job)) return;
-      onread(peerId);
+      if (topicId !== null) {
+        topicReadSent = maxId;
+        await forumApi.markRead(accountSlot, peerId, topicId, maxId);
+        if (stillAllowed()) onforumread?.(topicId, maxId);
+      } else {
+        await api.markRead(peerId, accountSlot);
+        // A late completion cannot clear a newer incoming or server count.
+        if (stillAllowed() && generation === readGeneration) onread(peerId);
+      }
     } catch {
-      // Not worth interrupting the user: the next open tries again.
+      if (topicId !== null && jobLive(job)) topicReadSent = 0;
+      // No immediate retry while offline. Another incoming or open can retry.
+    } finally {
+      if (jobLive(job)) {
+        reading = false;
+        if (readPending) void flushPendingRead();
+      }
     }
   }
 
-  async function loadHistoryPage(beforeId: number | null) {
-    if (topicId === null) {
-      const rows = await api.history(peerId, beforeId, PAGE, accountSlot);
-      return { messages: rows, nextBeforeId: rows.length < PAGE ? null : rows.at(-1)?.id ?? null };
+  async function loadHistoryPage(beforeId: number | null, isCurrent: () => boolean, stopAt = 0, forceFresh = false) {
+    // An entire page can disappear while in flight. An empty viewport cannot
+    // generate another scroll, so follow advancing cursors past hidden rows.
+    let serverHeadId: number | null = null;
+    for (;;) {
+      const page = await revocablePromise(topicId === null
+        ? runHistoryPageFlight(
+            {
+              slot: accountSlot,
+              generation: startAccountJob(accountSlot).epoch,
+              peerId,
+              beforeId,
+              limit: PAGE,
+              topicId: null,
+              forceFresh,
+            },
+            () => api.historyPage(peerId, beforeId, PAGE, accountSlot),
+          )
+        : forumApi.history(accountSlot, peerId, topicId, PAGE, beforeId));
+      forceFresh = false;
+      if (page.messages.length && isCurrent()) chatHistoryChanged(accountSlot, peerId);
+      // Keep the first server boundary, even if only a later page has visible
+      // messages. Older builds and topic pages expose only the displayed rows.
+      const head = "serverHeadId" in page ? page.serverHeadId : page.messages[0]?.id;
+      if (typeof head === "number") serverHeadId ??= head;
+      const next = page.nextBeforeId;
+      const done = next === null || next <= 0 || (beforeId !== null && next >= beforeId);
+      // The gap can widen during this request. Return the advancing cursor
+      // even when it crossed the original boundary, so the caller can recheck.
+      if (done || next <= stopAt || !isCurrent() || page.messages.some((row) => row.deleted || !deletedDuringLoadIds.has(row.id))) {
+        return { messages: page.messages, nextBeforeId: done ? null : next, serverHeadId };
+      }
+      beforeId = next;
     }
-    return forumApi.history(accountSlot, peerId, topicId, PAGE, beforeId);
   }
 
   function applyOpenSettings(prefs: AppSettings) {
@@ -5892,8 +6852,9 @@
     if (eff) {
       saveDeleted = eff.saveDeleted;
       saveTtl = eff.saveTtl;
-      ghostRead = eff.ghostRead;
+      ghostProfile = eff.ghostRead;
     }
+    ghostReadOnVoice = prefs.ghostReadOnVoice;
     stripOnPaste = prefs.stripTrackingOnPaste;
     dateOfForwardedMsg = prefs.dateOfForwardedMsg;
     showResultsBeforeVoting = prefs.showResultsBeforeVoting;
@@ -5933,15 +6894,18 @@
     const seq = ++openSeq;
     closeMenuForOwner(menuOwner);
     const job = startAccountJob(accountSlot);
-    if (!jobLive(job)) return;
+    const isCurrent = () => seq === openSeq && jobLive(job);
+    if (!isCurrent()) return;
+    const resync = !loading && messages.length > 0;
+    headChanges ??= new Map();
     floodRetryUsed = false;
     clearFloodRetryTimer();
     loadPinned(job);
-    if (!jobLive(job)) return;
-    api.allowedReactions(peerId, accountSlot).then(
-      revocable((list) => {
-        if (jobLive(job)) allowed = list;
-      }),
+    if (!isCurrent()) return;
+    revocablePromise(api.allowedReactions(peerId, accountSlot)).then(
+      (list) => {
+        if (isCurrent()) allowed = list;
+      },
       () => {},
     );
     // Ticks are drawn in user and group chats; chat_receipts is a local
@@ -5949,137 +6913,167 @@
     // can seed the watermark without waiting for a live event.
     approxActivity = null;
     approxFetchKey = "";
-    channelJoinBusy = false;
-    localChannelBusy = false;
-    if (topicId === null && (dialog.kind === "user" || dialog.kind === "group") && jobLive(job)) {
-      api.chatReceipts(peerId, 500, accountSlot).then(
-        revocable((list) => {
-          if (!jobLive(job) || !Array.isArray(list) || list.length === 0) return;
+    if (!resync) channelJoinBusy = localChannelBusy = false;
+    if (topicId === null && (dialog.kind === "user" || dialog.kind === "group") && isCurrent()) {
+      // Live receipts advance past the largest known ID. Preserve this tail
+      // across overlapping reads without keeping a second copy of the index.
+      const start = receiptLoadStart ??= receiptsAsc.length;
+      revocablePromise(api.chatReceipts(peerId, 500, accountSlot)).then(
+        (list) => {
+          if (!isCurrent()) return;
+          receiptLoadStart = null;
+          if (!Array.isArray(list) || list.length === 0) return;
           readAt ??= list[0]?.at ?? null;
-          readBox = Math.max(readBox, list[0]?.maxId ?? 0);
+          if (receiptsAsc.length > start) {
+            list = list.concat(receiptsAsc.slice(start).map(({ maxId, minAt }) => ({ maxId, at: minAt })));
+          }
           receiptsAsc = buildReceiptsAsc(list);
-        }),
-        () => {},
+          readBox = Math.max(readBox, receiptsAsc.at(-1)?.maxId ?? 0);
+        },
+        () => { if (isCurrent()) receiptLoadStart = null; },
       );
     }
-    if (dialog.kind === "channel" && jobLive(job)) {
-      api.channelStatus(peerId, accountSlot).then(
-        revocable((status) => {
-          if (jobLive(job) && status) channelStatus = status;
-        }),
+    if (dialog.kind === "channel" && isCurrent() && !channelBusy) {
+      const before = channelStatus;
+      revocablePromise(api.channelStatus(peerId, accountSlot)).then(
+        (status) => {
+          if (isCurrent() && status && channelStatus === before && !channelBusy) channelStatus = status;
+        },
         () => {},
       );
     }
 
     const loadFresh = () => {
-      if (!jobLive(job) || seq !== openSeq) return;
+      if (!isCurrent()) return;
       clearFloodRetryTimer();
-      liveEditedIds = new Set();
-      deletedDuringLoadIds.clear();
-      headRefreshPending = true;
-      if (scroller && messages.length > 0) headScroll = { top: scroller.scrollTop, moved: false };
-      loadHistoryPage(null).then(
-        revocable((page) => {
-          if (!jobLive(job)) return;
+      headChanges ??= new Map();
+      if (scroller && messages.length > 0) headScroll = { top: scroller.scrollTop, moved: resync && !atBottom };
+      revocablePromise(loadHistoryPage(null, isCurrent, 0, resync || seq > 1)).then(
+        (page) => {
+          if (!isCurrent()) return;
           try {
             const fresh = page.messages.reverse();
             noteHeadScroll();
             const scroll = headScroll?.moved ? scroller : undefined;
+            // A cache correction due next frame must not overwrite the fresh
+            // unread divider or a position the reader chose in the meantime.
+            resetBottomPin();
             headScroll = null;
             if (scroll) {
               // The network can resolve before the scroll event's animation frame.
               // Mount the rows at the live position before choosing the anchor.
               syncScrollWindow(scroll);
               flushSync();
-              if (!jobLive(job)) return;
+              if (!isCurrent()) return;
             }
             const previousTop = scroll?.scrollTop ?? 0;
-            const merged = mergeHistoryPage(messages, fresh, liveEditedIds, deletedDuringLoadIds);
+            const cursor = page.nextBeforeId;
+            const keepCursor = resync && messages.length > 0 && (fresh.length === 0 ||
+              (historyHeadId !== null && cursor !== null &&
+                (reachedStart || (historyBeforeId !== null && historyBeforeId < cursor))));
+            // An isolated delivery, even one from before resync, does not
+            // certify the range between it and the last contiguous head.
+            if (keepCursor && cursor !== null && historyHeadId !== null) {
+              rememberHistoryGap(cursor, historyHeadId);
+            }
+            // A full page of retained copies can displace every server row.
+            // Its raw head is still below the cursor and has yet to be paged in.
+            if (cursor === null || page.serverHeadId === null || cursor <= page.serverHeadId) {
+              historyHeadId = page.serverHeadId;
+            }
+            const merged = mergeHead(fresh, resync);
+            prepareDerivedHead(merged);
             const anchor = scroll ? captureHeadAnchor(scroll, merged) : null;
             messages = merged;
-            headRefreshPending = false;
-            topicNextBeforeId = page.nextBeforeId;
-            reachedStart = page.nextBeforeId === null;
-            unreadFrom = unreadAnchorId(messages, scopeUnread);
+            headChanges = null;
+            pruneMetadataToLiveMessages(merged);
+            if (!keepCursor) {
+              historyBeforeId = page.nextBeforeId;
+              reachedStart = page.nextBeforeId === null;
+            }
+            if (!resync) unreadFrom = unreadAnchorId(messages, scopeUnread);
             const finishFresh = () => {
-              if (!jobLive(job)) return;
-              if (scopeUnread > 0 && !ghostRead) markRead();
+              if (!isCurrent()) return;
               headScroll = null;
               loading = false;
+              if (!resync && scopeUnread > 0) markRead();
+              void fillShortViewport(isCurrent);
             };
             if (scroll) {
               restoreViewport(scroll, anchor, previousTop, job);
               finishFresh();
             } else {
-              const scrolled = unreadFrom !== null ? scrollToUnread(job) : scrollToBottom(job);
-              scrolled.then(revocable(finishFresh), revocable(finishFresh));
+              const scrolled = !resync && unreadFrom !== null ? scrollToUnread(job) : scrollToBottom(job);
+              revocablePromise(scrolled).then(finishFresh, finishFresh);
             }
           } catch (err) {
-            if (jobLive(job)) {
+            if (isCurrent()) {
+              headChanges = null;
               error = describeError(err);
               headScroll = null;
               loading = false;
             }
           }
-        }),
-        revocable((err) => {
-          if (!jobLive(job)) return;
+        },
+        (err) => {
+          if (!isCurrent()) return;
           headScroll = null;
           const waitSec = floodWaitSecondsFromError(err);
           if (!floodRetryUsed && waitSec > 0 && (messages.length > 0 || waitSec <= 30)) {
             floodRetryUsed = true;
-            headRefreshPending = false;
+            headChanges = null;
             if (messages.length > 0) loading = false;
             floodRetryTimer = setTimeout(() => {
               floodRetryTimer = null;
-              if (jobLive(job)) loadFresh();
+              if (isCurrent()) loadFresh();
             }, (waitSec + 1) * 1000);
             return;
           }
           error = describeError(err);
-          headRefreshPending = false;
+          headChanges = null;
           loading = false;
-        }),
+        },
       );
     };
 
     const loadCached = () => {
-      if (!jobLive(job) || seq !== openSeq) return;
-      api.cachedHistory(peerId, null, PAGE, accountSlot, topicId).then(
-        revocable((cached) => {
-          if (!jobLive(job)) return;
+      if (!isCurrent()) return;
+      revocablePromise(api.cachedHistory(peerId, null, PAGE, accountSlot, topicId)).then(
+        (cached) => {
+          if (!isCurrent()) return;
           try {
             const cachedRows = cached.reverse();
             if (cachedRows.length > 0) {
-              messages = messages.length > 0 ? mergeHistoryPage(messages, cachedRows, liveEditedIds, deletedDuringLoadIds) : cachedRows;
+              const merged = mergeHead(cachedRows);
+              prepareDerivedHead(merged);
+              messages = merged;
               // With unread messages the first painted frame must already sit on the
               // divider: jumping to the bottom here made the view hop once the fresh
               // page landed (and left the divider row outside the render window).
               unreadFrom = unreadAnchorId(messages, scopeUnread);
               const positioned = unreadFrom !== null ? scrollToUnread(job) : scrollToBottom(job);
-              positioned.then(
-                revocable(() => {
-                  if (jobLive(job) && headScroll && !headScroll.moved && scroller) {
-                    headScroll.top = scroller.scrollTop;
-                  }
-                }),
-              );
+              revocablePromise(positioned).then(() => {
+                if (isCurrent() && headScroll && !headScroll.moved && scroller) {
+                  headScroll.top = scroller.scrollTop;
+                }
+              });
             }
           } catch {
             // The cache is best-effort; the network load reports errors.
           }
           loadFresh();
-        }),
-        revocable(() => {
+        },
+        () => {
           // The cache is only a head start; the network load reports errors.
           loadFresh();
-        }),
+        },
       );
     };
 
     const startInitialLoad = () => {
-      if (!jobLive(job)) return;
-      loadCached();
+      if (!isCurrent()) return;
+      if (resync) loadFresh();
+      else loadCached();
     };
 
     // Live settings arrive as a prop; the null snapshot (tests, Main still
@@ -6089,114 +7083,192 @@
       startInitialLoad();
       return;
     }
-    api.getSettings().then(
-      revocable((prefs) => {
-        if (!jobLive(job)) return;
+    revocablePromise(api.getSettings()).then(
+      (prefs) => {
+        if (!isCurrent()) return;
         applyOpenSettings(appSettings ?? prefs);
         startInitialLoad();
-      }),
-      revocable(() => {
+      },
+      () => {
         // Off is the safe fallback: a deleted row disappears as in plain Telegram.
         startInitialLoad();
-      }),
+      },
     );
   }
 
-  // A message to show from the global search, now or once history is in.
+  // Tracking the reveal's own layout or message reads would restart it on scroll.
   $effect(() => {
-    if (jumpTo === null || loading) return;
-    const target = jumpTo;
-    revealMessage(target)
+    const request = jumpTo;
+    if (!request || loading) return;
+    let live = true;
+    untrack(() => revealMessage(request.messageId))
       .catch((err) => {
-        if (!destroyed) showToast(describeError(err));
+        if (live && !destroyed && jumpTo === request) showToast(describeError(err));
       })
       .finally(() => {
-        if (!destroyed && jumpTo === target) onjumped();
+        if (live && !destroyed && jumpTo === request) onjumped(request);
       });
+    return () => { live = false; };
   });
 
   let olderRequest: Promise<void> | null = null;
-  const gapBeforeIds = new Set<number>();
-  const gapFillInFlight = new Set<number>();
+  // Server cursor -> highest confirmed id on the older side of each gap.
+  const gapBeforeIds = new Map<number, number>();
+  const gapFillInFlight = new Map<number, Promise<void>>();
   const deletedDuringLoadIds = new Set<number>();
+  // Non-head requests can overlap and outlive the head refresh.
+  const pageChanges = new Map<number, HeadChange>();
+  let pendingPages = 0;
+  let pageGeneration = 0;
 
-  async function fillHistoryGap(gapId: number) {
-    if (gapFillInFlight.has(gapId) || !gapBeforeIds.has(gapId)) return;
+  function finishHistoryPage(job: AccountJob) {
+    if (jobLive(job) && --pendingPages === 0) pageChanges.clear();
+  }
+
+  function visibleHistoryPage(rows: Message[]): Message[] {
+    const visible: Message[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (!row.deleted && deletedDuringLoadIds.has(row.id)) continue;
+      const pending = pageChanges.get(row.id);
+      const head = headChanges?.get(row.id);
+      const change = head && pending ? { ...head, ...pending, deletedAt: pending.deletedAt ?? head.deletedAt } : pending ?? head;
+      visible.push(applyHistoryChange(row, change));
+    }
+    return visible;
+  }
+
+  function mergeOlderRows(page: Message[]): Message[] {
+    // A delayed live row or a concurrent around request may already occupy a
+    // position inside this page. Never replace newer live data with a snapshot.
+    const seen = new Set<number>();
+    const extra = page.filter((m) => {
+      if (seen.has(m.id) || historyIndex(messages, m.id) >= 0) return false;
+      seen.add(m.id);
+      return true;
+    });
+    if (!extra.length) return messages;
+    const merged = extra.concat(messages);
+    if (messages.length && extra[extra.length - 1].id > messages[0].id) merged.sort((a, b) => a.id - b.id);
+    return merged;
+  }
+
+  function insertHistoryRows(page: Message[], job: AccountJob, prependBefore?: number | null) {
+    const scroll = scroller;
+    if (!scroll || !page.length) return;
+    syncScrollWindow(scroll);
+    flushSync();
+    if (!jobLive(job) || scroll !== scroller) return;
+    const merged = mergeOlderRows(page);
+    if (merged === messages) return;
+    const before = scroll.scrollHeight - scroll.scrollTop;
+    const anchor = captureHeadAnchor(scroll, merged, prependBefore);
+    messages = merged;
+    if (anchor) {
+      restoreViewport(scroll, anchor, scroll.scrollTop, job);
+    } else if (prependBefore !== undefined) {
+      cancelPendingRowFlush();
+      flushSync();
+      if (!jobLive(job) || scroll !== scroller) return;
+      setScrollTop(scroll, Math.max(0, scroll.scrollHeight - before));
+      syncScrollWindow(scroll);
+    }
+  }
+
+  function rememberHistoryGap(cursor: number, stopAt: number) {
+    // Repeated heads and independent gaps can converge on the same cursor.
+    // Keep the entire outstanding range, including the older part.
+    if (cursor > stopAt) gapBeforeIds.set(cursor, Math.min(stopAt, gapBeforeIds.get(cursor) ?? stopAt));
+  }
+
+  function fillHistoryGap(gapId: number): Promise<void> {
+    const pending = gapFillInFlight.get(gapId);
+    if (pending) return pending;
+    const stopAt = gapBeforeIds.get(gapId);
     const job = startAccountJob(accountSlot);
-    if (destroyed || !jobLive(job)) return;
-    gapFillInFlight.add(gapId);
+    if (stopAt === undefined || !jobLive(job)) return Promise.resolve();
+    const request = requestHistoryGap(gapId, stopAt, job);
+    gapFillInFlight.set(gapId, request);
+    return request;
+  }
+
+  async function requestHistoryGap(gapId: number, stopAt: number, job: AccountJob) {
+    pendingPages++;
     try {
-      const result = await revocablePromise(loadHistoryPage(gapId));
-      const page = result.messages.reverse().filter((m) => !deletedDuringLoadIds.has(m.id));
-      if (destroyed || !jobLive(job)) return;
+      let generation: number;
+      let result: Awaited<ReturnType<typeof loadHistoryPage>>;
+      do {
+        generation = pageGeneration;
+        result = await loadHistoryPage(gapId, () => jobLive(job), stopAt);
+        if (!jobLive(job)) return;
+      } while (generation !== pageGeneration);
+      const page = visibleHistoryPage(result.messages);
+      const currentStop = gapBeforeIds.get(gapId) ?? stopAt;
       gapBeforeIds.delete(gapId);
-      if (page.length === 0) return;
-      const minLoaded = page[0].id;
-      let olderExisting: Message | undefined;
-      for (let idx = messages.length - 1; idx >= 0; idx--) {
-        if (messages[idx].id < gapId) {
-          olderExisting = messages[idx];
-          break;
-        }
-      }
-      const overlapped =
-        result.nextBeforeId === null ||
-        (olderExisting !== undefined && minLoaded <= olderExisting.id);
-      if (!overlapped) {
-        gapBeforeIds.add(minLoaded);
-      }
-      const mergedMap = new Map<number, Message>();
-      for (const m of messages) mergedMap.set(m.id, m);
-      for (const m of page) {
-        const prev = mergedMap.get(m.id);
-        mergedMap.set(m.id, prev ? mergeEditedMessage(prev, m) : m);
-      }
-      messages = [...mergedMap.values()].sort((a, b) => a.id - b.id);
+      if (result.nextBeforeId !== null) rememberHistoryGap(result.nextBeforeId, currentStop);
+      insertHistoryRows(page, job);
     } catch {
       // Leave gapId tracked so a later scroll can retry.
     } finally {
-      gapFillInFlight.delete(gapId);
+      finishHistoryPage(job);
+      if (jobLive(job)) gapFillInFlight.delete(gapId);
+    }
+  }
+
+  async function fillShortViewport(isCurrent: () => boolean) {
+    // A filtered page can fit the viewport without triggering a scroll event.
+    // Fetch only until it overflows, the cursor stops, or the chat changes.
+    try {
+      await tick();
+      while (isCurrent() && scroller && scroller.clientHeight > 0 && scroller.scrollHeight <= scroller.clientHeight) {
+        const gap = gapBeforeIds.keys().next().value;
+        if (gap !== undefined) {
+          await fillHistoryGap(gap);
+          if (gapBeforeIds.has(gap)) break;
+        } else {
+          const previousCursor: number | null = historyBeforeId;
+          if (reachedStart || previousCursor === null) break;
+          await loadOlder();
+          if (historyBeforeId === previousCursor) break;
+        }
+        await tick();
+      }
+    } catch (err) {
+      if (isCurrent()) error = describeError(err);
     }
   }
 
   function loadOlder(): Promise<void> {
     if (olderRequest) return olderRequest;
     const job = startAccountJob(accountSlot);
-    if (loading || loadingOlder || reachedStart || (messages.length === 0 && topicNextBeforeId === null) || !scroller || !jobLive(job)) {
+    if (loading || loadingOlder || reachedStart || (messages.length === 0 && historyBeforeId === null) || !scroller || !jobLive(job)) {
       return Promise.resolve();
     }
     loadingOlder = true;
     error = "";
     olderRequest = (async () => {
+      pendingPages++;
       try {
-        const beforeId = topicId === null ? (messages[0]?.id ?? null) : topicNextBeforeId;
-        const page = await revocablePromise(loadHistoryPage(beforeId));
-        const older = page.messages.reverse().filter((m) => !deletedDuringLoadIds.has(m.id));
-        if (!jobLive(job)) return;
-        topicNextBeforeId = page.nextBeforeId;
-        reachedStart = page.nextBeforeId === null;
-        if (older.length > 0) {
-          // Keep the message under the user's eyes where it was and de-dupe
-          // any live row that arrived while this page was in flight.
-          const present = new Set(messages.map((message) => message.id));
-          const scroll = scroller;
-          const before = scroll.scrollHeight - scroll.scrollTop;
-          const merged = [...older.filter((message) => !present.has(message.id)), ...messages];
-          const anchor = captureHeadAnchor(scroll, merged);
-          cancelPendingRowFlush();
-          messages = merged;
-          if (anchor) {
-            restoreViewport(scroll, anchor, scroll.scrollTop, job);
-          } else {
-            flushSync();
-            if (!jobLive(job) || scroll !== scroller) return;
-            setScrollTop(scroll, Math.max(0, scroll.scrollHeight - before));
-            syncScrollWindow(scroll);
-          }
+        const beforeId = historyBeforeId ?? messages[0]?.id ?? null;
+        let generation: number;
+        let page: Awaited<ReturnType<typeof loadHistoryPage>>;
+        do {
+          generation = pageGeneration;
+          page = await loadHistoryPage(beforeId, () => jobLive(job));
+          if (!jobLive(job)) return;
+        } while (generation !== pageGeneration);
+        const older = visibleHistoryPage(page.messages);
+        if (historyBeforeId === beforeId || (historyBeforeId === null && !reachedStart)) {
+          historyBeforeId = page.nextBeforeId;
+          reachedStart = page.nextBeforeId === null;
         }
+        insertHistoryRows(older, job, beforeId);
       } finally {
-        olderRequest = null;
-        if (jobLive(job)) loadingOlder = false;
+        finishHistoryPage(job);
+        if (jobLive(job)) {
+          olderRequest = null;
+          loadingOlder = false;
+        }
       }
     })();
     return olderRequest;
@@ -6206,18 +7278,16 @@
   let headerCollapsed = $state(false);
   let timelineVisible = $state(false);
   let timelineRatio = $state(1);
-  let timelineHideTimer: ReturnType<typeof setTimeout> | null = null;
+  const timelineHideTimer = createIdleTimer(1400, () => { timelineVisible = false; });
 
+  const timelineDialogId = $derived(dialog.id);
   $effect(() => {
-    void dialog.id;
+    void timelineDialogId;
     headerScrolled = false;
     headerCollapsed = false;
     timelineVisible = false;
     timelineRatio = 1;
-    if (timelineHideTimer !== null) {
-      clearTimeout(timelineHideTimer);
-      timelineHideTimer = null;
-    }
+    timelineHideTimer.cancel();
   });
 
   $effect(() => {
@@ -6228,79 +7298,83 @@
 
   function scrubToItemIndex(idx: number) {
     if (!scroller || items.length === 0) return;
+    resetBottomPin();
     const clamped = Math.max(0, Math.min(items.length - 1, idx));
-    const top = layout.cum[clamped] ?? 0;
-    setScrollTop(scroller, top);
-    syncScrollWindow(scroller);
     const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const ratio =
+      clamped === items.length - 1
+        ? 1
+        : layout.total > 0
+          ? (layout.cum[clamped] ?? 0) / layout.total
+          : 0;
+    setScrollTop(scroller, ratio * maxScrollTop);
+    syncScrollWindow(scroller);
     timelineRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, scroller.scrollTop / maxScrollTop)) : 1;
     if (prefs.chatTimelineScrubber && items.length >= 25) {
       timelineVisible = true;
-      if (timelineHideTimer !== null) clearTimeout(timelineHideTimer);
-      timelineHideTimer = setTimeout(() => {
-        timelineHideTimer = null;
-        timelineVisible = false;
-      }, 1400);
+      timelineHideTimer.schedule();
     }
   }
 
   let lastGapScrollTop = 0;
   let pendingBottomPin = false;
+  const bottomPinTimer = createIdleTimer(140, () => {
+    if (pendingBottomPin && pinnedToBottom && !bottomPinSuppressed && scroller && scroller.scrollHeight > scroller.clientHeight) {
+      pendingBottomPin = false;
+      setScrollTop(scroller, scroller.scrollHeight);
+      winTop = scroller.scrollTop;
+    }
+  });
   function onscroll() {
     if (!scroller) return;
-    if (scrollIdleTimer !== null) clearTimeout(scrollIdleTimer);
-    scrollIdleTimer = setTimeout(() => {
-      scrollIdleTimer = null;
-      if (pendingBottomPin && atBottom && scroller && scroller.scrollHeight > scroller.clientHeight) {
-        pendingBottomPin = false;
-        setScrollTop(scroller, scroller.scrollHeight);
-        winTop = scroller.scrollTop;
-      }
-    }, 140);
-    const curScrollTop = scroller.scrollTop;
+    bottomPinTimer.schedule();
+    const { scrollTop: curScrollTop, scrollHeight, clientHeight } = scroller;
     const prevGapScrollTop = lastGapScrollTop;
     const scrolledDown = curScrollTop > prevGapScrollTop && curScrollTop > 0;
     const scrolledUp = prevGapScrollTop > 0 && curScrollTop < prevGapScrollTop;
-    if (scrolledUp) pendingBottomPin = false;
+    const distFromBottom = Math.max(0, scrollHeight - clientHeight - curScrollTop);
+    if (scrolledUp) {
+      bottomPinSuppressed = true;
+      pendingBottomPin = false;
+      pinnedToBottom = false;
+    }
     lastGapScrollTop = curScrollTop;
-    const distFromBottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
-    headerScrolled =
-      scroller.scrollHeight > scroller.clientHeight + 24 &&
-      (distFromBottom > 36 || scroller.scrollTop > 24);
+    headerScrolled = scrollHeight > clientHeight + 24 && (distFromBottom > 36 || curScrollTop > 24);
     if (prefs.collapseHeaderOnScroll && !selecting && !searchOpen) {
-      if (!scrolledDown && distFromBottom > 260 && curScrollTop > 120) {
+      if (scrolledUp && distFromBottom > 260 && curScrollTop > 120) {
         headerCollapsed = true;
       } else if (scrolledDown || distFromBottom < 120) {
         headerCollapsed = false;
       }
     }
     if (prefs.chatTimelineScrubber && items.length >= 25) {
-      const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
       const nextRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, curScrollTop / maxScrollTop)) : 1;
       if (Math.abs(nextRatio - timelineRatio) >= 0.004) {
         timelineRatio = nextRatio;
       }
       if (!timelineVisible) timelineVisible = true;
-      if (timelineHideTimer !== null) clearTimeout(timelineHideTimer);
-      timelineHideTimer = setTimeout(() => {
-        timelineHideTimer = null;
-        timelineVisible = false;
-      }, 1400);
+      timelineHideTimer.schedule();
     } else if (timelineVisible) {
       timelineVisible = false;
+      timelineHideTimer.cancel();
     }
-    syncScrollWindow(scroller);
+    applyScrollWindow(curScrollTop, clientHeight, scrollHeight);
     showFloatingDay();
-    if (scroller.scrollTop < LOAD_MARGIN) {
+    if (curScrollTop < LOAD_MARGIN) {
+      const job = mountJob;
       loadOlder().catch((err) => {
-        if (!destroyed) error = describeError(err);
+        if (jobLive(job)) error = describeError(err);
       });
     }
-    if ((scrolledDown || scrolledUp) && gapBeforeIds.size > 0 && windowed.list.length > 0) {
-      const firstId = windowed.list[0].first.id;
-      const lastItem = windowed.list[windowed.list.length - 1];
+    if ((scrolledDown || scrolledUp) && gapBeforeIds.size > 0 && visibleRows.length > 0) {
+      // The cursor can itself be hidden. Include the interval between the
+      // first mounted row and its predecessor when deciding to fill a gap.
+      const previous = items[winStart - 1];
+      const firstId = previous ? (previous.parts.at(-1)?.id ?? previous.first.id) + 1 : 0;
+      const lastItem = visibleRows[visibleRows.length - 1];
       const lastId = lastItem.parts[lastItem.parts.length - 1]?.id ?? lastItem.first.id;
-      for (const gapId of gapBeforeIds) {
+      for (const gapId of gapBeforeIds.keys()) {
         if (gapId >= firstId && gapId <= lastId) {
           void fillHistoryGap(gapId);
           break;
@@ -6310,21 +7384,36 @@
   }
 
   let scrollRaf = 0;
-  let scrollPauseTimer: ReturnType<typeof setTimeout> | null = null;
+  const scrollPauseTimer = createIdleTimer(160, () => scroller?.removeAttribute("data-scrolling"));
+  function releaseBottomPinOnScroll() {
+    // Immediately drop bottom pin if the user moved upward before any queued
+    // ResizeObserver flush runs, so measurement flushing never drags them back down.
+    if (scroller && scroller.scrollTop < winTop) {
+      // A queued second pass must yield to a real scroll before the next frame.
+      resetBottomPin();
+      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= BOTTOM_MARGIN) atBottom = false;
+    }
+  }
+
   function scheduleScroll() {
     noteHeadScroll();
+    releaseBottomPinOnScroll();
+    if (pendingUnreadScroll && scroller && scroller.scrollTop !== winTop) {
+      resetBottomPin();
+    }
+    // A scrollbar jump can leave the entire mounted range behind. Publish the
+    // new window before the next frame, even when a scroll callback is queued.
+    // Keep ordinary scrolling, read receipts and pagination batched in rAF.
+    if (scroller && Math.abs(scroller.scrollTop - winTop) > OVERSCAN_PX) {
+      winTop = scroller.scrollTop;
+    }
     if (prefs.pauseAnimationsOnScroll && scroller) {
       if (!scroller.hasAttribute("data-scrolling")) {
         scroller.setAttribute("data-scrolling", "1");
       }
-      if (scrollPauseTimer !== null) clearTimeout(scrollPauseTimer);
-      scrollPauseTimer = setTimeout(() => {
-        scrollPauseTimer = null;
-        scroller?.removeAttribute("data-scrolling");
-      }, 160);
-    } else if (scrollPauseTimer !== null) {
-      clearTimeout(scrollPauseTimer);
-      scrollPauseTimer = null;
+      scrollPauseTimer.schedule();
+    } else if (scrollPauseTimer.pending) {
+      scrollPauseTimer.cancel();
       scroller?.removeAttribute("data-scrolling");
     }
     if (scrollRaf) return;
@@ -6337,78 +7426,80 @@
     });
   }
 
-  function append(message: Message) {
-    if (messages.some((existing) => existing.id === message.id)) return false;
-    messages = [...messages, message];
-    markFreshMessage(message.id);
+  function historyIndex(rows: Message[], id: number): number {
+    let low = 0;
+    let high = rows.length - 1;
+    if (high < 0 || id > rows[high].id || id < rows[0].id) return -1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      if (rows[mid].id === id) return mid;
+      if (rows[mid].id < id) low = mid + 1;
+      else high = mid - 1;
+    }
+    return -1;
+  }
+
+  function append(message: Message, typeText = false) {
+    if (deletedDuringLoadIds.has(message.id) || historyIndex(messages, message.id) >= 0) return false;
+    const outOfOrder = message.id < (messages.at(-1)?.id ?? 0);
+    queueArrival(message, typeText);
+    const updated = [...messages, message];
+    messages = outOfOrder ? updated.sort((a, b) => a.id - b.id) : updated;
+    noteHeadChange(message.id, { delivered: true });
     return true;
   }
 
-  /** The deletion event carries no anti-delete flag, so mirror the current setting. */
-  function applyDeletion(ids: number[], keepLocallyOverride?: boolean) {
-    const gone = new Set(ids);
-    const forceSave = keepLocallyOverride ?? saveDeleted;
-    if (!forceSave) {
-      for (const id of gone) deletedDuringLoadIds.add(id);
-    }
-    if (forceSave) {
-      const deletedAt = Math.floor(Date.now() / 1000);
-      messages = messages.map((message) =>
-        gone.has(message.id)
-          ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
-          : message,
-      );
-    } else {
-      // Preserved media (a burn with save_ttl) and rows already kept by
-      // anti-delete stay reachable: the row becomes a chip instead of
-      // vanishing together with the file.
-      const deletedAt = Math.floor(Date.now() / 1000);
-      messages = messages
-        .map((message) => {
-          const keepExisting = keepLocallyOverride === undefined && message.deleted;
-          return gone.has(message.id) &&
-            (message.mediaPath || burning.has(message.id) || keepExisting)
-            ? { ...message, deleted: true, deletedAt: message.deletedAt ?? deletedAt }
-            : message;
-        })
-        .filter(
-          (message) => {
-            const keepExisting = keepLocallyOverride === undefined && message.deleted;
-            return !(
-              gone.has(message.id) &&
-              !message.mediaPath &&
-              !burning.has(message.id) &&
-              !keepExisting
-            );
-          },
-        );
-    }
-    if (replyTo && gone.has(replyTo.id)) {
-      replyTo = messages.find((m) => m.id === replyTo!.id) ?? null;
-    }
-    const alive = new Set(messages.map((message) => message.id));
-    forgetQuoteRows(ids.filter((id) => !alive.has(id)));
-    const remainingSelected = [...selected].filter((id) => !gone.has(id));
-    if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
+  /** Local command replies and live updates can arrive in either order. */
+  function applyDeletion(ids: number[], keepLocally?: boolean) {
+    receive({ type: "deleted", peerId, ids, keepLocally });
   }
 
   /** Live events from Telegram, routed here by Main while this chat is open. */
   // Sending files: chosen with the clip button, pasted, or dropped.
   let picked = $state<File[] | null>(null);
   let pickedCaption = $state("");
+  type MediaReplacementSession = { target: Message; files: File[]; scope: OutgoingScope; job: AccountJob };
+  let mediaReplacement = $state.raw<MediaReplacementSession | null>(null);
+  let replacementOperation: MediaReplacementSession | null = null;
+  let replacingMedia = $state(false);
+  function clearMediaReplacement() {
+    mediaReplacement = null;
+    replacementOperation = null;
+    replacingMedia = false;
+  }
+  function mediaReplacementIsCurrent(session: MediaReplacementSession): boolean {
+    return mediaReplacement === session && jobLive(session.job) && scopeMatchesCurrent(session.scope);
+  }
   let photoPickerOpen = $state(false);
   /** Formats Telegram accepts as a compressed photo (WebP stickers stay raw). */
   const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/bmp"]);
   /** Telegram's limit of items in one album. */
   const ALBUM_MAX = 10;
   let dragging = $state(false);
+  $effect(() => {
+    if (!masked) return;
+    // Drop transient menus and destructive prompts. Editors and file captions
+    // remain mounted in an inert portal so that their drafts survive the mask.
+    untrack(() => {
+      emojiOpen = false;
+      p2pMenuOpen = false;
+      dragging = false;
+      confirmDel = null;
+      adminConfirm = null;
+      confirmClearLocalPins = false;
+      confirmSpamExpand = null;
+      confirmBurn = null;
+      confirmEdit = null;
+      resolveLinkGuard(false);
+    });
+  });
   let fileInput = $state<HTMLInputElement>();
   /** Files being uploaded right now, shown as a strip above the input. */
   let uploads = $state<{ token: string; name: string; size: number; done: number }[]>([]);
 
   type FileEntry = { file: File; token: string; asPhoto: boolean; video: string };
   type OutgoingPayload =
-    | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean } }
+    | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions } }
     | { kind: "voice"; blob: Blob; reply: Message | null }
     | {
         kind: "files";
@@ -6419,19 +7510,32 @@
         /** Null until metadata probing. A local staging failure keeps all groups. */
         groups: FileEntry[][] | null;
       };
-  type FailedOutgoing = { id: number; error: string; payload: OutgoingPayload };
-  let failedOutgoing = $state.raw<FailedOutgoing[]>([]);
+  type FailedOutgoing = FailedOutgoingRecord<OutgoingPayload>;
+  // Keep editor ownership local to this mount. The durable retry record may
+  // outlive it, and the next editor can have the same text and revision.
+  const failedTextDrafts = new WeakMap<Extract<OutgoingPayload, { kind: "text" }>, DraftSnapshot>();
+  const visibleFailedOutgoing = $derived(
+    failedOutgoingForScope<OutgoingPayload>({ slot: accountSlot, peerId, topicId: topicId ?? null }),
+  );
   let outgoingQueue = $state.raw<QueueEntry[]>([]);
   let outboxLoad = 0;
+  const outboxMutations = new OutboxConfirmations();
+
+  function appendOutboxReceipt(row: Message, animate = false) {
+    const current = outboxMutations.current(accountSlot, peerId, row, (message) => {
+      if (jobLive(mountJob)) appendOutboxReceipt(message, animate);
+    });
+    if (!current || !append(current, animate)) return;
+    onsent(current);
+  }
   let queueAction = $state<number | null>(null);
-  let retrying = $state<Record<number, boolean>>({});
-  let nextOutgoingId = 0;
+  const retrying = $derived(Object.fromEntries(visibleFailedOutgoing.map((row) => [row.id, !!row.retrying])));
 
   function outgoingScope() {
     return { slot: accountSlot, peerId, topicId };
   }
 
-  async function refreshOutgoingQueue() {
+  async function refreshOutgoingQueue(forceReconcile = false) {
     const scope = outgoingScope();
     const job = startAccountJob(scope.slot);
     const serial = ++outboxLoad;
@@ -6440,6 +7544,7 @@
       const rows = await outboxApi.list(scope);
       if (jobLive(job) && serial === outboxLoad && peerId === scope.peerId && topicId === scope.topicId) {
         outgoingQueue = rows ?? [];
+        syncQueuedKeyOfferWithOutbox(scope.slot, scope.peerId, outgoingQueue, forceReconcile);
       }
     } catch {
       // The queue remains on disk and becomes visible on the next refresh.
@@ -6451,22 +7556,34 @@
     const job = startAccountJob(slot);
     if (!jobLive(job) || queueAction !== null) return;
     queueAction = entry.id;
+    let cancelled = false;
     try {
       await outboxApi.change(slot, entry.id, cancel);
+      cancelled = cancel;
     } catch (err) {
       if (jobLive(job)) showToast(describeError(err), "error");
     } finally {
       if (jobLive(job)) {
         queueAction = null;
-        void refreshOutgoingQueue();
+        void refreshOutgoingQueue(cancelled);
       }
     }
   }
 
-  function failOutgoing(payload: OutgoingPayload, err: unknown, id?: number) {
-    const failure = { id: id ?? ++nextOutgoingId, error: describeError(err), payload };
-    failedOutgoing = [...failedOutgoing.filter((item) => item.id !== failure.id), failure];
-    error = failure.error;
+  function scopeMatchesCurrent(scope: OutgoingScope): boolean {
+    return sameOutgoingScope(scope, { slot: accountSlot, peerId, topicId: topicId ?? null });
+  }
+
+  function failOutgoing(payload: OutgoingPayload, err: unknown, scope: OutgoingScope, id?: number) {
+    // A wipe may have discarded the original record while this retry was pending.
+    if (id !== undefined) {
+      const current = findFailedOutgoing(id);
+      if (!current?.retrying || !sameOutgoingScope(current.scope, scope)) return;
+    }
+    const failure = recordFailedOutgoing(payload, describeError(err), scope, id);
+    if (!destroyed && scopeMatchesCurrent(scope)) {
+      error = failure.error;
+    }
   }
 
   function outgoingLabel(payload: OutgoingPayload): string {
@@ -6477,10 +7594,16 @@
   }
 
   function pick(files: FileList | File[] | null | undefined) {
+    if (masked || !jobLive(mountJob) || forumTopic?.closed || updater.editingPausedForInstall) return;
     const list = [...(files ?? [])].filter((file) => file.size > 0);
-    if (forumTopic?.closed) return;
+    if (!list.length) return;
+    if (editing) {
+      if (!mediaReplacement) beginMediaReplacement();
+      pickMediaReplacement(list);
+      return;
+    }
     // More files while the send box is open join the ones already there.
-    if (list.length > 0) picked = picked ? [...picked, ...list] : list;
+    picked = picked ? [...picked, ...list] : list;
   }
 
   function expandMentionsForSend(raw: string): string {
@@ -6532,12 +7655,117 @@
     const reply = replyTo;
     picked = null;
     pickedCaption = "";
-    const expandedCaption = cleanOutgoingText(expandMentionsForSend(caption));
-    await sendFilePayload({ kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null });
+    const scope = outgoingScope();
+    const job = startAccountJob(scope.slot);
+    let expandedCaption = cleanOutgoingText(expandMentionsForSend(caption));
+    try {
+      if (typeof expandedCaption !== "string") expandedCaption = await expandedCaption;
+      if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
+      await sendFilePayload({ kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null }, undefined, scope);
+    } catch (err) {
+      if (jobLive(job)) error = describeError(err);
+    }
   }
 
-  async function sendFilePayload(payload: Extract<OutgoingPayload, { kind: "files" }>, failedId?: number) {
+  function beginMediaReplacement() {
+    const target = editing;
+    if (!target || masked || !jobLive(mountJob) || updater.editingPausedForInstall || !canReplaceMessageMedia(target)) return;
+    clearMediaReplacement();
     const scope = outgoingScope();
+    mediaReplacement = { target, files: [], scope, job: startAccountJob(scope.slot) };
+    void SendFilesLazy.load();
+  }
+
+  function pickMediaReplacement(files: FileList | File[] | null | undefined) {
+    const session = mediaReplacement;
+    if (!session || masked) return;
+    if (!mediaReplacementIsCurrent(session)) {
+      clearMediaReplacement();
+      return;
+    }
+    const selected = [...(files ?? [])].filter((file) => file.size > 0);
+    if (selected.length > 0) mediaReplacement = { ...session, files: selected.slice(0, 1) };
+  }
+
+  async function replaceMessageMedia(files: File[], caption: string, asPhoto: boolean, spoiler = false) {
+    const session = mediaReplacement;
+    const file = files[0];
+    if (!session || replacingMedia || files.length !== 1 || !file || session.files.length !== 1) return;
+    if (!mediaReplacementIsCurrent(session)) {
+      clearMediaReplacement();
+      return;
+    }
+    const target = session.target;
+    const scope = session.scope;
+    if (target.peerId !== scope.peerId || !canReplaceMessageMedia(target)) {
+      clearMediaReplacement();
+      return;
+    }
+
+    const token = `${Date.now()}-edit-${Math.random().toString(36).slice(2)}`;
+    replacementOperation = session;
+    replacingMedia = true;
+    uploads = [...uploads, { token, name: file.name || "Файл", size: file.size, done: 0 }];
+    try {
+      const video = asPhoto ? "" : await videoInfo(file);
+      if (!mediaReplacementIsCurrent(session)) return;
+      if (target.groupedId && (target.kind === "document" ? asPhoto || !!video : !asPhoto && !video)) {
+        showToast(target.kind === "document"
+          ? "Для замены файла в альбоме выберите другой файл."
+          : "Для замены элемента альбома выберите фото или видео.", "error");
+        return;
+      }
+      const finalCaption = cleanOutgoingText(caption);
+      const text = typeof finalCaption === "string" ? finalCaption : await finalCaption;
+      if (!mediaReplacementIsCurrent(session)) return;
+      const updated = await api.editMessageMedia(scope.peerId, target.id, file, {
+        token,
+        asFile: !asPhoto,
+        spoiler,
+        caption: text,
+        video,
+        ...(previewChoice ? { linkPreview: previewForText(text, previewChoice) } : {}),
+      }, scope.slot);
+      invalidateMessageMedia(scope.peerId, target.id, scope.slot);
+      if (mediaReplacementIsCurrent(session) && updated) {
+        const at = historyIndex(messages, target.id);
+        const before = at >= 0 ? messages[at] : target;
+        const row = { ...mergeEditedMessage(before, updated), mediaPath: null };
+        refreshDerivedSource(before, row);
+        noteHeadChange(target.id, { edit: row, mediaPath: null });
+        const next = [...messages];
+        if (at >= 0) next[at] = row;
+        messages = next;
+        if (editing?.id === target.id) {
+          editing = row;
+          draft = toMarkup(row.text, row.entities);
+          const url = firstPreviewUrl(draft);
+          previewChoice = url ? { ...previewDefaults(url), disabled: !row.web, aboveText: row.invertMedia ?? false } : null;
+          editPreviewChanged = false;
+          editRevision++;
+        }
+      }
+      if (mediaReplacementIsCurrent(session)) {
+        clearMediaReplacement();
+        showToast("Медиа заменено");
+      }
+    } catch (err) {
+      if (mediaReplacementIsCurrent(session)) showToast(describeError(err), "error");
+    } finally {
+      uploads = uploads.filter((upload) => upload.token !== token);
+      if (replacementOperation === session) {
+        replacementOperation = null;
+        replacingMedia = false;
+      }
+    }
+  }
+
+  async function sendFilePayload(
+    payload: Extract<OutgoingPayload, { kind: "files" }>,
+    failedId?: number,
+    scopeOverride?: OutgoingScope,
+  ) {
+    const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
     if (!jobLive(job)) return;
     let groups = payload.groups;
@@ -6555,7 +7783,11 @@
             };
           }),
         );
-        if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
+        if (!accountJobIsCurrent(job)) return;
+        if (destroyed || !scopeMatchesCurrent(scope)) {
+          failOutgoing(payload, new Error("Чат был переключён во время подготовки файла"), scope, failedId);
+          return;
+        }
         groups = [];
         for (const entry of entries) {
           const entryIsVisual = Boolean(entry.asPhoto || entry.video);
@@ -6572,7 +7804,7 @@
         }
       }
     } catch (err) {
-      if (jobLive(job)) failOutgoing(payload, err, failedId);
+      if (failedId !== undefined || accountJobIsCurrent(job)) failOutgoing(payload, err, scope, failedId);
       return;
     }
     if (!jobLive(job) || groups.length === 0) return;
@@ -6598,55 +7830,67 @@
     try {
       const receipt = await outboxApi.files(scope, effectiveReplyToId, groups, text);
       accepted = true;
+      if (failedId !== undefined) removeFailedOutgoing(failedId);
       if (!jobLive(job)) return;
-      if (receipt.queued) void refreshOutgoingQueue();
-      for (const message of receipt.messages) {
-        append(message);
-        onsent(message);
+      if (scopeMatchesCurrent(scope)) {
+        if (receipt.queued) void refreshOutgoingQueue();
+        for (const message of receipt.messages) {
+          appendOutboxReceipt(message);
+        }
+        if (replyTo === reply) replyTo = null;
       }
-      if (replyTo === reply) replyTo = null;
-      if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
     } catch (err) {
-      if (!accepted && jobLive(job)) failOutgoing({ ...payload, groups }, err, failedId);
+      if (!accepted && (failedId !== undefined || accountJobIsCurrent(job))) failOutgoing({ ...payload, groups }, err, scope, failedId);
     } finally {
       if (jobLive(job)) {
         const done = new Set(groups.flat().map((entry) => entry.token));
         uploads = uploads.filter((upload) => !done.has(upload.token));
       }
     }
-    if (accepted && jobLive(job)) await scrollToBottom(job);
+    if (accepted && jobLive(job) && scopeMatchesCurrent(scope)) await scrollToBottom(job);
   }
 
-  async function onpaste(event: ClipboardEvent) {
-    // Handle pasted images/files before URL tracking cleanup so a clipboard
-    // containing both an image and a tracked URL never drops the image.
+  function onpaste(event: ClipboardEvent) {
+    const field = input;
+    if (!field || !jobLive(mountJob) || masked || field.disabled || forumTopic?.closed) {
+      event.preventDefault();
+      return;
+    }
+    // Files take priority when an image and its source URL share the clipboard.
     const files = event.clipboardData?.files;
     if (files && files.length > 0) {
       event.preventDefault();
       pick(files);
       return;
     }
-    // Tracking params are stripped from pasted URLs before they reach the
-    // draft; untouched text falls through to the native paste path.
     const raw = event.clipboardData?.getData("text/plain");
-    if (stripOnPaste && raw) {
-      const cleaner = getTrackingCleaner();
-      const cleaned = cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
-      if (cleaned !== raw) {
-        event.preventDefault();
-        const field = event.currentTarget as HTMLTextAreaElement | null;
-        const start = field?.selectionStart ?? draft.length;
-        const end = field?.selectionEnd ?? draft.length;
-        draft = draft.slice(0, start) + cleaned + draft.slice(end);
-        await tick();
-        field?.focus();
-        field?.setSelectionRange(start + cleaned.length, start + cleaned.length);
-        return;
-      }
+    if (!raw) return;
+    const text = stripOnPaste ? cleanTextUrls(raw) : raw;
+    if (typeof text !== "string") {
+      event.preventDefault();
+      const selection = composerSelection();
+      void text.then((cleaned) => {
+        if (selection?.isCurrent() && !forumTopic?.closed) {
+          applyEdit(replacement(selection, cleaned));
+        }
+      }).catch(() => {
+        if (selection?.isCurrent()) showToast("Не удалось очистить ссылку", "error");
+      });
+      return;
+    }
+    const { selectionStart: start, selectionEnd: end } = field;
+    const range = wholeCharacters(draft, start, end);
+    // Preserve native paste for plain text. WebView2 may otherwise truncate a
+    // replacement or split a joined emoji when only part of it was selected.
+    if (text !== raw || range.start !== start || range.end !== end ||
+        draft.length - (end - start) + text.length > field.maxLength) {
+      event.preventDefault();
+      applyEdit(replacement(range, text));
     }
   }
 
   function ondragover(event: DragEvent) {
+    if (masked) { event.preventDefault(); return; }
     const hasFiles = Boolean(event.dataTransfer?.types.includes("Files"));
     if (!hasFiles) {
       const t = event.target as HTMLElement | null;
@@ -6655,11 +7899,12 @@
       return;
     }
     event.preventDefault();
-    if (!forumTopic?.closed) dragging = true;
+    dragging = jobLive(mountJob) && !forumTopic?.closed && (!editing || canReplaceMessageMedia(editing)) && !updater.editingPausedForInstall;
   }
 
   function ondrop(event: DragEvent) {
     dragging = false;
+    if (masked) { event.preventDefault(); return; }
     const hasFiles = Boolean(event.dataTransfer?.files.length);
     if (!hasFiles) {
       const t = event.target as HTMLElement | null;
@@ -6679,23 +7924,54 @@
    * to copy the whole history per event (edited/reactions/mediaPreserved each
    * did messages.map). Mutate a working copy and publish once. */
   export function receiveBatch(events: ChatUiEvent[]) {
-    if (destroyed) return;
+    if (!jobLive(mountJob)) return;
     let next: Message[] | null = null;
     const ensureNext = () => (next ??= [...messages]);
+    let nextReceipts: typeof receiptsAsc | null = null;
+    // The published history is sorted. Ordinary appends never need a full
+    // index. Build it only for an out-of-order batch until the final sort.
+    let needsSort = false;
+    let indices: Map<number, number> | null = null;
+    const indexOfId = (id: number) => {
+      const source = next ?? messages;
+      if (!needsSort) return historyIndex(source, id);
+      if (!indices) {
+        indices = new Map();
+        for (let i = 0; i < source.length; i++) indices.set(source[i].id, i);
+      }
+      return indices.get(id) ?? -1;
+    };
+    const insert = (message: Message) => {
+      if (deletedDuringLoadIds.has(message.id) || indexOfId(message.id) >= 0) return false;
+      // A delivery can race the browser’s scroll event in the same frame.
+      if (!scroll && atBottom) releaseBottomPinOnScroll();
+      const copy = ensureNext();
+      if (message.id < (copy.at(-1)?.id ?? 0)) needsSort = true;
+      indices?.set(message.id, copy.length);
+      copy.push(message);
+      noteHeadChange(message.id, { delivered: true });
+      return true;
+    };
     let changed = false;
     let scroll = false;
     let read = false;
+    let refreshQueue = false;
     for (const event of events) {
       if (event.type === "outgoingQueue" && event.peerId === peerId &&
         (topicId === null || (event.topicId ?? GENERAL_TOPIC_ID) === topicId)) {
-        void refreshOutgoingQueue();
-        for (const message of event.messages) {
-          if (message.id <= 0 || (next ?? messages).some((row) => row.id === message.id)) continue;
-          ensureNext().push(message);
+        if (event.messages.length > 0) {
+          reconcileDeliveredP2pMessages(accountSlot, event.messages);
+        }
+        refreshQueue = true;
+        for (const row of event.messages) {
+          const message = outboxMutations.current(accountSlot, peerId, row, (current) => {
+            if (jobLive(mountJob)) receive({ type: "outgoingQueue", peerId, topicId, messages: [current] });
+          });
+          if (!message || !insert(message)) continue;
           changed = true;
-          markFreshMessage(message.id);
+          queueArrival(message);
           onsent(message);
-          if (atBottom) scroll = true;
+          if (atBottom && !navigatingHistory) scroll = true;
         }
       } else if (topicId === null && event.type === "readOutbox" && event.peerId === peerId) {
         const previous = Math.max(dialog.readOutbox, readBox);
@@ -6706,10 +7982,18 @@
         if (event.source === "live" && (readAt === null || event.maxId > previous)) {
           const nowSec = Math.floor(Date.now() / 1000);
           readAt = nowSec;
-          receiptsAsc = buildReceiptsAsc([
-            ...receiptsAsc.map((r) => ({ maxId: r.maxId, at: r.minAt })),
-            { maxId: event.maxId, at: nowSec },
-          ]);
+          const current: typeof receiptsAsc = nextReceipts ?? receiptsAsc;
+          const last = current.at(-1);
+          // A later watermark with a later timestamp preserves every suffix
+          // minimum. Only an out-of-order update or clock rollback needs a rebuild.
+          if (!last || (event.maxId > last.maxId && nowSec >= last.minAt)) {
+            (nextReceipts ??= current.slice()).push({ maxId: event.maxId, minAt: nowSec });
+          } else {
+            nextReceipts = buildReceiptsAsc([
+              ...current.map((r) => ({ maxId: r.maxId, at: r.minAt })),
+              { maxId: event.maxId, at: nowSec },
+            ]);
+          }
         }
         if (event.source === "live" && dialog.kind === "user") {
           const nowSec = Math.floor(Date.now() / 1000);
@@ -6718,26 +8002,37 @@
           }
         }
       } else if (event.type === "forwards" && event.peerId === peerId) {
-        const source = next ?? messages;
-        const at = source.findIndex((m) => m.id === event.id);
-        if (at >= 0) {
+        noteHeadChange(event.id, { forwards: event.forwards });
+        const at = indexOfId(event.id);
+        if (at >= 0 && (next ?? messages)[at].forwards !== event.forwards) {
           const copy = ensureNext();
           copy[at] = { ...copy[at], forwards: event.forwards };
           changed = true;
         }
       } else if (event.type === "resyncRequired") {
+        // open() captures the boundary between stored and live receipts.
+        if (nextReceipts) {
+          receiptsAsc = nextReceipts;
+          nextReceipts = null;
+        }
         open();
       } else if (topicId === null && event.type === "readInbox" && event.peerId === peerId) {
         unseen = event.stillUnread;
+        readGeneration += 1;
+        if (event.stillUnread === 0) {
+          read = false;
+          readPending = deferredForException = false;
+          stopWatchingOverlay();
+        }
       } else if (event.type === "upload") {
         uploads = uploads.map((upload) =>
           upload.token === event.token ? { ...upload, done: event.bytes } : upload,
         );
       } else if (event.type === "mediaPreserved") {
         if (event.peerId === peerId) {
-          const source = next ?? messages;
-          const at = source.findIndex((m) => m.id === event.id);
-          if (at >= 0) {
+          noteHeadChange(event.id, { mediaPath: event.path });
+          const at = indexOfId(event.id);
+          if (at >= 0 && (next ?? messages)[at].mediaPath !== event.path) {
             const copy = ensureNext();
             copy[at] = { ...copy[at], mediaPath: event.path };
             changed = true;
@@ -6753,8 +8048,7 @@
       } else if (event.type === "message" && event.message.peerId === peerId &&
         (topicId === null || (event.topicId ?? GENERAL_TOPIC_ID) === topicId)) {
         const source = next ?? messages;
-        if (!source.some((m) => m.id === event.message.id)) {
-          ensureNext().push(event.message);
+        if (insert(event.message)) {
           changed = true;
           forgetQuoteRows([event.message.id]);
           if (dialog.kind === "user" && !event.message.outgoing) {
@@ -6763,6 +8057,7 @@
               approxActivity = { at: actAt, source: "dm", chatTitle: null };
             }
           }
+          if (!event.message.outgoing) read = true;
           if (
             event.hiddenByBlockList ||
             (appSettings?.hideBlockedMessages &&
@@ -6773,24 +8068,19 @@
                 event.message.replyToId !== null
                   ? quoteForBlockList(
                       event.message.replyToId,
-                      source.find((message) => message.id === event.message.replyToId),
+                      source[indexOfId(event.message.replyToId)],
                     )
                   : undefined,
               ))
           ) {
-            if (!event.message.outgoing && atBottom && document.hasFocus() && !ghostRead) read = true;
             continue;
           }
-          if (atBottom) scroll = true;
-          else unseen += 1;
-          if (!event.message.outgoing && atBottom && document.hasFocus() && !ghostRead) read = true;
-          const nowSec = Math.floor(Date.now() / 1000);
+          if (atBottom && !navigatingHistory) scroll = true;
+          else if (!event.message.outgoing) unseen += 1;
           const msg = event.message;
-          if (Math.abs(nowSec - msg.date) <= 15) {
-            enqueueTypingAnimation(msg);
-            markFreshMessage(msg.id);
-          }
+          queueArrival(msg, true);
           if (pluginEngine.hasIncomingHooks) {
+            const incomingJob = mountJob;
             void pluginEngine
               .runIncomingMessage({
                 peerId,
@@ -6802,38 +8092,32 @@
                 slot: accountSlot,
               })
               .then((res) => {
-                if (!destroyed && res.toast) showToast(res.toast);
+                if (jobLive(incomingJob) && res.toast) showToast(res.toast);
               });
           }
         }
       } else if (event.type === "edited" && event.message.peerId === peerId) {
+        outboxMutations.remember(event);
         const edited = event.message;
-        editVersions.set(edited.id, (editVersions.get(edited.id) ?? 0) + 1);
-        translateReqVersions.set(edited.id, (translateReqVersions.get(edited.id) ?? 0) + 1);
-        autoTranslateTried.delete(edited.id);
-        if (translations[edited.id]) {
-          const nextTr = { ...translations };
-          delete nextTr[edited.id];
-          translations = nextTr;
-        }
-        if (translatingIds[edited.id]) {
-          const nextBusy = { ...translatingIds };
-          delete nextBusy[edited.id];
-          translatingIds = nextBusy;
-        }
-        if (headRefreshPending) liveEditedIds.add(edited.id);
+        if (pendingEditId === edited.id) pendingEditId = null;
+        noteHeadChange(edited.id, { edit: edited });
         forgetQuoteRows([edited.id]);
-        const source = next ?? messages;
-        const at = source.findIndex((m) => m.id === edited.id);
+        const at = indexOfId(edited.id);
         if (at >= 0) {
           const copy = ensureNext();
-          copy[at] = mergeEditedMessage(copy[at], edited);
+          const before = copy[at];
+          const after = mergeEditedMessage(before, edited);
+          if (!after.deleted && after.fileName && isTextPreviewableFile(after.fileName, after.fileSize)) {
+            previewRevisions.set(after.id, ++nextPreviewRevision);
+          } else previewRevisions.delete(after.id);
+          refreshDerivedSource(before, after);
+          copy[at] = after;
           changed = true;
         }
       } else if (event.type === "reactions" && event.peerId === peerId) {
-        reactionVersions.set(event.id, (reactionVersions.get(event.id) ?? 0) + 1);
-        const source = next ?? messages;
-        const at = source.findIndex((m) => m.id === event.id);
+        pendingReactions.delete(event.id);
+        noteHeadChange(event.id, { reactions: event.reactions });
+        const at = indexOfId(event.id);
         if (at >= 0) {
           const copy = ensureNext();
           copy[at] = { ...copy[at], reactions: event.reactions };
@@ -6842,62 +8126,124 @@
       } else if (event.type === "deleted") {
         const here = event.peerId === peerId || (event.peerId === null && !hasOwnMessageIds(peerId));
         if (!here) continue;
-        const copy = ensureNext();
+        if (!event.ids.length) continue;
+        outboxMutations.remember(event);
         const gone = new Set(event.ids);
         const deletedAt = Math.floor(Date.now() / 1000);
-        // Rows already kept by anti-delete survive a replayed deletion even
-        // with the switch now off (the backend keeps them as local records).
-        const alreadyFlagged = new Set(
-          copy.filter((m) => gone.has(m.id) && m.deleted).map((m) => m.id),
-        );
-        for (let i = 0; i < copy.length; i++) {
-          const m = copy[i];
-          if (!gone.has(m.id)) continue;
-          copy[i] = { ...m, deleted: true, deletedAt: m.deletedAt ?? deletedAt };
+        const keep = event.keepLocally ?? saveDeleted;
+        const source = next ?? messages;
+        const removed = new Set(gone);
+        let write = 0;
+        // Compact in one pass. A replay must preserve existing local rows and
+        // cannot undo an explicit removal while a history snapshot is pending.
+        for (let i = 0; i < source.length; i++) {
+          const row = source[i];
+          if (!gone.has(row.id)) {
+            if (i !== write) ensureNext()[write] = row;
+            write++;
+            continue;
+          }
+          const waitingForBurn = burning.has(row.id);
+          if (keep || row.mediaPath || (row.deleted && !waitingForBurn) ||
+              (waitingForBurn && event.keepLocally === undefined)) {
+            removed.delete(row.id);
+            const retained = row.deleted ? row : { ...row, deleted: true, deletedAt: row.deletedAt ?? deletedAt };
+            if (retained !== row || i !== write) {
+              ensureNext()[write] = retained;
+              changed = true;
+            }
+            write++;
+          }
         }
-        // Remove only rows that should vanish (not preserved/anti-delete).
-        const kept = copy.filter(
-          (m) =>
-            !gone.has(m.id) ||
-            saveDeleted ||
-            m.mediaPath ||
-            burning.has(m.id) ||
-            alreadyFlagged.has(m.id),
-        );
-        copy.length = 0;
-        copy.push(...kept);
-        const aliveAfter = new Set(copy.map((m) => m.id));
-        const vanishedIds = event.ids.filter((id) => !aliveAfter.has(id));
-        if (!saveDeleted) {
-          for (const id of vanishedIds) deletedDuringLoadIds.add(id);
+        if (write !== source.length) {
+          ensureNext().length = write;
+          indices = null;
+          changed = true;
         }
-        forgetQuoteRows(vanishedIds);
-        changed = true;
+        for (const id of removed) {
+          evictMessageMetadataById(id, event.peerId ?? peerId);
+        }
+        for (const id of gone) {
+          if (pendingEditId === id) pendingEditId = null;
+          pendingReactions.delete(id);
+          previewRevisions.delete(id);
+          forgetTextTranslation(id);
+          forgetPollTranslation(id);
+          const discardBurn = burning.has(id) && event.keepLocally === false && removed.has(id);
+          if (discardBurn) {
+            headChanges?.delete(id);
+            pageChanges.delete(id);
+            deletedDuringLoadIds.add(id);
+          } else if (!removed.has(id) || keep || headChanges?.get(id)?.deletedAt !== undefined || pageChanges.get(id)?.deletedAt !== undefined) {
+            if (!deletedDuringLoadIds.has(id)) {
+              noteHeadChange(id, { deletedAt });
+            }
+          } else {
+            deletedDuringLoadIds.add(id);
+          }
+        }
+        if (removed.size) {
+          forgetQuoteRows(removed);
+          for (const id of removed) forgetRegex(id);
+          // A viewer and the shared audio element outlive their message bubble.
+          // Release only this pane's removed messages, including pending requests.
+          if (!keep) {
+            if (viewer?.message?.peerId === peerId && removed.has(viewer.message.id) && !viewer.message.mediaPath) {
+              releaseViewerFlight();
+              viewer = null;
+            }
+            if (activeAudioId !== null && removed.has(activeAudioId)) stopAudio();
+            if (roundActive !== null && removed.has(roundActive)) {
+              roundActive = null;
+              releaseChatPlayback(stopPanePlayback);
+            }
+            for (const id of removed) if (audio[id]) delete audio[id];
+          }
+        }
         if (editing && gone.has(editing.id)) cancelCompose();
+        if (mediaReplacement && gone.has(mediaReplacement.target.id)) clearMediaReplacement();
         if (replyTo && gone.has(replyTo.id)) {
-          replyTo = copy.find((m) => m.id === replyTo!.id) ?? null;
-        } else if (replyTo && !aliveAfter.has(replyTo.id)) {
-          replyTo = null;
+          replyTo = (next ?? messages).find((m) => m.id === replyTo!.id) ?? null;
         }
-        const remainingSelected = [...selected].filter((id) => !gone.has(id));
-        if (remainingSelected.length !== selected.size) selected = new Set(remainingSelected);
+        if (selected.size) {
+          const remaining = [...selected].filter((id) => !gone.has(id));
+          if (remaining.length !== selected.size) selected = new Set(remaining);
+        }
       }
     }
+    if (nextReceipts) receiptsAsc = nextReceipts;
     if (changed && next) {
       const updated = next as Message[];
+      if (needsSort) updated.sort((a, b) => a.id - b.id);
       if (scroll && updated.length > MAX_LIVE_MESSAGES) {
         const dropCount = updated.length - MAX_LIVE_MESSAGES;
+        // Account for arrivals even when the capped list keeps the same length.
+        lightenLen -= dropCount;
         for (let i = 0; i < dropCount; i++) {
-          rowHeights.delete(updated[i].id);
+          evictMessageMetadataById(updated[i].id, updated[i].peerId);
         }
         messages = updated.slice(dropCount);
+        historyBeforeId = messages[0].id;
         reachedStart = false;
+      } else if (needsSort && !scroll && scroller) {
+        // A delayed delivery can land above the reader before the older page
+        // arrives. Ordered appends stay on the cheap path below.
+        const element = scroller;
+        const job = mountJob;
+        syncScrollWindow(element);
+        flushSync();
+        if (!jobLive(job) || element !== scroller) return;
+        const anchor = captureHeadAnchor(element, updated);
+        const previousTop = element.scrollTop;
+        messages = updated;
+        if (anchor) restoreViewport(element, anchor, previousTop, job);
       } else {
         messages = updated;
       }
     }
-    if (scroll) scrollToBottom();
-    if (read && !ghostRead) markRead();
+    if (refreshQueue) void refreshOutgoingQueue();
+    if (scroll) void scrollToBottom(mountJob, true);
+    if (read) markRead();
   }
 
   function clearUndoSendTimer() {
@@ -6917,7 +8263,7 @@
     if (!job || job.mode !== "delayed") return;
     clearUndoSendTimer();
     undoSendJob = null;
-    await sendTextPayload(job.text, job.reply, null);
+    await sendTextPayload(job.text, job.reply, null, undefined, { linkPreview: job.linkPreview });
   }
 
   async function cancelUndoSend() {
@@ -6930,6 +8276,7 @@
         savedDraft = mergeDrafts(job.source, savedDraft);
       } else {
         if (!draft && !replyTo) replyTo = job.reply;
+        if (!draft) previewChoice = job.linkPreview ?? null;
         draft = mergeDrafts(job.source, draft);
       }
       await tick();
@@ -6938,20 +8285,24 @@
     }
 
     const accountJob = startAccountJob(accountSlot);
-    if (job.sentIds.length === 0 || !jobLive(accountJob)) return;
+    if (!jobLive(accountJob) || !canStartDelete(job.sentIds)) return;
+    const finish = trackDelete(job.sentIds);
     try {
       await api.deleteMessages(peerId, job.sentIds, true, accountSlot);
+      chatHistoryChanged(accountSlot, peerId, "removed");
       if (!jobLive(accountJob)) return;
-      applyDeletion(job.sentIds, false);
+      applyDeletion(job.sentIds);
       showToast("Отправка отменена");
     } catch (err) {
       if (jobLive(accountJob)) error = describeError(err);
+    } finally {
+      finish();
     }
   }
 
   function startUndoSendCountdown(
     mode: "delayed" | "revoke",
-    payload: { text: string; reply: Message | null; source: string; sentIds: number[] },
+    payload: { text: string; reply: Message | null; source: string; sentIds: number[]; linkPreview?: LinkPreviewOptions },
   ) {
     clearUndoSendTimer();
     const totalMs = Math.max(1, Math.min(60, prefs.undoSendSeconds || 5)) * 1000;
@@ -6981,13 +8332,16 @@
     }, 100);
   }
 
-  function enqueueTypingAnimation(msg: Message) {
-    if (!prefs.neuralTyping.enabled) return;
-    if (prefs.neuralTyping.onlyPrivate && dialog.kind !== "user") return;
+  function shouldAnimateTyping(msg: Message): boolean {
+    if (!prefs.neuralTyping.enabled) return false;
+    if (prefs.neuralTyping.onlyPrivate && dialog.kind !== "user") return false;
     const allowedDir = msg.outgoing
       ? prefs.neuralTyping.animateOutgoing
       : prefs.neuralTyping.animateIncoming;
-    if (!allowedDir || msg.text.trim().length === 0) return;
+    return allowedDir && msg.text.trim().length > 0;
+  }
+
+  function enqueueTypingAnimation(id: number) {
     const cap = Math.min(6, Math.max(1, prefs.neuralTyping.maxActive || 6));
     const nextLive = new Set(liveStreamIds);
     while (nextLive.size >= cap) {
@@ -6995,73 +8349,99 @@
       if (oldest === undefined) break;
       nextLive.delete(oldest);
     }
-    nextLive.add(msg.id);
+    nextLive.add(id);
     liveStreamIds = nextLive;
+  }
+
+  function isFocusInComposer(): boolean {
+    const active = document.activeElement;
+    return Boolean(input && active && (active === input || bottomChromeEl?.contains(active)));
+  }
+
+  function restoreComposerFocusIfOwned(startedInComposer: boolean) {
+    if (!input || masked || updater.editingPausedForInstall || input.disabled) return;
+    if (searchOpen || modalOpen() || foreignLayerOpen()) return;
+    const active = document.activeElement;
+    if (active === input) return;
+    if (bottomChromeEl?.contains(active)) {
+      input.focus();
+      return;
+    }
+    if (startedInComposer && (!active || active === document.body)) {
+      input.focus();
+    }
   }
 
   async function sendTextPayload(
     text: string,
     reply: Message | null,
-    clearDraft: { source: string; revision: number } | null,
+    clearDraft: DraftSnapshot | null,
     failedId?: number,
-    sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean },
+    sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions },
     scopeOverride?: ReturnType<typeof outgoingScope>,
-  ): Promise<Message | null> {
+    startedInComposerOverride?: boolean,
+  ): Promise<Message | "queued" | null> {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
     if (!jobLive(job) || forumTopic?.closed) return null;
+    if (sendOpts?.linkPreview) sendOpts = { ...sendOpts, linkPreview: previewForText(text, sendOpts.linkPreview) };
+    const startedInComposer = startedInComposerOverride ?? isFocusInComposer();
     if (failedId === undefined) sending = true;
     error = "";
-    let outgoingText = sendOpts?.raw ? text : cleanOutgoingText(text);
+    let outgoingText = text;
     let effectiveReplyToId: number | null = reply?.id ?? null;
-    if (reply?.deleted) {
-      if (sendOpts?.raw) {
-        effectiveReplyToId = null;
-      } else {
-        const quoted = applyDeletedReplyQuote(
-          outgoingText,
-          reply,
-          dialog.kind === "group" || dialog.kind === "channel",
-        );
-        outgoingText = quoted.text;
-        effectiveReplyToId = quoted.replyToId;
-      }
-    }
     const isScheduled = sendOpts?.scheduleDate != null;
     let accepted = false;
+    let queued = false;
     let sent: Message | null = null;
     try {
+      const pending = sendOpts?.raw ? text : cleanOutgoingText(text);
+      outgoingText = typeof pending === "string" ? pending : await pending;
+      if (typeof pending !== "string" && (!jobLive(job) || !scopeMatchesCurrent(scope) || forumTopic?.closed ||
+          (clearDraft && (draft !== clearDraft.source || draftRevision !== clearDraft.revision)))) return null;
+      if (reply?.deleted) {
+        if (sendOpts?.raw) {
+          effectiveReplyToId = null;
+        } else {
+          const quoted = applyDeletedReplyQuote(
+            outgoingText,
+            reply,
+            dialog.kind === "group" || dialog.kind === "channel",
+          );
+          outgoingText = quoted.text;
+          effectiveReplyToId = quoted.replyToId;
+        }
+      }
+      if (clearDraft) submittedDraftRevision = clearDraft.revision;
       const receipt = isScheduled ? null : await outboxApi.submit(scope, effectiveReplyToId, {
         kind: "text", body: outgoingText, silent: sendOpts?.silent ?? false,
+        ...(sendOpts?.linkPreview ? { linkPreview: previewForText(outgoingText, sendOpts.linkPreview) } : {}),
       });
+      queued = Boolean(receipt?.queued);
       sent = receipt ? receipt.messages[0] ?? null : scope.topicId == null
         ? await api.sendMessage(scope.peerId, outgoingText, effectiveReplyToId, scope.slot, sendOpts)
         : await forumApi.send(scope.slot, scope.peerId, scope.topicId, outgoingText, effectiveReplyToId, sendOpts);
       accepted = true;
-      if (!jobLive(job)) return null;
-      const ownsDraft = clearDraft && draft === clearDraft.source && draftRevision === clearDraft.revision;
-      if (ownsDraft) draft = "";
-      if ((ownsDraft || failedId !== undefined) && replyTo === reply) replyTo = null;
+      // IDs are unique across slots. Retire the accepted retry even if its Chat is gone.
+      if (failedId !== undefined) removeFailedOutgoing(failedId);
+      if (!jobLive(job)) {
+        if (accountJobIsCurrent(job)) acceptClosedDraft(clearDraft);
+        return null;
+      }
+      const ownsDraft = consumeDraft(clearDraft);
+      if ((ownsDraft || (failedId !== undefined && !clearDraft)) && replyTo === reply) replyTo = null;
       if (isScheduled) {
         showToast("Сообщение запланировано", "ok");
       } else {
         if (receipt?.queued) void refreshOutgoingQueue();
-        if (sent) {
-          append(sent);
-          if (failedId === undefined) enqueueTypingAnimation(sent);
-          onsent(sent);
-        }
-        if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
-        if (sent && sent.id > 0) markJustSent(sent.id);
+        if (sent) appendOutboxReceipt(sent, failedId === undefined);
         if (sendOpts?.silent && sent) showToast("Отправлено без звука");
       }
     } catch (err) {
-      if (!accepted && jobLive(job) && !isScheduled) {
-        failOutgoing(
-          { kind: "text", text: outgoingText, reply: effectiveReplyToId === null ? null : reply, sendOpts },
-          err,
-          failedId,
-        );
+      if (!accepted && !isScheduled && (failedId !== undefined || accountJobIsCurrent(job))) {
+        const payload = { kind: "text" as const, text: outgoingText, reply: effectiveReplyToId === null ? null : reply, sendOpts };
+        if (clearDraft) failedTextDrafts.set(payload, clearDraft);
+        failOutgoing(payload, err, scope, failedId);
       } else if (jobLive(job) && isScheduled) {
         showToast(describeError(err), "error");
       }
@@ -7069,24 +8449,27 @@
     } finally {
       if (jobLive(job)) {
         if (failedId === undefined) sending = false;
-        input?.focus();
+        restoreComposerFocusIfOwned(startedInComposer);
       }
     }
     if (accepted && !isScheduled && jobLive(job)) {
       await scrollToBottom(job);
     }
-    return sent;
+    return queued ? "queued" : sent;
   }
 
   async function sendRichDraft(markdown: string) {
-    const job = startAccountJob(accountSlot);
-    if (!jobLive(job) || sending || forumTopic?.closed) return;
+    const job = mountJob;
+    if (!jobLive(job) || masked || sending || forumTopic?.closed || updater.editingPausedForInstall) return;
+    if (markdown !== draft) throw new Error("Черновик изменился. Откройте редактор заново.");
     const reply = replyTo;
     const original = draft;
     const revision = draftRevision;
     sending = true;
     try {
       let payload = cleanOutgoingText(markdown);
+      if (typeof payload !== "string") payload = await payload;
+      if (!jobLive(job) || draftRevision !== revision || draft !== original) return;
       if (pluginEngine.hasSendHooks) {
         const pluginRes = await pluginEngine.runSendMessage({
           peerId,
@@ -7099,17 +8482,21 @@
         if (pluginRes.action === "cancel") return;
         if (pluginRes.action === "modify" && typeof pluginRes.text === "string") payload = pluginRes.text;
       }
+      submittedDraftRevision = revision;
       const receipt = await outboxApi.submit(outgoingScope(), reply?.deleted ? null : (reply?.id ?? null), {
         kind: "rich", markdown: payload,
       });
-      if (!jobLive(job)) return;
-      if (draft === original && draftRevision === revision) draft = "";
+      if (!jobLive(job)) {
+        if (accountJobIsCurrent(job)) acceptClosedDraft({ source: original, revision });
+        return;
+      }
+      consumeDraft({ source: original, revision });
       if (replyTo === reply) replyTo = null;
       richEditorOpen = false;
       if (receipt.queued) void refreshOutgoingQueue();
-      for (const sent of receipt.messages) { append(sent); onsent(sent); }
+      for (const sent of receipt.messages) appendOutboxReceipt(sent);
       await scrollToBottom(job);
-      input?.focus();
+      restoreComposerFocusIfOwned(true);
     } finally {
       if (jobLive(job)) sending = false;
     }
@@ -7120,32 +8507,34 @@
     dialog.kind === "group" && !editing && /(?:^|\s)@al{1,2}$/i.test(draft),
   );
 
-  async function completeAllMention() {
-    draft = draft.replace(/(^|\s)@al{1,2}$/i, "$1@all ");
-    await tick();
-    input?.focus();
+  function completeAllMention() {
+    if (!showAllMentionSuggest) return;
+    insertAtRange(draft.lastIndexOf("@"), draft.length, "@all ");
   }
 
   async function sendWithAllMention(
     rawText: string,
     reply: Message | null,
-    clearDraft: { source: string; revision: number } | null,
+    clearDraft: DraftSnapshot | null,
     scopeOverride?: ReturnType<typeof outgoingScope>,
-  ): Promise<Message | null> {
+    sendOpts?: { silent?: boolean; scheduleDate?: number | null; linkPreview?: LinkPreviewOptions },
+  ): Promise<Message | "queued" | null> {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
     if (!jobLive(job)) return null;
     let members = [] as Awaited<ReturnType<typeof api.groupMembers>>;
     try {
-      members = await api.groupMembers(scope.peerId, 500, scope.slot);
+      members = await api.groupMembers(scope.peerId, 500, scope.slot, true);
     } catch {
       if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return null;
-      return sendTextPayload(rawText, reply, clearDraft, undefined, undefined, scope);
+      error = "Не удалось получить список участников для @all. Сообщение не отправлено.";
+      return null;
     }
     if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return null;
     const targets = members.filter((m) => !m.isSelf && !m.isBot);
     if (targets.length === 0) {
-      return sendTextPayload(rawText, reply, clearDraft, undefined, undefined, scope);
+      error = "Нет доступных участников для @all. Сообщение не отправлено.";
+      return null;
     }
     const mentions = targets.map((m) => {
       if (m.username) return `@${m.username}`;
@@ -7168,18 +8557,35 @@
         return lead;
       },
     );
-    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, undefined, scope);
+    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, sendOpts, scope);
     if (!firstSent) return null;
-    let delivered = 1;
+    let accepted = 1;
+    let queued = firstSent === "queued";
     for (let i = 1; i < batches.length; i++) {
+      if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) {
+        if (!destroyed && jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${batches.length}`, "error");
+        return firstSent;
+      }
+      sending = true;
       await new Promise((resolve) => setTimeout(resolve, 350));
-      if (!jobLive(job)) break;
-      const batchSent = await sendTextPayload(batches[i].join(" "), null, null, undefined, undefined, scope);
-      if (!batchSent) break;
-      delivered++;
+      if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) {
+        if (!destroyed && jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${batches.length}`, "error");
+        return firstSent;
+      }
+      const batchSent = await sendTextPayload(batches[i].join(" "), null, null, undefined, sendOpts, scope);
+      if (!batchSent) {
+        if (!destroyed && jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${batches.length}`, "error");
+        return firstSent;
+      }
+      accepted += 1;
+      queued ||= batchSent === "queued";
     }
-    if (jobLive(job) && delivered === batches.length) {
-      showToast(`Упомянуто участников: ${targets.length}`);
+    if (!destroyed && jobLive(job)) {
+      if (sendOpts?.scheduleDate != null) {
+        showToast(`Запланировано упоминаний: ${targets.length}`);
+      } else {
+        showToast(queued ? "Упоминания добавлены в очередь" : `Упомянуто участников: ${targets.length}`);
+      }
     }
     return firstSent;
   }
@@ -7190,16 +8596,32 @@
     const job = startAccountJob(scope.slot);
     p2pBusy = true;
     try {
+      // The persisted outbox may already hold this key from the previous window.
+      await initialQueueSync;
+      if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
+      if (hasQueuedKeyOffer(scope.slot, scope.peerId)) {
+        p2pMenuOpen = false;
+        showToast("P2P-ключ уже в очереди на отправку");
+        return;
+      }
       const offer = await createKeyOffer(scope.slot, scope.peerId, false, false);
+      const ownEnv = parseP2pEnvelope(offer);
+      const ownPubSpki = ownEnv?.kind === "key" ? ownEnv.pubKey : undefined;
       if (!jobLive(job) || peerId !== scope.peerId || accountSlot !== scope.slot) return;
-      await sendTextPayload(offer, null, null, undefined, { raw: true }, scope);
-      markOwnKeyOfferSent(scope.slot, scope.peerId);
+      const sent = await sendTextPayload(offer, null, null, undefined, { raw: true }, scope);
+      if (!sent || !jobLive(job) || peerId !== scope.peerId || accountSlot !== scope.slot) return;
       p2pMenuOpen = false;
+      if (sent === "queued") {
+        if (ownPubSpki) markKeyOfferQueued(scope.slot, scope.peerId, ownPubSpki);
+        showToast("P2P-ключ добавлен в очередь");
+        return;
+      }
+      markOwnKeyOfferSent(scope.slot, scope.peerId, ownPubSpki);
       showToast("P2P-ключ отправлен собеседнику");
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     } finally {
-      p2pBusy = false;
+      if (jobLive(job)) p2pBusy = false;
     }
   }
 
@@ -7218,19 +8640,21 @@
           ? await encryptInvisibleInk(scope.slot, scope.peerId, raw)
           : await encryptTimeCapsule(scope.slot, scope.peerId, raw, Math.floor(Date.now() / 1000) + delaySec);
       if (!jobLive(job) || peerId !== scope.peerId || accountSlot !== scope.slot) return;
-      await sendTextPayload(payload, reply, { source, revision }, undefined, { raw: true }, scope);
-      p2pMenuOpen = false;
+      const sent = await sendTextPayload(payload, reply, { source, revision }, undefined, { raw: true }, scope);
+      if (sent && jobLive(job) && peerId === scope.peerId && accountSlot === scope.slot) p2pMenuOpen = false;
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     } finally {
-      p2pBusy = false;
+      if (jobLive(job)) p2pBusy = false;
     }
   }
 
-  async function send(sendOpts?: { silent?: boolean; scheduleDate?: number | null }) {
+  async function send(sendOpts?: { silent?: boolean; scheduleDate?: number | null; linkPreview?: LinkPreviewOptions }) {
     const source = draft;
     const text = source.trim();
-    if (!text || sending || p2pBusy || destroyed || forumTopic?.closed) return;
+    if (masked || !text || sending || p2pBusy || destroyed || forumTopic?.closed) return;
+    const capturedPreview = previewForText(text, draftPreview);
+    sendOpts = { ...sendOpts, ...(capturedPreview ? { linkPreview: capturedPreview } : {}) };
     if (!editing && !sendOpts?.silent && sendOpts?.scheduleDate == null) {
       const lookupCmd = parseComposerLookupCommand(text);
       if (lookupCmd) {
@@ -7242,11 +8666,25 @@
         return;
       }
     }
+    const startedInComposer = isFocusInComposer();
     if (!editing) {
       const scope = outgoingScope();
       const capturedReply = replyTo;
       const capturedRevision = draftRevision;
-      const baseText = cleanOutgoingText(expandMentionsForSend(text));
+      let baseText = cleanOutgoingText(expandMentionsForSend(text));
+      if (typeof baseText !== "string") {
+        const cleanJob = startAccountJob(scope.slot);
+        sending = true;
+        try {
+          baseText = await baseText;
+          if (!jobLive(cleanJob) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing || forumTopic?.closed) return;
+        } catch (err) {
+          if (jobLive(cleanJob)) error = describeError(err);
+          return;
+        } finally {
+          if (jobLive(cleanJob)) sending = false;
+        }
+      }
       let expandedText =
         prefs.betterPreviews && skipBetterPreviewDraft !== source
           ? rewriteBetterPreviewLinks(baseText).text
@@ -7255,9 +8693,10 @@
         skipBetterPreviewDraft = null;
       }
       if (pluginEngine.hasSendHooks) {
+        const pluginJob = startAccountJob(scope.slot);
+        if (!jobLive(pluginJob)) return;
         sending = true;
         try {
-          const pluginJob = startAccountJob(scope.slot);
           const pluginRes = await pluginEngine.runSendMessage({
             peerId: scope.peerId,
             chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
@@ -7267,28 +8706,28 @@
           if (!jobLive(pluginJob) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
           if (pluginRes.toast) showToast(pluginRes.toast);
           if (pluginRes.action === "cancel") {
-            if (draft === source && draftRevision === capturedRevision) draft = "";
+            consumeDraft({ source, revision: capturedRevision });
             return;
           }
           if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
             expandedText = pluginRes.text;
           }
         } finally {
-          sending = false;
+          if (jobLive(pluginJob)) sending = false;
         }
-      }
-      if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
-        await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope);
-        return;
       }
       if (dialog.kind === "group" && ALL_MENTION_TOKEN_RE.test(expandedText)) {
         const allJob = startAccountJob(scope.slot);
         sending = true;
         try {
-          await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope);
+          await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope, sendOpts);
         } finally {
           if (jobLive(allJob)) sending = false;
         }
+        return;
+      }
+      if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
+        await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
         return;
       }
       if (prefs.undoSendEnabled) {
@@ -7303,20 +8742,18 @@
           undoSendJob = null;
         }
         if (prefs.undoSendMode === "delayed") {
-          if (draft === source && draftRevision === revision) {
-            draft = "";
-            if (replyTo === reply) replyTo = null;
-          }
+          if (consumeDraft({ source, revision }) && replyTo === reply) replyTo = null;
           startUndoSendCountdown("delayed", {
             text: expandedText,
             reply,
             source,
             sentIds: [],
+            linkPreview: previewForText(expandedText, capturedPreview ?? null),
           });
           return;
         }
-        const sent = await sendTextPayload(expandedText, reply, { source, revision }, undefined, undefined, scope);
-        if (sent && sent.id > 0 && jobLive(job)) {
+        const sent = await sendTextPayload(expandedText, reply, { source, revision }, undefined, sendOpts, scope, startedInComposer);
+        if (sent && sent !== "queued" && sent.id > 0 && jobLive(job)) {
           startUndoSendCountdown("revoke", {
             text: expandedText,
             reply,
@@ -7326,7 +8763,7 @@
         }
         return;
       }
-      await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, undefined, scope);
+      await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
       return;
     }
 
@@ -7336,384 +8773,62 @@
     error = "";
     try {
       const target = editing;
-      const editText = cleanOutgoingText(text);
+      const revision = editRevision;
+      let editText = cleanOutgoingText(text);
+      if (typeof editText !== "string") editText = await editText;
+      if (!jobLive(job) || editing !== target || editRevision !== revision || draft !== source || forumTopic?.closed) return;
       // The draft carries typing markers the stored plain text does not, so
       // compare against the same serialization startEdit put in the composer:
       // an untouched draft is a no-op, not an edit (N-23).
-      if (editText !== toMarkup(target.text, target.entities).trim()) {
-        const version = editVersions.get(target.id) ?? 0;
+      if (editPreviewChanged || editText !== toMarkup(target.text, target.entities).trim()) {
+        pendingEditId = target.id;
         // The edited event carries the canonical server row; if subscribe failed
         // or the event lags, apply the server-accepted parsed row from the reply.
-        const updated = await api.editMessage(peerId, target.id, editText, accountSlot);
+        const preview = previewForText(editText, capturedPreview ?? null);
+        const updated = await revocablePromise(api.editMessage(peerId, target.id, editText, accountSlot, preview));
         if (!jobLive(job)) return;
-        if (updated && (editVersions.get(target.id) ?? 0) === version) {
-          messages = messages.map((m) =>
-            m.id === target.id
-              ? { ...m, text: updated.text, entities: updated.entities, edited: true }
-              : m,
-          );
+        if (updated && pendingEditId === target.id) {
+          const current = messageById(target.id);
+          if (current) {
+            // Keep a concurrent history snapshot, quote preview or translation
+            // from overwriting an acknowledged edit when no push arrived.
+            receive({ type: "edited", message: { ...current, text: updated.text, entities: updated.entities, edited: true,
+              ...(preview ? { web: preview.disabled ? null : current.web, invertMedia: preview.aboveText } : {}) } });
+          }
         }
       }
-      if (!jobLive(job)) return;
-      cancelCompose();
+      if (!jobLive(job) || editing?.id !== target.id) return;
+      if (editRevision === revision && draft === source) cancelCompose();
+      else editing = messageById(target.id) ?? editing;
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     } finally {
       if (jobLive(job)) {
+        pendingEditId = null;
         sending = false;
-        input?.focus();
+        restoreComposerFocusIfOwned(startedInComposer);
       }
     }
   }
 
-  let linkModal = $state<{ start: number; end: number; text: string; url: string; error: string } | null>(null);
-  // The URL field of the open link modal. Ctrl+K hands the keyboard here: the
-  // first keystroke types the address, not into the hidden composer.
-  let linkUrlInput = $state<HTMLInputElement>();
-  let composerHasSelection = $state(false);
-  let formatBarEl = $state<HTMLDivElement>();
-
-  function syncComposerSelection() {
-    if (!input || document.activeElement !== input) {
-      composerHasSelection = false;
-      return;
-    }
-    const start = input.selectionStart ?? 0;
-    const end = input.selectionEnd ?? 0;
-    composerHasSelection = start < end;
-  }
-
-  function handleComposerBlur(event: FocusEvent) {
-    const next = event.relatedTarget as Node | null;
-    if (next && formatBarEl?.contains(next)) return;
-    composerHasSelection = false;
-  }
-
-  $effect(() => {
-    const onSelectionChange = () => {
-      if (document.activeElement === input) {
-        syncComposerSelection();
-      } else if (composerHasSelection && !formatBarEl?.contains(document.activeElement)) {
-        composerHasSelection = false;
-      }
-    };
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  const composerEditing = createComposerEditing({
+    get field() { return input; }, get draft() { return draft; }, get draftRevision() { return draftRevision; },
+    get editing() { return editing; }, get editRevision() { return editRevision; }, get masked() { return masked; },
+    get stripOnPaste() { return stripOnPaste; }, current: () => jobLive(mountJob) && dialog.id === peerId,
+    menuOwner, pick, copy: copyToClipboard, lookup: openLookupPrompt,
   });
-
-  async function insertAtRange(start: number, end: number, text: string) {
-    draft = draft.slice(0, start) + text + draft.slice(end);
-    await tick();
-    input?.focus();
-    const caret = start + text.length;
-    input?.setSelectionRange(caret, caret);
-    syncComposerSelection();
-  }
-
-  async function wrapSelection(marker: string, start?: number, end?: number) {
-    const s = start ?? input?.selectionStart ?? draft.length;
-    const e = end ?? input?.selectionEnd ?? draft.length;
-    const selectedText = draft.slice(s, e);
-    const mLen = marker.length;
-    let nextDraft: string;
-    let nextStart: number;
-    let nextEnd: number;
-    if (s < e && selectedText.startsWith(marker) && selectedText.endsWith(marker) && e - s >= 2 * mLen) {
-      const inner = selectedText.slice(mLen, selectedText.length - mLen);
-      nextDraft = draft.slice(0, s) + inner + draft.slice(e);
-      nextStart = s;
-      nextEnd = s + inner.length;
-    } else if (s >= mLen && draft.slice(s - mLen, s) === marker && draft.slice(e, e + mLen) === marker) {
-      nextDraft = draft.slice(0, s - mLen) + selectedText + draft.slice(e + mLen);
-      nextStart = s - mLen;
-      nextEnd = e - mLen;
-    } else {
-      nextDraft = draft.slice(0, s) + marker + selectedText + marker + draft.slice(e);
-      nextStart = s + mLen;
-      nextEnd = e + mLen;
-    }
-    draft = nextDraft;
-    await tick();
-    input?.focus();
-    input?.setSelectionRange(nextStart, nextEnd);
-    syncComposerSelection();
-  }
-
-  async function quoteSelection(start?: number, end?: number) {
-    const s = start ?? input?.selectionStart ?? draft.length;
-    const e = end ?? input?.selectionEnd ?? draft.length;
-    const prevNl = draft.lastIndexOf("\n", Math.max(0, s - 1));
-    const lineStart = s === 0 ? 0 : prevNl === -1 ? 0 : prevNl + 1;
-    const endProbe = e > s && draft[e - 1] === "\n" ? e - 1 : e;
-    const nextNl = draft.indexOf("\n", endProbe);
-    const lineEnd = nextNl === -1 ? draft.length : nextNl;
-    const block = draft.slice(lineStart, lineEnd);
-    const lines = block.split("\n");
-    const allQuoted = lines.filter((line) => line.trim()).every((line) => line.startsWith("> "));
-    const updated = lines
-      .map((line) => {
-        if (!line.trim()) return line;
-        return allQuoted ? line.slice(2) : `> ${line}`;
-      })
-      .join("\n");
-    draft = draft.slice(0, lineStart) + updated + draft.slice(lineEnd);
-    await tick();
-    input?.focus();
-    input?.setSelectionRange(lineStart, lineStart + updated.length);
-    syncComposerSelection();
-  }
-
-  function openLinkModal(start?: number, end?: number) {
-    const s = start ?? input?.selectionStart ?? draft.length;
-    const e = end ?? input?.selectionEnd ?? draft.length;
-    linkModal = {
-      start: s,
-      end: e,
-      text: draft.slice(s, e),
-      url: "",
-      error: "",
-    };
-    // The field exists only after the modal renders; focus it then. The
-    // previously focused element is the composer textarea itself, so closing
-    // (Escape/cancel/submit paths already call input?.focus()) restores it.
-    void tick().then(() => linkUrlInput?.focus());
-  }
-
-  async function submitLinkModal() {
-    if (!linkModal) return;
-    const raw = linkModal.url.trim();
-    if (!raw) {
-      linkModal.error = "Введите корректную ссылку (https://…)";
-      return;
-    }
-    const slash = raw.indexOf("/");
-    const colon = raw.indexOf(":");
-    const normalized = colon > 0 && (slash === -1 || colon < slash) ? raw : `https://${raw}`;
-    if (!textUrlTargetOk(normalized)) {
-      linkModal.error = "Введите корректную ссылку (https://…)";
-      return;
-    }
-    const label = linkModal.text.trim() || normalized;
-    const inserted = `[${escapeLinkLabel(label)}](${normalized})`;
-    const { start, end } = linkModal;
-    draft = draft.slice(0, start) + inserted + draft.slice(end);
-    linkModal = null;
-    await tick();
-    input?.focus();
-    const caret = start + inserted.length;
-    input?.setSelectionRange(caret, caret);
-    syncComposerSelection();
-  }
-
-  function composerMenu(event: MouseEvent) {
-    const editor = input;
-    const source = draft;
-    const revision = draftRevision;
-    const selStart = editor?.selectionStart ?? source.length;
-    const selEnd = editor?.selectionEnd ?? source.length;
-    const hasSel = selStart < selEnd;
-    const hasText = source.length > 0;
-    const selectionCurrent = () =>
-      jobLive(draftJob) && dialog.id === peerId && input === editor &&
-      draft === source && draftRevision === revision &&
-      editor?.selectionStart === selStart && editor.selectionEnd === selEnd;
-    const items: MenuItem[] = [
-      {
-        label: "Вырезать",
-        icon: "cut",
-        shortcut: "Ctrl+X",
-        disabled: !hasSel,
-        action: async () => {
-          if (!selectionCurrent()) return;
-          try {
-            const clipboard = navigator.clipboard;
-            if (!clipboard?.writeText) return;
-            await clipboard.writeText(source.slice(selStart, selEnd));
-          } catch {
-            return;
-          }
-          if (selectionCurrent()) await insertAtRange(selStart, selEnd, "");
-        },
-      },
-      {
-        label: "Копировать",
-        icon: "copy",
-        shortcut: "Ctrl+C",
-        disabled: !hasSel,
-        action: () => {
-          if (selectionCurrent()) {
-            void copyToClipboard(source.slice(selStart, selEnd), "Текст скопирован");
-          }
-        },
-      },
-      {
-        label: "Вставить",
-        icon: "paste",
-        shortcut: "Ctrl+V",
-        action: async () => {
-          if (!selectionCurrent()) return;
-          try {
-            if (typeof navigator.clipboard?.read === "function" && typeof DataTransfer !== "undefined") {
-              const items = await navigator.clipboard.read();
-              if (!selectionCurrent()) return;
-              const imgItem = items.find((item) => item.types.some((t) => t.startsWith("image/")));
-              if (imgItem) {
-                const imgType = imgItem.types.includes("image/png")
-                  ? "image/png"
-                  : imgItem.types.find((t) => t.startsWith("image/"))!;
-                const blob = await imgItem.getType(imgType);
-                if (!selectionCurrent()) return;
-                const ext = imgType.split("/")[1]?.split(";")[0] || "png";
-                const transfer = new DataTransfer();
-                transfer.items.add(new File([blob], `clipboard.${ext}`, { type: imgType }));
-                pick(transfer.files);
-                return;
-              }
-            }
-            const raw = await navigator.clipboard?.readText?.();
-            if (!raw || !selectionCurrent()) return;
-            const cleaner = getTrackingCleaner();
-            const text = stripOnPaste && cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
-            await insertAtRange(selStart, selEnd, text);
-          } catch {
-            // Fallback to text-only paste when clipboard.read() is unavailable or denied.
-            try {
-              const raw = await navigator.clipboard?.readText?.();
-              if (!raw || !selectionCurrent()) return;
-              const cleaner = getTrackingCleaner();
-              const text = stripOnPaste && cleaner ? cleanTextUrls(raw, cleaner.clean) : raw;
-              await insertAtRange(selStart, selEnd, text);
-            } catch {
-              // Clipboard read denied or unavailable.
-            }
-          }
-        },
-      },
-      {
-        label: "Вставить как обычный текст",
-        icon: "paste",
-        shortcut: "Ctrl+Shift+V",
-        action: async () => {
-          if (!selectionCurrent()) return;
-          try {
-            const raw = await navigator.clipboard?.readText?.();
-            if (!raw || !selectionCurrent()) return;
-            await insertAtRange(selStart, selEnd, raw);
-          } catch {
-            // Clipboard read denied or unavailable.
-          }
-        },
-      },
-      {
-        label: "Выделить всё",
-        icon: "selectAll",
-        shortcut: "Ctrl+A",
-        disabled: !hasText,
-        action: () => {
-          input?.focus();
-          input?.setSelectionRange(0, draft.length);
-        },
-      },
-      {
-        label: "Жирный",
-        separator: true,
-        icon: "bold",
-        shortcut: "Ctrl+B",
-        action: () => void wrapSelection("**", selStart, selEnd),
-      },
-      {
-        label: "Курсив",
-        icon: "italic",
-        shortcut: "Ctrl+I",
-        action: () => void wrapSelection("__", selStart, selEnd),
-      },
-      {
-        label: "Подчёркнутый",
-        icon: "underline",
-        shortcut: "Ctrl+U",
-        action: () => void wrapSelection("++", selStart, selEnd),
-      },
-      {
-        label: "Зачёркнутый",
-        icon: "strike",
-        shortcut: "Ctrl+Shift+X",
-        action: () => void wrapSelection("~~", selStart, selEnd),
-      },
-      {
-        label: "Моноширинный",
-        icon: "code",
-        shortcut: "Ctrl+Shift+M",
-        action: () => void wrapSelection("`", selStart, selEnd),
-      },
-      {
-        label: "Скрытый",
-        icon: "spoiler",
-        shortcut: "Ctrl+Shift+P",
-        action: () => void wrapSelection("||", selStart, selEnd),
-      },
-      {
-        label: "Цитата",
-        icon: "quote",
-        action: () => void quoteSelection(selStart, selEnd),
-      },
-      {
-        label: "Добавить ссылку",
-        icon: "link",
-        shortcut: "Ctrl+K",
-        action: () => openLinkModal(selStart, selEnd),
-      },
-      {
-        label: "Отразить текст",
-        icon: "flip",
-        disabled: !hasText,
-        action: () => {
-          if (!selectionCurrent()) return;
-          const reverseGraphemes = (str: string) => {
-            if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
-              const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-              return [...seg.segment(str)].map((s) => s.segment).reverse().join("");
-            }
-            return [...str].reverse().join("");
-          };
-          if (hasSel) {
-            void insertAtRange(selStart, selEnd, reverseGraphemes(source.slice(selStart, selEnd)));
-          } else {
-            void insertAtRange(0, source.length, reverseGraphemes(source));
-          }
-        },
-      },
-      {
-        label: "Команды (Wiki / GitHub)",
-        separator: true,
-        icon: "search",
-        action: () => {},
-        submenu: [
-          {
-            label: hasSel ? "Найти выделенное в Wikipedia" : "Поиск в Wikipedia…",
-            icon: "search",
-            action: () => {
-              const raw = hasSel ? source.slice(selStart, selEnd) : source;
-              const hint = extractWikiQueryHint(raw);
-              openLookupPrompt("wiki", hint, hasSel && Boolean(hint));
-            },
-          },
-          {
-            label: hasSel ? "Проверить выделенное на GitHub" : "Проверить на GitHub…",
-            icon: "code",
-            action: () => {
-              const raw = hasSel ? source.slice(selStart, selEnd) : source;
-              const hint = extractGithubTargetHint(raw) ?? (hasSel ? raw.trim() : "");
-              openLookupPrompt("github", hint, Boolean(hint));
-            },
-          },
-        ],
-      },
-    ];
-    openMenu(event, items, null, menuOwner);
-  }
+  const { syncComposerSelection, formatComposerSelection, handleComposerBlur, applyEdit, insertAtRange, wrapSelection, quoteSelection, composerSelection, openLinkModal, submitLinkModal, composerMenu } = composerEditing;
 
   function onkeydown(event: KeyboardEvent) {
+    if (inlineBotOverlay?.handleKey(event)) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     const mod = (event.ctrlKey || event.metaKey) && !event.altKey;
+    const submit = event.key === "Enter" && !event.shiftKey && !event.altKey && (!prefs.sendWithCtrlEnter || mod);
+    if (masked || event.repeat) {
+      if (submit) event.preventDefault();
+      return;
+    }
+    const atEnd = input?.selectionStart === draft.length && input.selectionEnd === draft.length;
     if (mod && !event.shiftKey && event.code === "KeyB") {
       event.preventDefault();
       void wrapSelection("**");
@@ -7729,19 +8844,19 @@
     } else if (mod && event.shiftKey && event.code === "KeyM") {
       event.preventDefault();
       void wrapSelection("`");
-    } else if (mod && event.shiftKey && event.code === "KeyP") {
+    } else if (mod && event.shiftKey && event.code === "KeyH") {
       event.preventDefault();
       void wrapSelection("||");
     } else if (mod && !event.shiftKey && event.code === "KeyK") {
       event.preventDefault();
       openLinkModal();
-    } else if (showAllMentionSuggest && event.key === "Tab" && !event.shiftKey && !event.isComposing) {
+    } else if (showAllMentionSuggest && atEnd && event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       void completeAllMention();
-    } else if (inlineMathHint && (event.key === " " || event.key === "Tab") && !event.shiftKey && !event.isComposing) {
+    } else if (inlineMathHint && atEnd && (event.key === " " || event.key === "Tab") && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       applyInlineMath(event.key === " " ? " " : "");
-    } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    } else if (submit) {
       event.preventDefault();
       send();
     } else if (
@@ -7811,13 +8926,16 @@
         startEdit(first);
       }
     } else if (action === "copy") {
-      if (item.text && !item.parts.some((p) => p.exportProtected)) {
+      if (item.text && canCopyItem(item)) {
         void copyToClipboard(maskItemSpoilers(item), "Текст скопирован");
       }
     } else if (action === "react") {
       const emoji = quickReactions()[0];
       if (emoji) void react(first, emoji);
     } else if (action === "save") {
+      // Forwarding policy for protected chats belongs to Rust. Retained or
+      // ephemeral items cannot be saved through this shortcut.
+      if (item.parts.some((p) => p.deleted || p.ephemeral)) return;
       const targetPeer = peerId;
       const targetSlot = accountSlot;
       const targetIds = item.parts.map((p) => p.id);
@@ -7833,7 +8951,7 @@
         }
       })();
     } else if (action === "repeat") {
-      if (item.text && !item.parts.some((p) => p.exportProtected)) {
+      if (item.text && canCopyItem(item) && canRepeatHere()) {
         const scope = outgoingScope();
         const job = startAccountJob(scope.slot);
         void (async () => {
@@ -7877,56 +8995,59 @@
   async function sendVoice(blob: Blob) {
     const reply = replyTo;
     recording = false;
-    await sendVoicePayload(blob, reply);
+    return updater.withVoiceTask(() => sendVoicePayload(blob, reply));
   }
 
-  async function sendVoicePayload(blob: Blob, reply: Message | null, failedId?: number) {
-    const job = startAccountJob(accountSlot);
-    if (!jobLive(job)) return;
+  async function sendVoicePayload(
+    blob: Blob,
+    reply: Message | null,
+    failedId?: number,
+    scopeOverride?: OutgoingScope,
+  ) {
+    const scope = scopeOverride ?? outgoingScope();
+    const job = startAccountJob(scope.slot);
+    if (!jobLive(job)) return false;
+    const startedInComposer = isFocusInComposer();
     error = "";
     let accepted = false;
     try {
-      const receipt = await outboxApi.voice(outgoingScope(), reply?.deleted ? null : (reply?.id ?? null), blob);
+      const receipt = await outboxApi.voice(scope, reply?.deleted ? null : (reply?.id ?? null), blob);
       accepted = true;
+      if (failedId !== undefined) removeFailedOutgoing(failedId);
       if (!jobLive(job)) return;
-      if (replyTo === reply) replyTo = null;
-      if (receipt.queued) void refreshOutgoingQueue();
-      for (const sent of receipt.messages) { append(sent); onsent(sent); }
-      if (failedId !== undefined) failedOutgoing = failedOutgoing.filter((failure) => failure.id !== failedId);
+      if (scopeMatchesCurrent(scope)) {
+        if (replyTo === reply) replyTo = null;
+        if (receipt.queued) void refreshOutgoingQueue();
+        for (const sent of receipt.messages) appendOutboxReceipt(sent);
+      }
     } catch (err) {
-      if (!accepted && jobLive(job)) failOutgoing({ kind: "voice", blob, reply }, err, failedId);
+      if (!accepted && (failedId !== undefined || accountJobIsCurrent(job))) failOutgoing({ kind: "voice", blob, reply }, err, scope, failedId);
     } finally {
-      if (jobLive(job)) input?.focus();
+      if (jobLive(job)) restoreComposerFocusIfOwned(startedInComposer);
     }
-    if (accepted && jobLive(job)) await scrollToBottom(job);
+    if (accepted && jobLive(job) && scopeMatchesCurrent(scope)) await scrollToBottom(job);
+    return accepted;
   }
 
   async function retryOutgoing(failure: FailedOutgoing) {
     const id = failure.id;
-    if (retrying[id]) return;
-    retrying = { ...retrying, [id]: true };
+    if (destroyed || !beginOutgoingRetry(id, outgoingScope())) return;
     try {
       const payload = failure.payload;
-      if (payload.kind === "text") await sendTextPayload(payload.text, payload.reply, null, id, payload.sendOpts);
-      else if (payload.kind === "voice") await sendVoicePayload(payload.blob, payload.reply, id);
-      else await sendFilePayload(payload, id);
+      if (payload.kind === "text") {
+        await sendTextPayload(payload.text, payload.reply, failedTextDrafts.get(payload) ?? null, id, payload.sendOpts, failure.scope);
+      } else if (payload.kind === "voice") {
+        if (updater.editingPausedForInstall) return;
+        await updater.withVoiceTask(() => sendVoicePayload(payload.blob, payload.reply, id, failure.scope));
+      } else await sendFilePayload(payload, id, failure.scope);
     } finally {
-      if (!destroyed) retrying = { ...retrying, [id]: false };
+      endOutgoingRetry(id);
     }
   }
 
-  void refreshOutgoingQueue();
+  const initialQueueSync = refreshOutgoingQueue();
   open();
 </script>
-
-{#snippet ticks(message: Message)}
-  {#if message.outgoing && (dialog.kind === "user" || dialog.kind === "group")}
-    {@const read = message.id <= Math.max(dialog.readOutbox, readBox)}
-    <span class="ticks" class:read role="img" aria-label={read ? "Прочитано" : "Отправлено"}>
-      <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" />
-    </span>
-  {/if}
-{/snippet}
 
 {#snippet metaStamp(
   message: Message,
@@ -7934,6 +9055,7 @@
   itemDeleted: boolean,
   itemEphemeral: boolean,
   skipEdited = false,
+  reactionEntries: Message["reactions"] = message.reactions,
 )}
   {@const rAt =
     prefs.showReadTimeUnderMessage &&
@@ -7945,51 +9067,10 @@
   {@const showRoundDevice = prefs.roundClientBadge && message.kind === "round"}
   {@const inspectedDevice = showRoundDevice ? roundDeviceTags.get(`${accountSlot}:${message.peerId}:${message.id}`) : undefined}
   {@const rc = showRoundDevice ? inspectedDevice ?? detectRoundClientFromFilename(message.fileName) : null}
-  <span class="meta-line">
-      {#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}
-      {#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}
-      {#if prefs.showForwardCount && (message.forwards ?? 0) > 0}
-        <span class="fwd-count"><Icon name="forward" size={11} /> {formatCount(message.forwards!)}</span> ·
-      {/if}
-      {#if prefs.reactionsTotalMode !== "off" && message.reactions.length >= 2}
-        {@const totalReact = message.reactions.reduce((sum, r) => sum + (r.count ?? 0), 0)}
-        {#if totalReact > 0}
-          <span class="react-total-count" title={`Всего реакций: ${totalReact}`}>
-            {#if prefs.reactionsTotalMode === "heart"}♥ {/if}{formatCount(totalReact)}
-          </span> ·
-        {/if}
-      {/if}
-      {#if rc}
-        {#key rc.badge}
-          <span class="round-client-tag" class:inspected-device={!!inspectedDevice} role="img" aria-label={rc.label} title={rc.label} data-device={rc.badge}>
-            <Icon name={rc.icon} size={14} tone="solid" />
-          </span>
-        {/key} ·
-      {/if}
-      {#if !skipEdited}{@render editedMark(editedTarget)}{/if}
-      {formatTime(message.date)}{@render ticks(message)}
-  </span>{#if rAt !== null}
-    {@const fullReadLabel = `Прочитано ${formatDay(rAt)} ${formatTime(rAt)}`}
-    <span class="read-sub" title={fullReadLabel} aria-label={fullReadLabel}
-      ><Icon name="eye" size={11} class="read-eye" />{dayKey(rAt) === dayKey(message.date)
-        ? formatTime(rAt)
-        : formatCompactDayTime(rAt)}</span
-    >
-  {/if}
-{/snippet}
-
-{#snippet editedMark(message: Message)}
-  {#if message.edited}<button
-      class="edited-btn"
-      type="button"
-      title="История правок"
-      aria-label="История правок"
-      onclick={(event) => {
-        // The row toggles selection on the capture phase: keep the click here.
-        event.stopPropagation();
-        openRevisions(message);
-      }}>{#if prefs.replaceEditedWithIcon}<Icon name="edit" size={11} />{:else}изменено{/if}</button
-    > · {/if}
+  <MessageBubbleChrome {message} {editedTarget} deleted={itemDeleted} ephemeral={itemEphemeral} {skipEdited} {reactionEntries}
+    preferences={prefs} receiptAvailable={dialog.kind === "user" || dialog.kind === "group"}
+    read={message.id <= Math.max(dialog.readOutbox, readBox)} {rAt} {rc} inspectedDevice={!!inspectedDevice}
+    onrevisions={openRevisions} {formatCompactDayTime} />
 {/snippet}
 
 {#snippet fwdHeader(message: Message)}
@@ -8017,6 +9098,77 @@
   {/if}
 {/snippet}
 
+{#snippet messageCaptions(parts: Message[], fallbackId: number, inverted: boolean)}
+  {@const captions = parts.length === 1 && parts[0].text ? parts : parts.filter((part) => part.text || part.richContent?.partial || part.richContent?.blocks.length)}
+  {#each captions as textPart, captionIndex (textPart.id)}
+    {@const rich = textPart.richContent?.partial || textPart.richContent?.blocks.length}
+    {@const p2pEnv = !inverted && !rich && !textPart.deleted && textPart.entities.length === 0 && hasP2pEnvelopePrefix(textPart.text)
+      ? parseP2pEnvelope(textPart.text) : null}
+    {#if rich}
+      {@render renderRichContent(textPart)}
+    {:else if p2pEnv}
+      <P2pSealedMessage
+        slot={accountSlot}
+        {peerId}
+        envelope={p2pEnv}
+        outgoing={textPart.outgoing}
+        onreplykey={async (offer) => {
+          const scope = outgoingScope();
+          const job = startAccountJob(scope.slot);
+          await initialQueueSync;
+          if (!jobLive(job) || !scopeMatchesCurrent(scope)) throw new Error("Чат уже закрыт");
+          if (hasQueuedKeyOffer(scope.slot, scope.peerId)) return "queued";
+          const sent = await sendTextPayload(offer, null, null, undefined, { raw: true }, scope);
+          if (!sent) throw new Error("Не удалось отправить ответный ключ");
+          if (sent === "queued") return "queued";
+          return "sent";
+        }}
+      />
+    {:else}<span class="text" dir="auto">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
+          text={textPart.text}
+          config={prefs.neuralTyping}
+          onComplete={() => {
+            const nextSet = new Set(liveStreamIds);
+            nextSet.delete(textPart.id);
+            liveStreamIds = nextSet;
+          }}
+        />{:else}<RichText
+          text={textPart.text}
+          entities={textPart.entities}
+          onlink={openLink}
+          oncopyurl={copyLink}
+          onmention={(username) => onopenchat({ username })}
+          onmentionid={(id) => onopenchat({ id })}
+          {mentionLookup}
+          slot={accountSlot}
+        />{/if}</span
+    >{/if}
+    {#if !masked && !textPart.exportProtected && !textPart.deleted && !textPart.ephemeral && !p2pEnv && (summaryRequested.has(textPart.id) || (dialog.kind === "channel" && textPart.text.length >= 400))}
+      <MessageSummary slot={accountSlot} {peerId} messageId={textPart.id} revision={textPart.text + JSON.stringify(textPart.entities)}
+        cache={messageSummaryCache} requested={summaryRequested.has(textPart.id)}
+        onrequest={() => summaryRequested.add(textPart.id)} onhide={() => summaryRequested.delete(textPart.id)}
+        oncopy={(text) => void copyToClipboard(text, "Пересказ скопирован")} onlink={openLink}
+        onmention={(username) => onopenchat({ username })} onmentionid={(id) => onopenchat({ id })} />
+    {/if}
+    {/each}
+  {@const tr = itemTranslation(parts, fallbackId)}
+  {#if tr}
+    <div class="translation-box">
+      <span class="tr-meta" dir="ltr">Перевод ({tr.provider} → {tr.targetLang})</span>
+      <div class="tr-body" dir="auto">
+        <RichText
+          text={tr.text}
+          entities={tr.entities}
+          onlink={openLink}
+          oncopyurl={copyLink}
+          onmention={(username) => onopenchat({ username })}
+          onmentionid={(id) => onopenchat({ id })}
+        />
+      </div>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet renderRichContent(part: Message)}
   {#if part.richContent}
     {#key part.richContent}
@@ -8036,52 +9188,19 @@
 
 {#snippet groupSender(message: Message)}
   <div class="sender-line">
-    <span
+    <button
+      type="button"
       class="sender"
+      disabled={!message.senderId}
+      onclick={(e) => openSenderProfile(e, message.senderId)}
+      ondblclick={(e) => e.stopPropagation()}
       style:--sender-dark={nameColor(message.senderId)}
       style:--sender-light={nameColorLight(message.senderId)}
-    >{sanitizeDisplayLabel(message.senderName)}</span>
+    >{sanitizeDisplayLabel(message.senderName)}</button>
     <ClientBadges peerId={message.senderId} />
   </div>
 {/snippet}
 
-{#snippet reactionPills(reacts: Message["reactions"], targetByEmoji: Map<string, Message>, fallbackMsg: Message)}
-  {#each reacts as reaction, at (`${at}:${reaction.emoji}`)}
-    {@const reactTarget = targetByEmoji.get(reaction.emoji) ?? fallbackMsg}
-    {@const recent = reaction.recent ?? []}
-    {@const tip = recent.length > 0
-      ? recent.map((r) => `${peerProfile(r.peerId).title} (${formatTime(r.date)})`).join(", ")
-      : undefined}
-    <button
-      class="reaction"
-      class:mine={reaction.mine}
-      class:burst={reactionBurst?.msgId === reactTarget.id &&
-        reactionBurst?.emoji === reaction.emoji}
-      title={tip}
-      disabled={reaction.emoji === "" || reaction.emoji === PAID}
-      use:squish={{ dragPull: true, scale: 0.92, disabled: reaction.emoji === "" || reaction.emoji === PAID }}
-      onclick={() => react(reactTarget, reaction.emoji)}
-      ><span class="react-glyph"
-        >{#if reaction.emoji.startsWith(CUSTOM)}<CustomEmoji
-            id={reaction.emoji.slice(CUSTOM.length)}
-            slot={accountSlot}
-          />{:else if reaction.emoji === PAID}<Icon name="star" size={13} tone="solid" />{:else if reaction.emoji}{reaction.emoji}{:else}<Icon name="sparkle" size={13} />{/if}</span
-      >{#if reactionBurst?.msgId === reactTarget.id && reactionBurst?.emoji === reaction.emoji && !reaction.emoji.startsWith(CUSTOM) && reaction.emoji !== PAID && reaction.emoji}<span
-          class="react-float"
-          aria-hidden="true">{reaction.emoji}</span
-        >{/if}{#if recent.length > 0}<span
-          class="react-avatars"
-          >{#each recent.slice(0, 3) as r (r.peerId)}{@const prof = peerProfile(r.peerId)}<Avatar
-              peerId={r.peerId}
-              photoId={prof.photoId}
-              title={prof.title}
-              slot={accountSlot}
-              size={18}
-            />{/each}</span
-        >{/if}{#if reaction.count > 1}<b>{formatCount(reaction.count)}</b>{/if}</button
-    >
-  {/each}
-{/snippet}
 
 {#snippet spamControls(item: SpamCollapsedItem<Item>)}
   {#if item.spamCount > 1}
@@ -8207,7 +9326,7 @@
             type="button"
             class="msg-avatar-btn"
             aria-label={senderLabel}
-            onclick={(e) => e.stopPropagation()}
+            onclick={(e) => openSenderProfile(e, message.senderId)}
             onpointerdown={(e) => startAvatarHold(e, message.senderId!, senderLabel)}
             onpointerup={cancelAvatarHold}
             onpointercancel={cancelAvatarHold}
@@ -8247,17 +9366,26 @@
 <svelte:window
   onpagehide={flushDraft}
   onkeydowncapture={(event) => {
-    // Ctrl+F searches this chat, as in Telegram Desktop — but never under a
-    // modal: the search bar would open behind it and steal the next Escape.
-    if ((event.ctrlKey || event.metaKey) && event.code === "KeyF" && !event.shiftKey) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (masked) return;
+    const find = (event.ctrlKey || event.metaKey) && event.code === "KeyF" && !event.shiftKey;
+    if (!find && (event.key !== "Escape" || event.repeat || document.fullscreenElement)) return;
+    // Both chat panes listen on window. Only the pane containing the keyboard
+    // target may open search or dismiss the active reply, edit or selection.
+    const pane = (event.target instanceof Element ? event.target.closest(".chat") : null) ??
+      document.activeElement?.closest(".chat") ??
+      Array.from(document.querySelectorAll<HTMLElement>(".chat-search, .select-bar, .compose-bar, .pins-drawer, .date-jump-popover"))
+        .find((layer) => !layer.closest("[inert], [hidden], [aria-hidden=\"true\"]"))
+        ?.closest(".chat");
+    if (!scroller?.isConnected || (pane?.isConnected && !pane.contains(scroller))) return;
+    if (find) {
       event.preventDefault();
       if (modalOpen()) return;
       openSearch();
       return;
     }
-    if (event.key !== "Escape" || event.repeat) return;
     // Menus and confirmations sit above viewer/modals and own Escape first.
-    if (document.querySelector(".menu[role=menu], .confirm") !== null) {
+    if (document.querySelector(".menu[role=menu], .confirm, .security-curtain, .lock-overlay, .hidden-pin-backdrop") !== null) {
       return;
     }
     // One layer per Escape. Each consuming branch stops the key so no other
@@ -8274,6 +9402,9 @@
       chatModalInvoker = null;
       if (ret?.isConnected) void tick().then(() => ret.focus());
     } else if (viewer) {
+      // A mounted viewer checks the overlay stack and pauses playback before
+      // its outro. Handle Escape here only while its lazy chunk is pending.
+      if (MediaViewerLazy.current && document.querySelector(".viewer:not(.closing)")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       viewer = null;
@@ -8286,16 +9417,12 @@
       event.stopImmediatePropagation();
       roundReportModal = null;
     } else if (messageInfo) {
+      // MessageInfoModal owns Escape and checks for overlays above it.
+      return;
+    } else if (composerEditing.linkModal) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      closeMessageInfo();
-      const ret = chatModalInvoker;
-      chatModalInvoker = null;
-      if (ret?.isConnected) void tick().then(() => ret.focus());
-    } else if (linkModal) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      linkModal = null;
+      composerEditing.linkModal = null;
       input?.focus();
     } else if (scheduleOpen) {
       event.preventDefault();
@@ -8306,17 +9433,25 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       confirmSpamExpand = null;
-    } else if (foreignLayerOpen()) {
+    } else if (foreignLayerOpen() && !Array.from(document.querySelectorAll<HTMLElement>(
+      ".chat-search, .select-bar, .pins-drawer, .date-jump-popover",
+    )).some((layer) => layer.closest(".chat") === scroller?.closest(".chat") &&
+      !layer.closest("[inert], [hidden], [aria-hidden=\"true\"]"))) {
       // A picker, recorder… closes itself with this key.
       return;
     } else if (dateJumpOpen) {
       event.preventDefault();
       event.stopImmediatePropagation();
       dateJumpOpen = false;
-    } else if (composerHasSelection && (document.activeElement === input || formatBarEl?.contains(document.activeElement))) {
+    } else if (composerEditing.composerHasSelection && (document.activeElement === input || composerEditing.formatBarEl?.contains(document.activeElement))) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      composerHasSelection = false;
+      if (input) {
+        const caret = input.selectionDirection === "backward" ? input.selectionStart : input.selectionEnd;
+        input.focus();
+        input.setSelectionRange(caret, caret);
+      }
+      composerEditing.composerHasSelection = false;
     } else if (pinsDrawerOpen) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -8338,6 +9473,7 @@
 
 <div
   class="chat"
+  class:masked
   role="region"
   aria-label="Чат"
   class:rowselect={selecting}
@@ -8354,6 +9490,60 @@
   }}
   {ondrop}
 >
+  <!-- Keep the decoder alive when virtualization removes the row. Main keys
+       each Chat by account, pane, peer and topic, so only track changes replace it. -->
+  {#if activeAudioMessage && activeAudioPlayer?.src}
+    {#key activeAudioMessage.id}
+      {@const msg = activeAudioMessage}
+      {@const player = activeAudioPlayer}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <audio
+        bind:this={audioEl}
+        data-audio-id={msg.id}
+        aria-hidden="true"
+        src={player.src}
+        autoplay={player.playing && !masked && pageVisible()}
+        use:trackAudioMount={msg.id}
+        ontimeupdate={(e) => {
+          const el = e.currentTarget;
+          if (audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
+            audio[msg.id].position = el.currentTime;
+          }
+        }}
+        onloadedmetadata={(e) => {
+          const el = e.currentTarget;
+          if (audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
+            audio[msg.id].duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : msg.duration;
+            el.playbackRate = playbackRate;
+            if (el.currentTime === 0) el.currentTime = player.position;
+          }
+        }}
+        onplay={(e) => {
+          if (audioEl !== e.currentTarget || activeAudioId !== msg.id || destroyed) return;
+          if (masked || !pageVisible() || !audio[msg.id]?.playing) return e.currentTarget.pause();
+          e.currentTarget.playbackRate = playbackRate;
+          if (msg.kind === "audio" && prefs.audioCrossfadeMs > 0) {
+            cancelAudioFade?.();
+            cancelAudioFade = startAudioFadeIn(e.currentTarget, prefs.audioCrossfadeMs);
+          }
+        }}
+        onpause={(e) => {
+          const el = e.currentTarget;
+          // A pause event queued before a rapid resume no longer describes this player.
+          if (el.paused && el.isConnected && audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
+            audio[msg.id].playing = false;
+          }
+        }}
+        onplaying={(e) => {
+          if (audioEl === e.currentTarget && activeAudioId === msg.id && audio[msg.id]?.playing && !e.currentTarget.paused) markVoicePlaying(msg);
+        }}
+        onerror={(e) => {
+          if (e.currentTarget instanceof HTMLAudioElement) handleAudioError(e.currentTarget, msg);
+        }}
+        onended={(e) => handleAudioEnd(e.currentTarget, msg.id)}
+      ></audio>
+    {/key}
+  {/if}
   {#if visualTransition.prevChatBg}
     {#key visualTransition.seq}
       <div class="atm-crossfade" style:background={visualTransition.prevChatBg} aria-hidden="true"></div>
@@ -8364,23 +9554,32 @@
   {/if}
   <div class="chat-top-chrome" bind:this={topChromeEl}>
     <div class="chat-header-slot">
-      {#if selecting}
+      {#if !masked && selecting}
         <div class="select-bar glass-surface" use:liquidGlass={{ radius: 22, tier: "bar", chromatic: true }}>
-          <button class="sb-x" use:squish={{ dragPull: true, scale: 0.92 }} onclick={clearSelection} aria-label="Отменить выделение"><Icon name="close" size={14} /></button>
-          <span class="sb-count">Выбрано: {selectedItems.length}</span>
+          <button class="sb-x" use:squish={{ dragPull: true, scale: 0.92 }} onclick={clearSelection} aria-label="Отменить выделение" title="Отменить выделение"><Icon name="close" size={17} /></button>
+          <span class="sb-count" role="status" aria-label={`Выбрано: ${selectedItems.length}`}><span class="sb-label">Выбрано:</span> {selectedItems.length}</span>
           {#if selected.size >= 2}
-            <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={selectBetween}><Icon name="selectAll" size={14} />Между</button>
+            <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={selectBetween} aria-label="Выделить сообщения между выбранными" title="Выделить сообщения между выбранными">
+              <Icon name="selectAll" size={17} /><span class="sb-label">Между</span>
+            </button>
           {/if}
-          <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={copySelected}><Icon name="copy" size={14} />Копировать</button>
-          <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={forwardSelected}><Icon name="forward" size={14} />Переслать</button>
-          <button class="ghost sb-action danger-text" use:squish={{ dragPull: true, scale: 0.93 }} onclick={deleteSelected}><Icon name="delete" size={14} />Удалить</button>
+          <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={copySelected} aria-label="Копировать" title="Копировать">
+              <Icon name="copy" size={17} /><span class="sb-label">Копировать</span>
+            </button>
+          <button class="ghost sb-action" use:squish={{ dragPull: true, scale: 0.93 }} onclick={forwardSelected} aria-label="Переслать" title="Переслать">
+              <Icon name="forward" size={17} /><span class="sb-label">Переслать</span>
+            </button>
+          <button class="ghost sb-action danger-text" use:squish={{ dragPull: true, scale: 0.93 }} onclick={deleteSelected} aria-label="Удалить" title="Удалить">
+              <Icon name="delete" size={17} /><span class="sb-label">Удалить</span>
+            </button>
         </div>
       {/if}
-      {#if searchOpen && !selecting}
+      {#if !masked && searchOpen && !selecting}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           class="chat-search-wrap"
           onkeydown={(e) => {
+            if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
@@ -8397,17 +9596,18 @@
               placeholder={searchLabel}
               aria-label={searchLabel}
               spellcheck="false"
-              onfocus={() => {
-                if (searchResults.length > 0) searchResultsHidden = false;
-              }}
+              onfocus={() => (searchResultsHidden = false)}
+              onclick={() => (searchResultsHidden = false)}
               onkeydown={(e) => {
+                if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
                   closeSearch(true);
                 } else if (e.key === "Enter" && searchResults.length > 0) {
                   e.preventDefault();
-                  jumpToSearchHit(e.shiftKey ? -1 : 1);
+                  // Enter accepts the highlighted row while the list is open.
+                  jumpToSearchHit(e.shiftKey ? -1 : searchResultsHidden ? 1 : 0);
                 }
               }}
             />
@@ -8498,9 +9698,9 @@
         class:header-scrolled={headerScrolled}
         class:header-collapsed={headerCollapsed}
         class:chat-enter={prefs.chatEnterAnim}
-        class:hidden={selecting || searchOpen}
-        class:search-replacing={searchOpen || selecting}
-        inert={selecting || searchOpen}
+        class:hidden={!masked && (selecting || searchOpen)}
+        class:search-replacing={!masked && (searchOpen || selecting)}
+        inert={!masked && (selecting || searchOpen)}
         use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle === "capsule" }}
       >
         {#if prefs.chatHeaderUnreadBadge && otherUnreadCount > 0}
@@ -8549,8 +9749,10 @@
                 />
               {/if}
               <span class="names">
-                <span class="title">{dialogTitle(dialog)}</span>
-                {#if forumTopic}
+                <span class="title" title={masked ? undefined : dialogTitle(dialog)}>{masked ? mask.label(dialog.id) : dialogTitle(dialog)}</span>
+                {#if masked}
+                  <span class="status">Скрыто</span>
+                {:else if forumTopic}
                   <span class="status" class:online={typing !== null}>
                     {forumTopic.title || (topicId === GENERAL_TOPIC_ID ? "Общая" : `Тема ${topicId}`)}{typing ? ` · ${typingLine}` : ""}
                   </span>
@@ -8572,11 +9774,11 @@
                 {/if}
               </span>
             </button>
-            {#if (dialog.kind === "user" && !dialog.bot) || dialog.kind === "saved"}
+            {#if !masked && ((dialog.kind === "user" && !dialog.bot) || dialog.kind === "saved")}
               <ClientBadges peerId={dialog.id} localProjectAlpha={dialog.kind === "saved"} />
             {/if}
           </div>
-          {#if prefs.theLookerEnabled && dialog.kind === "user"}
+          {#if !masked && prefs.theLookerEnabled && dialog.kind === "user"}
             {@const lookerEntry = activeLookerEntry}
             {#if lookerEntry && lookerEntry.peerId !== dialog.id}
               <button
@@ -8585,7 +9787,7 @@
                 title="Наблюдатель: перейти в общий чат"
                 onclick={() => onopenchat({ id: lookerEntry.peerId })}
               >
-                <Icon name="eye" size={12} strokeWidth={2} />
+                <Icon name="eye" size={12} strokeWidth={2} animate={false} />
                 <span class="looker-pill-text">{formatLookerStatus(lookerEntry, Math.max(now * 1000, lookerNowMs, lookerEntry.at))}</span>
               </button>
             {/if}
@@ -8604,12 +9806,13 @@
         </div>
         <div
           class="header-actions-slot"
+          inert={masked}
           class:glass-surface={prefs.chatHeaderStyle === "capsule"}
           use:liquidGlass={{ radius: 22, tier: "capsule", disabled: prefs.chatHeaderStyle !== "capsule" }}
         >
           {#if onforum}
             <button type="button" class="header-icon-btn header-secondary-action" onclick={onforum} aria-label="Темы форума" title="Темы форума">
-              <Icon name="chat" size={18} />
+              <Icon name="topic" size={18} />
             </button>
           {/if}
           {#if onclean && topicId === null}
@@ -8666,7 +9869,7 @@
     </div>
 
     {#if (pinned || localPins.length > 0) && !pinnedHidden}
-      <div class="pinned glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
+      <div inert={masked} class="pinned glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
         <span class="pin-accent" aria-hidden="true"></span>
         <button
           class="pin-body"
@@ -8674,7 +9877,7 @@
           onclick={() => (pinned ? void revealMessage(pinned.id, true) : void togglePinsDrawer())}
         >
           <span class="pin-title">{pinned ? "Закреплённое сообщение" : "Закреплённые у себя"}</span>
-          <span class="pin-text">{pinned ? snippet(pinned) : `Сообщений: ${localPins.length}`}</span>
+          <span class="pin-text">{masked ? "Сообщение скрыто" : pinned ? snippet(pinned) : `Сообщений: ${localPins.length}`}</span>
         </button>
         <button
           type="button"
@@ -8702,26 +9905,50 @@
           aria-label="Скрыть"
         ><Icon name="close" size={14} /></button>
       </div>
-      {#if pinsDrawerOpen}
-        <ChatPinsDrawer
-          {mergedPins}
-          localPinsCount={localPins.length}
-          {localPinById}
-          {serverPinById}
-          {byId}
-          loading={pinsDrawerLoading}
-          loadingMore={pinsDrawerLoadingMore}
-          {serverPinnedComplete}
-          snippetOf={snippet}
-          onclearlocal={() => (confirmClearLocalPins = true)}
-          onjump={(messageId) => {
-            pinsDrawerOpen = false;
-            void revealMessage(messageId, true);
-          }}
-          onunpinlocal={(messageId) => void removeLocalPinById(messageId)}
-          onunpinserver={(serverMsg) => void pinMessage(serverMsg, false)}
-          onloadmore={() => void loadPinsDrawer(false)}
-        />
+      {#if pinsDrawerOpen && !masked}
+        {#if pinsDrawerError && mergedPins.length === 0 && !pinsDrawerLoading}
+          <div class="pins-drawer pins-drawer-error-card glass-panel-static" role="region" aria-label="Закреплённые сообщения">
+            <div class="pins-drawer-error-row" role="alert">
+              <span class="pins-drawer-error-text">Не удалось загрузить закреплённые сообщения: {pinsDrawerError}</span>
+              <button
+                type="button"
+                class="pins-retry-btn"
+                onclick={() => void loadPinsDrawer(true)}
+              >Повторить</button>
+            </div>
+          </div>
+        {:else}
+          {@const byId = pinMessageIndex()}
+          <ChatPinsDrawer
+            {mergedPins}
+            localPinsCount={localPins.length}
+            {localPinById}
+            {serverPinById}
+            {byId}
+            loading={pinsDrawerLoading}
+            loadingMore={pinsDrawerLoadingMore}
+            {serverPinnedComplete}
+            snippetOf={snippet}
+            onclearlocal={() => (confirmClearLocalPins = true)}
+            onjump={(messageId) => {
+              pinsDrawerOpen = false;
+              void revealMessage(messageId, true);
+            }}
+            onunpinlocal={(messageId) => void removeLocalPinById(messageId)}
+            onunpinserver={(serverMsg) => void pinMessage(serverMsg, false)}
+            onloadmore={() => void loadPinsDrawer(false)}
+          />
+          {#if pinsDrawerError && !pinsDrawerLoading && !pinsDrawerLoadingMore}
+            <div class="pins-drawer-alert glass-surface" role="alert">
+              <span class="pins-drawer-error-text">Не удалось обновить закреплённые сообщения: {pinsDrawerError}</span>
+              <button
+                type="button"
+                class="pins-retry-btn"
+                onclick={() => void loadPinsDrawer(pinsDrawerFailedReset)}
+              >Повторить</button>
+            </div>
+          {/if}
+        {/if}
       {/if}
     {/if}
 
@@ -8729,13 +9956,13 @@
       <div class="reveal-state glass-surface" role={revealState.error ? "alert" : "status"}>
         <span>{revealState.loading ? "Переход к сообщению…" : revealState.error}</span>
         {#if !revealState.loading}
-          <button class="link" onclick={() => revealState && revealMessage(revealState.id, revealState.fromPin)}>Повторить</button>
+          <button class="link" onclick={() => revealState && revealMessage(revealState.target, revealState.fromPin)}>Повторить</button>
         {/if}
         <button class="pin-x" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
       </div>
     {/if}
 
-    {#if showAudioMiniPlayer && activeAudioMessage && activeAudioPlayer}
+    {#if !masked && showAudioMiniPlayer && activeAudioMessage && activeAudioPlayer}
       {@const player = activeAudioPlayer}
       {@const msg = activeAudioMessage}
       {@const total = player.duration || msg.duration}
@@ -8748,50 +9975,6 @@
           style:transform="scaleX({pct / 100})"
           aria-hidden="true"
         ></div>
-        {#if player.src && !activeAudioInWindow}
-          <!-- svelte-ignore a11y_media_has_caption -->
-          <audio
-            bind:this={audioEl}
-            src={player.src}
-            autoplay={player.playing}
-            use:trackAudioMount={msg.id}
-            ontimeupdate={(e) => {
-              const el = e.currentTarget;
-              if (audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
-                audio[msg.id].position = el.currentTime;
-              }
-            }}
-            onloadedmetadata={(e) => {
-              const el = e.currentTarget;
-              if (audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
-                audio[msg.id].duration = el.duration || msg.duration;
-                el.playbackRate = playbackRate;
-                if (el.currentTime === 0) el.currentTime = player.position;
-              }
-            }}
-            onplay={(e) => {
-              e.currentTarget.playbackRate = playbackRate;
-              if (audio[msg.id]) audio[msg.id].playing = true;
-              if (msg.kind === "audio" && prefs.audioCrossfadeMs > 0) {
-                cancelAudioFade?.();
-                cancelAudioFade = startAudioFadeIn(e.currentTarget, prefs.audioCrossfadeMs);
-              }
-            }}
-            onpause={(e) => {
-              const el = e.currentTarget;
-              if (el.isConnected && audioEl === el && activeAudioId === msg.id && audio[msg.id]) {
-                audio[msg.id].playing = false;
-              }
-            }}
-            onended={() => {
-              if (audio[msg.id]) {
-                audio[msg.id].playing = false;
-                audio[msg.id].position = 0;
-              }
-              if (audioEl) audioEl.currentTime = 0;
-            }}
-          ></audio>
-        {/if}
         <button
           type="button"
           class="amp-play"
@@ -8802,29 +9985,32 @@
         >
           <Icon name={player.playing ? "pause" : "play"} size={15} tone="solid" />
         </button>
-        <button
-          type="button"
-          class="amp-label"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onclick={() => void revealMessage(msg.id)}
-          title="Перейти к сообщению"
-        >
-          <span class="amp-title">{trackTitle}</span>
-          <span class="amp-time">{formatDuration(player.position)} / {formatDuration(total)}</span>
-        </button>
-        <div class="amp-track">
-          <div class="amp-progress"><span style:width="{pct}%"></span></div>
-          <input
-            type="range"
-            class="amp-seek"
-            min="0"
-            max={Math.max(1, total)}
-            step="0.05"
-            value={player.position}
-            disabled={total <= 0}
-            aria-label="Перемотка аудио"
-            oninput={(e) => seekSound(msg, Number(e.currentTarget.value))}
-          />
+        <div class="amp-main">
+          <button
+            type="button"
+            class="amp-label"
+            use:squish={{ dragPull: true, scale: 0.93 }}
+            onclick={() => void revealMessage(msg.id)}
+            title={`Перейти к сообщению • ${trackTitle}`}
+          >
+            <span class="amp-title">{trackTitle}</span>
+            <span class="amp-time">{formatDuration(player.position)} / {formatDuration(total)}</span>
+          </button>
+          <div class="amp-track">
+            <div class="amp-progress"><span style:width="{pct}%"></span></div>
+            <input
+              type="range"
+              class="amp-seek"
+              min="0"
+              max={Math.max(1, total)}
+              step="0.05"
+              value={player.position}
+              disabled={total <= 0}
+              aria-label="Перемотка аудио"
+              aria-valuetext="{formatDuration(player.position)} из {formatDuration(total)}"
+              oninput={(e) => seekSound(msg, Number(e.currentTarget.value))}
+            />
+          </div>
         </div>
         <button
           type="button"
@@ -8853,13 +10039,13 @@
         ><Icon name="close" size={14} /></button>
       </div>
     {/if}
-    {#if fullAudioOpen && activeAudioMessage && activeAudioPlayer && FullAudioPlayerModalLazy.current}
+    {#if !masked && fullAudioOpen && activeAudioMessage && activeAudioPlayer && FullAudioPlayerModalLazy.current}
       {@const fMsg = activeAudioMessage}
       {@const fPlayer = activeAudioPlayer}
       {@const FullAudioPlayerModal = FullAudioPlayerModalLazy.current}
       <FullAudioPlayerModal
         title={fMsg.fileName || senderOf(fMsg) || (fMsg.kind === "voice" ? "Голосовое сообщение" : "Аудио")}
-        artist=""
+        allowLyrics={fMsg.kind === "audio" && !!fMsg.fileName?.trim()}
         playing={fPlayer.playing}
         position={fPlayer.position}
         duration={fPlayer.duration || fMsg.duration}
@@ -8872,7 +10058,13 @@
     {/if}
   </div>
 
-  <div class="scroll-area">
+  {#if masked}
+    <div class="masked-notice">
+      <Icon name="eye-off" size={25} animate={false} />
+      <span>Переписка скрыта</span>
+    </div>
+  {/if}
+  <div class="scroll-area" inert={masked}>
     {#if floatingDayInfo && (floatingDayVisible || floatingDayHovered || floatingDayFocused || dateJumpOpen)}
       <button
         type="button"
@@ -8884,19 +10076,19 @@
         onclick={() => toggleDateJump()}
         onpointerenter={() => {
           floatingDayHovered = true;
-          clearFloatingDayTimer();
+          floatingDayTimer.cancel();
         }}
         onpointerleave={() => {
           floatingDayHovered = false;
-          scheduleFloatingDayHide();
+          floatingDayTimer.schedule();
         }}
         onfocus={() => {
           floatingDayFocused = true;
-          clearFloatingDayTimer();
+          floatingDayTimer.cancel();
         }}
         onblur={() => {
           floatingDayFocused = false;
-          scheduleFloatingDayHide();
+          floatingDayTimer.schedule();
         }}
       >
         {floatingDayInfo.label}
@@ -8938,20 +10130,27 @@
       class:has-scrubber={prefs.chatTimelineScrubber}
       bind:this={scroller}
       onscroll={scheduleScroll}
+      onwheelcapture={(e) => {
+        if (e.deltaY < 0) {
+          bottomPinSuppressed = true;
+          resetBottomPin();
+        } else if (e.deltaY > 0) {
+          bottomPinSuppressed = false;
+        }
+      }}
       use:smoothWheel={{ enabled: prefs.smoothWheelScroll, speed: prefs.smoothWheelSpeed }}
       onclickcapture={altClick}
       onpointerdowncapture={dragStart}
     >
       <div class="content" bind:this={content} use:overscroll={{ scroller, allowTop: reachedStart || messages.length === 0 }}>
-      {#if loadingOlder}
-        <p class="note">Загрузка…</p>
-      {:else if reachedStart && messages.length > 0}
-        <p class="note">Начало переписки</p>
+      {#if messages.length > 0 || loadingOlder}
+        <!-- Keep the first message still when the loading indicator toggles. -->
+        <p class="note" aria-hidden={!loadingOlder && !reachedStart}>{loadingOlder ? "Загрузка…" : reachedStart ? "Начало переписки" : "\u00a0"}</p>
       {/if}
 
-      <div style:height="{windowed.topPad}px" aria-hidden="true"></div>
-      {#each windowed.list as item, i (item.key)}
-        {@const index = windowed.start + i}
+      <div style:height="{topPad}px" aria-hidden="true"></div>
+      {#each visibleRows as item, i (item.key)}
+        {@const index = winStart + i}
         {@const message = item.first}
         {@const itemDeleted = item.parts.some((part) => part.deleted)}
         {@const itemEphemeral = item.parts.some((part) => part.ephemeral)}
@@ -8960,7 +10159,6 @@
         <div
           class="row"
           class:selected={selected.has(item.key)}
-          class:fresh-in={freshMsgIds.has(item.key)}
           data-row-key={item.key}
           use:observeRow
           ondblclick={(event) => rowDblClick(event, item)}
@@ -8976,7 +10174,7 @@
               toggleSelect(item);
             }}
           >
-            <Icon name="sent" size={13} strokeWidth={2.4} tone="solid" />
+            <Icon name="sent" size={13} strokeWidth={2.4} tone="solid" animate={false} />
           </button>
         {/if}
         {#if !previous || dayKey(previous.date) !== dayKey(message.date)}
@@ -8987,16 +10185,16 @@
         {/if}
 
         {#if message.kind === "service"}
-          <p class="note service" class:deleted={itemDeleted}>
-            <span>{message.text || kindLabel(message.kind)}{#if itemDeleted}<span class="deleted-chip" role="img" title="удалено" aria-label="удалено"><Icon name="delete" size={11} /></span>{/if}{#if itemEphemeral}<span class="ephemeral-chip">самоуничтожающееся</span>{/if}</span>
-          </p>
+          <ServiceMediaCard {message} slot={accountSlot} deleted={itemDeleted} ephemeral={itemEphemeral}
+            onopen={(src) => view(message, src)} onjump={(id) => void revealMessage(id)} />
         {:else}
-          {@const adCheck = isAdMessage(message, dialog, prefs)}
+          {@const adCheck = renderCache.ad(message, dialog, prefs)}
           {@const regexReason = regexHiddenReasons.get(message.id)}
           {@const adHidden = (adCheck.isAd || Boolean(regexReason)) && !revealedAdIds.has(message.id)}
+          {@const inViewport = index >= visibleStart && index < visibleEnd}
           {@const pluginDec =
             pluginEngine.hasRenderHooks && !isChatFilterExcluded(dialog.kind, prefs)
-              ? pluginEngine.getRenderDecoration(message, dialog.kind === "saved" ? "user" : dialog.kind)
+              ? pluginEngine.getRenderDecoration(message, dialog.kind === "saved" ? "user" : dialog.kind, inViewport)
               : null}
           {@const pluginHidden = Boolean(pluginDec?.hidden) && !revealedPluginIds.has(message.id)}
           {#if adHidden}
@@ -9028,7 +10226,7 @@
             </button>
           {:else}
           {#snippet bubbleBody()}
-            <div class="msg-bubble-col" class:out={item.out} class:msg-launch={item.out && launchedMsgIds.has(message.id)}>
+            <MessageBubble out={item.out}>
             {#if (adCheck.isAd || Boolean(regexReason)) && revealedAdIds.has(message.id)}
               <button
                 type="button"
@@ -9061,7 +10259,7 @@
                 <div class="sticker-foot">
                   {#if reacts.length > 0}
                     <div class="reactions sticker-reactions">
-                      {@render reactionPills(reacts, agg.targetByEmoji, message)}
+                      <ReactionBar {reacts} targetByEmoji={agg.targetByEmoji} fallbackMsg={message} slot={accountSlot} burst={reactionBurst} {peerProfile} onreact={react} />
                     </div>
                   {/if}
                   <span class="meta sticker-meta">{@render metaStamp(message, message, itemDeleted, itemEphemeral, true)}</span>
@@ -9090,7 +10288,7 @@
                the `voted` branch (it would hide the user's own choice for nothing). -->
           {@const showResults = voted || poll.closed || pollPreviewVisible(poll, showResultsBeforeVoting)}
           {@const selection = pollSelection[message.id] ?? []}
-          {@const trPoll = pollTranslations[message.id]}
+          {@const trPoll = pollTranslations.get(message.id)}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
             class="message poll"
@@ -9110,9 +10308,9 @@
             {/if}
             {@render fwdHeader(message)}
             <span class="poll-question">{trPoll ? trPoll.question : poll.question}</span>
-            <span class="poll-kind"
-              >{poll.quiz ? "Викторина" : "Опрос"}{poll.multipleChoice ? " · несколько вариантов" : ""}{!poll.publicVoters ? " · анонимный" : ""}{poll.closed ? " · завершён" : ""}</span
-            >
+            <span class="poll-kind"><Icon name="poll" size={14} tone="muted" />
+              {poll.quiz ? "Викторина" : "Опрос"}{poll.multipleChoice ? " · несколько вариантов" : ""}{!poll.publicVoters ? " · анонимный" : ""}{poll.closed ? " · завершён" : ""}
+            </span>
             <div class="poll-answers">
               {#each poll.answers as answer, ansIdx (answer.option)}
                 {@const percent = answerPercent(poll, answer)}
@@ -9162,10 +10360,10 @@
             <button
               type="button"
               class="poll-tr-btn"
-              disabled={Boolean(translatingPollIds[message.id])}
+              disabled={translatingPollIds.has(message.id)}
               onclick={() => void translateSinglePoll(message)}
             >
-              {translatingPollIds[message.id] ? "Переводим..." : trPoll ? "Показать оригинал" : "Перевести опрос"}
+              {translatingPollIds.has(message.id) ? "Переводим..." : trPoll ? "Показать оригинал" : "Перевести опрос"}
             </button>
             {#if showResults}
               <span class="poll-total">Проголосовало: {formatCount(poll.totalVoters)}</span>
@@ -9173,7 +10371,7 @@
             {#if reacts.length > 0}
               <div class="foot">
                 <div class="reactions">
-                  {@render reactionPills(reacts, agg.targetByEmoji, message)}
+                  <ReactionBar {reacts} targetByEmoji={agg.targetByEmoji} fallbackMsg={message} slot={accountSlot} burst={reactionBurst} {peerProfile} onreact={react} />
                 </div>
                 <span class="meta">{@render metaStamp(message, message, itemDeleted, itemEphemeral)}</span>
               </div>
@@ -9188,7 +10386,8 @@
           {@const files = renderParts.filter((part) => !inlineMedia(part) && part.kind !== "text")}
           {@const agg = aggregateReactions(item.parts)}
           {@const reacts = shownReactions(agg.list)}
-          {@const invertText = !!message.invertMedia && (pictures.length > 0 || renderParts.some((p) => p.web))}
+          {@const web = renderParts.find((part) => part.web)?.web}
+          {@const invertText = !!message.invertMedia && (pictures.length > 0 || !!web)}
           {@const radarMatch = matchItemRadar(item)}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <div
@@ -9214,53 +10413,23 @@
 
             {#if message.replyToId != null}
               {@const replyId = message.replyToId}
-              {@const ref = byId.get(replyId) ?? quoteRows.get(replyId)}
-              <button class="quote" onclick={() => revealMessage(replyId)}>
-                {#if ref}<span class="q-name">{senderOf(ref)}</span>{/if}
-                <span class="q-text">{ref ? snippet(ref) : "Сообщение"}</span>
-              </button>
+              {@const ref = messageById(replyId) ?? quoteRows.get(replyId)}
+              <MessageReplyQuote
+                {replyId}
+                referenced={ref}
+                outgoing={item.out}
+                media={pictures.length > 0}
+                {senderOf}
+                snippetOf={snippet}
+                onopen={revealMessage}
+              />
             {/if}
 
             {@render fwdHeader(message)}
 
             {#if invertText && (item.text || richBody)}
               <div class="body inverted-text">
-                {#each renderParts.filter((part) => part.text || part.richContent?.partial || part.richContent?.blocks.length) as textPart, captionIndex (textPart.id)}
-                  {#if textPart.richContent?.partial || textPart.richContent?.blocks.length}
-                    {@render renderRichContent(textPart)}
-                  {:else}<span class="text">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
-                        text={textPart.text}
-                        config={prefs.neuralTyping}
-                        onComplete={() => {
-                          const nextSet = new Set(liveStreamIds);
-                          nextSet.delete(textPart.id);
-                          liveStreamIds = nextSet;
-                        }}
-                      />{:else}<RichText
-                        text={textPart.text}
-                        entities={textPart.entities}
-                        onlink={openLink}
-                        oncopyurl={copyLink}
-                        onmention={(username) => onopenchat({ username })}
-                        onmentionid={(id) => onopenchat({ id })}
-                        {mentionLookup}
-                        slot={accountSlot}
-                      />{/if}</span
-                  >{/if}{/each}
-                {#if itemTranslation(renderParts, item.first.id)}
-                  {@const tr = itemTranslation(renderParts, item.first.id)!}
-                  <div class="translation-box">
-                    <span class="tr-meta">Перевод ({tr.provider} → {tr.targetLang})</span>
-                    <RichText
-                      text={tr.text}
-                      entities={tr.entities}
-                      onlink={openLink}
-                      oncopyurl={copyLink}
-                      onmention={(username) => onopenchat({ username })}
-                      onmentionid={(id) => onopenchat({ id })}
-                    />
-                  </div>
-                {/if}
+                {@render messageCaptions(renderParts, item.first.id, true)}
               </div>
             {/if}
 
@@ -9269,21 +10438,16 @@
                 <RoundVideo
                   message={pictures[0]}
                   slot={accountSlot}
-                  active={roundActive === pictures[0].id}
+                  active={!masked && roundActive === pictures[0].id}
                   onstart={() => {
                     stopAudio();
+                    claimChatPlayback(stopPanePlayback);
                     roundActive = pictures[0].id;
-                    const msg = pictures[0];
-                    if (
-                      !msg.outgoing &&
-                      !(msg.deleted && msg.mediaPath) &&
-                      typeof window !== "undefined" &&
-                      "__TAURI_INTERNALS__" in window
-                    ) {
-                      void api.markVoiceRead(msg.peerId, msg.id, accountSlot).catch(() => {});
-                    }
                   }}
-                  onopen={(m) => view(m, "")}
+                  onplaying={() => {
+                    if (roundActive === pictures[0].id) markVoicePlaying(pictures[0]);
+                  }}
+                  onopen={(m, time) => view(m, "", time)}
                 />
                 {@render transcriptBtn(pictures[0], true)}
               </div>
@@ -9293,18 +10457,7 @@
                 {@render transcriptBtn(pictures[0], true)}
               </div>
             {:else if pictures.length > 1}
-              <div
-                class="album"
-                data-count={pictures.length}
-                class:rem-1={pictures.length > 10 && pictures.length % 3 === 1}
-                class:rem-2={pictures.length > 10 && pictures.length % 3 === 2}
-              >
-                {#each pictures as picture (picture.id)}
-                  <div class="cell" data-cache-message-id={picture.id}>
-                    <MessageImage message={picture} slot={accountSlot} cover onopen={(src, time) => view(picture, src, time)} />
-                  </div>
-                {/each}
-              </div>
+              <AlbumMosaic {pictures} slot={accountSlot} onopen={(picture, src, time) => view(picture, src, time)} />
               {#if pictures.some(isTranscribable)}
                 <div class="media-transcript-bar">
                   {#each pictures.filter(isTranscribable) as v (v.id)}
@@ -9335,49 +10488,6 @@
                 {#if sound}
                   {@const total = player?.duration || file.duration}
                   {@const progress = total > 0 ? Math.min(1, (player?.position ?? 0) / total) : 0}
-                  {#if player?.src && activeAudioId === file.id}
-                    <!-- svelte-ignore a11y_media_has_caption -->
-                    <audio
-                      bind:this={audioEl}
-                      src={player.src}
-                      autoplay={player.playing}
-                      use:trackAudioMount={file.id}
-                      ontimeupdate={(e) => {
-                        const el = e.currentTarget;
-                        if (audioEl === el && activeAudioId === file.id && audio[file.id]) {
-                          audio[file.id].position = el.currentTime;
-                        }
-                      }}
-                      onloadedmetadata={(e) => {
-                        const el = e.currentTarget;
-                        if (audioEl === el && activeAudioId === file.id && audio[file.id]) {
-                          audio[file.id].duration = el.duration || file.duration;
-                          el.playbackRate = playbackRate;
-                          // Restore the position lost when this player was
-                          // unmounted by another message taking over.
-                          if (el.currentTime === 0) el.currentTime = player.position;
-                        }
-                      }}
-                      onplay={(e) => {
-                        e.currentTarget.playbackRate = playbackRate;
-                        if (audio[file.id]) audio[file.id].playing = true;
-                        if (file.kind === "audio" && prefs.audioCrossfadeMs > 0) {
-                          cancelAudioFade?.();
-                          cancelAudioFade = startAudioFadeIn(e.currentTarget, prefs.audioCrossfadeMs);
-                        }
-                      }}
-                      onpause={(e) => {
-                        const el = e.currentTarget;
-                        if (el.isConnected && audioEl === el && activeAudioId === file.id && audio[file.id]) {
-                          audio[file.id].playing = false;
-                        }
-                      }}
-                      onended={() => {
-                        if (audio[file.id]) { audio[file.id].playing = false; audio[file.id].position = 0; }
-                        if (audioEl) audioEl.currentTime = 0;
-                      }}
-                    ></audio>
-                  {/if}
                   <button
                     class="voice-play"
                     aria-label={player?.playing ? "Пауза" : "Воспроизвести"}
@@ -9404,6 +10514,7 @@
                         value={player?.position ?? 0}
                         disabled={total <= 0}
                         aria-label="Перемотка"
+                        aria-valuetext="{formatDuration(player?.position ?? 0)} из {formatDuration(total)}"
                         oninput={(e) => seekSound(file, Number(e.currentTarget.value))}
                       />
                     </div>
@@ -9496,6 +10607,7 @@
                   fileName={file.fileName}
                   fileSize={file.fileSize}
                   edited={file.edited}
+                  revision={previewRevisions.get(file.id) ?? 0}
                   mediaPath={file.mediaPath}
                 />
               {/if}
@@ -9504,57 +10616,13 @@
 
             {@render transcriptCards(renderParts)}
 
-            {#if ((item.text || richBody) && !invertText) || files.length > 0 || pictures.length === 0 || reacts.length > 0 || renderParts.some((p) => p.web)}
+            {#if ((item.text || richBody) && !invertText) || files.length > 0 || pictures.length === 0 || reacts.length > 0 || web}
               <div class="body">
                 {#if !invertText}
-                  {#each renderParts.filter((part) => part.text || part.richContent?.partial || part.richContent?.blocks.length) as textPart, captionIndex (textPart.id)}
-                    {#if textPart.richContent?.partial || textPart.richContent?.blocks.length}
-                      {@render renderRichContent(textPart)}
-                    {:else if !textPart.deleted && textPart.entities.length === 0 && hasP2pEnvelopePrefix(textPart.text) && parseP2pEnvelope(textPart.text)}
-                      {@const p2pEnv = parseP2pEnvelope(textPart.text)!}
-                      <P2pSealedMessage
-                        slot={accountSlot}
-                        {peerId}
-                        envelope={p2pEnv}
-                        outgoing={textPart.outgoing}
-                        onreplykey={(offer) => sendTextPayload(offer, null, null, undefined, { raw: true }).then(() => undefined)}
-                      />
-                    {:else}<span class="text">{#if captionIndex > 0}{"\n"}{/if}{#if liveStreamIds.has(textPart.id) && textPart.entities.length === 0}<NeuralText
-                          text={textPart.text}
-                          config={prefs.neuralTyping}
-                          onComplete={() => {
-                            const nextSet = new Set(liveStreamIds);
-                            nextSet.delete(textPart.id);
-                            liveStreamIds = nextSet;
-                          }}
-                        />{:else}<RichText
-                          text={textPart.text}
-                          entities={textPart.entities}
-                          onlink={openLink}
-                          oncopyurl={copyLink}
-                          onmention={(username) => onopenchat({ username })}
-                          onmentionid={(id) => onopenchat({ id })}
-                          {mentionLookup}
-                          slot={accountSlot}
-                        />{/if}</span
-                    >{/if}{/each}
-                  {#if itemTranslation(renderParts, item.first.id)}
-                    {@const tr = itemTranslation(renderParts, item.first.id)!}
-                    <div class="translation-box">
-                      <span class="tr-meta">Перевод ({tr.provider} → {tr.targetLang})</span>
-                      <RichText
-                        text={tr.text}
-                        entities={tr.entities}
-                        onlink={openLink}
-                        oncopyurl={copyLink}
-                        onmention={(username) => onopenchat({ username })}
-                        onmentionid={(id) => onopenchat({ id })}
-                      />
-                    </div>
-                  {/if}
-                {/if}{#if !item.text && !richBody && files.length === 0 && pictures.length === 0 && !renderParts.some((p) => p.web)}<span
+                  {@render messageCaptions(renderParts, item.first.id, false)}
+                {/if}{#if !item.text && !richBody && files.length === 0 && pictures.length === 0 && !web}<span
                     class="text muted-kind">{kindLabel(message.kind) ?? "Сообщение без текста"}</span
-                  >{/if}{#if renderParts.find((part) => part.web)?.web}{@const web = renderParts.find((part) => part.web)!.web!}<button
+                  >{/if}{#if web}<button
                     class="web"
                     onclick={() => void openLink({ href: web.url, label: web.title || web.site || web.url })}
                     >{#if web.site}<span class="web-site">{web.site}</span>{/if}{#if web.title}<span class="web-title"
@@ -9563,14 +10631,14 @@
                   >{/if}{#if reacts.length > 0}
                   <div class="foot">
                     <div class="reactions">
-                      {@render reactionPills(reacts, agg.targetByEmoji, message)}
+                      <ReactionBar {reacts} targetByEmoji={agg.targetByEmoji} fallbackMsg={message} slot={accountSlot} burst={reactionBurst} {peerProfile} onreact={react} />
                     </div>
-                    <span class="meta">{@render metaStamp(message, item.parts.find((p) => p.edited) ?? message, itemDeleted, itemEphemeral)}</span>
+                    <span class="meta">{@render metaStamp(message, item.parts.find((p) => p.edited) ?? message, itemDeleted, itemEphemeral, false, agg.list)}</span>
                   </div>
-                {:else}<span class="meta">{@render metaStamp(message, item.parts.find((p) => p.edited) ?? message, itemDeleted, itemEphemeral)}</span>{/if}
+                {:else}<span class="meta">{@render metaStamp(message, item.parts.find((p) => p.edited) ?? message, itemDeleted, itemEphemeral, false, agg.list)}</span>{/if}
               </div>
             {:else}
-              <span class="meta">{@render metaStamp(message, item.parts.find((p) => p.edited) ?? message, itemDeleted, itemEphemeral)}</span>
+              <span class="meta">{@render metaStamp(message, item.parts.find((p) => p.edited) ?? message, itemDeleted, itemEphemeral, false, agg.list)}</span>
             {/if}
 
             {#if dialog.kind === "channel" && message.comments}
@@ -9580,7 +10648,7 @@
                 use:squish={{ dragPull: true, scale: 0.93 }}
                 onclick={(event) => {
                   event.stopPropagation();
-                  commentsPost = message;
+                  openDiscussion(message);
                 }}
               >
                 <span class="comments-main">
@@ -9616,7 +10684,7 @@
             />
           </div>
         {/if}
-            </div>
+            </MessageBubble>
           {/snippet}
           {#if showAvatarColumn && !item.out}
             <div class="msg-in-wrap" class:joined={item.joined}>
@@ -9630,7 +10698,7 @@
         {/if}
         </div>
       {/each}
-      <div style:height="{windowed.bottomPad}px" aria-hidden="true"></div>
+      <div style:height="{bottomPad}px" aria-hidden="true"></div>
 
       {#if messages.length === 0}
         <p class="note">{loading ? "Загрузка сообщений…" : "Сообщений нет"}</p>
@@ -9681,7 +10749,7 @@
     {/if}
   </div>
 
-  {#if prefs.chatTimelineScrubber}
+  {#if !masked && prefs.chatTimelineScrubber}
     <ChatTimelineScrubber
       {items}
       scrollRatio={timelineRatio}
@@ -9703,17 +10771,26 @@
     <ChatComposerBanner
       {editing}
       {replyTo}
+      slot={accountSlot}
       {senderOf}
       snippetOf={snippet}
       oncancelcompose={cancelCompose}
       {outgoingQueue}
       {queueAction}
       onqueueaction={(entry, cancel) => void changeOutgoingQueue(entry, cancel)}
-      {failedOutgoing}
+      failedOutgoing={visibleFailedOutgoing}
       {retrying}
       {outgoingLabel}
-      onretryoutgoing={retryOutgoing}
+      onretryoutgoing={(entry) => {
+        const match = findFailedOutgoing<OutgoingPayload>(entry.id);
+        if (match) void retryOutgoing(match);
+      }}
+      ondismissoutgoing={(entry) => {
+        if (!retrying[entry.id]) removeFailedOutgoing(entry.id);
+      }}
       {uploads}
+      onreplacemedia={beginMediaReplacement}
+      {replacingMedia}
     />
 
     {#if undoSendJob}
@@ -9721,76 +10798,31 @@
         mode={undoSendJob.mode}
         remainingMs={undoSendJob.remainingMs}
         totalMs={undoSendJob.totalMs}
-        previewText={undoSendJob.text}
+        previewText={masked ? "" : undoSendJob.text}
         onsendnow={() => void flushUndoSendNow()}
         oncancel={() => void cancelUndoSend()}
       />
     {/if}
 
-    {#if dialog.kind === "channel" && channelStatus && !channelStatus.joined && channelStatus.isPublic && prefs.localChannelsJoinButton}
+    {#if !masked && dialog.kind === "channel" && channelStatus && !channelStatus.joined && channelStatus.isPublic && prefs.localChannelsJoinButton}
       <div class="local-channel-bar glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
         <button
           type="button"
           class="lc-join"
-          disabled={channelJoinBusy}
-          onclick={async () => {
-            const targetPeer = peerId;
-            const targetSlot = accountSlot;
-            const targetOpenSeq = openSeq;
-            channelJoinBusy = true;
-            try {
-              const nextStatus = await api.joinChannel(targetPeer, targetSlot);
-              if (peerId !== targetPeer || accountSlot !== targetSlot || openSeq !== targetOpenSeq) return;
-              channelStatus = nextStatus;
-              showToast("Вы подписались на канал");
-            } catch (err) {
-              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
-                error = describeError(err);
-              }
-            } finally {
-              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
-                channelJoinBusy = false;
-              }
-            }
-          }}
+          disabled={channelBusy}
+          onclick={() => void changeChannelSubscription(true)}
         >{channelJoinBusy ? "Подписка…" : "Подписаться"}</button>
         <span class="lc-sep" aria-hidden="true"></span>
         <button
           type="button"
           class="lc-local"
-          class:active={channelStatus.isLocal}
-          disabled={localChannelBusy || !channelStatus.username}
-          onclick={async () => {
-            if (!channelStatus?.username) return;
-            const targetPeer = peerId;
-            const targetSlot = accountSlot;
-            const targetOpenSeq = openSeq;
-            const targetUsername = channelStatus.username;
-            const wasLocal = channelStatus.isLocal;
-            localChannelBusy = true;
-            try {
-              if (wasLocal) {
-                await api.removeLocalChannel(targetPeer, targetSlot);
-                if (peerId !== targetPeer || accountSlot !== targetSlot || openSeq !== targetOpenSeq) return;
-                if (channelStatus) channelStatus = { ...channelStatus, isLocal: false };
-                showToast("Удалено из локальных каналов");
-              } else {
-                await api.addLocalChannel(targetUsername, targetSlot);
-                if (peerId !== targetPeer || accountSlot !== targetSlot || openSeq !== targetOpenSeq) return;
-                if (channelStatus) channelStatus = { ...channelStatus, isLocal: true };
-                showToast("Добавлено в локальные каналы");
-              }
-            } catch (err) {
-              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
-                error = describeError(err);
-              }
-            } finally {
-              if (peerId === targetPeer && accountSlot === targetSlot && openSeq === targetOpenSeq) {
-                localChannelBusy = false;
-              }
-            }
-          }}
-        >{#if channelStatus.isLocal}<Icon name="check-circle" size={14} /> {/if}Локально</button>
+          class:active={isSavedLocally}
+          disabled={channelBusy || (!isSavedLocally && !channelStatus.username)}
+          aria-pressed={isSavedLocally}
+          aria-busy={localChannelBusy}
+          title={isSavedLocally ? "Удалить из локальных каналов" : "Добавить в локальные каналы"}
+          onclick={() => void changeChannelSubscription(false)}
+        >{#if isSavedLocally}<Icon name="check-circle" size={14} /> {/if}Локально</button>
       </div>
     {/if}
 
@@ -9801,7 +10833,7 @@
         onclick={() => void completeAllMention()}
       >
         <span class="ms-tag">@all</span>
-        <span class="ms-desc">Упомянуть всех участников</span>
+        <span class="ms-desc">Упомянуть доступных участников (до 500)</span>
       </button>
     {/if}
 
@@ -9815,92 +10847,20 @@
           echoCancellation={appSettings?.voiceEchoCancellation ?? true}
           autoGainControl={appSettings?.voiceAutoGain ?? true}
           onsend={sendVoice}
-          ondictate={dictateVoice}
+          ondictate={(blob) => updater.withVoiceTask(() => dictateVoice(blob))}
           oncancel={() => (recording = false)}
         />
       {/if}
     {:else}
-    {#if composerHasSelection}
-      <div
-        class="format-bar glass-surface"
-        role="toolbar"
-        aria-label="Форматирование текста"
-        bind:this={formatBarEl}
-        use:liquidGlass={{ radius: 16, tier: "capsule", chromatic: true }}
-      >
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Жирный"
-          title="Жирный (Ctrl+B)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void wrapSelection("**")}
-        ><Icon name="bold" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Курсив"
-          title="Курсив (Ctrl+I)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void wrapSelection("__")}
-        ><Icon name="italic" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Подчёркнутый"
-          title="Подчёркнутый (Ctrl+U)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void wrapSelection("++")}
-        ><Icon name="underline" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Зачёркнутый"
-          title="Зачёркнутый (Ctrl+Shift+X)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void wrapSelection("~~")}
-        ><Icon name="strike" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Моноширинный"
-          title="Моноширинный (Ctrl+Shift+M)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void wrapSelection("`")}
-        ><Icon name="code" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Скрытый"
-          title="Скрытый (Ctrl+Shift+P)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void wrapSelection("||")}
-        ><Icon name="spoiler" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Цитата"
-          title="Цитата"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => void quoteSelection()}
-        ><Icon name="quote" size={14} /></button>
-        <button
-          type="button"
-          class="fb-btn"
-          aria-label="Добавить ссылку"
-          title="Добавить ссылку (Ctrl+K)"
-          use:squish={{ dragPull: true, scale: 0.93 }}
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => openLinkModal()}
-        ><Icon name="link" size={14} /></button>
-      </div>
+    {#if !editing && !masked}
+      <InlineBotOverlay bind:this={inlineBotOverlay} text={draft} slot={accountSlot} {peerId}
+        disabled={sending || p2pBusy || updater.editingPausedForInstall}
+        onreplace={(value) => { draft = value; draftRevision++; input?.focus(); }}
+        onselect={sendInlineBotResult} onopenchat={(id) => onopenchat({ id })}
+        onopenwebview={(url) => void openLink(url)} />
+    {/if}
+    {#if composerEditing.composerHasSelection && composerEditing.composerSnapshot && !masked}
+      <ComposerSelectionMenu selection={composerEditing.composerSnapshot} bind:root={composerEditing.formatBarEl} onformat={formatComposerSelection} onclose={() => (composerEditing.composerHasSelection = false)} />
     {/if}
     {#if lookupCard}
       <div class="lookup-card glass-surface" role="region" aria-label="Быстрый поиск Wikipedia и GitHub">
@@ -9936,7 +10896,7 @@
               value={lookupCard.lang}
               onchange={(e) => {
                 if (!lookupCard) return;
-                lookupCard = { ...lookupCard, lang: e.currentTarget.value };
+                changeLookupFields({ lang: e.currentTarget.value });
               }}
             >
               <option value="ru">RU</option>
@@ -9955,7 +10915,7 @@
             placeholder={lookupCard.kind === "wiki" ? "Запрос в Wikipedia…" : "Логин или owner/repo…"}
             oninput={(e) => {
               if (!lookupCard) return;
-              lookupCard = { ...lookupCard, query: e.currentTarget.value, error: "" };
+              changeLookupFields({ query: e.currentTarget.value });
             }}
             onkeydown={(e) => {
               if (e.key === "Escape") {
@@ -10042,7 +11002,10 @@
         <span class="ms-desc">{inlineMathHint.expr} (Tab или пробел)</span>
       </button>
     {/if}
-    <footer class:has-bar={editing || replyTo}>
+    <footer inert={masked} class:has-bar={editing || replyTo}>
+      {#if draftPreview && !masked}
+        <LinkPreviewBar slot={accountSlot} options={draftPreview} onchange={changeDraftPreview} />
+      {/if}
       {#if p2pMenuOpen && dialog.kind === "user" && !editing}
         {@const _p2pTick = p2pStateTick}
         {@const paired = (_p2pTick >= 0) && hasPeerKey(accountSlot, peerId)}
@@ -10114,7 +11077,7 @@
               e,
               [
                 { label: "Прикрепить файл", action: () => fileInput?.click() },
-                { label: "Создать опрос", action: () => (pollModalOpen = true) },
+                { label: "Создать опрос", icon: "poll", action: () => (pollModalOpen = true) },
               ],
               null,
               menuOwner,
@@ -10129,10 +11092,11 @@
           bind:this={fileInput}
           class="file-input"
           type="file"
-          multiple
+          multiple={!mediaReplacement}
           onchange={(event) => {
             const target = event.currentTarget as HTMLInputElement;
-            pick(target.files);
+            if (mediaReplacement) pickMediaReplacement(target.files);
+            else pick(target.files);
             target.value = "";
           }}
         />
@@ -10164,39 +11128,16 @@
             <Icon name="shield" size={20} strokeWidth={1.8} />
           </button>
         {/if}
-        <textarea
-          oninput={() => {
-            announceTyping();
-            syncComposerSelection();
-          }}
-          onselect={syncComposerSelection}
-          onmouseup={syncComposerSelection}
-          onkeyup={syncComposerSelection}
-          onfocus={syncComposerSelection}
-          onblur={handleComposerBlur}
-          {onpaste}
-          oncontextmenu={composerMenu}
-          bind:this={input}
-          bind:value={draft}
-          {onkeydown}
-          disabled={updater.editingPausedForInstall}
-          rows="1"
-          placeholder="Сообщение"
-          maxlength="4096"
-        ></textarea>
-        {#if draft.length >= 3500}
-          <span
-            class="composer-counter"
-            class:near={draft.length >= 3500}
-            class:danger={draft.length >= 3950}
-            aria-hidden="true"
-          >{draft.length}/4096</span>
-        {/if}
-      </div>
+        <button type="button" class="attach composer-ai" aria-label="AI-редактура" title="AI-редактура"
+          disabled={updater.editingPausedForInstall || !draft.trim()}
+          onclick={() => { aiToolsOpen = true; }}><Icon name="sparkle" size={20} /></button>
+        <ChatComposer bind:field={input} bind:value={draft} bind:composing={composerEditing.composerComposing}
+          highlight={prefs.composerMarkdownHighlight} disabled={updater.editingPausedForInstall}
+          oninput={() => { if (editing) editRevision++; announceTyping(); composerEditing.composerHasSelection = false; }}
+          onselection={syncComposerSelection} onblur={handleComposerBlur} {onpaste} {onkeydown} oncontextmenu={composerMenu} />
       <button
-        class="send glass-surface"
+        class="send"
         class:send-active={sendMode}
-        use:liquidGlass={{ radius: 24, tier: "orb", chromatic: true }}
         use:squish={{ dragPull: true }}
         disabled={updater.editingPausedForInstall || (sendMode && (sending || p2pBusy || draft.trim().length === 0))}
         onclick={() => {
@@ -10207,6 +11148,7 @@
         oncontextmenu={(event) => {
           if (updater.editingPausedForInstall || !sendMode || editing || p2pBusy || draft.trim().length === 0) return;
           const sendItems: MenuItem[] = [
+            { label: "AI-редактура…", icon: "edit", action: () => { aiToolsOpen = true; } },
             { label: "Форматированное сообщение…", icon: "edit", action: () => { richEditorOpen = true; } },
             { label: "Отправить без звука", icon: "bell-off", action: () => void send({ silent: true }) },
             {
@@ -10251,6 +11193,7 @@
           openMenu(event, sendItems, null, menuOwner);
         }}
         aria-label={sendMode ? "Отправить" : "Записать голосовое"}
+        aria-keyshortcuts={sendMode ? (prefs.sendWithCtrlEnter ? "Control+Enter Meta+Enter" : "Enter") : undefined}
       >
         <span class="send-ico mic" class:hidden={sendMode} aria-hidden="true">
           <Icon name="mic" size={20} strokeWidth={1.9} filled />
@@ -10259,11 +11202,12 @@
           <Icon name="send" size={20} strokeWidth={1.9} filled tone="solid" />
         </span>
       </button>
+      </div>
     </footer>
     {/if}
   </div>
 
-  {#if emojiOpen && EmojiPickerLazy.current}
+  {#if !masked && emojiOpen && EmojiPickerLazy.current}
     {@const EmojiPicker = EmojiPickerLazy.current}
     <EmojiPicker
       slot={accountSlot}
@@ -10275,13 +11219,13 @@
   {/if}
 </div>
 
-<div class="chat-overlays-anchor"><div class="chat-overlays-portal" use:portalToOverlays>
+<div class="chat-overlays-anchor"><div class="chat-overlays-portal" inert={masked} use:portalToOverlays {@attach masked ? mask.coverPortal : undefined}>
 {#if photoPickerOpen && PhotoPickerModalLazy.current}
   {@const PhotoPickerModal = PhotoPickerModalLazy.current}
   <PhotoPickerModal
     onpick={(selected) => {
       photoPickerOpen = false;
-      picked = [...(picked ?? []), ...selected];
+      pick(selected);
     }}
     onbrowse={() => {
       photoPickerOpen = false;
@@ -10291,7 +11235,23 @@
   />
 {/if}
 
-{#if picked && SendFilesLazy.current}
+{#if mediaReplacement && SendFilesLazy.current}
+  {@const SendFiles = SendFilesLazy.current}
+  <SendFiles
+    files={mediaReplacement.files}
+    initialCaption={draft}
+    initialSpoiler={mediaReplacement.target.mediaSpoiler ?? false}
+    mode="replace"
+    onsend={replaceMessageMedia}
+    onadd={() => fileInput?.click()}
+    onpick={pickMediaReplacement}
+    onremove={(index) => {
+      const rest = mediaReplacement?.files.filter((_, at) => at !== index) ?? [];
+      if (mediaReplacement) mediaReplacement = { ...mediaReplacement, files: rest };
+    }}
+        onclose={() => { if (!replacingMedia) clearMediaReplacement(); }}
+  />
+{:else if picked && SendFilesLazy.current}
   {@const SendFiles = SendFilesLazy.current}
   <SendFiles
     files={picked}
@@ -10421,11 +11381,17 @@
 
 {#if adminConfirm}
   <Confirm
-    title={adminConfirm.kind === "ban" ? `Забанить ${adminConfirm.label}?` : `Удалить все сообщения ${adminConfirm.label}?`}
-    text={adminConfirm.kind === "ban"
-      ? "Участник будет навсегда исключён и заблокирован в группе."
-      : "Все сообщения этого участника в супергруппе будут удалены без возможности отмены."}
-    confirmLabel={adminConfirm.kind === "ban" ? "Забанить" : "Удалить"}
+    title={adminConfirm.kind === "kick"
+      ? `Исключить ${adminConfirm.label}?`
+      : adminConfirm.kind === "ban"
+        ? `Забанить ${adminConfirm.label}?`
+        : `Удалить все сообщения ${adminConfirm.label}?`}
+    text={adminConfirm.kind === "kick"
+      ? "Участник будет удалён из группы, но сможет присоединиться снова по приглашению."
+      : adminConfirm.kind === "ban"
+        ? "Участник будет навсегда исключён и заблокирован в группе."
+        : "Все сообщения этого участника в супергруппе будут удалены без возможности отмены."}
+    confirmLabel={adminConfirm.kind === "kick" ? "Исключить" : adminConfirm.kind === "ban" ? "Забанить" : "Удалить"}
     tone="danger"
     onconfirm={() => {
       const job = adminConfirm;
@@ -10489,18 +11455,13 @@
 {#if messageInfo}
   <MessageInfoModal
     info={messageInfo}
+    slot={accountSlot}
     {peerId}
     dialogKind={dialog.kind}
     readOutboxMax={Math.max(dialog.readOutbox, readBox)}
     deletedAtLabel={DELETED_AT_LABEL}
     resolvePeerTitle={(id) => peerProfile(id).title}
-    bind:boxEl={messageInfoBoxEl}
-    onclose={() => {
-      closeMessageInfo();
-      const ret = chatModalInvoker;
-      chatModalInvoker = null;
-      if (ret?.isConnected) void tick().then(() => ret.focus());
-    }}
+    onclose={closeMessageInfo}
     oncopy={(text, toast, event) => {
       const anchor = event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : undefined;
       void copyToClipboard(text, toast, anchor);
@@ -10511,7 +11472,7 @@
   />
 {/if}
 
-{#if linkModal}
+{#if composerEditing.linkModal}
   <div
     class="link-modal modal"
     role="dialog"
@@ -10526,7 +11487,7 @@
       tabindex="-1"
       aria-label="Закрыть"
       onclick={() => {
-        linkModal = null;
+        composerEditing.linkModal = null;
         input?.focus();
       }}
     ></button>
@@ -10538,7 +11499,7 @@
           class="sheet-close-btn"
           aria-label="Закрыть"
           onclick={() => {
-            linkModal = null;
+            composerEditing.linkModal = null;
             input?.focus();
           }}
         >
@@ -10556,9 +11517,9 @@
           <span>Текст</span>
           <input
             type="text"
-            value={linkModal.text}
+            value={composerEditing.linkModal.text}
             oninput={(event) => {
-              if (linkModal) linkModal.text = event.currentTarget.value;
+              if (composerEditing.linkModal) composerEditing.linkModal.text = event.currentTarget.value;
             }}
             placeholder="Текст ссылки"
           />
@@ -10566,27 +11527,27 @@
         <label class="link-modal-field">
           <span>URL</span>
           <input
-            bind:this={linkUrlInput}
+            bind:this={composerEditing.linkUrlInput}
             type="text"
-            value={linkModal.url}
+            value={composerEditing.linkModal.url}
             oninput={(event) => {
-              if (linkModal) {
-                linkModal.url = event.currentTarget.value;
-                linkModal.error = "";
+              if (composerEditing.linkModal) {
+                composerEditing.linkModal.url = event.currentTarget.value;
+                composerEditing.linkModal.error = "";
               }
             }}
             placeholder="https://example.com"
           />
         </label>
-        {#if linkModal.error}
-          <p class="link-modal-error">{linkModal.error}</p>
+        {#if composerEditing.linkModal.error}
+          <p class="link-modal-error" role="alert">{composerEditing.linkModal.error}</p>
         {/if}
         <div class="link-modal-actions">
           <button
             type="button"
             class="ghost"
             onclick={() => {
-              linkModal = null;
+              composerEditing.linkModal = null;
               input?.focus();
             }}
           >Отмена</button>
@@ -10597,13 +11558,28 @@
   </div>
 {/if}
 
+{#if aiToolsOpen && !masked}
+  {#key `${accountSlot}:${peerId}:${editing?.id ?? 0}`}
+  <AiTextTools slot={accountSlot} text={draft} enabled={appSettings?.aiComposeEnabled ?? false} provider={appSettings?.llmProvider ?? ""}
+    onclose={() => { aiToolsOpen = false; }}
+    onapply={(result, original) => {
+      if (!jobLive(mountJob) || masked || draft !== original) return;
+      const changed = toMarkup(result.text, result.entities);
+      if (changed.length > 4096) { showToast("Вариант длиннее 4096 символов", "error"); return; }
+      if (!applyEdit(replacement({ start: 0, end: draft.length }, changed))) return;
+      aiToolsOpen = false;
+      input?.focus();
+    }} />
+  {/key}
+{/if}
+
 {#if richEditorOpen && RichEditorModalLazy.current}
   {@const RichEditorModal = RichEditorModalLazy.current}
   <RichEditorModal
     initial={draft}
+    onchange={(value) => { if (jobLive(mountJob)) draft = value; }}
     onsend={sendRichDraft}
-    onclose={(markdown) => {
-      draft = markdown;
+    onclose={() => {
       richEditorOpen = false;
       input?.focus();
     }}
@@ -10654,6 +11630,9 @@
     onprev={() => viewerIndex > 0 && view(viewerMedia[viewerIndex - 1], "")}
     onnext={() => viewerIndex >= 0 && viewerIndex < viewerMedia.length - 1 && view(viewerMedia[viewerIndex + 1], "")}
     oncontextmenu={viewerMenu}
+    onroundplaying={(message) => {
+      if (viewer?.message === message) markVoicePlaying(message);
+    }}
     onvideofallback={() => {
       const cur = viewer;
       if (!cur || !cur.video) return;
@@ -10716,14 +11695,15 @@
     hideBlockedReplies={Boolean(appSettings?.hideBlockedReplies)}
     blockedPeers={blockedPeersFor(threadSlot)}
     loadThread={async () => {
-      const info = await api.getDiscussionMessage(threadPeer, post.id, threadSlot);
-      if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
-        throw new Error("Чат переключён");
-      }
+      const job = mountJob;
+      const generation = discussionGeneration;
+      const postId = post.id;
+      const current = () => currentThread(job, generation, postId);
+      if (!current()) throw new Error("Чат переключён");
+      const info = await api.getDiscussionMessage(threadPeer, postId, threadSlot);
+      if (!current()) throw new Error("Чат переключён");
       const page = await api.getReplies(info.discussionPeerId, info.topMsgId, null, 30, threadSlot);
-      if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
-        throw new Error("Чат переключён");
-      }
+      if (!current()) throw new Error("Чат переключён");
       return {
         discussionPeerId: info.discussionPeerId,
         topMsgId: info.topMsgId,
@@ -10734,26 +11714,37 @@
       };
     }}
     loadMore={async (discussionPeerId, topMsgId, beforeId) => {
+      const job = mountJob;
+      const generation = discussionGeneration;
+      const postId = post.id;
+      if (!currentThread(job, generation, postId)) throw new Error("Чат переключён");
       const page = await api.getReplies(discussionPeerId, topMsgId, beforeId, 30, threadSlot);
-      if (destroyed || accountSlot !== threadSlot || peerId !== threadPeer) {
-        throw new Error("Чат переключён");
-      }
+      if (!currentThread(job, generation, postId)) throw new Error("Чат переключён");
       return page;
     }}
     sendComment={async (discussionPeerId, topMsgId, text, replyToId) => {
-      const cleaned = cleanOutgoingText(text);
+      const job = mountJob;
+      const generation = discussionGeneration;
+      const postId = post.id;
+      if (!currentThread(job, generation, postId)) throw new Error("Чат переключён");
+      const previousCount = messageById(postId)?.repliesCount ?? post.repliesCount ?? 0;
+      let cleaned = cleanOutgoingText(text);
+      if (typeof cleaned !== "string") cleaned = await cleaned;
+      if (!currentThread(job, generation, postId)) throw new Error("Чат переключён");
+      if (!cleaned.trim()) throw new Error("Введите текст комментария");
       const sent = await api.sendMessage(discussionPeerId, cleaned, replyToId ?? topMsgId, threadSlot);
-      if (!destroyed && dialog.id === threadPeer && accountSlot === threadSlot) {
-        messages = messages.map((m) =>
-          m.id === post.id ? { ...m, repliesCount: (m.repliesCount ?? 0) + 1 } : m,
-        );
-        if (commentsPost?.id === post.id) {
-          commentsPost = { ...commentsPost, repliesCount: (commentsPost.repliesCount ?? 0) + 1 };
-        }
+      if (!jobLive(job) || dialog.id !== threadPeer || slot !== threadSlot) throw new Error("Чат переключён");
+      // A live counter update can precede the acknowledgement. Only raise
+      // the known floor, never increment an already refreshed counter twice.
+      const liveCount = messageById(postId)?.repliesCount ?? 0;
+      const count = Math.max(previousCount + 1, liveCount);
+      if (count > liveCount) patchMessage(postId, { repliesCount: count });
+      if (commentsPost?.id === postId && generation === discussionGeneration) {
+        commentsPost = { ...commentsPost, repliesCount: count };
       }
       return sent;
     }}
-    onclose={() => (commentsPost = null)}
+    onclose={() => openDiscussion(null)}
     onlink={openLink}
     onmention={(username) => onopenchat({ username })}
     onmentionid={(id) => onopenchat({ id })}
@@ -10831,7 +11822,7 @@
       </div>
       <p class="link-guard-host">Домен: <strong>{decision.host}</strong></p>
       <ul class="link-guard-reasons">
-        {#each describeLinkReasons(decision.reasons) as reason}
+        {#each describeLinkReasons(decision.reasons) as reason, i (i)}
           <li>{reason}</li>
         {/each}
       </ul>
@@ -10938,7 +11929,7 @@
             <span class="revision-text">{entry.cleanedHref}</span>
             {#if entry.decision.kind === "confirm"}
               <ul class="link-guard-reasons">
-                {#each describeLinkReasons(entry.decision.reasons) as reason}
+                {#each describeLinkReasons(entry.decision.reasons) as reason, i (i)}
                   <li>{reason}</li>
                 {/each}
               </ul>
@@ -10971,23 +11962,11 @@
     background: var(--chat-bg);
   }
 
-  .msg-bubble-col {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .msg-bubble-col.out {
-    align-items: flex-end;
-  }
-
   .inline-kb-wrap {
     display: flex;
     justify-content: flex-start;
     width: 100%;
-    max-width: min(74%, 520px);
+    max-width: var(--bubble-limit);
   }
 
   .inline-kb-wrap.out {
@@ -10995,15 +11974,15 @@
   }
 
   .chat.wide-channel .inline-kb-wrap {
-    max-width: min(86%, 760px);
+    max-width: var(--channel-limit);
   }
 
-  .msg-bubble-col:has(> .message.media) .inline-kb-wrap {
-    max-width: min(440px, 78%);
+  :global(.msg-bubble-col):has(> .message.media) .inline-kb-wrap {
+    max-width: var(--media-limit);
   }
 
-  .chat.wide-channel .msg-bubble-col:has(> .message.media) .inline-kb-wrap {
-    max-width: min(86%, 760px);
+  .chat.wide-channel :global(.msg-bubble-col):has(> .message.media) .inline-kb-wrap {
+    max-width: var(--channel-limit);
   }
 
   .chat :global(.emoji-panel) {
@@ -11051,11 +12030,62 @@
   .chat-top-chrome > .chat-header-slot,
   .chat-top-chrome > .pinned,
   .chat-top-chrome > :global(.pins-drawer),
+  .chat-top-chrome > .pins-drawer-alert,
   .chat-top-chrome > .reveal-state,
   .chat-top-chrome > .audio-mini-player {
     pointer-events: auto;
     width: 100%;
     max-width: 820px;
+  }
+
+  .pins-drawer-error-card,
+  .pins-drawer-alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2, 8px);
+    padding: 10px var(--space-3, 12px);
+    border-radius: var(--radius-md, 14px);
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--hairline));
+    font-size: var(--fs-sm);
+  }
+
+  .pins-drawer-error-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2, 8px);
+    width: 100%;
+  }
+
+  .pins-drawer-error-text {
+    flex: 1 1 180px;
+    min-width: 0;
+    color: var(--danger);
+    overflow-wrap: anywhere;
+  }
+
+  .pins-retry-btn {
+    flex: none;
+    padding: 4px 10px;
+    border: 1px solid var(--field-border);
+    border-radius: var(--radius-control, 10px);
+    background: var(--field-bg);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .pins-retry-btn:hover {
+    background: var(--bg-hover);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--field-border));
+  }
+
+  .pins-retry-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .chat-header-slot {
@@ -11071,13 +12101,9 @@
     margin-inline: auto;
   }
 
-  @container chat-header (max-width: 600px) {
-    .header-secondary-action {
-      display: none;
-    }
-  }
 
   .audio-mini-player {
+    container: audio-mini / inline-size;
     position: relative;
     overflow: hidden;
     display: flex;
@@ -11086,7 +12112,7 @@
     padding: 6px 12px;
     border-radius: 999px;
     background: var(--glass-bg-elevated);
-    animation: chat-surface-in calc(var(--dur-reveal, 180ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: chat-surface-in var(--dur-reveal, 180ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
     color: var(--text);
   }
 
@@ -11151,6 +12177,15 @@
     background: var(--bg-hover);
   }
 
+  .amp-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    container: audio-main / inline-size;
+  }
+
   .amp-label {
     flex: 1;
     min-width: 0;
@@ -11181,6 +12216,10 @@
   }
 
   .amp-time {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
@@ -11191,7 +12230,7 @@
     flex: 1.2;
     min-width: 72px;
     max-width: 220px;
-    height: 18px;
+    height: 24px;
     display: flex;
     align-items: center;
   }
@@ -11200,36 +12239,81 @@
     width: 100%;
     height: 4px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--text-dim) 28%, transparent);
-    overflow: hidden;
+    background: color-mix(in srgb, var(--text-dim) 38%, transparent);
   }
 
   .amp-progress > span {
+    position: relative;
     display: block;
     height: 100%;
     background: var(--accent);
     border-radius: inherit;
   }
 
-  .amp-seek {
+  .amp-seek,
+  .voice-seek {
     position: absolute;
     inset: 0;
     width: 100%;
+    min-width: 0;
     height: 100%;
     margin: 0;
+    padding: 0;
+    appearance: none;
+    touch-action: pan-y;
     opacity: 0;
     cursor: pointer;
   }
 
-  .amp-seek:focus-visible {
-    opacity: 1;
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-    border-radius: 999px;
+  /* Match the painted progress endpoint, including both ends on short tracks. */
+  :is(.amp-seek, .voice-seek)::-webkit-slider-thumb {
+    appearance: none;
+    width: 2px;
+    height: 24px;
+  }
+  :is(.amp-seek, .voice-seek)::-moz-range-thumb {
+    width: 2px;
+    height: 24px;
+    border: 0;
+  }
+  :is(.amp-seek, .voice-seek):disabled {
+    cursor: not-allowed;
+  }
+  .amp-track:has(:focus-visible) .amp-progress,
+  .voice-track:has(:focus-visible)::before {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 4px;
+  }
+  .amp-track:has(.amp-seek:enabled:is(:hover, :active, :focus-visible)) .amp-progress > span::after,
+  .voice-track:has(.voice-seek:enabled:is(:hover, :active, :focus-visible)) .voice-fill::after {
+    content: "";
+    position: absolute;
+    right: -4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 1px var(--bg);
+    pointer-events: none;
+  }
+  @media (forced-colors: active) {
+    :is(.amp-seek, .voice-seek) {
+      appearance: auto;
+      opacity: 1;
+    }
+    :is(.amp-seek, .voice-seek)::-webkit-slider-thumb {
+      appearance: auto;
+      width: auto;
+      height: auto;
+    }
   }
 
   .amp-speed {
     flex: none;
+    min-width: 28px;
+    min-height: 28px;
     padding: 2px 7px;
     border-radius: 10px;
     border: 1px solid var(--contour-edge);
@@ -11243,6 +12327,37 @@
 
   .amp-speed:hover {
     background: var(--bg-hover);
+  }
+
+  /* Keep a real seek target and a single time line beside the buttons. */
+  @container audio-mini (width < 480px) {
+    .amp-main {
+      flex-direction: column;
+      gap: 0;
+    }
+    .amp-label {
+      width: 100%;
+      padding-block: 0;
+    }
+    .amp-track {
+      flex: none;
+      width: calc(100% - 8px);
+      min-width: 0;
+      max-width: none;
+    }
+    .amp-speed {
+      font-size: min(calc(11.5px * var(--text-scale, var(--scale, 1))), 5.8cqi);
+      padding-inline: 5px;
+    }
+  }
+
+  @container audio-main (width < 220px) {
+    .amp-time {
+      font-size: min(calc(11px * var(--text-scale, var(--scale, 1))), max(11px, 11cqi));
+    }
+    .amp-title {
+      font-size: min(calc(12.5px * var(--text-scale, var(--scale, 1))), max(13px, 14cqi));
+    }
   }
 
   header {
@@ -11311,7 +12426,8 @@
 
   .sb-count {
     flex: 1;
-    min-width: 72px;
+    min-width: max-content;
+    font-variant-numeric: tabular-nums;
     font-weight: 600;
     white-space: nowrap;
   }
@@ -11334,12 +12450,11 @@
     box-shadow: inset 3px 0 0 color-mix(in srgb, var(--danger) 70%, transparent);
   }
 
-  .sticker.deleted,
-  .service.deleted {
+  .sticker.deleted {
     opacity: 0.72;
   }
 
-  .deleted-chip {
+  :global(.deleted-chip) {
     display: inline-flex;
     align-items: center;
     margin-right: 5px;
@@ -11348,8 +12463,9 @@
   }
 
   /* TTL chip: tinted accent so it reads differently from the grey "удалено". */
-  .ephemeral-chip {
-    margin-right: 5px;
+  :global(.ephemeral-chip) {
+    white-space: normal;
+    overflow-wrap: anywhere;
     padding: 1px 5px;
     border-radius: 4px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
@@ -11381,7 +12497,7 @@
   }
 
   header.chat-enter {
-    animation: chat-header-enter 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: chat-header-enter var(--dur-reveal) var(--ease-out-expo) backwards;
   }
 
   header.header-collapsed {
@@ -11458,7 +12574,7 @@
   }
 
   :global(:root[data-eco="true"]) header.chat-enter {
-    animation: none;
+    animation-duration: 0s;
   }
 
   .header-peer-slot {
@@ -11482,12 +12598,12 @@
   header.ios-capsule .header-unread-pill.glass-surface,
   .pinned.glass-surface,
   .composer-pill.glass-surface {
-    --chat-header-surface-alpha: clamp(0.84, calc(var(--glass-surface-alpha, 0.38) + 0.44), 0.94);
+    --chat-header-surface-alpha: clamp(0.54, calc(var(--glass-surface-alpha, 0.38) * 0.62 + 0.40), 0.98);
     background-color: rgb(
       var(--glass-rgb, 16 22 34) / var(--chat-header-surface-alpha)
     );
-    backdrop-filter: blur(22px) saturate(1.48) brightness(1.02);
-    -webkit-backdrop-filter: blur(22px) saturate(1.48) brightness(1.02);
+    -webkit-backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
+    backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
   }
 
   :global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface,
@@ -11496,7 +12612,7 @@
   :global(:root[data-theme="light"]) header.ios-capsule .header-unread-pill.glass-surface,
   :global(:root[data-theme="light"]) .pinned.glass-surface,
   :global(:root[data-theme="light"]) .composer-pill.glass-surface {
-    --chat-header-surface-alpha: clamp(0.88, calc(var(--glass-surface-alpha, 0.56) + 0.30), 0.96);
+    --chat-header-surface-alpha: clamp(0.66, calc(var(--glass-surface-alpha, 0.56) * 0.56 + 0.46), 0.99);
     background-color: rgb(
       var(--glass-rgb, 255 255 255) / var(--chat-header-surface-alpha)
     );
@@ -11615,6 +12731,36 @@
     unicode-bidi: isolate;
   }
 
+  /* Keep the virtual rows and composer mounted so their heights, position
+     and draft survive a screen-share toggle. No transition on private data. */
+  .masked-notice {
+    position: absolute;
+    inset: var(--chat-top-inset) 8px var(--chat-bottom-inset);
+    display: grid;
+    gap: 9px;
+    place-items: center;
+    place-content: center;
+    overflow: hidden;
+    text-align: center;
+    color: var(--text);
+    pointer-events: none;
+    font-weight: 600;
+  }
+  .masked .header-actions-slot { display: none; }
+  .masked .pinned,
+  .masked .scroll-area,
+  .masked .chat-bottom-chrome > :global(:not(.undo-bar, .recorder)),
+  .chat-overlays-portal[inert] {
+    visibility: hidden !important;
+    pointer-events: none !important;
+  }
+  .masked .scroll-area :global(*),
+  .masked .pinned :global(*),
+  .masked .chat-bottom-chrome > :global(:not(.undo-bar, .recorder) *),
+  .chat-overlays-portal[inert] :global(*) {
+    visibility: hidden !important;
+    transition: none !important;
+  }
   .scroll-area {
     /* The background lives on .chat (window-sized): this box stays stable
        and holds .to-bottom without creating a backdrop-root mask. */
@@ -11722,8 +12868,7 @@
     max-width: 100%;
   }
 
-  .day span,
-  .service > span {
+  .day span {
     display: inline-block;
     max-width: 80%;
     padding: 3px 12px;
@@ -11735,8 +12880,7 @@
     font-weight: 500;
   }
 
-  :global(:root[data-theme="light"]) .day span,
-  :global(:root[data-theme="light"]) .service > span {
+  :global(:root[data-theme="light"]) .day span {
     color: var(--text);
     background: rgb(255 255 255 / 64%);
   }
@@ -11850,28 +12994,36 @@
       transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
-  .row.fresh-in .message {
-    animation: msg-silk-in 260ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  :global(.msg-bubble-col):global([data-arrival]) {
+    transform-origin: bottom left;
+    animation: msg-silk-in calc(230ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  :global(.msg-bubble-col).out:global([data-arrival]) {
+    transform-origin: bottom right;
+    --arrival-rise: 10px;
+  }
+
+  /* The bottom pin also emits scroll events. Don't freeze a bubble halfway
+     through its only entrance when the scroll pause preference is on. */
+  .messages:global([data-scrolling="1"]) :global(.msg-bubble-col):global([data-arrival]) {
+    animation-play-state: running !important;
   }
 
   @keyframes msg-silk-in {
-    from {
-      opacity: 0;
-      transform: translateY(10px) scale(0.975, 1.02);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
+    from { opacity: 0.52; transform: translateY(var(--arrival-rise, 6px)) scale(0.986); }
+    to { opacity: 1; transform: none; }
   }
 
-  :global([data-eco="true"]) .row.fresh-in .message {
-    animation: none;
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) :global(.msg-bubble-col):global([data-arrival]),
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"]) .message.flash)::after {
+    animation: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .row.fresh-in .message {
-      animation: none;
+    :global(.msg-bubble-col):global([data-arrival]),
+    :global(.message.flash)::after {
+      animation: none !important;
     }
   }
 
@@ -11997,7 +13149,7 @@
   .message {
     position: relative;
     align-self: flex-start;
-    max-width: min(74%, 520px);
+    max-width: var(--bubble-limit);
     min-width: 0;
     overflow: hidden;
     overflow-wrap: anywhere;
@@ -12013,13 +13165,7 @@
   .chat.wide-channel .message,
   .chat.wide-channel .message.media.media-only,
   .chat.wide-channel .message.media:not(.media-only) {
-    max-width: min(86%, 760px);
-  }
-
-  .chat.wide-channel .album,
-  .chat.wide-channel .album[data-count="2"],
-  .chat.wide-channel .album[data-count="4"] {
-    width: min(680px, 100%);
+    max-width: var(--channel-limit);
   }
 
   .chat.wide-channel .single :global(.image) {
@@ -12134,7 +13280,7 @@
     gap: 4px;
   }
 
-  .message.round-bubble .reaction,
+  .message.round-bubble :global(.reaction),
   .message.round-bubble .foot .meta {
     background: var(--glass-bg-elevated);
     color: var(--text);
@@ -12153,7 +13299,7 @@
     max-width: 100%;
   }
 
-  .msg-in-wrap > .msg-bubble-col {
+  .msg-in-wrap > :global(.msg-bubble-col) {
     flex: 1;
   }
 
@@ -12354,6 +13500,10 @@
   }
 
   .sender {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    text-align: start;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -12362,6 +13512,10 @@
     color: var(--sender-dark, var(--accent));
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
+  }
+
+  @media (hover: hover) {
+    .sender:hover:not(:disabled) { text-decoration: underline; }
   }
 
   :global(:root[data-theme="light"]) .sender {
@@ -12416,13 +13570,6 @@
     outline-offset: 1px;
   }
 
-  .react-total-count {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    font-variant-numeric: tabular-nums;
-  }
-
   /* Polls: question, answer buttons before the vote, result bars after
      (or as a preview when showResultsBeforeVoting allows it). */
   .poll {
@@ -12437,6 +13584,9 @@
   }
 
   .poll-kind {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
@@ -12486,14 +13636,14 @@
   }
 
   .message.out .poll-answer:not(.static) {
-    border-left-color: color-mix(in srgb, var(--bubble-out-text, #fff) 55%, transparent);
-    background: color-mix(in srgb, var(--bubble-out-text, #fff) 10%, transparent);
-    color: var(--bubble-out-text, #fff);
+    border-left-color: color-mix(in srgb, var(--text) 55%, transparent);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text);
   }
 
   .message.out .poll-answer:not(.static):hover {
-    background: color-mix(in srgb, var(--bubble-out-text, #fff) 16%, transparent);
-    border-left-color: var(--bubble-out-text, #fff);
+    background: color-mix(in srgb, var(--text) 16%, transparent);
+    border-left-color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .poll-answer:not(.static) {
@@ -12513,8 +13663,8 @@
   }
 
   .message.out .poll-answer.picked {
-    outline-color: var(--bubble-out-text, #fff);
-    border-left-color: var(--bubble-out-text, #fff);
+    outline-color: var(--text);
+    border-left-color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .poll-answer.picked {
@@ -12623,76 +13773,18 @@
      naturally up to bubble max-width so portrait media doesn't crush long text. */
   .message.media.media-only {
     width: fit-content;
-    max-width: min(440px, 78%);
+    max-width: var(--media-limit);
   }
 
   .message.media:not(.media-only) {
     width: fit-content;
     min-width: min(260px, 100%);
-    max-width: min(440px, 78%);
+    max-width: var(--media-limit);
   }
 
   .message.media .body {
     overflow-wrap: break-word;
     word-break: normal;
-  }
-
-  .album {
-    width: 420px;
-    max-width: 100%;
-    display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    gap: 2px;
-    border-radius: 12px;
-    overflow: hidden;
-  }
-
-  .album[data-count="2"],
-  .album[data-count="4"] {
-    width: 380px;
-  }
-
-  .cell {
-    grid-column: span 2;
-    aspect-ratio: 1;
-    min-width: 0;
-  }
-
-  .album[data-count="2"] .cell,
-  .album[data-count="4"] .cell {
-    grid-column: span 3;
-  }
-
-  .album[data-count="3"] .cell:first-child {
-    grid-column: span 6;
-    aspect-ratio: 16 / 10;
-  }
-
-  .album[data-count="3"] .cell:nth-child(n + 2) {
-    grid-column: span 3;
-  }
-
-  .album[data-count="5"] .cell:nth-child(-n + 2),
-  .album[data-count="8"] .cell:nth-child(-n + 2) {
-    grid-column: span 3;
-  }
-
-  .album[data-count="7"] .cell:first-child {
-    grid-column: span 6;
-    aspect-ratio: 16 / 9;
-  }
-
-  .album[data-count="10"] .cell:nth-child(-n + 2),
-  .album[data-count="10"] .cell:nth-child(n + 9) {
-    grid-column: span 3;
-  }
-
-  .album.rem-1 .cell:nth-child(-n + 4) {
-    grid-column: span 3;
-  }
-
-  .album.rem-2 .cell:nth-child(-n + 2) {
-    grid-column: span 3;
   }
 
   .sticker {
@@ -12730,7 +13822,7 @@
     margin-top: 3px;
   }
 
-  .sticker .reaction {
+  .sticker :global(.reaction) {
     background: var(--glass-bg-elevated);
     box-shadow: inset 0 0 0 1px var(--contour-edge);
     color: var(--text);
@@ -12740,8 +13832,8 @@
     padding: 2px 6px;
     border-radius: 999px;
     background: rgb(14 20 30 / 84%);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     box-shadow:
       inset 0 0 0 1px rgb(255 255 255 / 16%),
       0 1px 3px rgb(0 0 0 / 24%);
@@ -12756,7 +13848,7 @@
     color: #0f172a;
   }
 
-  :global(:root[data-theme="light"]) .sticker-meta .ticks.read {
+  :global(:root[data-theme="light"]) .sticker-meta :global(.ticks.read) {
     color: #071c30;
   }
 
@@ -12867,39 +13959,26 @@
   }
 
   .voice-main {
-    flex: 1 1 96px;
-    width: 96px;
+    flex: 1 1 8em;
+    width: 8em;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 4px;
   }
   .voice-track {
     position: relative;
-    height: 4px;
-    border-radius: 2px;
-    background: rgb(127 127 127 / 0.35);
+    height: 24px;
   }
+  .voice-track::before,
   .voice-fill {
     position: absolute;
-    inset: 0 auto 0 0;
+    inset: 10px 0;
     border-radius: 2px;
     background: var(--accent);
   }
-  .voice-seek {
-    position: absolute;
-    inset: -8px 0;
-    width: 100%;
-    height: calc(100% + 16px);
-    margin: 0;
-    opacity: 0;
-    cursor: pointer;
-  }
-  .voice-seek:focus-visible {
-    opacity: 1;
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-    border-radius: 6px;
+  .voice-track::before {
+    content: "";
+    background: color-mix(in srgb, var(--text-dim) 38%, transparent);
   }
   .voice-time {
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
@@ -12910,9 +13989,23 @@
 
   .voice-stamp {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
     min-width: 0;
+  }
+
+  @container chat-row (max-width: calc(126px + 4.5em)) {
+    .file:has(> .voice-main) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 4px 8px;
+    }
+    .voice-main { display: contents; }
+    .voice-stamp { grid-column: 1 / -1; grid-row: 2; }
+    .file:has(> .voice-main):not(:has(> .transcript-btn)) .voice-track { grid-column: 2 / -1; }
+    .file:not(:has(> .voice-main)) { gap: 6px; }
+    .file-icon { width: 34px; height: 34px; }
   }
 
   .voice-wave {
@@ -13013,15 +14106,15 @@
   }
 
   .message.out .web {
-    border-left-color: color-mix(in srgb, var(--bubble-out-text, #fff) 65%, transparent);
-    background: color-mix(in srgb, var(--bubble-out-text, #fff) 10%, transparent);
-    color: var(--bubble-out-text, #fff);
+    border-left-color: color-mix(in srgb, var(--text) 65%, transparent);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text);
   }
 
   .message.out .web-site,
   .message.out .web-title,
   .message.out .web-desc {
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .web {
@@ -13078,11 +14171,11 @@
   /* Same story for the own-reaction pill (white background, bubble-colored
      text) and the read ticks: the light bubble needs deep-navy ink. The
      media-only ticks stay white — they sit on the photo, not the bubble. */
-  :global(:root[data-theme="light"]) .message.out .reaction.mine {
+  :global(:root[data-theme="light"]) .message.out :global(.reaction.mine) {
     color: #071c30;
   }
 
-  :global(:root[data-theme="light"]) .message.out:not(.media-only) .ticks.read {
+  :global(:root[data-theme="light"]) .message.out:not(.media-only) :global(.ticks.read) {
     color: #071c30;
   }
 
@@ -13098,23 +14191,15 @@
     color: #092540;
   }
 
-  :global(:root[data-theme="light"]) .message.out.media-only:not(.round-bubble) .foot .ticks.read {
+  :global(:root[data-theme="light"]) .message.out.media-only:not(.round-bubble) .foot :global(.ticks.read) {
     color: #071c30;
   }
 
-  :global(:root[data-theme="light"]) .message.round-bubble .foot .ticks.read {
+  :global(:root[data-theme="light"]) .message.round-bubble .foot :global(.ticks.read) {
     color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .file-size {
-    color: #092540;
-  }
-
-  :global(:root[data-theme="light"]) .message.out .q-name {
-    color: #071c30;
-  }
-
-  :global(:root[data-theme="light"]) .message.out .q-text {
     color: #092540;
   }
 
@@ -13145,9 +14230,10 @@
   .foot {
     clear: both;
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-end;
     justify-content: space-between;
-    gap: 10px;
+    gap: 5px 10px;
     margin-top: 5px;
   }
 
@@ -13162,258 +14248,13 @@
 
   .reactions {
     display: flex;
+    min-width: 0;
+    max-width: 100%;
     flex-wrap: wrap;
     gap: 4px;
   }
 
-  .reaction {
-    position: relative;
-    border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-    color: inherit;
-    font-family: inherit;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: calc(26px * var(--text-scale, var(--scale, 1)));
-    padding: 0 9px;
-    border-radius: 999px;
-    background: rgb(255 255 255 / 9%);
-    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
-    user-select: none;
-    transition: transform 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), background-color 150ms ease;
-  }
-
-  :global(:root[data-theme="light"]) .reaction:not(.mine) {
-    background: rgb(15 23 42 / 7%);
-    border-color: rgb(15 23 42 / 12%);
-  }
-
-  :global(:root[data-theme="light"]) .message.out .reaction:not(.mine) {
-    background: rgb(255 255 255 / 22%);
-    border-color: rgb(255 255 255 / 34%);
-  }
-
-  .reaction:not(:disabled):hover {
-    transform: scale(1.06);
-  }
-
-  .reaction:not(:disabled):active {
-    transform: scale(0.94);
-  }
-
-  .react-glyph {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    transform-origin: center;
-  }
-
-  .message:has(.reaction.burst) {
-    overflow: visible;
-  }
-
-  .reaction.burst {
-    animation: react-pill-burst 420ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
-  }
-
-  .reaction.burst .react-glyph {
-    animation: react-glyph-burst 440ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
-  }
-
-  .reaction.burst::before {
-    content: "";
-    position: absolute;
-    inset: -2px;
-    border-radius: inherit;
-    border: 1.5px solid var(--accent);
-    pointer-events: none;
-    animation: react-ring-burst 460ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
-  }
-
-  .reaction.burst::after {
-    content: "";
-    position: absolute;
-    inset: -10px;
-    border-radius: 50%;
-    pointer-events: none;
-    background-image:
-      radial-gradient(circle, var(--accent) 1.5px, transparent 2px),
-      radial-gradient(circle, var(--accent) 1.5px, transparent 2px),
-      radial-gradient(circle, var(--accent) 1.5px, transparent 2px),
-      radial-gradient(circle, var(--accent) 1.5px, transparent 2px),
-      radial-gradient(circle, var(--accent) 1.5px, transparent 2px),
-      radial-gradient(circle, var(--accent) 1.5px, transparent 2px);
-    background-size: 4px 4px;
-    background-repeat: no-repeat;
-    background-position:
-      50% 6%,
-      88% 28%,
-      88% 72%,
-      50% 94%,
-      12% 72%,
-      12% 28%;
-    animation: react-sparks-burst 480ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
-  }
-
-  @keyframes react-pill-burst {
-    0% {
-      transform: scale(0.78);
-    }
-    45% {
-      transform: scale(1.16);
-    }
-    75% {
-      transform: scale(0.96);
-    }
-    100% {
-      transform: scale(1);
-    }
-  }
-
-  @keyframes react-glyph-burst {
-    0% {
-      transform: scale(0.5) rotate(-14deg);
-    }
-    50% {
-      transform: scale(1.42) translateY(-3px) rotate(8deg);
-    }
-    100% {
-      transform: scale(1) rotate(0deg);
-    }
-  }
-
-  @keyframes react-ring-burst {
-    0% {
-      transform: scale(0.85);
-      opacity: 0.85;
-    }
-    100% {
-      transform: scale(1.5);
-      opacity: 0;
-    }
-  }
-
-  @keyframes react-sparks-burst {
-    0% {
-      transform: scale(0.45);
-      opacity: 1;
-    }
-    100% {
-      transform: scale(1.75);
-      opacity: 0;
-    }
-  }
-
-  .react-float {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    pointer-events: none;
-    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
-    animation: react-float-up 480ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
-  }
-
-  @keyframes react-float-up {
-    0% {
-      opacity: 0.85;
-      transform: translate(-50%, -50%) scale(0.78);
-    }
-    45% {
-      opacity: 0.9;
-      transform: translate(-50%, calc(-50% - 11px)) scale(1.12);
-    }
-    100% {
-      opacity: 0;
-      transform: translate(-50%, calc(-50% - 20px)) scale(0.88);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .reaction {
-      transition: none;
-    }
-    .reaction.burst,
-    .reaction.burst .react-glyph,
-    .reaction.burst::before,
-    .reaction.burst::after,
-    .react-float {
-      animation: none;
-    }
-    .reaction.burst::before,
-    .reaction.burst::after,
-    .react-float {
-      display: none;
-    }
-  }
-
-  .reaction:disabled {
-    cursor: default;
-    opacity: 1;
-  }
-
-  .reaction b {
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-  }
-
-  .react-avatars {
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .react-avatars :global(.avatar) {
-    margin-left: -4px;
-    border: 1.5px solid var(--bg-raised);
-  }
-
-  .react-avatars :global(.avatar:first-child) {
-    margin-left: 0;
-  }
-
-  .reaction.mine {
-    background: var(--accent);
-    color: var(--accent-text);
-  }
-
-  .message.out .reaction {
-    background: rgb(255 255 255 / 14%);
-  }
-
-  .message.out .reaction.mine {
-    background: #fff;
-    color: var(--bubble-out, #2b5278);
-  }
-
-  .message.round-bubble .reaction:not(.mine) {
-    background: var(--glass-bg-elevated);
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--contour-edge);
-  }
-
-  :global(:root[data-theme="light"]) .message.round-bubble .reaction:not(.mine) {
-    background: var(--glass-bg-elevated);
-    border-color: var(--contour-edge);
-    color: var(--text);
-  }
-
-  .ticks {
-    display: inline-flex;
-    align-items: center;
-    height: 11px;
-    margin: -2px -2px -2px 3px;
-    vertical-align: middle;
-  }
-
-  .ticks.read {
-    color: #7fd0ff;
-  }
-
-  .message.media-only .ticks.read {
-    color: #fff;
-  }
+  .message:has(:global(.reaction.burst)) { overflow: visible; }
 
   .names {
     min-width: 0;
@@ -13476,6 +14317,8 @@
 
   .meta {
     align-self: flex-end;
+    min-width: 0;
+    max-width: 100%;
     color: var(--text-dim);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
@@ -13483,7 +14326,7 @@
     user-select: none;
   }
 
-  .meta:has(.read-sub) {
+  .meta:has(:global(.read-sub)) {
     display: inline-flex;
     flex-direction: column;
     align-items: flex-end;
@@ -13491,75 +14334,15 @@
     line-height: 1.05;
   }
 
-  .meta-line {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .read-sub {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    opacity: 0.9;
-    color: inherit;
-  }
-
-  .read-sub :global(.read-eye) {
-    flex: none;
-    opacity: 0.9;
-  }
-
-  .fwd-count,
-  .round-client-tag {
-    opacity: 0.9;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .round-client-tag.inspected-device:not(:has(:global([data-icon-pack="hellas"]))) {
-    animation: icon-state-in 200ms ease-out both;
-  }
-
-  .fwd-count {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .round-client-tag {
-    display: inline-flex;
-    align-items: center;
-    vertical-align: middle;
-  }
-
   .body > .meta {
     float: right;
+    max-width: calc(100% - 10px);
     margin: 7px 0 -3px 10px;
   }
 
   /* The badge is the second way into the revisions panel (the context menu
      stays): "изменено" used to be dead text. The global button chrome is
      reset so the badge reads as text and the meta line does not shift. */
-  .meta .edited-btn {
-    padding: 2px 3px;
-    margin: -2px -3px;
-    border: none;
-    border-radius: 4px;
-    background: none;
-    color: inherit;
-    font: inherit;
-    font-weight: inherit;
-    line-height: inherit;
-    text-decoration: underline dotted;
-    cursor: pointer;
-  }
-
-  .meta .edited-btn:hover {
-    /* No color swap: --text on the light outgoing bubble fails AA. */
-    text-decoration-style: solid;
-  }
-
   /* A picture without text: the time is a small pill over its corner. */
   .message.media-only > .meta {
     position: absolute;
@@ -13729,71 +14512,7 @@
     background: var(--glass-bg-elevated);
   }
 
-  .quote {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    max-width: 100%;
-    min-width: 0;
-    overflow: hidden;
-    padding: 5px 10px;
-    border: none;
-    border-left: 3px solid var(--accent);
-    border-radius: 6px 10px 10px 6px;
-    background: rgb(255 255 255 / 6%);
-    color: inherit;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 400;
-    line-height: 1.3;
-    text-align: left;
-  }
 
-  .message.out .quote {
-    border-left-color: rgb(255 255 255 / 65%);
-    background: rgb(255 255 255 / 10%);
-  }
-
-  :global(:root[data-theme="light"]) .quote {
-    border-left-color: var(--accent);
-    background: rgb(0 0 0 / 4%);
-  }
-
-  :global(:root[data-theme="light"]) .message.out .quote {
-    border-left-color: rgb(7 28 48 / 72%);
-    background: rgb(255 255 255 / 18%);
-  }
-
-  .q-name {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .message.out .q-name {
-    color: #fff;
-  }
-
-  .q-text {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
-    color: var(--text-dim);
-  }
-
-  .message.out .q-text {
-    color: rgb(255 255 255 / 75%);
-  }
-
-  .message.media > .quote {
-    margin-inline: 7px;
-    contain: inline-size;
-  }
 
   :global(.message.flash) {
     overflow: visible;
@@ -13824,6 +14543,7 @@
   }
 
   .chat-bottom-chrome {
+    container: chat-composer / inline-size;
     position: absolute;
     bottom: 0;
     left: 0;
@@ -13862,8 +14582,10 @@
 
   .chat-bottom-chrome > .error,
   .chat-bottom-chrome > :global(.compose-bar),
+  .chat-bottom-chrome > :global(.failed-list),
   .chat-bottom-chrome > :global(.failed-job),
   .chat-bottom-chrome > :global(.outgoing-queue),
+  .chat-bottom-chrome > :global(.upload-queue),
   .chat-bottom-chrome > :global(.upload),
   .chat-bottom-chrome > .mention-suggest,
   .chat-bottom-chrome > .lookup-card,
@@ -13877,43 +14599,6 @@
     max-width: 820px;
   }
 
-  .chat-bottom-chrome > .format-bar {
-    pointer-events: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 6px;
-    border-radius: 14px;
-    background: var(--glass-bg-elevated);
-    max-width: min(820px, calc(100% - 8px));
-    overflow-x: auto;
-    scrollbar-width: none;
-    animation: bar-slide-up 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
-  }
-
-  .chat-bottom-chrome > .format-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .fb-btn {
-    width: 32px;
-    height: 32px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text);
-    cursor: pointer;
-    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
-  }
-
-  .fb-btn:hover {
-    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
-  }
-
   .mention-suggest {
     display: flex;
     align-items: center;
@@ -13924,7 +14609,7 @@
     text-align: left;
     cursor: pointer;
     transition: background-color 140ms ease, transform 110ms ease;
-    animation: chat-surface-in calc(var(--dur-reveal, 160ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: chat-surface-in var(--dur-reveal, 160ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .mention-suggest:hover {
@@ -13975,7 +14660,7 @@
     border-radius: 18px;
     color: var(--text);
     max-width: min(820px, 100%);
-    animation: chat-surface-in calc(var(--dur-reveal, 160ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: chat-surface-in var(--dur-reveal, 160ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .lookup-prompt {
@@ -14232,7 +14917,6 @@
   }
 
   .sb-x:focus-visible,
-  .fb-btn:focus-visible,
   .header-icon-btn:focus-visible,
   .cleaner-icon-btn:focus-visible,
   .search-btn:focus-visible,
@@ -14248,7 +14932,7 @@
   .chat-search-wrap {
     position: relative;
     container: chat-search / inline-size;
-    animation: search-drop-in 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: search-drop-in var(--dur-reveal) var(--ease-out-expo) backwards;
   }
 
   @keyframes search-drop-in {
@@ -14401,7 +15085,7 @@
     overflow-y: auto;
     border-radius: 16px;
     container-type: inline-size;
-    animation: cs-pop-in 145ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: cs-pop-in var(--dur-ui) var(--ease-out-expo) backwards;
   }
 
   @keyframes cs-pop-in {
@@ -14417,7 +15101,7 @@
 
   :global(:root[data-eco="true"]) .date-jump-popover,
   :global(:root[data-eco="true"]) .cs-results {
-    animation: none;
+    animation-duration: 0s;
   }
 
   .cs-hit {
@@ -14530,7 +15214,7 @@
     padding: 8px 12px;
     border-radius: 16px;
     background: rgb(var(--glass-elevated-rgb, 18 24 36) / var(--glass-panel-alpha, 0.72));
-    animation: pin-emerge 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: pin-emerge var(--dur-modal) var(--ease-out-expo) backwards;
   }
 
   :global(:root[data-theme="light"]) .pinned {
@@ -14770,7 +15454,7 @@
     gap: 8px;
     padding: 0;
     background: transparent;
-    animation: footer-in 210ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: footer-in var(--dur-reveal) var(--ease-out-expo) backwards;
   }
 
   @keyframes footer-in {
@@ -14792,48 +15476,38 @@
     gap: 4px;
     padding: 4px 10px 4px 6px;
     border-radius: 24px;
+    outline: 1.5px solid transparent;
+    outline-offset: -1px;
+    transition: outline-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
 
   .composer-pill:focus-within {
-    outline: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
-    outline-offset: -1px;
-  }
-
-  textarea {
-    flex: 1;
-    min-width: 0;
-    min-height: 40px;
-    max-height: 140px;
-    padding: 9px 6px;
-    resize: none;
-    field-sizing: content;
-    background: transparent;
-    border: none;
-    border-radius: 18px;
-    color: var(--text);
-    font: inherit;
-    outline: none;
-    scrollbar-width: thin;
-    scrollbar-color: var(--contour-edge) transparent;
+    outline-color: color-mix(in srgb, var(--accent) 72%, transparent);
   }
 
   .send {
     position: relative;
     flex: none;
-    width: 50px;
-    height: 50px;
+    margin-inline-start: auto;
+    width: 42px;
+    height: 42px;
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 0;
     border-radius: 50%;
-    color: var(--text);
-    animation: send-orb-in 190ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
-    transition: color 180ms ease;
+    border: 1px solid transparent;
+    background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent));
+    color: var(--text-dim);
+    transition:
+      color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      background-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      opacity calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
 
   .send.send-active {
-    color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-text);
   }
 
   .send-ico {
@@ -14844,42 +15518,40 @@
     justify-content: center;
     pointer-events: none;
     transition:
-      opacity 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-      transform 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+      opacity calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      transform calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo);
   }
 
   .send-ico.hidden {
     opacity: 0;
-    transform: scale(0.55) rotate(-28deg);
-  }
-
-  .send-ico.plane.hidden {
-    transform: scale(0.55) rotate(24deg);
-  }
-
-  @keyframes send-orb-in {
-    from {
-      opacity: 0;
-      transform: scale(0.84);
-    }
-    to {
-      opacity: 1;
-      transform: scale(1);
-    }
+    transform: scale(0.86);
   }
 
   .send:disabled {
     opacity: 0.45;
   }
 
+  /* Typing changes the action frequently: a quiet cross-fade, never layout. */
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) :is(.composer-pill, .send, .send-ico) {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .composer-pill,
+    .send,
+    .send-ico {
+      transition: none;
+    }
+  }
+
   :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .file-icon:global([data-save-complete]) :global(.file-saved-mark),
-  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .round-client-tag.inspected-device {
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) :global(.round-client-tag.inspected-device) {
     animation: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .file-icon:global([data-save-complete]) :global(.file-saved-mark),
-    .round-client-tag.inspected-device { animation: none; }
+    :global(.round-client-tag.inspected-device) { animation: none; }
   }
 
   .small {
@@ -15099,7 +15771,7 @@
     background: color-mix(in srgb, currentColor 7%, transparent);
   }
   .message.out .comments-btn {
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
   }
   :global(:root[data-theme="light"]) .message.out .comments-btn {
     color: #071c30;
@@ -15252,8 +15924,8 @@
     border-radius: 999px;
     border: none;
     background: var(--glass-bg-elevated);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
@@ -15297,7 +15969,7 @@
 
   .message.out .plugin-badge {
     background: rgb(255 255 255 / 16%);
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .plugin-badge {
@@ -15307,6 +15979,8 @@
 
   .local-channel-bar {
     display: flex;
+    container: local-channel / inline-size;
+    flex-wrap: wrap;
     align-items: center;
     margin: 0 0 6px;
     padding: 4px;
@@ -15314,49 +15988,80 @@
     background: var(--glass-bg-elevated);
   }
 
-  @media (max-width: 520px) {
-    header {
-      flex-wrap: wrap;
-      row-gap: 6px;
+  /* Split and docked panes can be much narrower than the WebView. Secondary
+     actions are always available from the chat menu. */
+  @container chat-header (max-width: 600px) {
+    .header-actions-slot > .header-secondary-action {
+      display: none;
     }
+  }
 
-    .header-peer-slot {
-      flex: 1 1 200px;
-      min-width: min(200px, 100%);
-    }
+  @container chat-header (max-width: 400px) {
+    header.ios-capsule { gap: 5px; }
+    header:not(.ios-capsule) { padding-inline: 5px; }
+    .header-unread-pill,
+    .header-unread-inline { padding-inline: 7px; gap: 3px; }
+    .header-actions-slot { padding: 3px; gap: 0; }
+    .header-icon-btn,
+    .header-more-btn { width: 32px; }
+    .header-peer-slot { padding-inline: 4px; gap: 4px; }
+    .peer { gap: 6px; padding-inline: 0; }
+    .looker-pill { max-width: 30%; }
+  }
 
-    .header-actions-slot {
-      margin-left: auto;
-    }
-
-    .composer-pill {
-      flex-wrap: wrap;
-      row-gap: 4px;
-    }
-
-    .composer-pill textarea {
-      flex: 1 1 140px;
-      min-width: min(140px, 100%);
-    }
-
-    .composer-pill .composer-counter {
+  @container chat-composer (max-width: 500px) {
+    footer { gap: 6px; }
+    .composer-pill { padding-inline: 5px; gap: 1px; }
+    .attach { width: 36px; height: 38px; }
+    .composer-pill :global(.composer-counter) {
       margin-left: auto;
       font-size: calc(11px * min(var(--text-scale, var(--scale, 1)), 1.35));
     }
+  }
 
+  /* Keep the counter on the controls row even for a long draft at 200%. */
+  @container chat-composer (max-width: calc(182px + 7em)) {
+    .composer-pill { flex-wrap: wrap; }
+    .composer-pill :global(.composer-field) {
+      order: -1;
+      flex: 1 1 100%;
+
+    }
+  }
+  @container chat-composer (max-width: calc(282px + 7em)) {
+    .composer-pill:has(:global(.composer-counter)) { flex-wrap: wrap; }
+    .composer-pill:has(:global(.composer-counter)) :global(.composer-field) {
+      order: -1;
+      flex: 1 1 100%;
+
+    }
+  }
+
+  /* Four actions must fit even when a second chat narrows this pane. */
+  @container chat-header (max-width: calc(270px + 26em)) {
     .select-bar {
       padding: 4px 8px;
       gap: 4px;
     }
-
-    .select-bar .ghost {
-      padding: 4px 8px;
-      font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    .select-bar .sb-action {
+      justify-content: center;
+      padding: 0;
+      height: 36px;
+      width: 36px;
     }
+    .sb-action .sb-label { display: none; }
+  }
+
+  @container chat-header (max-width: calc(220px + 7em)) {
+    .sb-count .sb-label { display: none; }
   }
 
   .local-channel-bar button {
     flex: 1;
+    min-width: 0;
+    min-height: 36px;
+    white-space: normal;
+    overflow-wrap: anywhere;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -15370,6 +16075,11 @@
     background: transparent;
     color: var(--text);
     transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  @container local-channel (max-width: 15em) {
+    .local-channel-bar button { flex-basis: 100%; }
+    .local-channel-bar .lc-sep { display: none; }
   }
 
   .local-channel-bar .lc-join {
@@ -15452,34 +16162,12 @@
 
   .message.out .radar-badge {
     background: rgb(255 255 255 / 16%);
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .message.out .radar-badge {
     background: rgb(7 28 48 / 12%);
     color: #071c30;
-  }
-
-  .composer-counter {
-    flex: none;
-    align-self: center;
-    padding: 0 4px;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-variant-numeric: tabular-nums;
-    color: var(--text-dim);
-  }
-
-  .composer-counter.near {
-    color: #f59e0b;
-  }
-
-  :global(:root[data-theme="light"]) .composer-counter.near {
-    color: #b45309;
-  }
-
-  .composer-counter.danger {
-    color: var(--danger);
-    font-weight: 600;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -15500,11 +16188,11 @@
     .date-jump-popover,
     .chat-search-wrap,
     .cs-results,
-    .format-bar,
     footer,
     .send,
     header {
-      animation: none !important;
+      animation-duration: 0s !important;
+      animation-delay: 0s !important;
       transition-duration: 0.01ms !important;
     }
 
@@ -15560,11 +16248,11 @@
   }
 
   .message.out .tr-meta {
-    color: color-mix(in srgb, var(--bubble-out-text, #fff) 86%, transparent);
+    color: color-mix(in srgb, var(--text) 86%, transparent);
   }
 
   .message.out .poll-tr-btn {
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
     border-color: rgb(255 255 255 / 26%);
   }
 
@@ -15600,7 +16288,7 @@
     z-index: var(--z-popover, 20);
     display: flex;
     transform-origin: bottom left;
-    animation: chat-surface-in calc(var(--dur-reveal, 180ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: chat-surface-in var(--dur-reveal, 180ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
     flex-direction: column;
     gap: 8px;
     padding: 10px 12px;
@@ -15692,7 +16380,6 @@
   :global(:root[data-eco="true"]) .to-reactions,
   :global(:root[data-eco="true"]) .badge,
   :global(:root[data-eco="true"]) .pinned,
-  :global(:root[data-eco="true"]) .format-bar,
   :global(:root[data-eco="true"]) footer,
   :global(:root[data-eco="true"]) .send,
   :global(:root[data-eco="true"]) .floating-day,
@@ -15703,8 +16390,8 @@
   :global(:root[data-eco="true"]) .mention-suggest,
   :global(:root[data-eco="true"]) .lookup-card,
   :global(:root[data-eco="true"]) .p2p-popover,
-  :global(:root[data-eco="true"]) .reaction.burst,
-  :global(:root[data-eco="true"]) .reaction.burst .react-glyph,
+  :global(:root[data-eco="true"]) :global(.reaction.burst),
+  :global(:root[data-eco="true"]) :global(.reaction.burst) :global(.react-glyph),
   :global(:root[data-reduced-motion="true"]) .to-bottom,
   :global(:root[data-reduced-motion="true"]) .to-reactions,
   :global(:root[data-reduced-motion="true"]) .floating-day,
@@ -15722,7 +16409,6 @@
   :global(:root[data-reduced-motion="true"]) .date-jump-popover,
   :global(:root[data-reduced-motion="true"]) .chat-search-wrap,
   :global(:root[data-reduced-motion="true"]) .cs-results,
-  :global(:root[data-reduced-motion="true"]) .format-bar,
   :global(:root[data-reduced-motion="true"]) footer,
   :global(:root[data-reduced-motion="true"]) .send,
   :global(:root[data-reduced-motion="true"]) header,
@@ -15733,15 +16419,19 @@
   :global(:root[data-reduced-motion="true"]) .fwd-copy-btn,
   :global(:root[data-reduced-motion="true"]) .lookup-btn,
   :global(:root[data-reduced-motion="true"]) .p2p-popover,
-  :global(:root[data-reduced-motion="true"]) .reaction.burst,
-  :global(:root[data-reduced-motion="true"]) .reaction.burst .react-glyph {
-    animation: none !important;
+  :global(:root[data-reduced-motion="true"]) :global(.reaction.burst),
+  :global(:root[data-reduced-motion="true"]) :global(.reaction.burst) :global(.react-glyph),
+  :global(:root[data-bg-idle="true"]) :is(header, .pinned, footer, .send) {
+    /* Keep entry animations completed when the app wakes or motion is enabled. */
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
     transition-duration: 0.01ms !important;
   }
 
   :global(:root[data-reduced-motion="true"]) .comments-btn,
   :global(:root[data-reduced-motion="true"]) .comments-btn :global(.comments-chevron),
-  :global(:root[data-reduced-motion="true"]) .reaction,
+  :global(:root[data-reduced-motion="true"]) :global(.reaction),
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"])) .send-ico,
   :global(:root[data-reduced-motion="true"]) .send-ico,
   :global(:root[data-reduced-motion="true"]) .amp-wave-bg {
     transition: none;
@@ -15751,9 +16441,9 @@
     animation: none;
   }
 
-  :global(:root[data-reduced-motion="true"]) .reaction.burst::before,
-  :global(:root[data-reduced-motion="true"]) .reaction.burst::after,
-  :global(:root[data-reduced-motion="true"]) .react-float {
+  :global(:root[data-reduced-motion="true"]) :global(.reaction.burst)::before,
+  :global(:root[data-reduced-motion="true"]) :global(.reaction.burst)::after,
+  :global(:root[data-reduced-motion="true"]) :global(.react-float) {
     display: none;
   }
 
@@ -15762,7 +16452,7 @@
     .mention-suggest,
     .lookup-card,
     .p2p-popover {
-      animation: none !important;
+      animation-duration: 0s !important;
     }
 
     .send-ico,
@@ -15771,35 +16461,9 @@
     }
   }
 
-  .msg-bubble-col.msg-launch {
-    animation: msg-launch-in calc(260ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-
-  @keyframes msg-launch-in {
-    from {
-      opacity: 0;
-      transform: translate3d(0, 14px, 0) scale(0.96);
-    }
-    to {
-      opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1);
-    }
-  }
-
-  :global(:root[data-eco="true"]) .msg-bubble-col.msg-launch,
-  :global(:root[data-reduced-motion="true"]) .msg-bubble-col.msg-launch {
-    animation: none !important;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .msg-bubble-col.msg-launch {
-      animation: none !important;
-    }
-  }
-
-  :global(:root[data-eco="true"]) .reaction.burst::before,
-  :global(:root[data-eco="true"]) .reaction.burst::after,
-  :global(:root[data-eco="true"]) .react-float {
+  :global(:root[data-eco="true"]) :global(.reaction.burst)::before,
+  :global(:root[data-eco="true"]) :global(.reaction.burst)::after,
+  :global(:root[data-eco="true"]) :global(.react-float) {
     display: none;
   }
 </style>

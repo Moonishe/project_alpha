@@ -4,7 +4,8 @@
  * Precise condition:
  * - Strictly 1-on-1 private chats (`kind === "user" && !bot && !archived`).
  * - The other person sent the last message (`!lastOutgoing`), you already read
- *   it (`unread === 0`), and it's older than the grace threshold (5 min).
+ *   it (`unread === 0` or locally viewed in Ghost Mode), and it's older than the
+ *   grace threshold (1 min).
  * - Privacy: stores ONLY peer IDs, lastId watermarks, and snooze timestamps in
  *   localStorage — NEVER stores message text or sends anything over the network.
  */
@@ -29,18 +30,20 @@ type OwedSlotState = {
   snoozedUntil: Record<string, number>;
   /** Peer IDs permanently excluded from tracking. */
   ignored: number[];
+  /** Peer ID -> highest lastId genuinely seen in the viewport under Ghost Mode. */
+  locallyViewed: Record<string, number>;
 };
 
 const STORAGE_PREFIX = "project_alpha.owed.v1:";
-const MIN_GRACE_MS = 5 * 60 * 1000;
+const MIN_GRACE_MS = 60 * 1000;
 const FULL_RING_MS = 24 * 60 * 60 * 1000;
 const MAX_TRACKED_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 const LOW_URGENCY_ACK_RE =
-  /^(?:(?:ок|окей|ok|okay|да|ага|угу|ясно|понял|поняла|понятно|спс|спасибо|благодарю|thx|thanks|лол|lol|кек|ахах+|хах+|👍|👌|❤️|❤|🙏|🔥|😂|🤣|🤝|✨|💯)(?:[\s!.?)]+|$)){1,2}$/i;
+  /^(?:(?:ок|окей|ok|okay|да|ага|угу|ясно|понял|поняла|понятно|спс|спасибо|благодарю|thx|thanks|лол|lol|кек|ахах+|хах+|👍|👌|❤️|❤|🙏|🔥|😂|🤣|🤝|✨|💯)(?:[\s!.)]+|$)){1,2}$/i;
 
 function emptyState(): OwedSlotState {
-  return { dismissed: {}, snoozedUntil: {}, ignored: [] };
+  return { dismissed: {}, snoozedUntil: {}, ignored: [], locallyViewed: {} };
 }
 
 export function loadOwedState(slot: string): OwedSlotState {
@@ -58,6 +61,10 @@ export function loadOwedState(slot: string): OwedSlotState {
       ignored: Array.isArray(parsed.ignored)
         ? parsed.ignored.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
         : [],
+      locallyViewed:
+        parsed.locallyViewed && typeof parsed.locallyViewed === "object"
+          ? { ...parsed.locallyViewed }
+          : {},
     };
   } catch {
     return emptyState();
@@ -69,6 +76,17 @@ export function saveOwedState(slot: string, state: OwedSlotState): void {
     localStorage.setItem(`${STORAGE_PREFIX}${slot || "default"}`, JSON.stringify(state));
   } catch {
     // Ignore storage quota / private mode errors.
+  }
+}
+
+/** Removes account-local reply tracking during logout or a slot wipe. */
+export function clearOwedState(slot: string): boolean {
+  if (!slot) return true;
+  try {
+    if (typeof localStorage !== "undefined") localStorage.removeItem(`${STORAGE_PREFIX}${slot}`);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -94,28 +112,36 @@ export function toggleIgnoreOwedPeer(slot: string, peerId: number): OwedSlotStat
   return next;
 }
 
+export function markLocallyViewedPeer(slot: string, peerId: number, maxId: number): OwedSlotState {
+  const next = loadOwedState(slot);
+  const key = String(peerId);
+  if ((next.locallyViewed[key] ?? 0) < maxId) {
+    next.locallyViewed[key] = maxId;
+    saveOwedState(slot, next);
+  }
+  return next;
+}
+
 /**
  * Computes elapsed milliseconds excluding local quiet hours (23:00–08:00) so
  * overnight hours don't unfairly escalate rings by morning.
  */
-export function activeWaitMsExcludingQuietHours(startMs: number, nowMs: number): number {
-  if (nowMs <= startMs) return 0;
+export function activeWaitMsExcludingQuietHours(startMs: number, nowMs: number, limit = Infinity): number {
+  if (nowMs <= startMs || !Number.isFinite(startMs) || !Number.isFinite(nowMs)) return 0;
   let active = 0;
   let cursor = startMs;
-  while (cursor < nowMs) {
-    const d = new Date(cursor);
-    const hour = d.getHours();
-    const nextHour = new Date(d);
-    nextHour.setMinutes(0, 0, 0);
-    nextHour.setHours(hour + 1);
-    const stepEnd = Math.min(nowMs, nextHour.getTime());
-    const isQuiet = hour >= 23 || hour < 8;
-    if (!isQuiet) {
-      active += stepEnd - cursor;
-    }
-    cursor = stepEnd;
+  const boundary = new Date(startMs);
+  while (cursor < nowMs && active < limit) {
+    const hour = boundary.getHours();
+    const daytime = hour >= 8 && hour < 23;
+    // Jump to the next local time boundary. Calendar arithmetic keeps the
+    // 08:00 start correct across daylight-saving changes during the night.
+    const end = boundary.setHours(daytime ? 23 : hour < 8 ? 8 : 24 + 8, 0, 0, 0);
+    if (!(end > cursor)) break;
+    if (daytime) active += Math.min(end, nowMs) - cursor;
+    cursor = end;
   }
-  return active;
+  return Math.min(active, limit);
 }
 
 export function formatOwedDuration(ms: number): string {
@@ -132,6 +158,8 @@ export function formatOwedDuration(ms: number): string {
 export type OwedComputeOptions = {
   /** Required central privacy gate: always suppresses rings when streamer mode is active. */
   streamerMode: boolean;
+  /** True when the user opened this chat locally under Ghost Mode (unread stays >0 on server). */
+  locallyViewed?: boolean;
 };
 
 export function computeOwedStatus(
@@ -142,7 +170,8 @@ export function computeOwedStatus(
 ): OwedStatus | null {
   if (opts.streamerMode) return null;
   if (dialog.kind !== "user" || dialog.bot || dialog.archived) return null;
-  if (dialog.lastOutgoing || dialog.unread > 0 || dialog.lastDate <= 0) return null;
+  if (dialog.lastOutgoing || dialog.lastDate <= 0) return null;
+  if (dialog.unread > 0 && !opts.locallyViewed) return null;
   if (state.ignored.includes(dialog.id)) return null;
 
   const key = String(dialog.id);
@@ -157,15 +186,18 @@ export function computeOwedStatus(
   if (rawElapsed < MIN_GRACE_MS || rawElapsed > MAX_TRACKED_AGE_MS) return null;
 
   const text = (dialog.lastText || "").trim();
-  if (text && LOW_URGENCY_ACK_RE.test(text)) return null;
+  if (text && !text.includes("?") && LOW_URGENCY_ACK_RE.test(text)) return null;
 
-  const waitMs = activeWaitMsExcludingQuietHours(lastMs, nowMs);
-  if (waitMs < MIN_GRACE_MS) return null;
+  // Quiet hours (23:00-08:00) pause urgency escalation, NOT initial visibility:
+  // `rawElapsed` drives the continuous displayed duration (never jumping after 08:00),
+  // while `activeMs` drives urgency tier & arc progression.
+  // No later boundary can affect the tier or arc once the ring is full.
+  const activeMs = activeWaitMsExcludingQuietHours(lastMs, nowMs, FULL_RING_MS);
 
   // Transparent local heuristic: questions gently progress faster (1.35x).
   const isQuestion = text.includes("?");
-  const weightedMs = isQuestion ? waitMs * 1.35 : waitMs;
-  const ratio = Math.max(0.12, Math.min(1, weightedMs / FULL_RING_MS));
+  const weightedMs = isQuestion ? activeMs * 1.35 : activeMs;
+  const ratio = 0.16 + 0.84 * Math.min(1, weightedMs / FULL_RING_MS);
 
   let tier: OwedTier = "calm";
   let stroke = "var(--cat-emerald-fg, #3ecf8e)";
@@ -178,8 +210,8 @@ export function computeOwedStatus(
   }
 
   return {
-    waitMs,
-    label: formatOwedDuration(waitMs),
+    waitMs: rawElapsed,
+    label: formatOwedDuration(rawElapsed),
     ratio,
     tier,
     stroke,

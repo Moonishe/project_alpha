@@ -5,6 +5,7 @@
    * streams real download progress through both the α liquid emblem and unified
    * `.glass-progress-track`, and lets the user keep chatting uninterrupted.
    */
+  import { tick } from "svelte";
   import AlphaLiquidEmblem from "./AlphaLiquidEmblem.svelte";
   import Icon from "./Icon.svelte";
   import { squish } from "./liquidGlass";
@@ -22,6 +23,7 @@
     onCompletionConsumed,
     onDownload,
     onCancel,
+    onPostpone,
     onSkip,
     onInstall,
     onRetry,
@@ -33,6 +35,7 @@
     onCompletionConsumed?: (token: string) => void;
     onDownload: () => void;
     onCancel?: () => void;
+    onPostpone?: () => void;
     onSkip?: () => void;
     onInstall: () => void;
     onRetry: () => void;
@@ -48,6 +51,17 @@
   let translatedForKey = $state("");
   let translateSeq = 0;
 
+  async function postpone(event: MouseEvent) {
+    const button = event.currentTarget as HTMLButtonElement;
+    const actions = button.parentElement;
+    const focused = button === document.activeElement;
+    onPostpone?.();
+    await tick();
+    if (focused && actions?.isConnected && document.activeElement === document.body) {
+      actions.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    }
+  }
+
   async function toggleTranslateNotes() {
     if (!release) return;
     if (showTranslated) {
@@ -55,7 +69,7 @@
       return;
     }
     const targetLang = (typeof navigator !== "undefined" ? navigator.language : "ru").split("-")[0] || "ru";
-    const cacheKey = `${release.version}:${targetLang}`;
+    const cacheKey = `${releaseNotesKey}:${targetLang}`;
     const cached = translatedNotesCache.get(cacheKey);
     if (cached) {
       translatedLines = cached;
@@ -100,11 +114,12 @@
   );
 
   const release = $derived("release" in updateState ? updateState.release : null);
-  const releaseVersionKey = $derived(release?.version ?? "");
+  const releaseNotesKey = $derived(JSON.stringify([release?.version ?? "", release?.notes ?? []]));
   const attemptId = $derived("attemptId" in updateState ? updateState.attemptId : "none");
 
   $effect(() => {
-    void releaseVersionKey;
+    void releaseNotesKey;
+    notesOpen = false;
     translateSeq += 1;
     showTranslated = false;
     translating = false;
@@ -171,25 +186,25 @@
       if (progressPercent !== null) {
         const doneStr = formatBytesRu(updateState.receivedBytes);
         const totalStr = formatBytesRu(updateState.totalBytes);
-        return totalStr ? `${progressPercent}% · ${doneStr} / ${totalStr}` : `${progressPercent}%`;
+        return totalStr ? `${doneStr} из ${totalStr}` : doneStr;
       }
       const received = formatBytesRu(updateState.receivedBytes);
       return received ? `Получено ${received}` : "Загружаем пакет…";
     }
     if (updateState.kind === "verifying") {
       return updateState.step === "signature"
-        ? "Проверяем подпись обновления…"
-        : "Сохраняем черновики…";
+        ? "Проверяем подпись перед перезапуском…"
+        : "Сохраняем черновики перед перезапуском…";
     }
     if (updateState.kind === "waiting_recording") {
-      return "Ждём окончания записи голосового…";
+      return "После обработки записи приложение перезапустится.";
     }
     if (updateState.kind === "ready_to_install") {
       const ver = formatVersionBadge(updateState.release.version, updateState.release.displayVersion);
-      return `${ver} · Готово к установке`;
+      return `${ver} · Готово · потребуется перезапуск`;
     }
     if (updateState.kind === "installing") {
-      return "Запускаем установку…";
+      return "Устанавливаем и перезапускаем приложение…";
     }
     if (updateState.kind === "error") {
       return updateState.message;
@@ -200,35 +215,31 @@
   const title = $derived.by(() => {
     if (updateState.kind === "downloading") return "Загрузка обновления";
     if (updateState.kind === "verifying") return "Проверка обновления";
-    if (updateState.kind === "waiting_recording") return "Обновление ждёт запись";
+    if (updateState.kind === "waiting_recording") return "Ждём голосовое";
     if (updateState.kind === "ready_to_install") return "Обновление готово";
     if (updateState.kind === "installing") return "Установка обновления";
     if (updateState.kind === "error") return "Сбой обновления";
     return "Доступно обновление";
   });
 
-  const previewNotes = $derived(
-    release && release.notes.length > 0
-      ? release.notes.slice(0, 3)
-      : ["Новые визуальные улучшения Fluid Liquid Glass и исправления стабильности."],
-  );
+  const previewNotes = $derived(release?.notes.slice(0, 3) ?? []);
   const liveAnnouncement = $derived.by(() => {
     if (updateState.kind === "available") {
       return `Доступно обновление ${formatVersionBadge(updateState.release.version, updateState.release.displayVersion)}`;
     }
     if (updateState.kind === "verifying") {
       return updateState.step === "signature"
-        ? "Проверяем подпись обновления"
-        : "Сохраняем черновики перед установкой";
+        ? "Проверяем подпись обновления перед перезапуском"
+        : "Сохраняем черновики перед перезапуском";
     }
     if (updateState.kind === "waiting_recording") {
-      return "Ожидаем окончания записи голосового сообщения";
+      return "Установка начнётся после обработки голосового сообщения. Можно отложить её.";
     }
     if (updateState.kind === "ready_to_install") {
-      return `Обновление ${formatVersionBadge(updateState.release.version, updateState.release.displayVersion)} готово к установке`;
+      return `Обновление ${formatVersionBadge(updateState.release.version, updateState.release.displayVersion)} готово к установке. Потребуется перезапуск приложения.`;
     }
     if (updateState.kind === "installing") {
-      return "Запускаем установку обновления";
+      return "Устанавливаем обновление и перезапускаем приложение";
     }
     if (updateState.kind === "error") {
       return `Ошибка обновления: ${updateState.message}`;
@@ -267,7 +278,8 @@
         <div
           class="glass-progress-track update-card__track"
           role="progressbar"
-          aria-label="Загрузка обновления"
+          aria-label={title}
+          aria-valuetext={updateState.kind === "downloading" ? undefined : subtitle}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={progressPercent ?? undefined}
@@ -286,48 +298,71 @@
       </div>
     {/if}
 
-    {#if notesOpen && release}
-      <div class="update-card__preview" id="{uid}-notes">
-        <ul>
-          {#each (showTranslated && translatedLines && translatedForKey.startsWith(`${release.version}:`) ? translatedLines : previewNotes) as line, idx (idx)}
-            <li>{line}</li>
-          {/each}
-        </ul>
-        {#if translateError}
-          <div class="update-card__translate-err">{translateError}</div>
-        {/if}
-        <div class="update-card__preview-links">
-          <button
-            type="button"
-            class="update-card__whatsnew-link"
-            onclick={() => onOpenWhatsNew(release.version, release.notes)}
-          >
-            Открыть «Что нового»
-          </button>
-          <button
-            type="button"
-            class="update-card__whatsnew-link"
-            disabled={translating}
-            onclick={() => void toggleTranslateNotes()}
-          >
-            {translating ? "Переводим…" : showTranslated ? "Оригинал" : "Перевести"}
-          </button>
-        </div>
+    {#if updateState.kind === "downloading" && updateState.cancelError}
+      <div class="update-card__cancel-error" role="alert">
+        Не удалось отменить загрузку. Автоустановка отключена для этой загрузки.
+      </div>
+    {:else if updateState.kind === "downloading"}
+      <div class="update-card__restart-note">
+        После загрузки приложение автоматически перезапустится для установки.
+      </div>
+    {/if}
+
+    {#if updateState.kind === "available" && updateState.release.manualOnly}
+      <div class="update-card__sub">Обновите приложение через менеджер пакетов или GitHub Releases.</div>
+    {:else if updateState.kind === "available"}
+      <div class="update-card__restart-note">
+        После загрузки приложение автоматически перезапустится для установки.
       </div>
     {/if}
 
     <div class="update-card__actions">
-      {#if release}
+      {#if release && previewNotes.length}
         <button
           type="button"
           class="update-card__ghost"
           aria-expanded={notesOpen}
-          aria-controls="{uid}-notes"
+          aria-controls={notesOpen ? `${uid}-notes` : undefined}
           onclick={() => (notesOpen = !notesOpen)}
         >
           <Icon name={notesOpen ? "chevron-up" : "sparkle"} size={14} />
           <span>Изменения</span>
         </button>
+      {/if}
+
+      {#if notesOpen && release && previewNotes.length}
+        <div class="update-card__preview" id="{uid}-notes">
+          <ul>
+            {#each (showTranslated && translatedLines && translatedForKey.startsWith(`${releaseNotesKey}:`) ? translatedLines : previewNotes) as line, idx (idx)}
+              <li>{line}</li>
+            {/each}
+          </ul>
+          {#if release.notes.length > previewNotes.length}
+            <div class="update-card__more">
+              Показаны {previewNotes.length} из {release.notes.length} — полный список в «Что нового»
+            </div>
+          {/if}
+          {#if translateError}
+            <div class="update-card__translate-err">{translateError}</div>
+          {/if}
+          <div class="update-card__preview-links">
+            <button
+              type="button"
+              class="update-card__whatsnew-link"
+              onclick={() => onOpenWhatsNew(release.version, release.notes)}
+            >
+              Открыть «Что нового»
+            </button>
+            <button
+              type="button"
+              class="update-card__whatsnew-link"
+              disabled={translating}
+              onclick={() => void toggleTranslateNotes()}
+            >
+              {translating ? "Переводим…" : showTranslated ? "Оригинал" : "Перевести"}
+            </button>
+          </div>
+        </div>
       {/if}
 
       {#if updateState.kind === "available"}
@@ -341,21 +376,28 @@
             Пропустить
           </button>
         {/if}
-        <button
-          type="button"
-          class="update-card__primary"
-          use:squish={{ scale: 0.96 }}
-          onclick={onDownload}
-        >
-          Обновить
-        </button>
+        {#if !updateState.release.manualOnly}
+          <button
+            type="button"
+            class="update-card__primary"
+            use:squish={{ scale: 0.96 }}
+            onclick={onDownload}
+          >
+            Обновить и перезапустить
+          </button>
+        {/if}
       {:else if updateState.kind === "downloading" && onCancel}
         <button
           type="button"
           class="update-card__ghost"
+          disabled={updateState.cancelPending}
           onclick={onCancel}
         >
-          Отмена
+          {updateState.cancelPending ? "Отменяем…" : updateState.cancelError ? "Повторить отмену" : "Отмена"}
+        </button>
+      {:else if updateState.kind === "waiting_recording" && onPostpone}
+        <button type="button" class="update-card__ghost" onclick={postpone}>
+          Позже
         </button>
       {:else if updateState.kind === "ready_to_install"}
         <button
@@ -364,7 +406,7 @@
           use:squish={{ scale: 0.96 }}
           onclick={onInstall}
         >
-          Установить
+          Перезапустить и установить
         </button>
       {:else if updateState.kind === "error" && updateState.retryable}
         <button
@@ -405,7 +447,8 @@
     animation: update-card-enter 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
-  .update-card[data-motion="reduced"] {
+  .update-card[data-motion="reduced"],
+  .update-card[data-motion="reduced"] .update-card__preview {
     animation: none;
   }
 
@@ -445,12 +488,29 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     line-height: 1.3;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
   }
 
   .update-card[data-kind="error"] .update-card__sub {
     color: var(--danger);
+  }
+
+  .update-card__cancel-error {
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--danger);
+    line-height: 1.35;
+  }
+
+  .update-card__restart-note,
+  .update-card__more {
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.35;
+  }
+
+  .update-card__more {
+    margin: 0 0 6px;
   }
 
   .update-card__progress-row {
@@ -472,6 +532,9 @@
   }
 
   .update-card__preview {
+    flex: 1 0 100%;
+    overflow-wrap: anywhere;
+    min-width: 0;
     padding: 8px 10px;
     border-radius: 12px;
     background: rgb(255 255 255 / 5%);
@@ -480,13 +543,20 @@
     color: var(--text-dim);
   }
 
+  .update-card[data-motion="full"] .update-card__preview {
+    animation: update-card-enter 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
   :global(:root[data-theme="light"]) .update-card__preview {
     background: rgb(15 23 42 / 4%);
   }
 
   .update-card__preview ul {
     margin: 0 0 8px;
-    padding-left: 16px;
+    padding-inline-start: 1.25em;
+    max-height: min(30vh, 14em);
+    overflow-y: auto;
+    scrollbar-width: thin;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -534,7 +604,11 @@
   .update-card__ghost,
   .update-card__primary {
     min-height: 36px;
-    padding: 6px 12px;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    flex: 1 0 auto;
+    padding: 6px 10px;
     border-radius: 12px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
@@ -602,7 +676,7 @@
     }
   }
 
-  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"])) .update-card {
+  :global(:root:is([data-reduced-motion="true"], [data-motion="reduced"], [data-eco="true"], [data-hq="false"], [data-bg-idle="true"])) :is(.update-card, .update-card__preview) {
     animation: none !important;
   }
 
@@ -617,7 +691,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .update-card {
+    .update-card,
+    .update-card__preview {
       animation: none !important;
     }
 

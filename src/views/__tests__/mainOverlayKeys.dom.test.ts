@@ -13,6 +13,7 @@ import ContextMenu from "../../lib/ContextMenu.svelte";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 import { messageElement, messageMenuAction, mountChat, settle } from "../../lib/test-setup/chat";
 import { stubCommand } from "../../lib/test-setup/tauri";
+import { modalOpen } from "../../lib/overlay";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
@@ -69,6 +70,61 @@ beforeEach(() => {
 // this, earlier tests' window keydown listeners swallow later tests' keys.
 afterEach(() => {
   cleanup();
+});
+
+describe("chat list motion", () => {
+  it.each([["0.72", 202], ["1", 280], ["1.35", 378]] as const)(
+    "keeps the compact transition active for the chosen speed %s and cancels a stale timeout",
+    async (scale, duration) => {
+      localStorage.setItem("project_alpha.sidebarWidth", "76");
+      mountMain();
+      await settle();
+      const root = document.documentElement;
+      const grip = screen.getByRole("separator", { name: "Ширина списка чатов" });
+      const layout = document.querySelector(".layout")!;
+      vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout"] });
+      try {
+        root.style.setProperty("--anim-speed-scale", scale);
+        await fireEvent.keyDown(grip, { key: "ArrowRight" });
+        expect(layout.classList.contains("compact-mode")).toBe(false);
+        expect(layout.classList.contains("morphing")).toBe(true);
+        vi.advanceTimersByTime(80);
+        await fireEvent.keyDown(grip, { key: "ArrowLeft" });
+        expect(layout.classList.contains("compact-mode")).toBe(true);
+        vi.advanceTimersToNextFrame();
+        vi.advanceTimersByTime(duration - 1);
+        flushSync();
+        expect(layout.classList.contains("morphing")).toBe(true);
+        vi.advanceTimersByTime(1);
+        flushSync();
+        expect(layout.classList.contains("morphing")).toBe(false);
+      } finally {
+        root.style.removeProperty("--anim-speed-scale");
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["reducedMotion", "eco", "bgIdle"])("skips the compact animation when %s turns on", async (flag) => {
+    localStorage.setItem("project_alpha.sidebarWidth", "76");
+    mountMain();
+    await settle();
+    const root = document.documentElement;
+    const grip = screen.getByRole("separator", { name: "Ширина списка чатов" });
+    const layout = document.querySelector(".layout")!;
+    const previous = root.dataset[flag];
+    try {
+      await fireEvent.keyDown(grip, { key: "ArrowRight" });
+      expect(layout.classList.contains("morphing")).toBe(true);
+      root.dataset[flag] = "true";
+      await fireEvent.keyDown(grip, { key: "ArrowLeft" });
+      expect(layout.classList.contains("compact-mode")).toBe(true);
+      expect(layout.classList.contains("morphing")).toBe(false);
+    } finally {
+      if (previous === undefined) delete root.dataset[flag];
+      else root.dataset[flag] = previous;
+    }
+  });
 });
 
 describe("modal overlays own the keyboard", () => {
@@ -148,6 +204,26 @@ describe("modal overlays own the keyboard", () => {
     expect(document.querySelector(".chat")).not.toBeNull();
   });
 
+  it("clears a full sidebar query without closing the selected chat", async () => {
+    mountMain();
+    await settle();
+    await openChat("Alice");
+    const input = document.querySelector<HTMLInputElement>(".pane input.search")!;
+    input.focus();
+    await fireEvent.input(input, { target: { value: "Bob" } });
+    await settle();
+    await fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(input.value).toBe("Bob");
+    await fireEvent.keyDown(input, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(input.value).toBe("");
+    expect(document.activeElement === input).toBe(true);
+    expect(document.querySelector(".chat")).not.toBeNull();
+    await fireEvent.keyDown(input, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(document.querySelector(".chat")).toBeNull();
+  });
+
   it("Escape with the compact search open closes the search, not the chat", async () => {
     localStorage.setItem("project_alpha.sidebarWidth", "76");
     mountMain();
@@ -207,6 +283,240 @@ describe("modal overlays own the keyboard", () => {
     expect(document.querySelector(".panel")).toBeNull();
     expect(document.querySelector(".chat")).not.toBeNull();
     expect(dialogRow("Alice").classList.contains("active")).toBe(true);
+  });
+
+  it.each([true, false])("opens the account profile as a sheet on wide windows and preserves dock preference %s", async (docked) => {
+    const previous = window.innerWidth;
+    const resize = async (width: number) => {
+      Object.defineProperty(window, "innerWidth", { value: width, configurable: true, writable: true });
+      window.dispatchEvent(new Event("resize"));
+      await settle();
+    };
+    localStorage.setItem("project_alpha.infoDocked", docked ? "1" : "0");
+    stubCommand("peer_info", (args: unknown[]) => ({
+      id: (args[0] as { peerId: number }).peerId, kind: "user", title: "Alice", photoId: null, username: null, phone: null,
+      about: "", members: null, online: null, birthday: null, commonChats: null,
+      inviteLink: null, muted: false, media: [{ kind: "file", count: 1 }], telegramWarnings: null,
+    }));
+    stubCommand("contact_last_seen", null);
+    stubCommand("shared_media", []);
+    try {
+      await resize(1440);
+      mountMain();
+      await settle();
+      await openChat("Alice");
+      expect(Boolean(document.querySelector(".dock .panel.docked"))).toBe(docked);
+      await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
+      await settle();
+      await fireEvent.click(screen.getByRole("button", { name: /^Мой профиль$/ }));
+      await settle();
+      const panel = document.querySelector<HTMLElement>(".profile-layer .panel[aria-modal=true]")!;
+      expect(panel).not.toBeNull();
+      expect(panel.classList.contains("docked")).toBe(false);
+      expect(panel.style.getPropertyValue("--info-panel-w")).toBe("560px");
+      expect(document.querySelector(".dock-grip")).toBeNull();
+      expect(document.querySelectorAll(".panel-resize-grip")).toHaveLength(1);
+      const files = panel.querySelector<HTMLButtonElement>(".library [role=tab]")!;
+      files.focus();
+      await fireEvent.click(files);
+      await settle();
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      await resize(1024);
+      await resize(1440);
+      expect(document.querySelector(".profile-layer .panel[aria-modal=true]")).toBe(panel);
+      expect(document.activeElement).toBe(files);
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(panel.querySelector('.profile-home[aria-current="page"]')).not.toBeNull();
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".profile-layer")).toBeNull();
+      expect(Boolean(document.querySelector(".dock .panel.docked"))).toBe(docked);
+      expect(localStorage.getItem("project_alpha.infoDocked")).toBe(docked ? "1" : "0");
+      expect(dialogRow("Alice").classList.contains("active")).toBe(true);
+    } finally {
+      await resize(previous);
+    }
+  });
+
+  it("retires the account sheet in its own rectangle while the automatic dock becomes interactive", async () => {
+    const previous = window.innerWidth;
+    const resize = async (width: number) => {
+      Object.defineProperty(window, "innerWidth", { value: width, configurable: true, writable: true });
+      window.dispatchEvent(new Event("resize"));
+      await settle();
+    };
+    localStorage.setItem("project_alpha.infoDocked", "1");
+    stubCommand("peer_info", (args: unknown[]) => ({
+      id: (args[0] as { peerId: number }).peerId, kind: "user", title: "Alice", photoId: null, username: null, phone: null,
+      about: "", members: null, online: null, birthday: null, commonChats: null,
+      inviteLink: null, muted: false, media: [{ kind: "file", count: 1 }], telegramWarnings: null,
+    }));
+    stubCommand("contact_last_seen", null);
+    stubCommand("shared_media", []);
+    let finishOutro: (() => void) | undefined;
+    try {
+      await resize(1440);
+      mountMain();
+      await settle();
+      await openChat("Alice");
+      await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
+      await settle();
+      await fireEvent.click(screen.getByRole("button", { name: /^Мой профиль$/ }));
+      await settle();
+      const layer = document.querySelector<HTMLElement>(".profile-layer")!;
+      const panel = layer.querySelector<HTMLElement>(".panel")!;
+      vi.spyOn(layer, "getBoundingClientRect").mockReturnValue({ left: 378, top: 10, width: 1062, height: 890 } as DOMRect);
+      vi.spyOn(layer.parentElement!, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0 } as DOMRect);
+      Object.defineProperty(panel, "offsetWidth", { value: 560 });
+      Object.defineProperty(panel, "offsetHeight", { value: 820 });
+      // Hold the real sheet's nonzero outro open; happy-dom has no layout or
+      // animation clock, so ordinary overlay tests remove it immediately.
+      vi.spyOn(panel, "animate").mockImplementation((_frames, options) => {
+        const duration = typeof options === "number" ? options : Number(options?.duration ?? 0);
+        const animation = {
+          currentTime: 0, playState: "running", effect: null,
+          onfinish: null as Animation["onfinish"], cancel: vi.fn(),
+          finish() {
+            this.currentTime = duration;
+            this.playState = "finished";
+            this.onfinish?.call(this as unknown as Animation, new Event("finish") as AnimationPlaybackEvent);
+          },
+        };
+        if (duration === 0) queueMicrotask(() => animation.finish());
+        else finishOutro = () => animation.finish();
+        return animation as unknown as Animation;
+      });
+      const close = panel.querySelector<HTMLButtonElement>(".sheet-close-btn")!;
+      close.focus();
+      await fireEvent.click(close);
+      await settle();
+
+      const dock = document.querySelector<HTMLElement>(".dock .panel.docked")!;
+      expect(dock).not.toBeNull();
+      expect(layer.isConnected).toBe(true);
+      expect(layer.classList.contains("profile-layer")).toBe(true);
+      expect(layer.classList.contains("dock")).toBe(false);
+      expect(panel.style.getPropertyValue("--info-panel-w")).toBe("560px");
+      expect(layer.style.gridArea).toBe("auto");
+      expect([layer.style.left, layer.style.top, layer.style.width, layer.style.height]).toEqual(["378px", "10px", "1062px", "890px"]);
+      expect(layer.style.pointerEvents).toBe("none");
+      expect(layer.inert).toBe(true);
+      expect(layer.getAttribute("aria-hidden")).toBe("true");
+      expect(layer.contains(document.activeElement)).toBe(false);
+      expect(modalOpen()).toBe(false);
+      const files = dock.querySelector<HTMLButtonElement>(".library [role=tab]")!;
+      files.focus();
+      await fireEvent.click(files);
+      await settle();
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      expect(finishOutro).toBeDefined();
+      finishOutro!();
+      await settle();
+      expect(layer.isConnected).toBe(false);
+      expect(document.activeElement).toBe(files);
+      // Destruction of the retiring component must not clear the new dock's
+      // bind:this reference or lose its content on a later resize.
+      await resize(1024);
+      expect(document.querySelector(".profile-layer .panel[aria-modal=true]")).toBe(dock);
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(files);
+    } finally {
+      finishOutro?.();
+      await resize(previous);
+    }
+  });
+
+  it("keeps a focused profile section mounted when switching between dock and overlay", async () => {
+    const previous = window.innerWidth;
+    const resize = async (width: number) => {
+      Object.defineProperty(window, "innerWidth", { value: width, configurable: true, writable: true });
+      window.dispatchEvent(new Event("resize"));
+      await settle();
+    };
+    const load = vi.fn(() => ({
+      id: 7, kind: "user", title: "Alice", photoId: null, username: null, phone: null,
+      about: "", members: null, online: null, birthday: null, commonChats: null,
+      inviteLink: null, muted: false, media: [{ kind: "file", count: 1 }], telegramWarnings: null,
+    }));
+    stubCommand("peer_info", load);
+    stubCommand("contact_last_seen", null);
+    stubCommand("shared_media", []);
+    try {
+      await resize(1440);
+      mountMain();
+      await settle();
+      await openChat("Alice");
+      const panel = document.querySelector<HTMLElement>(".panel.docked")!;
+      const files = panel.querySelector<HTMLButtonElement>(".library [role=tab]")!;
+      files.focus();
+      await fireEvent.click(files);
+      await settle();
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      await resize(1024);
+      expect(document.querySelector(".profile-layer .panel[aria-modal=true]")).toBe(panel);
+      expect(document.activeElement).toBe(files);
+      expect(document.querySelectorAll(".panel-resize-grip")).toHaveLength(1);
+      await resize(1360);
+      expect(document.querySelector(".dock .panel.docked")).toBe(panel);
+      expect(document.activeElement).toBe(files);
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      expect(document.querySelector(".panel-resize-grip")).toBeNull();
+      expect(load).toHaveBeenCalledTimes(1);
+      await resize(1040);
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(panel.querySelector('.profile-home[aria-current="page"]')).not.toBeNull();
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".panel")).toBeNull();
+      expect(document.querySelector(".chat")).not.toBeNull();
+      expect(localStorage.getItem("project_alpha.infoDocked")).not.toBe("0");
+      await resize(1440);
+      expect(document.querySelector(".dock .panel.docked")).not.toBeNull();
+      // The automatic column was left untouched. It must not cover the chat.
+      await resize(900);
+      expect(document.querySelector(".panel")).toBeNull();
+    } finally {
+      await resize(previous);
+    }
+  });
+
+  it("applies the latest sidebar move once per frame, ignores other pointers and flushes the final move on release", async () => {
+    const previous = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true, writable: true });
+    localStorage.setItem("project_alpha.infoDocked", "0");
+    localStorage.setItem("project_alpha.sidebarWidth", "820");
+    try {
+      mountMain();
+      await settle();
+      const grip = screen.getByRole("separator", { name: "Ширина списка чатов" });
+      const width = () => Number(grip.getAttribute("aria-valuenow"));
+      vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+      await fireEvent.pointerDown(grip, { button: 0, pointerId: 11, clientX: 828 });
+      await fireEvent.pointerMove(grip, { pointerId: 11, clientX: 868 });
+      await fireEvent.pointerMove(grip, { pointerId: 11, clientX: 908 });
+      await fireEvent.pointerMove(grip, { pointerId: 22, clientX: 1008 });
+      await fireEvent.pointerUp(grip, { pointerId: 22, clientX: 1008 });
+      expect(width()).toBe(820);
+      expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("820");
+      vi.advanceTimersToNextFrame();
+      flushSync();
+      expect(width()).toBe(900);
+      expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("820");
+      await fireEvent.pointerMove(grip, { pointerId: 11, clientX: 948 });
+      expect(width()).toBe(900);
+      await fireEvent.pointerUp(grip, { pointerId: 11, clientX: 948 });
+      expect(width()).toBe(940);
+      expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("940");
+      vi.advanceTimersToNextFrame();
+      flushSync();
+      expect(width()).toBe(940);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(window, "innerWidth", { value: previous, configurable: true, writable: true });
+    }
   });
 
   it("allows dragging and restoring the chat list sidebar well beyond 460px and preserves preference on no-movement click", async () => {

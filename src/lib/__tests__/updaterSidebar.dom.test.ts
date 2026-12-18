@@ -18,12 +18,65 @@ const SAMPLE_RELEASE: UpdateRelease = {
 };
 
 describe("SidebarUpdateCard", () => {
+  it("only presents real release notes and actions supported by the system", async () => {
+    const props = {
+      state: { kind: "available" as const, release: { ...SAMPLE_RELEASE, manualOnly: true }, attemptId: "att-1" },
+      onDownload: vi.fn(), onRetry: vi.fn(), onInstall: vi.fn(), onSkip: vi.fn(), onOpenWhatsNew: vi.fn(),
+    };
+    const view = render(SidebarUpdateCard, { props });
+    expect(view.queryByText("Обновить и перезапустить")).toBeNull();
+    expect(view.getByText(/менеджер пакетов/)).toBeTruthy();
+    await fireEvent.click(view.getByText("Изменения"));
+    expect(view.getByText("Перевести")).toBeTruthy();
+    await view.rerender({ ...props, state: { ...props.state, release: { ...SAMPLE_RELEASE, notes: [] } } });
+    expect(view.queryByText("Изменения")).toBeNull();
+    expect(view.queryByText("Перевести")).toBeNull();
+    expect(view.queryByText(/Fluid Liquid Glass/)).toBeNull();
+    expect(view.getByText("Обновить и перезапустить")).toBeTruthy();
+    expect(view.getByText(/автоматически перезапустится/)).toBeTruthy();
+    await view.rerender(props);
+    expect(view.queryByText("Перевести")).toBeNull();
+  });
+
+  it("orders keyboard navigation to the notes before other actions", async () => {
+    const view = render(SidebarUpdateCard, { props: {
+      state: { kind: "available", release: SAMPLE_RELEASE, attemptId: "att-1" },
+      onDownload: vi.fn(), onRetry: vi.fn(), onInstall: vi.fn(), onSkip: vi.fn(), onOpenWhatsNew: vi.fn(),
+    } });
+    const disclosure = view.getByRole("button", { name: "Изменения" });
+    await fireEvent.click(disclosure);
+    const controls = view.getAllByRole("button");
+    expect(controls[0]).toBe(disclosure);
+    expect(controls[1]).toBe(view.getByText("Открыть «Что нового»"));
+  });
+
+  it("retries cancellation without restarting the download and disables pending requests", async () => {
+    const state = {
+      kind: "downloading" as const, release: SAMPLE_RELEASE, attemptId: "att-1",
+      receivedBytes: 7_100_000, totalBytes: 14_200_000, cancelError: "IPC offline",
+    };
+    const props = {
+      state, onCancel: vi.fn(), onDownload: vi.fn(), onRetry: vi.fn(), onInstall: vi.fn(), onOpenWhatsNew: vi.fn(),
+    };
+    const view = render(SidebarUpdateCard, { props });
+    expect(view.getByRole("alert").textContent).toContain("Не удалось отменить загрузку");
+    expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
+    await fireEvent.click(view.getByRole("button", { name: "Повторить отмену" }));
+    expect(props.onCancel).toHaveBeenCalledOnce();
+    expect(props.onRetry).not.toHaveBeenCalled();
+    expect(props.onDownload).not.toHaveBeenCalled();
+    await view.rerender({ ...props, state: { ...state, cancelPending: true, cancelError: null } });
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByRole("button", { name: "Отменяем…" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it("formats Russian MB sizes and transitions cleanly from available -> downloading -> waiting_recording -> error retry", async () => {
     expect(formatBytesRu(14_200_000)).toBe("14,2 МБ");
 
     const onDownload = vi.fn();
     const onCancel = vi.fn();
     const onSkip = vi.fn();
+    const onPostpone = vi.fn();
     const onInstall = vi.fn();
     const onRetry = vi.fn();
     const onOpenWhatsNew = vi.fn();
@@ -53,10 +106,10 @@ describe("SidebarUpdateCard", () => {
     await fireEvent.click(getByText("Пропустить"));
     expect(onSkip).toHaveBeenCalledTimes(1);
 
-    await fireEvent.click(getByText("Обновить"));
+    await fireEvent.click(getByText("Обновить и перезапустить"));
     expect(onDownload).toHaveBeenCalledTimes(1);
 
-    // Downloading state renders real progress percentage & Cancel button.
+    // Downloading state renders real progress percentage, restart disclosure & Cancel button.
     await rerender({
       state: {
         kind: "downloading",
@@ -74,19 +127,38 @@ describe("SidebarUpdateCard", () => {
       onOpenWhatsNew,
     });
     expect(getByText("50%")).toBeTruthy();
+    expect(getByText(/автоматически перезапустится/)).toBeTruthy();
     await fireEvent.click(getByText("Отмена"));
     expect(onCancel).toHaveBeenCalledTimes(1);
 
-    // Waiting for active voice recording before installing.
+    // Ready state explicitly discloses restart on install action.
     await rerender({
-      state: { kind: "waiting_recording", release: SAMPLE_RELEASE, attemptId: "att-1" },
+      state: { kind: "ready_to_install", release: SAMPLE_RELEASE, attemptId: "att-1" },
       motion: true,
       onDownload,
       onInstall,
       onRetry,
       onOpenWhatsNew,
     });
-    expect(getByText(/Ждём окончания записи голосового/)).toBeTruthy();
+    expect(getByText(/потребуется перезапуск/)).toBeTruthy();
+    await fireEvent.click(getByText("Перезапустить и установить"));
+    expect(onInstall).toHaveBeenCalledTimes(1);
+    onInstall.mockClear();
+
+    // Waiting for active voice recording before installing.
+    await rerender({
+      state: { kind: "waiting_recording", release: SAMPLE_RELEASE, attemptId: "att-1" },
+      onPostpone,
+      motion: true,
+      onDownload,
+      onInstall,
+      onRetry,
+      onOpenWhatsNew,
+    });
+    expect(getByText(/После обработки записи приложение перезапустится/)).toBeTruthy();
+    await fireEvent.click(getByText("Позже"));
+    expect(onPostpone).toHaveBeenCalledOnce();
+    expect(onInstall).not.toHaveBeenCalled();
 
     // Network drop offers Retry.
     await rerender({
@@ -168,5 +240,30 @@ describe("SidebarUpdateCard", () => {
 
     updater.setStateForTest({ kind: "idle" });
     await updater.setChannel("unstable");
+  });
+
+  it("preserves all release notes beyond 8 lines when opening What's New and discloses preview truncation (R34-2)", async () => {
+    const longNotes = Array.from({ length: 12 }, (_, i) => `Изменение #${i + 1}`);
+    const onOpenWhatsNew = vi.fn();
+    const view = render(SidebarUpdateCard, {
+      props: {
+        state: {
+          kind: "available",
+          release: { ...SAMPLE_RELEASE, notes: longNotes },
+          attemptId: "att-long",
+        },
+        onDownload: vi.fn(),
+        onInstall: vi.fn(),
+        onRetry: vi.fn(),
+        onOpenWhatsNew,
+      },
+    });
+    await fireEvent.click(view.getByText("Изменения"));
+    expect(view.getByText("Изменение #1")).toBeTruthy();
+    expect(view.getByText("Изменение #3")).toBeTruthy();
+    expect(view.queryByText("Изменение #4")).toBeNull();
+    expect(view.getByText(/Показаны 3 из 12/)).toBeTruthy();
+    await fireEvent.click(view.getByText("Открыть «Что нового»"));
+    expect(onOpenWhatsNew).toHaveBeenCalledWith(SAMPLE_RELEASE.version, longNotes);
   });
 });

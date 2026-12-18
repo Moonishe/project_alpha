@@ -1,7 +1,21 @@
 <script module lang="ts">
-  import type { TextFilePreview } from "./ipc";
+  import { subscribeMediaInvalidation, type TextFilePreview } from "./ipc";
 
   const PREVIEW_CACHE_CAP = 32;
+  let nextPreviewInstance = 0;
+  const pendingPreviews = new Map<string, { result: Promise<TextFilePreview>; cancelled: boolean }>();
+  const previewClearListeners = new Set<(slot: string | null) => void>();
+
+  function invalidatePreviews(prefix: string) {
+    for (const [key, request] of pendingPreviews) {
+      if (!key.startsWith(prefix)) continue;
+      request.cancelled = true;
+      pendingPreviews.delete(key);
+    }
+    for (const key of previewCache.keys()) {
+      if (key.startsWith(prefix)) previewCache.delete(key);
+    }
+  }
   const previewCache = new Map<string, TextFilePreview>();
 
   function getCachedPreview(key: string): TextFilePreview | undefined {
@@ -22,15 +36,20 @@
   }
 
   export function clearTextPreviewCache(slot?: string): void {
-    if (!slot) {
-      previewCache.clear();
-      return;
-    }
-    const prefix = `${slot}:`;
-    for (const key of Array.from(previewCache.keys())) {
-      if (key.startsWith(prefix)) previewCache.delete(key);
+    invalidatePreviews(slot ? `${slot}:` : "");
+    const target = slot ?? null;
+    for (const listener of [...previewClearListeners]) {
+      try {
+        listener(target);
+      } catch {
+        // Keep notifying remaining instances.
+      }
     }
   }
+
+  subscribeMediaInvalidation((slot) => {
+    clearTextPreviewCache(slot ?? undefined);
+  });
 </script>
 
 <script lang="ts">
@@ -60,6 +79,7 @@
     fileName,
     fileSize = 0,
     edited = false,
+    revision = 0,
     mediaPath = null,
   }: {
     peerId: number;
@@ -68,12 +88,14 @@
     fileName: string;
     fileSize?: number;
     edited?: boolean;
+    revision?: number;
     mediaPath?: string | null;
   } = $props();
 
   let preview = $state.raw<TextFilePreview | null>(null);
   let loading = $state(false);
   let error = $state("");
+  let cacheBlocked = $state(false);
   let expanded = $state(false);
   let rootEl = $state<HTMLDivElement>();
   let requested = false;
@@ -81,8 +103,10 @@
   let dwellTimer: ReturnType<typeof setTimeout> | null = null;
   let loadSeq = 0;
   const cacheState = $derived(messageCacheState(slot, peerId, messageId));
+  // A local edit counter can restart on remount. Rust has the persistent version.
+  const instance = ++nextPreviewInstance;
   const previewCacheKey = $derived(
-    `${slot}:${peerId}:${messageId}:${fileName}:${fileSize}:${edited ? 1 : 0}:${mediaPath ?? ""}`,
+    `${slot}:${peerId}:${messageId}:${fileName}:${fileSize}:${edited ? instance : 0}:${revision}:${mediaPath ?? ""}`,
   );
 
   function cleanupTrigger() {
@@ -100,6 +124,7 @@
     if (!explicit && !settings.autoloadImages) return;
     if (explicit) {
       if (!allowMessageCacheLoad(slot, peerId, messageId)) {
+        cacheBlocked = true;
         error = "Загрузка заблокирована настройками кэша";
         return;
       }
@@ -107,6 +132,7 @@
       return;
     }
     if (loading || preview) return;
+    cacheBlocked = false;
     const cacheKey = previewCacheKey;
     const cached = getCachedPreview(cacheKey);
     if (cached) {
@@ -120,9 +146,21 @@
     error = "";
     const job = startAccountJob(slot);
     try {
-      const res = await api.readTextPreview(peerId, messageId, slot, !explicit);
+      if (!accountJobIsCurrent(job)) return;
+      const key = `${cacheKey}:${job.epoch}:${explicit}`;
+      let request = pendingPreviews.get(key);
+      if (!request) {
+        request = { result: api.readTextPreview(peerId, messageId, slot, !explicit), cancelled: false };
+        pendingPreviews.set(key, request);
+        const release = () => {
+          if (pendingPreviews.get(key) === request) pendingPreviews.delete(key);
+        };
+        void request.result.then(release, release);
+      }
+      const res = await request.result;
+      if (request.cancelled) return;
       if (seq !== loadSeq || !accountJobIsCurrent(job) || reqKey !== previewCacheKey) return;
-      setCachedPreview(reqKey, res);
+      if (!edited) setCachedPreview(reqKey, res);
       preview = res;
     } catch (err) {
       if (seq === loadSeq && accountJobIsCurrent(job) && reqKey === previewCacheKey) {
@@ -147,6 +185,7 @@
     preview = cached ?? null;
     loading = false;
     error = "";
+    cacheBlocked = false;
     expanded = false;
     requested = Boolean(cached);
   });
@@ -155,12 +194,11 @@
     if (cacheState !== "evicted") return;
     loadSeq += 1;
     const msgPrefix = `${slot}:${peerId}:${messageId}:`;
-    for (const key of Array.from(previewCache.keys())) {
-      if (key.startsWith(msgPrefix)) previewCache.delete(key);
-    }
+    invalidatePreviews(msgPrefix);
     preview = null;
     loading = false;
     error = "";
+    cacheBlocked = false;
     expanded = false;
     requested = false;
   });
@@ -171,8 +209,9 @@
     if (typeof IntersectionObserver === "undefined") {
       return;
     }
-    observer = new IntersectionObserver(
+    const targetObserver = new IntersectionObserver(
       (entries) => {
+        if (observer !== targetObserver) return;
         const visible = entries.some((entry) => entry.isIntersecting);
         if (!visible) {
           if (dwellTimer !== null) {
@@ -183,6 +222,7 @@
         }
         if (dwellTimer !== null || requested) return;
         dwellTimer = setTimeout(() => {
+          if (observer !== targetObserver) return;
           dwellTimer = null;
           cleanupTrigger();
           void loadPreview();
@@ -190,6 +230,7 @@
       },
       { threshold: 0.05 },
     );
+    observer = targetObserver;
     observer.observe(rootEl);
 
     return () => {
@@ -197,7 +238,20 @@
     };
   });
 
+  const onCacheCleared = (clearedSlot: string | null) => {
+    if (clearedSlot !== null && clearedSlot !== slot) return;
+    loadSeq += 1;
+    preview = null;
+    loading = false;
+    error = "";
+    cacheBlocked = false;
+    expanded = false;
+    requested = false;
+  };
+  previewClearListeners.add(onCacheCleared);
+
   onDestroy(() => {
+    previewClearListeners.delete(onCacheCleared);
     loadSeq += 1;
     cleanupTrigger();
   });
@@ -241,12 +295,18 @@
         </button>
       {/if}
     </div>
-    <pre class="tfp-code" class:expanded>{#each tokens as tok}<span class="tok-{tok.kind}">{tok.text}</span>{/each}{#if preview.truncated && expanded}…{/if}</pre>
+    <pre class="tfp-code" class:expanded>{#each tokens as tok, i (i)}<span class="tok-{tok.kind}">{tok.text}</span>{/each}{#if preview.truncated && expanded}…{/if}</pre>
   {:else if loading}
     <div class="tfp-status">Загрузка предпросмотра {fileName}…</div>
   {:else if error}
-    <div class="tfp-status tfp-err">
-      <span>Предпросмотр недоступен</span>
+    <div class="tfp-status tfp-err" role="alert">
+      <div class="tfp-err-copy">
+        <span class="tfp-err-title">Предпросмотр недоступен</span>
+        <span class="tfp-err-reason">{error}</span>
+        {#if cacheBlocked}
+          <span class="tfp-err-hint">Разрешите загрузку в настройках кэша и повторите попытку.</span>
+        {/if}
+      </div>
       <button
         type="button"
         class="tfp-toggle"
@@ -319,10 +379,34 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
     padding: 6px 9px;
     color: var(--text-dim);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .tfp-err-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 160px;
+    overflow-wrap: anywhere;
+  }
+
+  .tfp-err-title {
+    color: var(--danger, var(--text));
+    font-weight: 500;
+  }
+
+  .tfp-err-reason {
+    color: var(--text);
+  }
+
+  .tfp-err-hint {
+    color: var(--text-dim);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
   }
 
   .tfp-code {

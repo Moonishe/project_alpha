@@ -6,7 +6,7 @@ type SerializedDedupV2 = {
 };
 
 function normalizeId(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
     return null;
   }
   return value;
@@ -48,42 +48,38 @@ export class MirrorDedupStore {
     this.ranges = mergeRanges(ranges);
   }
 
-  static parse(raw: string | null | undefined): MirrorDedupStore {
-    if (!raw) return new MirrorDedupStore();
+  /** A damaged history must not silently permit resending a whole conversation. */
+  static read(raw: string | null | undefined): MirrorDedupStore | null {
+    if (raw == null) return new MirrorDedupStore();
     try {
       const parsed: unknown = JSON.parse(raw);
+      const ranges: IdRange[] = [];
       if (Array.isArray(parsed)) {
         // Legacy v1 format: flat array of message IDs.
-        const ranges: IdRange[] = [];
         for (const item of parsed) {
           const id = normalizeId(item);
-          if (id !== null) ranges.push([id, id]);
+          if (id === null) return null;
+          ranges.push([id, id]);
         }
-        return new MirrorDedupStore(ranges);
-      }
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        (parsed as { v?: unknown }).v === 2 &&
-        Array.isArray((parsed as { ranges?: unknown }).ranges)
-      ) {
-        const rawRanges = (parsed as { ranges: unknown[] }).ranges;
-        const ranges: IdRange[] = [];
-        for (const entry of rawRanges) {
-          if (Array.isArray(entry) && entry.length === 2) {
-            const a = normalizeId(entry[0]);
-            const b = normalizeId(entry[1]);
-            if (a !== null && b !== null) {
-              ranges.push(a <= b ? [a, b] : [b, a]);
-            }
-          }
+      } else {
+        const saved = parsed as Partial<SerializedDedupV2> | null;
+        if (saved?.v !== 2 || !Array.isArray(saved.ranges)) return null;
+        for (const item of saved.ranges) {
+          if (!Array.isArray(item) || item.length !== 2) return null;
+          const a = normalizeId(item[0]);
+          const b = normalizeId(item[1]);
+          if (a === null || b === null) return null;
+          ranges.push([a, b]);
         }
-        return new MirrorDedupStore(ranges);
       }
+      return new MirrorDedupStore(ranges);
     } catch {
-      // Corrupt entry fails safe to empty store.
+      return null;
     }
-    return new MirrorDedupStore();
+  }
+
+  static parse(raw: string | null | undefined): MirrorDedupStore {
+    return this.read(raw) ?? new MirrorDedupStore();
   }
 
   has(id: number): boolean {

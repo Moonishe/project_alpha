@@ -9,7 +9,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import ChannelFeedModal from "../ChannelFeedModal.svelte";
 import type { FeedPost } from "../ipc";
 import { saveSettings, settings } from "../settings.svelte";
-import { callsOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
+import { tick } from "svelte";
+import { makeDialog } from "../test-setup/fixtures";
+import { callsOf, deferredInvoke, resetTauriMock, stubCommand } from "../test-setup/tauri";
 
 function makePost(overrides: Partial<FeedPost> & { id: number }): FeedPost {
   const peerId = overrides.peerId ?? -10010;
@@ -49,6 +51,252 @@ function makePost(overrides: Partial<FeedPost> & { id: number }): FeedPost {
 }
 
 describe("ChannelFeedModal", () => {
+  it("clears filters and unfinished category selections across accounts", async () => {
+    stubCommand("channel_feed", (args: unknown[]) => [(args[0] as { slot: string }).slot === "0"
+      ? makePost({ id: 1 }) : makePost({ id: 2, peerId: -10020, peerTitle: "Other" })]);
+    const props = { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() };
+    const view = render(ChannelFeedModal, { props });
+    await screen.findByText("Post 1");
+    await fireEvent.click(screen.getByText("Категория"));
+    await fireEvent.input(screen.getByPlaceholderText(/Название категории/), { target: { value: "Private" } });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.input(screen.getByPlaceholderText("Поиск по ленте…"), { target: { value: "Post 1" } });
+    await view.rerender({ ...props, accountSlot: "1" });
+    expect(screen.queryByDisplayValue("Private")).toBeNull();
+    expect(screen.queryByDisplayValue("Post 1")).toBeNull();
+    await screen.findByText("Post 2");
+    await fireEvent.click(screen.getByText("Категория"));
+    expect(screen.getByText("Создать").hasAttribute("disabled")).toBe(true);
+  });
+
+  it("ignores a late refresh failure after switching away and back", async () => {
+    let reject!: (e: Error) => void;
+    const refresh = new Promise<void>((_, fail) => { reject = fail; });
+    stubCommand("refresh_local_channels", () => refresh);
+    stubCommand("channel_feed", () => [makePost({ id: 1 })]);
+    const props = { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() };
+    const view = render(ChannelFeedModal, { props });
+    await screen.findByText("Post 1");
+    await fireEvent.click(screen.getByText("Обновить локальные"));
+    await view.rerender({ ...props, accountSlot: "1" });
+    await view.rerender(props);
+    await screen.findByText("Post 1");
+    reject(new Error("outdated refresh"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("outdated refresh")).toBeNull();
+  });
+
+  it("deduplicates the initial page and avoids looping on a repeated page", async () => {
+    const page = Array.from({ length: 40 }, (_, i) => makePost({ id: 100 - i }));
+    page[1] = page[0];
+    page[2] = makePost({ id: 100, peerId: -10020, peerTitle: "Other" });
+    stubCommand("channel_feed", () => page);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await screen.findByText("Post 61");
+    expect(screen.getAllByText("Post 100")).toHaveLength(2);
+    await fireEvent.click(screen.getByText("Показать ещё"));
+    await waitFor(() => expect(screen.queryByText("Показать ещё")).toBeNull());
+  });
+
+  it("deduplicates overlapping and repeated rows within the next page", async () => {
+    const page = Array.from({ length: 40 }, (_, i) => makePost({ id: 100 - i }));
+    const next = makePost({ id: 60 });
+    const feed = vi.fn().mockReturnValueOnce(page).mockReturnValueOnce([page[39], next, next]);
+    stubCommand("channel_feed", () => feed());
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await fireEvent.click(await screen.findByText("Показать ещё"));
+    await screen.findByText("Post 60");
+    expect(screen.getAllByText("Post 61")).toHaveLength(1);
+  });
+
+  it("keeps the category editor and selection open after a storage failure", async () => {
+    stubCommand("channel_feed", () => [makePost({ id: 1 })]);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await screen.findByText("Post 1");
+    await fireEvent.click(screen.getByText("Категория"));
+    await fireEvent.input(screen.getByPlaceholderText(/Название категории/), { target: { value: "New" } });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    const previous = settings.feedCategories;
+    try {
+      vi.stubGlobal("localStorage", { setItem() { throw new Error("quota"); } });
+      await fireEvent.click(screen.getByText("Создать"));
+      expect(screen.getByRole("alert").textContent).toContain("сохранить");
+      expect(screen.getByDisplayValue("New")).toBeTruthy();
+      expect(settings.feedCategories).toEqual(previous);
+      vi.unstubAllGlobals();
+      await fireEvent.click(screen.getByText("Создать"));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(settings.feedCategories.at(-1)).toMatchObject({ name: "New", peerIds: [-10010] });
+    } finally {
+      vi.unstubAllGlobals();
+      settings.feedCategories = previous;
+      saveSettings();
+    }
+  });
+
+  it("does not request recommendations for the previous account's channel on a slot change", async () => {
+    stubCommand("channel_feed", () => [makePost({ id: 1 })]);
+    stubCommand("channel_recommendations", () => []);
+    const props = { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() };
+    const view = render(ChannelFeedModal, { props });
+    await screen.findByText("Post 1");
+    await fireEvent.click(screen.getByTitle("Фильтровать по каналу"));
+    await fireEvent.click(screen.getByText("Рекомендации"));
+    await screen.findByText("Нет рекомендаций для выбранного канала.");
+    await view.rerender({ ...props, accountSlot: "1" });
+    const calls = callsOf("channel_recommendations").map((c) => c.args[0]);
+    expect(calls).toEqual([{ slot: "0", peerId: -10010 }]);
+  });
+
+  it("renders repeated channel recommendations only once", async () => {
+    const channel = { id: -10040, title: "Repeated" };
+    stubCommand("channel_feed", () => []);
+    stubCommand("channel_recommendations", () => [channel, channel]);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await fireEvent.click(screen.getByText("Рекомендации"));
+    await screen.findByText("Repeated");
+  });
+
+
+  it("shows posts before the auxiliary list resolves and includes local channels without posts", async () => {
+    const local = deferredInvoke("list_local_channels");
+    stubCommand("channel_feed", [makePost({ id: 56, peerTitle: "Дневник учёбы" })]);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect.soft(screen.queryByText("Post 56")).toBeTruthy();
+    local.resolve([{ peerId: -7, title: "Локальный музей", unreadCount: 1 }]);
+    await screen.findByText(/Локальный музей/);
+    await fireEvent.input(screen.getByPlaceholderText("Поиск по ленте…"), { target: { value: "дневник   учебы" } });
+    expect(screen.getByText("Post 56")).toBeTruthy();
+  });
+
+  it("keeps the feed on a local list failure and retries the missing list only", async () => {
+    const local = deferredInvoke("list_local_channels");
+    stubCommand("channel_feed", [makePost({ id: 30 })]);
+    const dialogs = [makeDialog({ title: "Публикации", kind: "channel", unread: 1 })];
+    render(ChannelFeedModal, { props: { accountSlot: "0", dialogs, onopenpost: vi.fn(), onclose: vi.fn() } });
+    await screen.findByText("Post 30");
+    const read = screen.getByRole("button", { name: "Прочитать все" });
+    expect.soft(read.hasAttribute("disabled")).toBe(true);
+    local.reject(new Error("offline"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect.soft(screen.queryByRole("alert")?.textContent).toContain("локальные каналы");
+    expect.soft(read.hasAttribute("disabled")).toBe(true);
+    stubCommand("list_local_channels", [{ peerId: -3, title: "Вестник", unreadCount: 1 }]);
+    await fireEvent.click(screen.getByText("Повторить"));
+    await screen.findByText(/Вестник/);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(read.hasAttribute("disabled")).toBe(false);
+    expect(callsOf("channel_feed")).toHaveLength(1);
+    expect(callsOf("list_local_channels")).toHaveLength(2);
+  });
+
+  it("shows one retry action for a failed next page and leaves loaded cards available", async () => {
+    stubCommand("channel_feed", Array.from({ length: 40 }, (_, i) => makePost({ id: i + 41 })));
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    const more = await screen.findByText("Показать ещё");
+    const request = deferredInvoke("channel_feed");
+    await fireEvent.click(more);
+    request.reject(new Error("offline"));
+    const again = await screen.findByText("Повторить");
+    expect.soft(screen.queryByText("Показать ещё")).toBeNull();
+    expect(screen.getByText("Post 41")).toBeTruthy();
+    stubCommand("channel_feed", [makePost({ id: 30 })]);
+    await fireEvent.click(again);
+    await screen.findByText("Post 30");
+    expect(callsOf("channel_feed")[2].args).toEqual(callsOf("channel_feed")[1].args);
+  });
+
+  it("closes the hidden section immediately when the last channel returns", async () => {
+    const onclose = vi.fn();
+    settings.feedHiddenPeers = [-10010];
+    stubCommand("channel_feed", [makePost({ id: 4 })]);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose } });
+    await fireEvent.click(await screen.findByTitle("Скрытые каналы"));
+    await fireEvent.click(screen.getByTitle("Вернуть канал в ленту"));
+    await screen.findByText("Post 4");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it("retries an errored filter without reusing the old cursor or hiding every other channel", async () => {
+    const first = Array.from({ length: 40 }, (_, i) => makePost({ id: 50 - i }));
+    first[0] = makePost({ id: 50, peerId: -8, peerTitle: "Second" });
+    stubCommand("channel_feed", first);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await screen.findByText("Показать ещё");
+    const error = deferredInvoke("channel_feed");
+    await fireEvent.click(screen.getAllByTitle("Фильтровать по каналу")[0]);
+    error.reject({ code: "OFFLINE", message: "No connection" });
+    await screen.findByRole("alert");
+    expect.soft(screen.queryByText("Показать ещё")).toBeNull();
+    expect.soft(screen.queryByText("Post 50")).toBeNull();
+    stubCommand("channel_feed", [first[0]]);
+    await fireEvent.click(screen.getByText("Повторить"));
+    await screen.findByText("Post 50");
+    expect(screen.getAllByTitle("Фильтровать по каналу")).toHaveLength(2);
+    expect(callsOf("channel_feed").at(-1)?.args[0]).toMatchObject({ peerId: -8 });
+  });
+
+  it("masks posts, category drafts and controls, and halts marking before the next channel", async () => {
+    stubCommand("channel_feed", [makePost({ id: 42 })]);
+    const dialogs = [1, 2].map((id) => makeDialog({ id, title: "Секретный канал", kind: "channel", unread: 3 }));
+    const pending = deferredInvoke("mark_read");
+    const props = { accountSlot: "0", dialogs, onopenpost: vi.fn(), onclose: vi.fn(), onmarkread: vi.fn() };
+    const { container } = render(ChannelFeedModal, { props });
+    await screen.findByText("Post 42");
+    await fireEvent.click(screen.getByText("Категория"));
+    await fireEvent.input(screen.getByPlaceholderText(/Название категории/), { target: { value: "Мой список" } });
+    await fireEvent.click(screen.getByText("Прочитать все"));
+    const prior = settings.streamerMode;
+    try {
+      settings.streamerMode = true;
+      await tick();
+      expect.soft(container.innerHTML).not.toMatch(/Post 42|Tech News|Секретный канал|Мой список/);
+      expect.soft(container.querySelector("input")).toBeNull();
+      settings.streamerMode = false;
+      await tick();
+      pending.resolve(undefined);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect.soft(callsOf("mark_read")).toHaveLength(1);
+      expect.soft(props.onmarkread).not.toHaveBeenCalled();
+      expect(screen.getByDisplayValue("Мой список")).toBeTruthy();
+    } finally { settings.streamerMode = prior; }
+  });
+
+  it("lets composition and a higher overlay own Escape, then closes the editor before the feed", async () => {
+    const onclose = vi.fn();
+    stubCommand("channel_feed", [makePost({ id: 5 })]);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose } });
+    await fireEvent.click(screen.getByText("Категория"));
+    const name = screen.getByPlaceholderText(/Название категории/);
+    await fireEvent.keyDown(name, { key: "Escape", isComposing: true });
+    await fireEvent.keyDown(name, { key: "Escape", keyCode: 229 });
+    const upper = document.createElement("div");
+    upper.className = "lock-overlay";
+    document.body.appendChild(upper);
+    try { await fireEvent.keyDown(name, { key: "Escape" }); } finally { upper.remove(); }
+    expect.soft(onclose).not.toHaveBeenCalled();
+    expect(screen.getByPlaceholderText(/Название категории/)).toBeTruthy();
+    await fireEvent.keyDown(name, { key: "Escape" });
+    expect.soft(screen.queryByPlaceholderText(/Название категории/)).toBeNull();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  it("doesn't repeat recommendations on each additional page", async () => {
+    stubCommand("channel_feed", Array.from({ length: 40 }, (_, i) => makePost({ id: 100 - i })));
+    stubCommand("channel_recommendations", []);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await fireEvent.click(await screen.findByTitle("Фильтровать по каналу"));
+    await fireEvent.click(screen.getByText("Рекомендации"));
+    await screen.findByText("Нет рекомендаций для выбранного канала.");
+    await fireEvent.click(screen.getByText("Показать ещё"));
+    await waitFor(() => expect(screen.queryByText("Показать ещё")).toBeNull());
+    expect(callsOf("channel_recommendations")).toHaveLength(1);
+  });
+
   beforeEach(() => {
     resetTauriMock();
   });
@@ -142,7 +390,7 @@ describe("ChannelFeedModal", () => {
     });
 
     await waitFor(() => expect(screen.getByText("Alpha post")).toBeTruthy());
-    const tabs = screen.getByRole("tablist", { name: "Фильтр по каналу" });
+    const tabs = screen.getByRole("group", { name: "Фильтр по каналу" });
     const chanABtn = [...tabs.querySelectorAll("button")].find((b) => b.textContent?.includes("Channel A"))!;
     await fireEvent.click(chanABtn);
 
@@ -155,5 +403,69 @@ describe("ChannelFeedModal", () => {
     await waitFor(() => expect(screen.getByText("Beta post")).toBeTruthy());
     const lastReq = callsOf("channel_feed").at(-1)!.args[0] as { peerId?: number | null };
     expect(lastReq.peerId).toBeNull();
+  });
+
+  it("keeps Escape and focus trap active when a lower overlay survives beneath the feed (R30-1)", async () => {
+    const lower = document.createElement("div");
+    lower.className = "comments-panel";
+    lower.style.zIndex = "20";
+    document.body.prepend(lower);
+
+    const onclose = vi.fn();
+    stubCommand("channel_feed", [makePost({ id: 77 })]);
+    try {
+      render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose } });
+      await screen.findByText("Post 77");
+
+      const wrap = document.querySelector<HTMLElement>(".channel-feed-wrap.channel-feed-modal")!;
+      expect(wrap).not.toBeNull();
+      wrap.style.zIndex = "50";
+
+      const dialog = screen.getByRole("dialog", { name: "Лента каналов" });
+      const closeBtn = screen.getByRole("button", { name: "Закрыть" });
+      closeBtn.focus();
+      await fireEvent.keyDown(closeBtn, { key: "Tab" });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+
+      await fireEvent.keyDown(window, { key: "Escape" });
+      expect(onclose).toHaveBeenCalledOnce();
+    } finally {
+      lower.remove();
+    }
+  });
+
+  it("distinguishes remaining pages from final empty state on search and scans older pages (R30-2)", async () => {
+    const firstPage = Array.from({ length: 40 }, (_, i) =>
+      makePost({
+        id: 200 - i,
+        message: { ...makePost({ id: 200 - i }).message, date: 1_700_002_000 - i * 10, text: `General ${i}` },
+      }),
+    );
+    const secondPage = [
+      makePost({
+        id: 10,
+        message: { ...makePost({ id: 10 }).message, date: 1_700_000_010, text: "Target needle post" },
+      }),
+    ];
+    const feedSpy = vi.fn().mockReturnValueOnce(firstPage).mockReturnValueOnce(secondPage);
+    stubCommand("channel_feed", () => feedSpy());
+
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await screen.findByText("General 0");
+
+    const searchInput = screen.getByPlaceholderText("Поиск по ленте…");
+    await fireEvent.input(searchInput, { target: { value: "needle" } });
+
+    // Must not falsely declare final empty state while hasMore is true
+    expect(screen.queryByText("Нет публикаций по выбранным фильтрам.")).toBeNull();
+    expect(screen.getByText(/Среди 40 загруженных публикаций совпадений нет/)).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Искать в более ранних" }));
+    await screen.findByText("Target needle post");
+
+    // Once all pages are exhausted (hasMore === false), an unmatched query shows final empty text
+    await fireEvent.input(searchInput, { target: { value: "nonexistent-xyz" } });
+    expect(screen.getByText("Нет публикаций по выбранным фильтрам.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Искать в более ранних" })).toBeNull();
   });
 });

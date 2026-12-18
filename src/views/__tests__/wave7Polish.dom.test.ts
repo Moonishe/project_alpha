@@ -10,6 +10,8 @@ import { cleanup, fireEvent, screen } from "@testing-library/svelte";
 import chatSource from "../Chat.svelte?raw";
 import { saveSettings, settings } from "../../lib/settings.svelte";
 import { makeMessage } from "../../lib/test-setup/fixtures";
+import { contextMenu } from "../../lib/menu.svelte";
+import { toastState } from "../../lib/notify.svelte";
 import { messageElement, mountChat, settle } from "../../lib/test-setup/chat";
 import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
 
@@ -227,6 +229,101 @@ describe("Wave 7 chat polish", () => {
     expect(albumEl).not.toBeNull();
     expect(albumEl?.getAttribute("data-count")).toBe("10");
     expect(albumEl?.querySelectorAll(".cell")).toHaveLength(10);
+  });
+
+  it.each(["error", "empty", "bot-only"])("keeps the @all draft when recipients are unavailable (%s)", async (mode) => {
+    stubCommand("group_members", () => {
+      if (mode === "error") throw new Error("offline");
+      return mode === "empty" ? [] : [{ id: 1, isBot: true, isSelf: false }];
+    });
+    mountChat({
+      cached: [makeMessage(1, { peerId: -100, text: "hi" })],
+      dialog: { id: -100, kind: "group", title: "Team" },
+    });
+    await settle(12);
+    const input = document.querySelector("textarea")!;
+    await fireEvent.input(input, { target: { value: "Hello @all" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await settle(12);
+    expect(callsOf("group_members")).toHaveLength(1);
+    expect(callsOf("submit_outgoing")).toHaveLength(0);
+    expect(callsOf("group_members")[0].args[0]).toMatchObject({ verifiedOnly: true });
+    expect(input.value).toBe("Hello @all");
+  });
+
+  it("submits all mention batches when the outbox queues the first one", async () => {
+    stubCommand("group_members", () => Array.from({ length: 36 }, (_, i) => ({
+      id: i + 1, username: "testuser" + i, firstName: "", lastName: "", isSelf: false, isBot: false,
+    })));
+    stubCommand("submit_outgoing", () => ({ queued: true, messages: [] }));
+    mountChat({ dialog: { id: -100, kind: "group", title: "Team" } });
+    await settle(12);
+    const input = document.querySelector("textarea")!;
+    await fireEvent.input(input, { target: { value: "Hello @all" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await settle(12);
+    await vi.waitFor(() => expect(callsOf("submit_outgoing")).toHaveLength(2), { timeout: 2500 });
+    const calls = callsOf("submit_outgoing");
+    expect(calls[1].args[0]).toMatchObject({ submission: { body: "@testuser35" } });
+    expect(input.value).toBe("");
+  });
+
+  it("reports partial @all send count when batch 2 fails after batch 1 is queued", async () => {
+    stubCommand("group_members", () => Array.from({ length: 36 }, (_, i) => ({
+      id: i + 1, username: "partuser" + i, firstName: "", lastName: "", isSelf: false, isBot: false,
+    })));
+    let attempt = 0;
+    stubCommand("submit_outgoing", () => {
+      attempt += 1;
+      if (attempt === 1) return { queued: true, messages: [] };
+      throw new Error("batch2 failed");
+    });
+    mountChat({ dialog: { id: -100, kind: "group", title: "Team" } });
+    await settle(12);
+    const input = document.querySelector("textarea")!;
+    await fireEvent.input(input, { target: { value: "Hello @all" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await vi.waitFor(() => expect(callsOf("submit_outgoing")).toHaveLength(2), { timeout: 2500 });
+    await settle(12);
+    expect(toastState.text).toBe("Принято частей @all: 1 из 2");
+    expect(toastState.kind).toBe("error");
+  });
+
+  it("expands @all across batches while preserving silent and scheduled send options", async () => {
+    stubCommand("group_members", () => Array.from({ length: 36 }, (_, i) => ({
+      id: i + 1, username: "optuser" + i, firstName: "", lastName: "", isSelf: false, isBot: false,
+    })));
+    stubCommand("submit_outgoing", () => ({ queued: false, messages: [makeMessage(601, { outgoing: true, text: "sent" })] }));
+    stubCommand("send_message", () => makeMessage(602, { outgoing: true, text: "scheduled" }));
+    mountChat({ dialog: { id: -100, kind: "group", title: "Team" } });
+    await settle(12);
+
+    const input = document.querySelector("textarea")!;
+    await fireEvent.input(input, { target: { value: "Ping @all" } });
+    await fireEvent.contextMenu(screen.getByRole("button", { name: "Отправить" }));
+    await settle();
+    const silentItem = contextMenu.items.find((item) => item.label === "Отправить без звука")!;
+    silentItem.action();
+    await vi.waitFor(() => expect(callsOf("submit_outgoing")).toHaveLength(2), { timeout: 2500 });
+    for (const call of callsOf("submit_outgoing")) {
+      expect(call.args[0]).toMatchObject({ submission: { silent: true } });
+    }
+    expect((callsOf("submit_outgoing")[0].args[0] as { submission: { body: string } }).submission.body).toContain("@optuser0");
+    expect((callsOf("submit_outgoing")[1].args[0] as { submission: { body: string } }).submission.body).toBe("@optuser35");
+
+    await fireEvent.input(input, { target: { value: "Later @all" } });
+    await fireEvent.contextMenu(screen.getByRole("button", { name: "Отправить" }));
+    await settle();
+    const scheduleItem = contextMenu.items.find((item) => item.label === "Отложить отправку…")!;
+    scheduleItem.action();
+    await settle(12);
+    await fireEvent.click(screen.getByRole("button", { name: "Запланировать" }));
+    await vi.waitFor(() => expect(callsOf("send_message")).toHaveLength(2), { timeout: 2500 });
+    for (const call of callsOf("send_message")) {
+      expect((call.args[0] as { scheduleDate?: number }).scheduleDate).toBeTypeOf("number");
+    }
+    expect((callsOf("send_message")[0].args[0] as { text: string }).text).toContain("@optuser0");
+    expect((callsOf("send_message")[1].args[0] as { text: string }).text).toBe("@optuser35");
   });
 
   it("suggests and expands @all via group_members in group chats", async () => {

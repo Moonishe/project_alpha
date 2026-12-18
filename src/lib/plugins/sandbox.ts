@@ -1,3 +1,4 @@
+import { normalizePluginMenus, PLUGIN_API_VERSION } from "./menus";
 import type {
   ComposerChangeHookCtx,
   ComposerChangeHookResult,
@@ -171,6 +172,7 @@ const __projectAlphaPlugin = (() => {
       menus,
       sdk: _freeze({
         id: pluginId,
+        apiVersion: ${PLUGIN_API_VERSION},
         hasPermission: has,
         getSetting(key, fallback) {
           if (!has("storage") && !has("ui")) return fallback;
@@ -186,7 +188,7 @@ const __projectAlphaPlugin = (() => {
         },
         registerMenu(item) {
           if (!has("menus") || !item || typeof item.id !== "string" || typeof item.label !== "string") return;
-          if (menus.length >= 32) return;
+          if (menus.length >= 64) return;
           const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
           _arrPush.call(menus, {
             pluginId,
@@ -195,6 +197,8 @@ const __projectAlphaPlugin = (() => {
             label: _strSlice.call(_String(item.label), 0, 64),
             icon: typeof item.icon === "string" ? item.icon : undefined,
             danger: _Boolean(item.danger),
+            when: item.when,
+            hostAction: item.hostAction,
           });
         },
       }),
@@ -223,7 +227,7 @@ const __projectAlphaPlugin = (() => {
     const rawData = _readMsgEventData ? _readMsgEventData(ev) : ev.data;
     const msg = rawData || {};
     try {
-      if (msg.type === "sync" || msg.type === "updateSettings") {
+      if (msg.type === "sync") {
         entryGen += 1;
         activeEntry = null;
         const p = msg.plugin || {};
@@ -261,7 +265,10 @@ const __projectAlphaPlugin = (() => {
           try {
             res = await entry.hooks[msg.method](...args);
           } finally {
-            if (activeDraftBox === draftBox) activeDraftBox = null;
+            if (activeDraftBox === draftBox) {
+              activeDraftBox = null;
+              currentDraft = "";
+            }
           }
           if (entryGen !== genAtQueue || activeEntry !== entry) {
             post({ reqId: msg.reqId, ok: false, error: "plugin entry superseded" });
@@ -634,12 +641,15 @@ type WorkerSlot = {
   url: string;
   source: string;
   permsKey: string;
+  settingsKey: string;
+  menus: PluginMenuRegistration[];
   loaded: boolean;
+  startupError?: string;
   pending: Map<number, PendingReq>;
   callQueue: Array<{ start: () => void; reject: (err: Error) => void }>;
   callActive: boolean;
-  heartbeatInterval: ReturnType<typeof setInterval> | null;
-  heartbeatTimeout: ReturnType<typeof setTimeout> | null;
+  nextPingAt: number;
+  heartbeatDeadline: number | null;
   heartbeatReqId: number | null;
 };
 
@@ -656,13 +666,18 @@ export class PluginSandboxHost {
   private inMemory = new Map<
     string,
     {
-      perms: PluginPermission[];
+      source: string;
+      permsKey: string;
+      settingsKey: string;
+      menus: PluginMenuRegistration[];
       hooks: SandboxHooks;
       draftBox?: { current: string; patch: string | null };
     }
   >();
   private onTimeoutStrike?: (pluginId: string, reason: string) => void;
   private syncChain: Promise<void> = Promise.resolve();
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTargetMs = 0;
 
   constructor(onTimeoutStrike?: (pluginId: string, reason: string) => void) {
     this.onTimeoutStrike = onTimeoutStrike;
@@ -681,6 +696,70 @@ export class PluginSandboxHost {
     );
   }
 
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer !== null) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.heartbeatTargetMs = 0;
+  }
+
+  private scheduleHeartbeat(): void {
+    if (this.disposed || this.workers.size === 0) {
+      this.clearHeartbeatTimer();
+      return;
+    }
+    let soonest = Infinity;
+    for (const slot of this.workers.values()) {
+      const due = slot.heartbeatDeadline !== null ? slot.heartbeatDeadline : slot.nextPingAt;
+      if (due < soonest) soonest = due;
+    }
+    if (soonest === Infinity) {
+      this.clearHeartbeatTimer();
+      return;
+    }
+    if (this.heartbeatTimer !== null && Math.abs(this.heartbeatTargetMs - soonest) <= 10) return;
+    this.clearHeartbeatTimer();
+    this.heartbeatTargetMs = soonest;
+    const delay = Math.max(0, soonest - Date.now());
+    this.heartbeatTimer = setTimeout(() => this.tickHeartbeats(), delay);
+  }
+
+  private tickHeartbeats(): void {
+    this.heartbeatTimer = null;
+    this.heartbeatTargetMs = 0;
+    if (this.disposed || this.workers.size === 0) return;
+    const now = Date.now();
+    for (const [pluginId, slot] of Array.from(this.workers.entries())) {
+      if (this.workers.get(pluginId) !== slot) continue;
+      if (slot.heartbeatDeadline !== null) {
+        if (now >= slot.heartbeatDeadline) {
+          const reason = `Фоновое зависание worker (heartbeat timeout ${HEARTBEAT_TIMEOUT_MS} мс)`;
+          this.activePlugins = this.activePlugins.filter((p) => p.id !== pluginId);
+          this.disposePlugin(pluginId, reason, slot);
+          this.onTimeoutStrike?.(pluginId, reason);
+        }
+        continue;
+      }
+      if (now >= slot.nextPingAt) {
+        slot.nextPingAt = now + HEARTBEAT_INTERVAL_MS;
+        if (!slot.loaded || slot.pending.size > 0 || slot.callActive || slot.heartbeatReqId !== null) {
+          continue;
+        }
+        const hbReqId = ++this.reqSeq;
+        slot.heartbeatReqId = hbReqId;
+        slot.heartbeatDeadline = now + HEARTBEAT_TIMEOUT_MS;
+        try {
+          slot.worker.postMessage({ type: "ping", reqId: hbReqId });
+        } catch {
+          slot.heartbeatReqId = null;
+          slot.heartbeatDeadline = null;
+        }
+      }
+    }
+    this.scheduleHeartbeat();
+  }
+
   disposePlugin(
     pluginId: string,
     reason = "plugin sandbox disposed",
@@ -689,15 +768,9 @@ export class PluginSandboxHost {
     const slot = this.workers.get(pluginId);
     if (!slot || (expectedSlot && slot !== expectedSlot)) return;
     this.workers.delete(pluginId);
-    if (slot.heartbeatInterval !== null) {
-      clearInterval(slot.heartbeatInterval);
-      slot.heartbeatInterval = null;
-    }
-    if (slot.heartbeatTimeout !== null) {
-      clearTimeout(slot.heartbeatTimeout);
-      slot.heartbeatTimeout = null;
-    }
+    slot.heartbeatDeadline = null;
     slot.heartbeatReqId = null;
+    this.scheduleHeartbeat();
     for (const req of slot.pending.values()) {
       clearTimeout(req.timer);
       req.reject(new SandboxDisposedError(reason));
@@ -719,11 +792,13 @@ export class PluginSandboxHost {
   dispose(): void {
     this.disposed = true;
     this.syncEpoch += 1;
+    this.clearHeartbeatTimer();
     for (const id of Array.from(this.workers.keys())) {
       this.disposePlugin(id);
     }
     this.workers.clear();
     this.inMemory.clear();
+    this.activePlugins = [];
   }
 
   private spawnPluginWorker(plugin: ActiveSandboxPlugin): WorkerSlot {
@@ -751,39 +826,16 @@ export class PluginSandboxHost {
       url,
       source: plugin.source,
       permsKey: permissionsKey(plugin.grantedPermissions),
+      settingsKey: "",
+      menus: [],
       loaded: false,
       pending,
       callQueue: [],
       callActive: false,
-      heartbeatInterval: null,
-      heartbeatTimeout: null,
+      nextPingAt: Date.now() + HEARTBEAT_INTERVAL_MS,
+      heartbeatDeadline: null,
       heartbeatReqId: null,
     };
-
-    // Independent heartbeat terminates workers stuck in background timers
-    // (`setTimeout(() => { while (true) {} }, 0)`) when no hook call is pending.
-    slot.heartbeatInterval = setInterval(() => {
-      if (this.workers.get(plugin.id) !== slot || !slot.loaded) return;
-      if (slot.pending.size > 0 || slot.callActive || slot.heartbeatReqId !== null) return;
-      const hbReqId = ++this.reqSeq;
-      slot.heartbeatReqId = hbReqId;
-      slot.heartbeatTimeout = setTimeout(() => {
-        if (this.workers.get(plugin.id) !== slot || slot.heartbeatReqId !== hbReqId) return;
-        const reason = `Фоновое зависание worker (heartbeat timeout ${HEARTBEAT_TIMEOUT_MS} мс)`;
-        this.activePlugins = this.activePlugins.filter((p) => p.id !== plugin.id);
-        this.disposePlugin(plugin.id, reason, slot);
-        this.onTimeoutStrike?.(plugin.id, reason);
-      }, HEARTBEAT_TIMEOUT_MS);
-      try {
-        slot.worker.postMessage({ type: "ping", reqId: hbReqId });
-      } catch {
-        if (slot.heartbeatTimeout !== null) {
-          clearTimeout(slot.heartbeatTimeout);
-          slot.heartbeatTimeout = null;
-        }
-        slot.heartbeatReqId = null;
-      }
-    }, HEARTBEAT_INTERVAL_MS);
 
     worker.onmessage = (
       ev: MessageEvent<{ reqId: number; started?: boolean; pong?: boolean; ok?: boolean; result?: unknown; error?: string }>,
@@ -791,11 +843,10 @@ export class PluginSandboxHost {
       const data = ev.data;
       if (!data || typeof data.reqId !== "number") return;
       if (data.pong && slot.heartbeatReqId === data.reqId) {
-        if (slot.heartbeatTimeout !== null) {
-          clearTimeout(slot.heartbeatTimeout);
-          slot.heartbeatTimeout = null;
-        }
+        slot.heartbeatDeadline = null;
         slot.heartbeatReqId = null;
+        slot.nextPingAt = Date.now() + HEARTBEAT_INTERVAL_MS;
+        this.scheduleHeartbeat();
         return;
       }
       const req = slot.pending.get(data.reqId);
@@ -815,10 +866,13 @@ export class PluginSandboxHost {
       const msg = err?.message || "plugin worker crashed";
       this.activePlugins = this.activePlugins.filter((p) => p.id !== plugin.id);
       this.disposePlugin(plugin.id, msg, slot);
-      this.onTimeoutStrike?.(plugin.id, msg);
+      // Startup failures belong to the pending sync, so the installer can await recovery.
+      if (slot.loaded) this.onTimeoutStrike?.(plugin.id, msg);
+      else slot.startupError = msg;
     };
 
     this.workers.set(plugin.id, slot);
+    this.scheduleHeartbeat();
     return slot;
   }
 
@@ -835,7 +889,8 @@ export class PluginSandboxHost {
         if (this.workers.get(slot.pluginId) === slot) {
           this.activePlugins = this.activePlugins.filter((p) => p.id !== slot.pluginId);
           this.disposePlugin(slot.pluginId, reason, slot);
-          this.onTimeoutStrike?.(slot.pluginId, reason);
+          if (slot.loaded) this.onTimeoutStrike?.(slot.pluginId, reason);
+          else slot.startupError = reason;
         }
         reject(new SandboxDisposedError(`Plugin ${slot.pluginId} timed out after ${HOOK_TIMEOUT_MS}ms`));
       };
@@ -946,21 +1001,20 @@ export class PluginSandboxHost {
         }
       }
 
-      const menus: PluginMenuRegistration[] = [];
       const errors: { id: string; error: string }[] = [];
 
       await Promise.all(
         this.activePlugins.map(async (p) => {
           const existing = this.workers.get(p.id);
           const nextPermsKey = permissionsKey(p.grantedPermissions);
-          const reuse =
-            existing &&
-            existing.loaded &&
-            existing.source === p.source &&
-            existing.permsKey === nextPermsKey;
+          const settingsKey = JSON.stringify(p.settings);
+          // A sibling's settings must not reset a healthy plugin's local state.
+          // A changed factory gets a new worker, cancelling old timers and calls.
+          if (existing?.loaded && existing.source === p.source &&
+              existing.permsKey === nextPermsKey && existing.settingsKey === settingsKey) return;
           let slot: WorkerSlot;
           try {
-            slot = reuse ? existing : this.spawnPluginWorker(p);
+            slot = this.spawnPluginWorker(p);
           } catch (err) {
             errors.push({
               id: p.id,
@@ -977,44 +1031,23 @@ export class PluginSandboxHost {
           };
           try {
             const res = (await this.postToSlot(slot, {
-              type: reuse ? "updateSettings" : "sync",
+              type: "sync",
               plugin: slim,
             })) as { menus?: PluginMenuRegistration[]; error?: string | null } | undefined;
             if (this.disposed || this.syncEpoch !== epoch || this.workers.get(p.id) !== slot) {
               this.disposePlugin(p.id, "sandbox disposed during sync", slot);
               return;
             }
+            if (res?.error) throw new Error(res.error);
+            slot.settingsKey = settingsKey;
+            slot.menus = normalizePluginMenus(p.id, p.grantedPermissions, res?.menus);
             slot.loaded = true;
-            if (Array.isArray(res?.menus) && p.grantedPermissions.includes("menus")) {
-              let count = 0;
-              const maxInspect = Math.min(res.menus.length, 64);
-              for (let idx = 0; idx < maxInspect && count < 32; idx += 1) {
-                const rawMenu = res.menus[idx];
-                if (!rawMenu || typeof rawMenu !== "object") continue;
-                const m = rawMenu as Record<string, unknown>;
-                if (typeof m.id !== "string" || !m.id || typeof m.label !== "string" || !m.label) continue;
-                const loc =
-                  m.location === "chat_header" || m.location === "drawer" ? m.location : "message";
-                menus.push({
-                  pluginId: p.id,
-                  id: m.id.slice(0, 64),
-                  location: loc,
-                  label: m.label.slice(0, 64),
-                  icon: typeof m.icon === "string" ? m.icon.slice(0, 32) : undefined,
-                  danger: Boolean(m.danger),
-                });
-                count += 1;
-              }
-            }
-            if (res?.error) {
-              errors.push({ id: p.id, error: res.error });
-            }
           } catch (err) {
             this.disposePlugin(p.id, "plugin sync failed", slot);
-            if (!isSandboxDisposedError(err)) {
+            if (slot.startupError || !isSandboxDisposedError(err)) {
               errors.push({
                 id: p.id,
-                error: err instanceof Error ? err.message : String(err),
+                error: slot.startupError ?? (err instanceof Error ? err.message : String(err)),
               });
             }
           }
@@ -1023,6 +1056,8 @@ export class PluginSandboxHost {
       if (this.disposed || this.syncEpoch !== epoch) {
         return { menus: [], errors: [] };
       }
+      // Preserve registry order, independent of worker startup latency.
+      const menus = this.activePlugins.flatMap((p) => this.workers.get(p.id)?.menus ?? []);
       return { menus, errors };
     }
 
@@ -1042,15 +1077,26 @@ export class PluginSandboxHost {
     }
 
     // Deterministic fallback when Worker is unavailable (Vitest / JSDOM tests only).
-    this.inMemory.clear();
+    const nextIds = new Set(this.activePlugins.map((p) => p.id));
+    for (const id of this.inMemory.keys()) if (!nextIds.has(id)) this.inMemory.delete(id);
     const menus: PluginMenuRegistration[] = [];
     const errors: { id: string; error: string }[] = [];
     for (const p of this.activePlugins) {
       try {
+        const permsKey = permissionsKey(p.grantedPermissions);
+        const settingsKey = JSON.stringify(p.settings);
+        const existing = this.inMemory.get(p.id);
+        if (existing && existing.source === p.source && existing.permsKey === permsKey && existing.settingsKey === settingsKey) {
+          menus.push(...existing.menus);
+          continue;
+        }
+        this.inMemory.delete(p.id);
+        const rawMenus: PluginMenuRegistration[] = [];
         const has = (perm: PluginPermission) => p.grantedPermissions.includes(perm);
         const draftBox = { current: "", patch: null as string | null };
         const sdk = Object.freeze({
           id: p.id,
+          apiVersion: PLUGIN_API_VERSION,
           hasPermission: has,
           getSetting<T>(key: string, fallback: T): T {
             if (!has("storage") && !has("ui")) return fallback;
@@ -1067,23 +1113,15 @@ export class PluginSandboxHost {
             if (typeof next === "string") draftBox.patch = next;
           },
           registerMenu(item: Omit<PluginMenuRegistration, "pluginId">) {
-            if (!has("menus") || !item?.id || !item?.label) return;
-            if (menus.length >= 32) return;
-            const loc = item.location === "chat_header" || item.location === "drawer" ? item.location : "message";
-            menus.push({
-              pluginId: p.id,
-              id: item.id,
-              location: loc,
-              label: String(item.label).slice(0, 64),
-              icon: typeof item.icon === "string" ? item.icon : undefined,
-              danger: Boolean(item.danger),
-            });
+            if (has("menus") && item && rawMenus.length < 64) rawMenus.push({ ...item, pluginId: p.id });
           },
         });
         const factory = new Function("sdk", `"use strict";\n${p.source}`) as (s: typeof sdk) => SandboxHooks;
         const hooks = factory(sdk);
         if (hooks && typeof hooks === "object") {
-          this.inMemory.set(p.id, { perms: p.grantedPermissions, hooks, draftBox });
+          const pluginMenus = normalizePluginMenus(p.id, p.grantedPermissions, rawMenus);
+          this.inMemory.set(p.id, { source: p.source, permsKey, settingsKey, menus: pluginMenus, hooks, draftBox });
+          menus.push(...pluginMenus);
         }
       } catch (err) {
         errors.push({ id: p.id, error: err instanceof Error ? err.message : String(err) });
@@ -1118,7 +1156,13 @@ export class PluginSandboxHost {
       }
       entry.draftBox.patch = null;
     }
-    let result = await fn(...args);
+    let result;
+    try {
+      result = await fn(...args);
+    } finally {
+      if (entry?.draftBox && method === "onComposerChange") entry.draftBox.current = "";
+    }
+    if (entry !== this.inMemory.get(pluginId)) return null;
     if (entry?.draftBox && entry.draftBox.patch !== null && method === "onComposerChange") {
       result = {
         ...(result && typeof result === "object" ? (result as Record<string, unknown>) : {}),

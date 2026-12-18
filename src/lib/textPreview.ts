@@ -93,7 +93,7 @@ export function fileExtensionLower(fileName: string): string {
 }
 
 export function isTextPreviewableFile(fileName: string, fileSize: number): boolean {
-  if (!fileName || fileSize <= 0 || fileSize > MAX_TEXT_PREVIEW_BYTES) return false;
+  if (!fileName || !Number.isSafeInteger(fileSize) || fileSize <= 0 || fileSize > MAX_TEXT_PREVIEW_BYTES) return false;
   const trimmed = fileName.trim();
   const base = (trimmed.split(/[/\\]/).pop() ?? trimmed).toLowerCase();
   if (TEXT_PREVIEW_DOTFILES.has(base) || (base.startsWith(".env.") && base.length > 5)) {
@@ -113,7 +113,10 @@ export function slicePreviewLines(
   let visible = lines.slice(0, maxLines).join("\n");
   let hasMore = lines.length > maxLines;
   if (visible.length > maxChars) {
-    visible = visible.slice(0, maxChars).trimEnd();
+    // Never leave half a UTF-16 surrogate pair at the end of the preview.
+    const last = visible.charCodeAt(maxChars - 1);
+    const cut = last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars;
+    visible = visible.slice(0, Math.max(0, cut)).trimEnd();
     hasMore = true;
   }
   return { visible, hasMore, totalLines };

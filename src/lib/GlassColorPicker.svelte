@@ -16,6 +16,9 @@
   } from "./adaptiveGradient";
   import { hexToHsv, hexToRgb01, hsvToHex, normalizeHex } from "./colorUtils";
   import Icon from "./Icon.svelte";
+  import { ICON_PATHS } from "./iconPaths";
+  import { HELLAS_ICON_PATHS } from "./hellasIconPaths";
+  import { settings } from "./settings.svelte";
 
   type PickerPreview =
     | { kind: "solid" }
@@ -46,6 +49,8 @@
   } = $props();
 
   const uid = $props.id();
+  // Preview the actual vector family, with paint independent of the current tint mode.
+  const previewPaths = $derived(settings.iconPack === "hellas" ? HELLAS_ICON_PATHS : ICON_PATHS);
   const DARK_SURFACE_RGB: Rgb01 = [0x15 / 255, 0x1b / 255, 0x26 / 255];
   const LIGHT_SURFACE_RGB: Rgb01 = [0xf4 / 255, 0xf7 / 255, 0xfc / 255];
 
@@ -213,9 +218,7 @@
 
   function onSvPointerUp(e: PointerEvent) {
     if (!draggingSv || (activeSvPointerId !== null && e.pointerId !== activeSvPointerId)) return;
-    if (queuedPointer) {
-      updateSvFromClient(queuedPointer.x, queuedPointer.y);
-    }
+    updateSvFromClient(e.clientX, e.clientY);
     cleanupDrag(e.pointerId);
     flushCommit();
   }
@@ -478,6 +481,7 @@
           type="range"
           class="gcp-sr-range"
           aria-label="Насыщенность"
+          aria-valuetext="{Math.round(hsv.s * 100)}%"
           min="0"
           max="100"
           step="1"
@@ -489,6 +493,7 @@
           type="range"
           class="gcp-sr-range"
           aria-label="Яркость"
+          aria-valuetext="{Math.round(hsv.v * 100)}%"
           min="0"
           max="100"
           step="1"
@@ -503,6 +508,7 @@
           type="range"
           class="gcp-hue"
           aria-label="Оттенок"
+          aria-valuetext="{Math.round(hsv.h)}°"
           min="0"
           max="360"
           step="1"
@@ -547,7 +553,7 @@
                 </linearGradient>
               </defs>
               <path
-                d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+                d={previewPaths.chat}
                 fill="none"
                 stroke="url(#{uid}-prev-dark)"
                 stroke-width="2"
@@ -557,7 +563,7 @@
             </svg>
             <svg viewBox="0 0 24 24" width="18" height="18">
               <path
-                d="M12 21s-7-4.4-9.2-8.7C1.1 8.8 3.1 5 6.8 5c2.1 0 3.7 1.1 5.2 2.8C13.5 6.1 15.1 5 17.2 5c3.7 0 5.7 3.8 4 7.3C19 16.6 12 21 12 21z"
+                d={previewPaths.heart}
                 fill="none"
                 stroke="url(#{uid}-prev-dark)"
                 stroke-width="2"
@@ -581,7 +587,7 @@
                 </linearGradient>
               </defs>
               <path
-                d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+                d={previewPaths.chat}
                 fill="none"
                 stroke="url(#{uid}-prev-light)"
                 stroke-width="2"
@@ -591,7 +597,7 @@
             </svg>
             <svg viewBox="0 0 24 24" width="18" height="18">
               <path
-                d="M12 21s-7-4.4-9.2-8.7C1.1 8.8 3.1 5 6.8 5c2.1 0 3.7 1.1 5.2 2.8C13.5 6.1 15.1 5 17.2 5c3.7 0 5.7 3.8 4 7.3C19 16.6 12 21 12 21z"
+                d={previewPaths.heart}
                 fill="none"
                 stroke="url(#{uid}-prev-light)"
                 stroke-width="2"
@@ -770,33 +776,59 @@
   }
 
   .gcp-hue {
+    /* A wider hit target around the spectrum. Keep endpoints under the thumb centre. */
+    --spectrum: linear-gradient(90deg, red 8px, yellow, lime, cyan, blue, magenta, red calc(100% - 8px));
     width: 100%;
-    height: 12px;
+    min-width: 0;
+    height: 26px;
+    padding: 0;
+    margin: 0;
+    border: 0;
     border-radius: 999px;
     appearance: none;
     -webkit-appearance: none;
     cursor: pointer;
-    background: linear-gradient(
-      90deg,
-      #ff0000 0%,
-      #ffff00 17%,
-      #00ff00 33%,
-      #00ffff 50%,
-      #0000ff 67%,
-      #ff00ff 83%,
-      #ff0000 100%
-    );
-    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 20%);
+    touch-action: pan-y;
+    background: transparent;
+    direction: ltr;
+  }
+
+  .gcp-hue::-webkit-slider-runnable-track {
+    height: 12px;
+    border-radius: 999px;
+    background: var(--spectrum);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 18%);
+    forced-color-adjust: none;
+  }
+
+  .gcp-hue::-moz-range-track {
+    height: 12px;
+    border-radius: 999px;
+    background: var(--spectrum);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 18%);
+    forced-color-adjust: none;
+  }
+
+  .gcp-hue::-moz-range-thumb {
+    box-sizing: border-box;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 2px solid rgb(15 23 42 / 65%);
+    box-shadow: 0 1px 4px rgb(0 0 0 / 40%);
   }
 
   .gcp-hue::-webkit-slider-thumb {
+    box-sizing: border-box;
+    margin-top: -2px;
     appearance: none;
     -webkit-appearance: none;
     width: 16px;
     height: 16px;
     border-radius: 50%;
     background: #ffffff;
-    border: 2px solid rgb(15 23 42 / 35%);
+    border: 2px solid rgb(15 23 42 / 65%);
     box-shadow: 0 1px 4px rgb(0 0 0 / 40%);
   }
 

@@ -80,6 +80,7 @@
       <input
         id={idFieldId}
         bind:value={apiId}
+        disabled={busy}
         inputmode="numeric"
         autocomplete="off"
         spellcheck="false"
@@ -101,6 +102,7 @@
           id={hashFieldId}
           class="has-toggle"
           bind:value={apiHash}
+          disabled={busy}
           type={showHash ? "text" : "password"}
           autocomplete="off"
           spellcheck="false"

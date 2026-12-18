@@ -19,13 +19,17 @@
   // svelte-ignore state_referenced_locally
   let scheduleInput = $state(initialValue);
   let errorMsg = $state("");
+  const errorId = $props.id();
   let modalEl = $state<HTMLDivElement | null>(null);
 
   onMount(() => {
     const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     modalEl?.focus();
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if ((!active || active === document.body || modalEl?.contains(active)) && invoker?.isConnected) {
+        invoker.focus();
+      }
     };
   });
 
@@ -103,10 +107,16 @@
     <form class="link-modal-form" onsubmit={submitCustom}>
       <label class="link-modal-field">
         <span>Дата и время</span>
-        <input type="datetime-local" bind:value={scheduleInput} oninput={() => { if (errorMsg) errorMsg = ""; }} />
+        <input
+          type="datetime-local"
+          bind:value={scheduleInput}
+          aria-invalid={errorMsg ? "true" : undefined}
+          aria-describedby={errorMsg ? errorId : undefined}
+          oninput={() => { if (errorMsg) errorMsg = ""; }}
+        />
       </label>
       {#if errorMsg}
-        <p class="schedule-err" role="alert">{errorMsg}</p>
+        <p class="schedule-err" id={errorId} role="alert">{errorMsg}</p>
       {/if}
       <div class="link-modal-actions">
         <button type="button" class="ghost" onclick={onclose}>Отмена</button>

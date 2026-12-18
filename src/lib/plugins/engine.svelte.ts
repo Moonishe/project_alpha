@@ -1,6 +1,10 @@
+import { untrack } from "svelte";
 import { api, type Message, type PluginRecord, type PluginRegistrySnapshot } from "../ipc";
 import { settings } from "../settings.svelte";
-import { AYU_FILTER_SETTINGS, BUILTIN_PLUGINS, isBuiltinAyuFilter } from "./builtins";
+import { AYU_FILTER_SETTINGS, BUILTIN_PLUGINS, isBuiltinAyuFilter, isLegacyBuiltin } from "./builtins";
+import { matchesMenuContext } from "./menus";
+import { IncomingFilters, RenderQueue, messageKey } from "./renderQueue";
+import { normalizeSettingsSchema } from "./settingsSchema";
 import { AyuFilter, type RuleDiagnostic } from "./ayuFilter";
 import { checkPluginOutboundDlp, type PluginDlpAction } from "./dlp";
 import { PluginSandboxHost, isSandboxDisposedError, type ActiveSandboxPlugin } from "./sandbox";
@@ -22,6 +26,7 @@ import type {
   PluginLogEntry,
   PluginMenuActionCtx,
   PluginMenuActionResult,
+  PluginMenuContext,
   PluginMenuLocation,
   PluginMenuRegistration,
   PluginPermission,
@@ -35,9 +40,12 @@ import type {
   SendMessageHookResult,
 } from "./types";
 
+export type PluginSettingsSchemaResult =
+  | { ok: true; items: PluginSettingItem[]; stale?: boolean }
+  | { ok: false; error: string };
+
 const MAX_LOGS = 150;
 const MAX_ACTIVITY_PER_PLUGIN = 50;
-const MAX_RENDER_CACHE = 512;
 const SAFE_REWRITE_URL_RE = /^(?:https?:\/\/|tg:\/\/|mailto:)/i;
 
 function isPersisted(plugins: readonly PluginRecord[], id: string): boolean {
@@ -54,7 +62,7 @@ function isPersisted(plugins: readonly PluginRecord[], id: string): boolean {
 }
 
 function isCanonicalBuiltin(p: Pick<PluginRecord, "id" | "source">): boolean {
-  if (isBuiltinAyuFilter(p)) return true;
+  if (isBuiltinAyuFilter(p) || isLegacyBuiltin(p)) return true;
   const b = BUILTIN_PLUGINS.find((item) => item.id === p.id);
   return Boolean(b && b.source === p.source);
 }
@@ -62,7 +70,7 @@ function isCanonicalBuiltin(p: Pick<PluginRecord, "id" | "source">): boolean {
 function mergeWithBuiltins(persisted: readonly PluginRecord[]): PluginRecord[] {
   const byId = new Map<string, PluginRecord>();
   for (const p of persisted) {
-    if (isBuiltinAyuFilter(p)) {
+    if (isBuiltinAyuFilter(p) || isLegacyBuiltin(p)) {
       const builtin = BUILTIN_PLUGINS.find((b) => b.id === p.id)!;
       byId.set(p.id, { ...p, source: builtin.source, version: builtin.version, builtin: true });
     } else {
@@ -119,20 +127,24 @@ function createPluginEngine() {
   let activityByPlugin = $state<Record<string, PluginActivityEntry[]>>({});
   let stats = $state<Record<string, PluginHookStat>>({});
   let registeredMenus = $state<PluginMenuRegistration[]>([]);
-  let renderTick = $state(0);
+  let renderQueue = $state.raw<RenderQueue | null>(null);
+  const incomingFilters = new IncomingFilters();
   let ayuFilterDiagnostics = $state<RuleDiagnostic[]>([]);
   let ayuFilterValidationFailed = $state(false);
   let ayuFilterActive = false;
 
   let logSeq = 0;
   let activitySeq = 0;
-  let renderGeneration = 0;
   let syncGen = 0;
   let syncChain: Promise<void> = Promise.resolve();
-  const renderCache = new Map<string, RenderMessageHookResult>();
-  const pendingRenderKeys = new Set<string>();
   const strikingPlugins = new Set<string>();
   let initPromise: Promise<void> | null = null;
+
+  const inspectors = new Set<PluginSandboxHost>();
+  function closeInspectors() {
+    for (const inspector of inspectors) inspector.dispose();
+    inspectors.clear();
+  }
 
   const sandbox = new PluginSandboxHost((pluginId, reason) => {
     void handleRuntimeStrike(pluginId, reason);
@@ -255,43 +267,37 @@ function createPluginEngine() {
       decision: opts?.decision ?? (kind === "error" ? "error" : kind === "dlp" ? "deny" : "allow"),
       durationMs: opts?.durationMs !== undefined ? Math.max(0, Math.round(opts.durationMs)) : undefined,
     };
-    const prev = Object.hasOwn(activityByPlugin, pluginId) ? activityByPlugin[pluginId] : [];
-    const next = [entry, ...prev];
-    if (next.length > MAX_ACTIVITY_PER_PLUGIN) next.length = MAX_ACTIVITY_PER_PLUGIN;
-    activityByPlugin = { ...activityByPlugin, [pluginId]: next };
+    if (Object.hasOwn(activityByPlugin, pluginId)) {
+      const next = [entry, ...activityByPlugin[pluginId]];
+      if (next.length > MAX_ACTIVITY_PER_PLUGIN) next.length = MAX_ACTIVITY_PER_PLUGIN;
+      activityByPlugin[pluginId] = next;
+    } else {
+      activityByPlugin = { ...activityByPlugin, [pluginId]: [entry] };
+    }
   }
 
   function recordStat(pluginId: string, elapsedMs: number, error: string | null) {
-    const prev = Object.hasOwn(stats, pluginId)
-      ? stats[pluginId]
-      : {
-          calls: 0,
-          errors: 0,
-          totalMs: 0,
-          avgMs: 0,
-          maxMs: 0,
-          lastError: null,
-        };
-    const calls = prev.calls + 1;
-    const totalMs = prev.totalMs + elapsedMs;
-    stats = {
-      ...stats,
-      [pluginId]: {
-        calls,
-        errors: prev.errors + (error ? 1 : 0),
-        totalMs,
-        avgMs: Number((totalMs / calls).toFixed(2)),
-        maxMs: Math.max(prev.maxMs, Number(elapsedMs.toFixed(2))),
-        lastError: error ?? prev.lastError,
-      },
+    const prev = Object.hasOwn(stats, pluginId) ? stats[pluginId] : undefined;
+    const calls = (prev?.calls ?? 0) + 1;
+    const totalMs = (prev?.totalMs ?? 0) + elapsedMs;
+    const next = {
+      calls,
+      errors: (prev?.errors ?? 0) + (error ? 1 : 0),
+      totalMs,
+      avgMs: Number((totalMs / calls).toFixed(2)),
+      maxMs: Math.max(prev?.maxMs ?? 0, Number(elapsedMs.toFixed(2))),
+      lastError: error ?? prev?.lastError ?? null,
     };
+    // Define new keys as own properties. Subsequent updates invalidate only
+    // that plugin's row in the modal, even during bursts of render hooks.
+    if (prev) stats[pluginId] = next;
+    else stats = { ...stats, [pluginId]: next };
   }
 
   function invalidateRenderCache() {
-    renderGeneration += 1;
-    renderCache.clear();
-    pendingRenderKeys.clear();
-    renderTick += 1;
+    incomingFilters.clear();
+    renderQueue?.dispose();
+    renderQueue = null;
   }
 
   async function checkPluginPolicy(p: Pick<PluginRecord, "id" | "source" | "builtin">): Promise<string | null> {
@@ -339,11 +345,11 @@ function createPluginEngine() {
   async function syncSandbox(expectedResetGen = resetGen): Promise<void> {
     if (expectedResetGen !== resetGen) return;
     const myGen = ++syncGen;
-    let loadErrors: { id: string; error: string }[] = [];
+    closeInspectors();
+    invalidateRenderCache();
 
     const run = syncChain.then(async () => {
       if (myGen !== syncGen || expectedResetGen !== resetGen) return;
-      invalidateRenderCache();
       syncAyuFilter();
       if (safeMode) {
         await sandbox.syncPlugins([]);
@@ -353,30 +359,37 @@ function createPluginEngine() {
       await disablePolicyViolators(expectedResetGen);
       if (myGen !== syncGen || expectedResetGen !== resetGen) return;
 
-      const active: ActiveSandboxPlugin[] = plugins
-        .filter((p) => p.enabled && p.source.trim().length > 0 && !isBuiltinAyuFilter(p))
-        .map((p) => ({
-          id: p.id,
-          source: p.source,
-          grantedPermissions: toPermissions(p.grantedPermissions),
-          settings: JSON.parse(JSON.stringify(p.settings ?? {})) as Record<string, unknown>,
-        }));
-
-      const { menus, errors } = await sandbox.syncPlugins(active);
-      if (myGen !== syncGen || expectedResetGen !== resetGen) return;
-      registeredMenus = menus;
-      loadErrors = errors;
+      // The registry disables a plugin on its second strike. Retry the whole failed
+      // batch once. Healthy workers are reused, including their local state.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const active: ActiveSandboxPlugin[] = plugins
+          .filter((p) => p.enabled && p.source.trim().length > 0 && !isBuiltinAyuFilter(p))
+          .map((p) => ({
+            id: p.id,
+            source: p.source,
+            grantedPermissions: toPermissions(p.grantedPermissions),
+            settings: JSON.parse(JSON.stringify(p.settings ?? {})) as Record<string, unknown>,
+          }));
+        const { menus, errors } = await sandbox.syncPlugins(active);
+        if (myGen !== syncGen || expectedResetGen !== resetGen) return;
+        registeredMenus = menus;
+        if (errors.length === 0) break;
+        await Promise.all(errors.map(({ id, error }) => recordStrike(id, error, myGen)));
+        if (myGen !== syncGen || expectedResetGen !== resetGen) return;
+        if (!errors.some(({ id }) => plugins.some((p) => p.id === id && p.enabled))) break;
+      }
+      // Start accepting work only after the new workers have finished loading.
+      if (hooks.render.length) renderQueue = new RenderQueue((ctx) => computeRenderDecoration(myGen, ctx), hooks.render.length);
     });
 
     syncChain = run.catch(() => {});
+    let pending = syncChain;
     await run;
-
-    if (myGen !== syncGen || expectedResetGen !== resetGen || loadErrors.length === 0) return;
-    for (const err of loadErrors) {
-      if (myGen !== syncGen || expectedResetGen !== resetGen) return;
-      pushLog("error", err.id, `Ошибка загрузки: ${err.error}`);
-      pushActivity(err.id, "error", `Ошибка загрузки: ${err.error}`);
-      await handleRuntimeStrike(err.id, err.error);
+    // A concurrent edit can supersede this pass. Do not announce a successful
+    // installation while the replacement pass is still loading the same plugin.
+    while (expectedResetGen === resetGen && pending !== syncChain) {
+      pending = syncChain;
+      await pending;
     }
   }
 
@@ -423,58 +436,43 @@ function createPluginEngine() {
     plugins = mergeWithBuiltins([...others, record]);
   }
 
-  async function handleRuntimeStrike(
-    pluginId: string,
-    reason: string,
-    origin: "host" | "plugin" = "plugin",
-  ) {
+  async function recordStrike(pluginId: string, reason: string, expectedGen: number) {
     const myResetGen = resetGen;
-    if (strikingPlugins.has(pluginId)) {
-      return;
-    }
-    strikingPlugins.add(pluginId);
     const safeReason = sanitizeAuditDetail(reason, 240);
-    const classified = classifyPluginError(reason, origin);
+    const classified = classifyPluginError(reason);
     pushLog("error", pluginId, safeReason);
     pushActivity(pluginId, "error", safeReason, undefined, { decision: classified.decision });
-    if (!classified.countsAsStrike) {
-      if (myResetGen === resetGen) strikingPlugins.delete(pluginId);
-      return;
-    }
+    if (!classified.countsAsStrike) return false;
+    return runSerializedPluginMutation(pluginId, myResetGen, async () => {
+      if (expectedGen !== syncGen || !plugins.some((p) => p.id === pluginId && p.enabled)) return false;
+      try {
+        const updated = await api.pluginsRecordStrike(pluginId, safeReason);
+        if (myResetGen !== resetGen) return false;
+        upsertRecord(updated);
+      } catch {
+        if (myResetGen !== resetGen) return false;
+        // If persistence is unavailable, still stop the faulty plugin locally.
+        mutationRev += 1;
+        plugins = plugins.map((p) => p.id === pluginId
+          ? { ...p, crashStrikes: p.crashStrikes + 1, lastError: safeReason, enabled: p.enabled && p.crashStrikes + 1 < 2 }
+          : p);
+      }
+      if (plugins.find((p) => p.id === pluginId)?.enabled === false) {
+        pushLog("warn", pluginId, "Плагин автоматически отключён после двух сбоев");
+      }
+      return true;
+    });
+  }
+
+  async function handleRuntimeStrike(pluginId: string, reason: string) {
+    if (strikingPlugins.has(pluginId)) return;
+    const myResetGen = resetGen;
+    strikingPlugins.add(pluginId);
     try {
-      const committed = await runSerializedPluginMutation(pluginId, myResetGen, async () => {
-        try {
-          const updated = await api.pluginsRecordStrike(pluginId, safeReason);
-          if (myResetGen !== resetGen) return false;
-          upsertRecord(updated);
-          if (!updated.enabled) {
-            pushLog("warn", pluginId, "Плагин автоматически отключён после 2 сбоев (Watchdog)");
-          }
-          return true;
-        } catch {
-          if (myResetGen !== resetGen) return false;
-          // Built-in not persisted yet or backend unavailable in unit tests: disable locally.
-          mutationRev += 1;
-          plugins = plugins.map((p) =>
-            p.id === pluginId
-              ? {
-                  ...p,
-                  crashStrikes: p.crashStrikes + 1,
-                  lastError: safeReason,
-                  enabled: p.crashStrikes + 1 >= 2 ? false : p.enabled,
-                }
-              : p,
-          );
-          return true;
-        }
-      });
-      if (committed && myResetGen === resetGen) {
-        await syncSandbox(myResetGen);
-      }
+      const committed = await recordStrike(pluginId, reason, syncGen);
+      if (committed && myResetGen === resetGen) await syncSandbox(myResetGen);
     } finally {
-      if (myResetGen === resetGen) {
-        strikingPlugins.delete(pluginId);
-      }
+      if (myResetGen === resetGen) strikingPlugins.delete(pluginId);
     }
   }
 
@@ -501,73 +499,59 @@ function createPluginEngine() {
     return installed;
   }
 
-  const activePlugins = $derived(
-    safeMode ? [] : plugins.filter((p) => p.enabled && p.source.trim().length > 0),
-  );
-  const activeCount = $derived(activePlugins.length);
+  // Keep the registry's execution order. A source or grant edit rebuilds the
+  // index, while messages and keystrokes only visit the relevant listeners.
+  const hooks = $derived.by(() => {
+    const byId = new Map<string, PluginRecord>();
+    const send: PluginRecord[] = [], composer: PluginRecord[] = [];
+    const incoming: PluginRecord[] = [], notification: PluginRecord[] = [], render: PluginRecord[] = [];
+    const profile: PluginRecord[] = [], link: PluginRecord[] = [], copy: PluginRecord[] = [];
+    for (const p of plugins) {
+      if (safeMode) break;
+      if (!p.enabled || !p.source.trim()) continue;
+      byId.set(p.id, p);
+      const grants = p.grantedPermissions;
+      const source = p.source;
+      if (grants.includes("messages.send")) {
+        if (/\bonSendMessage\b/.test(source)) send.push(p);
+        if (/\bonComposerChange\b/.test(source)) composer.push(p);
+      }
+      const canRender = grants.includes("render");
+      if (grants.includes("messages.read")) {
+        if (/\bonIncomingMessage\b/.test(source)) incoming.push(p);
+        if (/\bonNotification\b/.test(source)) notification.push(p);
+        const canFilter = grants.includes("filters");
+        if (isBuiltinAyuFilter(p) ? canRender && canFilter : (canRender || canFilter) && /\bonRenderMessage\b/.test(source)) {
+          render.push(p);
+        }
+      }
+      const hasUi = grants.includes("ui");
+      if ((hasUi || canRender) && /\bonProfileRender\b/.test(source)) profile.push(p);
+      if (hasUi) {
+        if (/\bonLinkClick\b/.test(source)) link.push(p);
+        if (/\bonCopyText\b/.test(source)) copy.push(p);
+      }
+    }
+    return { byId, send, composer, incoming, notification, render, profile, link, copy };
+  });
+  const activeCount = $derived(hooks.byId.size);
   const hasActivePlugins = $derived(activeCount > 0);
-  const hasSendHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) => p.grantedPermissions.includes("messages.send") && /\bonSendMessage\b/.test(p.source),
-      ),
-  );
-  const hasIncomingHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) => p.grantedPermissions.includes("messages.read") && /\bonIncomingMessage\b/.test(p.source),
-      ),
-  );
-  const hasRenderHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) =>
-          p.grantedPermissions.includes("messages.read") &&
-          (isBuiltinAyuFilter(p)
-            ? p.grantedPermissions.includes("render") && p.grantedPermissions.includes("filters")
-            : (p.grantedPermissions.includes("render") || p.grantedPermissions.includes("filters")) &&
-              /\bonRenderMessage\b/.test(p.source)),
-      ),
-  );
-  const hasComposerHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) => p.grantedPermissions.includes("messages.send") && /\bonComposerChange\b/.test(p.source),
-      ),
-  );
-  const hasNotificationHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) => p.grantedPermissions.includes("messages.read") && /\bonNotification\b/.test(p.source),
-      ),
-  );
-  const hasProfileHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) =>
-          (p.grantedPermissions.includes("ui") || p.grantedPermissions.includes("render")) &&
-          /\bonProfileRender\b/.test(p.source),
-      ),
-  );
-  const hasLinkHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) => p.grantedPermissions.includes("ui") && /\bonLinkClick\b/.test(p.source),
-      ),
-  );
-  const hasCopyHooks = $derived(
-    hasActivePlugins &&
-      activePlugins.some(
-        (p) => p.grantedPermissions.includes("ui") && /\bonCopyText\b/.test(p.source),
-      ),
-  );
+  const hasSendHooks = $derived(hooks.send.length > 0);
+  const hasIncomingHooks = $derived(hooks.incoming.length > 0);
+  const hasIncomingFilters = $derived(incomingFilters.active);
+  const hasRenderHooks = $derived(hooks.render.length > 0 || hasIncomingFilters);
+  const hasComposerHooks = $derived(hooks.composer.length > 0);
+  const hasNotificationHooks = $derived(hooks.notification.length > 0);
+  const hasProfileHooks = $derived(hooks.profile.length > 0);
+  const hasLinkHooks = $derived(hooks.link.length > 0);
+  const hasCopyHooks = $derived(hooks.copy.length > 0);
 
   let resetGen = 0;
   let mutationRev = 0;
   const pluginMutationQueues = new Map<string, Promise<void>>();
   let snapshotQueue: Promise<void> = Promise.resolve();
 
-  /** Serializes snapshot-producing operations (`init`, `setSafeMode`) in FIFO order
+  /** Serializes snapshot-producing operations (`init`, `setSafeMode`, `importBackup`) in FIFO order
    * so out-of-order responses cannot roll back a newer `safeMode` transition. */
   async function runSerializedSnapshotOp<T>(
     myResetGen: number,
@@ -647,8 +631,12 @@ function createPluginEngine() {
   function reset(): void {
     resetGen += 1;
     syncGen += 1;
+    // A slow registry read or worker startup from a former account cannot gate the new one.
+    snapshotQueue = Promise.resolve();
+    syncChain = Promise.resolve();
     busy = false;
     sandbox.dispose();
+    closeInspectors();
     ayuFilter.stop();
     ayuFilter.configure("", true);
     ayuFilterActive = false;
@@ -657,6 +645,8 @@ function createPluginEngine() {
     initPromise = null;
     safeMode = false;
     plugins = mergeWithBuiltins([]);
+    // Release the previous account’s plugin sources even if no hook runs again.
+    untrack(() => hooks);
     logs = [];
     activityByPlugin = {};
     stats = {};
@@ -704,9 +694,19 @@ function createPluginEngine() {
     for (const depId of depStatus.disabled) {
       if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
       if (visited.has(depId)) continue;
-      await toggle(depId, true, { enableDependencies: true }, visited, myResetGen);
+      const dependency = await toggle(depId, true, { enableDependencies: true }, visited, myResetGen);
+      if (!dependency.enabled) throw new Error(`Не удалось запустить зависимость ${depId}`);
       if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     }
+  }
+
+  async function syncRecord(record: PluginRecord | undefined, myResetGen: number): Promise<PluginRecord> {
+    if (!record || myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
+    await syncSandbox(myResetGen);
+    if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
+    const current = plugins.find((p) => p.id === record.id);
+    if (!current) throw new Error("Плагин удалён");
+    return current;
   }
 
   async function installFromSource(
@@ -758,11 +758,7 @@ function createPluginEngine() {
       pushLog("info", rec.id, `Установлен плагин ${rec.name} v${rec.version}`);
       return rec;
     });
-    if (!saved || myResetGen !== resetGen) {
-      throw new Error("Состояние плагинов было сброшено");
-    }
-    await syncSandbox(myResetGen);
-    return saved;
+    return syncRecord(saved, myResetGen);
   }
 
   async function toggle(
@@ -803,14 +799,7 @@ function createPluginEngine() {
       pushLog("info", id, enabled ? "Плагин включён" : "Плагин выключен");
       return rec;
     });
-    if (!updated || myResetGen !== resetGen) {
-      throw new Error("Состояние плагинов было сброшено");
-    }
-    await syncSandbox(myResetGen);
-    if (myResetGen !== resetGen) {
-      throw new Error("Состояние плагинов было сброшено");
-    }
-    return updated;
+    return syncRecord(updated, myResetGen);
   }
 
   async function setPinned(id: string, pinned: boolean): Promise<PluginRecord> {
@@ -829,23 +818,33 @@ function createPluginEngine() {
     return updated;
   }
 
-  async function setGrants(id: string, grants: PluginPermission[]): Promise<PluginRecord> {
+  function setGrants(id: string, grants: PluginPermission[]): Promise<PluginRecord> {
+    return updateGrants(id, () => grants);
+  }
+
+  function setPermission(id: string, permission: PluginPermission, granted: boolean): Promise<PluginRecord> {
+    // Compute inside the record queue, after any other checkbox change has been saved.
+    return updateGrants(id, (record) => {
+      const next = new Set(toPermissions(record.grantedPermissions));
+      if (granted && record.permissions.includes(permission)) next.add(permission);
+      else if (!granted && permission !== "ui") next.delete(permission);
+      return [...next];
+    });
+  }
+
+  async function updateGrants(id: string, update: (record: PluginRecord) => PluginPermission[]): Promise<PluginRecord> {
     const myResetGen = resetGen;
     const updated = await runSerializedPluginMutation(id, myResetGen, async () => {
-      await ensurePersisted(id, myResetGen);
+      const record = await ensurePersisted(id, myResetGen);
       if (myResetGen !== resetGen) return undefined;
-      const rec = await api.pluginsSetGrants(id, grants);
+      const rec = await api.pluginsSetGrants(id, update(record));
       if (myResetGen !== resetGen) return undefined;
       upsertRecord(rec);
       pushLog("info", id, `Обновлены разрешения: ${rec.grantedPermissions.join(", ") || "нет"}`);
       pushActivity(id, "sandbox", `Разрешения: ${rec.grantedPermissions.join(", ") || "нет"}`);
       return rec;
     });
-    if (!updated || myResetGen !== resetGen) {
-      throw new Error("Состояние плагинов было сброшено");
-    }
-    await syncSandbox(myResetGen);
-    return updated;
+    return syncRecord(updated, myResetGen);
   }
 
   async function resetAllPermissions(id: string): Promise<PluginRecord> {
@@ -867,14 +866,11 @@ function createPluginEngine() {
       upsertRecord(rec);
       return rec;
     });
-    if (!updated || myResetGen !== resetGen) {
-      throw new Error("Состояние плагинов было сброшено");
-    }
-    await syncSandbox(myResetGen);
-    if (myResetGen === resetGen && isBuiltinAyuFilter(updated) && (key === "rules" || key === "caseInsensitive")) {
+    const current = await syncRecord(updated, myResetGen);
+    if (myResetGen === resetGen && isBuiltinAyuFilter(current) && (key === "rules" || key === "caseInsensitive")) {
       await validateAyuFilter(id);
     }
-    return updated;
+    return current;
   }
 
   async function resetSettings(id: string): Promise<PluginRecord> {
@@ -888,11 +884,7 @@ function createPluginEngine() {
       pushLog("info", id, "Настройки сброшены");
       return rec;
     });
-    if (!updated || myResetGen !== resetGen) {
-      throw new Error("Состояние плагинов было сброшено");
-    }
-    await syncSandbox(myResetGen);
-    return updated;
+    return syncRecord(updated, myResetGen);
   }
 
   async function remove(id: string): Promise<boolean> {
@@ -962,6 +954,7 @@ function createPluginEngine() {
   }
 
   async function importBackup(rawJson: string): Promise<void> {
+    const myResetGen = resetGen;
     let payload = rawJson;
     let parsed: { safeMode?: boolean; plugins?: Array<Record<string, unknown>> } | null = null;
     try {
@@ -983,6 +976,7 @@ function createPluginEngine() {
         let enabled = raw.enabled === true;
         if (!canonical && enabled) {
           const violation = await checkPluginPolicy({ id, source, builtin: false });
+          if (myResetGen !== resetGen) return;
           if (violation) {
             enabled = false;
             pushLog("warn", id || "backup", `Импортирован отключённым: ${violation}`);
@@ -1002,11 +996,13 @@ function createPluginEngine() {
       }
       payload = JSON.stringify({ ...parsed, plugins: sanitized });
     }
-    const expectedGen = syncGen;
-    const snap = await api.pluginsImportBackup(payload);
-    if (syncGen !== expectedGen) return;
-    pushLog("info", "core", `Импортирован бэкап плагинов (${snap.plugins.length})`);
-    await applySnapshot(snap);
+    await runSerializedSnapshotOp(myResetGen, async () => {
+      const revBefore = mutationRev;
+      const snap = await api.pluginsImportBackup(payload);
+      if (myResetGen !== resetGen) return;
+      pushLog("info", "core", `Импортирован бэкап плагинов (${snap.plugins.length})`);
+      await applySnapshot(snap, myResetGen, revBefore);
+    });
   }
 
   function isPluginActiveWithPermission(
@@ -1015,7 +1011,7 @@ function createPluginEngine() {
     expectedSyncGen: number,
   ): boolean {
     if (safeMode || syncGen !== expectedSyncGen) return false;
-    const cur = activePlugins.find((item) => item.id === pluginId);
+    const cur = hooks.byId.get(pluginId);
     if (!cur || !cur.enabled) return false;
     if (requiredPermission && !cur.grantedPermissions.includes(requiredPermission)) return false;
     return true;
@@ -1028,7 +1024,7 @@ function createPluginEngine() {
     requiredPermission?: string,
     expectedSyncGen: number = syncGen,
   ): Promise<boolean> {
-    const { decision, findings } = await checkPluginOutboundDlp(p.id, p.name, action, text);
+    const { decision, findings, expired } = await checkPluginOutboundDlp(p.id, p.name, action, text);
     if (!isPluginActiveWithPermission(p.id, requiredPermission, expectedSyncGen)) {
       return false;
     }
@@ -1045,9 +1041,15 @@ function createPluginEngine() {
       try {
         await toggle(p.id, false);
       } catch {
+        if (expectedSyncGen !== syncGen) return false;
         plugins = plugins.map((item) => (item.id === p.id ? { ...item, enabled: false } : item));
         await syncSandbox();
       }
+      return false;
+    }
+    if (expired) {
+      pushActivity(p.id, "dlp", `Истёк срок подтверждения DLP (${action}): ${labels}`);
+      pushLog("warn", p.id, `DLP: запрос подтверждения истёк, вызов ${action} заблокирован (${labels})`);
       return false;
     }
     pushActivity(p.id, "dlp", `Заблокировано DLP (${action}): ${labels}`);
@@ -1060,31 +1062,32 @@ function createPluginEngine() {
     let currentText = ctx.text;
     let lastToast: string | undefined;
 
-    for (const p of activePlugins) {
-      if (!p.grantedPermissions.includes("messages.send") || !/\bonSendMessage\b/.test(p.source)) {
-        continue;
-      }
+    const opGen = syncGen;
+    for (const p of hooks.send) {
+      if (opGen !== syncGen) break;
+      if (!p.grantedPermissions.includes("messages.send")) continue;
       const t0 = performance.now();
-      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<SendMessageHookResult>(p.id, "onSendMessage", {
           ...ctx,
           text: currentText,
         });
+        if (opGen !== syncGen) break;
         recordStat(p.id, performance.now() - t0, null);
-        if (!res || !isPluginActiveWithPermission(p.id, "messages.send", genAtStart)) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.send", opGen)) continue;
         if (res.toast) lastToast = String(res.toast).slice(0, 240);
         if (res.action === "cancel") {
           pushActivity(p.id, "hook", "Отправка отменена плагином", "onSendMessage");
           return { action: "cancel", toast: lastToast };
         }
         if (res.action === "modify" && typeof res.text === "string" && res.text !== currentText) {
-          const allowed = await guardPluginDlp(p, "sendMessage", res.text, "messages.send", genAtStart);
-          if (!allowed) continue;
+          const allowed = await guardPluginDlp(p, "sendMessage", res.text, "messages.send", opGen);
+          if (!allowed || opGen !== syncGen) continue;
           currentText = res.text;
           pushActivity(p.id, "hook", "Изменён текст исходящего сообщения", "onSendMessage");
         }
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
@@ -1092,6 +1095,7 @@ function createPluginEngine() {
       }
     }
 
+    if (opGen !== syncGen) return { action: "default" };
     if (currentText !== ctx.text) {
       return { action: "modify", text: currentText, toast: lastToast };
     }
@@ -1104,34 +1108,36 @@ function createPluginEngine() {
     let changed = false;
     let toast: string | undefined;
 
-    for (const p of activePlugins) {
-      if (!p.grantedPermissions.includes("messages.send") || !/\bonComposerChange\b/.test(p.source)) {
-        continue;
-      }
+    const opGen = syncGen;
+    for (const p of hooks.composer) {
+      if (opGen !== syncGen) break;
+      if (!p.grantedPermissions.includes("messages.send")) continue;
       const t0 = performance.now();
-      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<ComposerChangeHookResult>(p.id, "onComposerChange", {
           ...ctx,
           draft: currentDraft,
         });
+        if (opGen !== syncGen) break;
         recordStat(p.id, performance.now() - t0, null);
-        if (!res || !isPluginActiveWithPermission(p.id, "messages.send", genAtStart)) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.send", opGen)) continue;
         if (res.toast) toast = String(res.toast).slice(0, 240);
         if (typeof res.setDraft === "string" && res.setDraft !== currentDraft) {
-          const allowed = await guardPluginDlp(p, "insertDraft", res.setDraft, "messages.send", genAtStart);
-          if (!allowed) continue;
+          const allowed = await guardPluginDlp(p, "insertDraft", res.setDraft, "messages.send", opGen);
+          if (!allowed || opGen !== syncGen) continue;
           currentDraft = res.setDraft;
           changed = true;
           pushActivity(p.id, "hook", "Обновлён черновик композера", "onComposerChange");
         }
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
         await handleRuntimeStrike(p.id, msg);
       }
     }
+    if (opGen !== syncGen) return {};
     return { setDraft: changed ? currentDraft : undefined, toast };
   }
 
@@ -1140,11 +1146,10 @@ function createPluginEngine() {
     let title = ctx.title;
     let body = ctx.body;
 
-    for (const p of activePlugins) {
-      if (!p.grantedPermissions.includes("messages.read") || !/\bonNotification\b/.test(p.source)) {
-        continue;
-      }
-      const genAtStart = syncGen;
+    const opGen = syncGen;
+    for (const p of hooks.notification) {
+      if (opGen !== syncGen) break;
+      if (!p.grantedPermissions.includes("messages.read")) continue;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<NotificationHookResult>(p.id, "onNotification", {
@@ -1153,12 +1158,13 @@ function createPluginEngine() {
           body,
         });
         const elapsed = performance.now() - t0;
+        if (opGen !== syncGen) break;
         recordStat(p.id, elapsed, null);
-        if (!res || !isPluginActiveWithPermission(p.id, "messages.read", genAtStart)) {
+        if (!res || !isPluginActiveWithPermission(p.id, "messages.read", opGen)) {
           if (res) pushActivity(p.id, "sandbox", "Отброшен устаревший результат после смены прав", "onNotification", { decision: "deny", durationMs: elapsed });
           continue;
         }
-        if (res.suppress) {
+        if (res.suppress === true) {
           pushActivity(p.id, "hook", "Уведомление подавлено", "onNotification", { decision: "allow", durationMs: elapsed });
           return { suppress: true };
         }
@@ -1169,12 +1175,14 @@ function createPluginEngine() {
           body = res.body.slice(0, 400);
         }
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
         await handleRuntimeStrike(p.id, msg);
       }
     }
+    if (opGen !== syncGen) return {};
     return {
       title: title !== ctx.title ? title : undefined,
       body: body !== ctx.body ? body : undefined,
@@ -1185,22 +1193,19 @@ function createPluginEngine() {
     if (!hasProfileHooks) return [];
     const rows: ProfileRenderRow[] = [];
 
-    for (const p of activePlugins) {
-      if (
-        (!p.grantedPermissions.includes("ui") && !p.grantedPermissions.includes("render")) ||
-        !/\bonProfileRender\b/.test(p.source)
-      ) {
-        continue;
-      }
-      const genAtStart = syncGen;
+    const opGen = syncGen;
+    for (const p of hooks.profile) {
+      if (opGen !== syncGen) break;
+      if (!p.grantedPermissions.includes("ui") && !p.grantedPermissions.includes("render")) continue;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<ProfileRenderHookResult>(p.id, "onProfileRender", ctx);
         const elapsed = performance.now() - t0;
+        if (opGen !== syncGen) break;
         recordStat(p.id, elapsed, null);
         const stillAllowed =
-          isPluginActiveWithPermission(p.id, "ui", genAtStart) ||
-          isPluginActiveWithPermission(p.id, "render", genAtStart);
+          isPluginActiveWithPermission(p.id, "ui", opGen) ||
+          isPluginActiveWithPermission(p.id, "render", opGen);
         if (!res || !Array.isArray(res.rows) || !stillAllowed) continue;
         let added = 0;
         for (const row of res.rows.slice(0, 6)) {
@@ -1215,7 +1220,7 @@ function createPluginEngine() {
               label: row.label.trim().slice(0, 48),
               value: row.value.trim().slice(0, 200),
               copyValue:
-                typeof row.copyValue === "string" && row.copyValue.trim()
+                p.grantedPermissions.includes("ui") && typeof row.copyValue === "string" && row.copyValue.trim()
                   ? row.copyValue.slice(0, 512)
                   : undefined,
               pluginId: p.id,
@@ -1229,20 +1234,22 @@ function createPluginEngine() {
         }
         if (rows.length >= 12) break;
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
         await handleRuntimeStrike(p.id, msg);
       }
     }
+    if (opGen !== syncGen) return [];
     return rows;
   }
 
   async function verifyPluginCopy(pluginId: string | undefined, text: string): Promise<boolean> {
     if (!pluginId) return true;
     const p = plugins.find((item) => item.id === pluginId);
-    if (!p || !p.enabled) return false;
-    return await guardPluginDlp(p, "copyToClipboard", text);
+    if (safeMode || !p?.enabled || !p.grantedPermissions.includes("ui")) return false;
+    return guardPluginDlp(p, "copyToClipboard", text, "ui");
   }
 
   async function runLinkClick(ctx: LinkClickHookCtx): Promise<LinkClickHookResult> {
@@ -1250,19 +1257,19 @@ function createPluginEngine() {
     let currentHref = ctx.href;
     let lastToast: string | undefined;
 
-    for (const p of activePlugins) {
-      if (!p.grantedPermissions.includes("ui") || !/\bonLinkClick\b/.test(p.source)) {
-        continue;
-      }
+    const opGen = syncGen;
+    for (const p of hooks.link) {
+      if (opGen !== syncGen) break;
+      if (!p.grantedPermissions.includes("ui")) continue;
       const t0 = performance.now();
-      const genAtStart = syncGen;
       try {
         const res = await sandbox.callHook<LinkClickHookResult>(p.id, "onLinkClick", {
           ...ctx,
           href: currentHref,
         });
+        if (opGen !== syncGen) break;
         recordStat(p.id, performance.now() - t0, null);
-        if (!res || !isPluginActiveWithPermission(p.id, "ui", genAtStart)) continue;
+        if (!res || !isPluginActiveWithPermission(p.id, "ui", opGen)) continue;
         if (res.toast) lastToast = String(res.toast).slice(0, 240);
         if (res.action === "block") {
           pushActivity(p.id, "hook", "Переход по ссылке заблокирован", "onLinkClick");
@@ -1286,12 +1293,13 @@ function createPluginEngine() {
             }
           }
           const dlpSample = decodedHref === nextHref ? nextHref : `${nextHref}\n${decodedHref}`;
-          const allowed = await guardPluginDlp(p, "sendMessage", dlpSample, "ui", genAtStart);
-          if (!allowed) continue;
+          const allowed = await guardPluginDlp(p, "sendMessage", dlpSample, "ui", opGen);
+          if (!allowed || opGen !== syncGen) continue;
           currentHref = nextHref;
           pushActivity(p.id, "hook", "Ссылка переписана плагином", "onLinkClick");
         }
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
@@ -1299,6 +1307,7 @@ function createPluginEngine() {
       }
     }
 
+    if (opGen !== syncGen) return { action: "allow" };
     if (currentHref !== ctx.href) {
       return { action: "rewrite", href: currentHref, toast: lastToast };
     }
@@ -1311,30 +1320,31 @@ function createPluginEngine() {
     let lastToast: string | undefined;
 
     const opGen = syncGen;
-    for (const p of [...activePlugins]) {
-      if (!isPluginActiveWithPermission(p.id, "ui", opGen) || !/\bonCopyText\b/.test(p.source)) {
-        continue;
-      }
+    for (const p of hooks.copy) {
+      if (opGen !== syncGen) break;
+      if (!isPluginActiveWithPermission(p.id, "ui", opGen)) continue;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<CopyTextHookResult>(p.id, "onCopyText", {
           ...ctx,
           text: currentText,
         });
+        if (opGen !== syncGen) break;
         recordStat(p.id, performance.now() - t0, null);
         if (!res || !isPluginActiveWithPermission(p.id, "ui", opGen)) continue;
-        if (res.toast) lastToast = res.toast;
+        if (typeof res.toast === "string") lastToast = res.toast.slice(0, 240);
         if (res.action === "block") {
           pushActivity(p.id, "hook", "Копирование отменено плагином", "onCopyText");
           return { action: "block", toast: lastToast };
         }
         if (res.action === "modify" && typeof res.text === "string" && res.text !== currentText) {
           const allowed = await guardPluginDlp(p, "copyToClipboard", res.text, "ui", opGen);
-          if (!allowed) continue;
+          if (!allowed || opGen !== syncGen) continue;
           currentText = res.text;
           pushActivity(p.id, "hook", "Изменён копируемый текст", "onCopyText");
         }
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
@@ -1358,22 +1368,23 @@ function createPluginEngine() {
     let toast: string | undefined;
 
     const opGen = syncGen;
-    for (const p of [...activePlugins]) {
-      if (!isPluginActiveWithPermission(p.id, "messages.read", opGen) || !/\bonIncomingMessage\b/.test(p.source)) {
-        continue;
-      }
+    for (const p of hooks.incoming) {
+      if (opGen !== syncGen) break;
+      if (!isPluginActiveWithPermission(p.id, "messages.read", opGen)) continue;
       const t0 = performance.now();
       try {
         const res = await sandbox.callHook<IncomingMessageHookResult>(p.id, "onIncomingMessage", ctx);
         const elapsed = performance.now() - t0;
+        if (opGen !== syncGen) break;
         recordStat(p.id, elapsed, null);
         if (!res || !isPluginActiveWithPermission(p.id, "messages.read", opGen)) continue;
-        if (res.toast) toast = res.toast;
-        if (res.hide) {
+        if (typeof res.toast === "string") toast = res.toast.slice(0, 240);
+        if (res.hide === true && p.grantedPermissions.includes("filters")) {
           hide = true;
-          reason = res.reason ?? reason;
+          if (typeof res.reason === "string" && res.reason.trim()) reason = res.reason.trim().slice(0, 160);
         }
       } catch (err) {
+        if (opGen !== syncGen) break;
         if (isSandboxDisposedError(err)) continue;
         const msg = err instanceof Error ? err.message : String(err);
         recordStat(p.id, performance.now() - t0, msg);
@@ -1383,150 +1394,115 @@ function createPluginEngine() {
     if (safeMode || syncGen !== opGen) {
       return {};
     }
+    if (hide) incomingFilters.hide(ctx, reason);
     return { hide, reason, toast };
-  }
-
-  function fnv1a32(input: string): string {
-    let h = 0x811c9dc5;
-    for (let i = 0; i < input.length; i += 1) {
-      h ^= input.charCodeAt(i);
-      h = Math.imul(h, 0x01000193);
-    }
-    return (h >>> 0).toString(36);
-  }
-
-  function renderCacheKey(msg: Message, chatKind: "user" | "group" | "channel"): string {
-    return `${renderGeneration}:${chatKind}:${msg.peerId}:${msg.id}:${msg.edited ? 1 : 0}:${msg.text.length}:${fnv1a32(msg.text)}`;
   }
 
   function getRenderDecoration(
     msg: Message,
     chatKind: "user" | "group" | "channel",
+    visible = true,
   ): RenderMessageHookResult | null {
-    void renderTick;
     if (!hasRenderHooks || msg.kind === "service") return null;
-    const key = renderCacheKey(msg, chatKind);
-    const cached = renderCache.get(key);
-    if (cached !== undefined) return cached;
-
-    if (!pendingRenderKeys.has(key)) {
-      pendingRenderKeys.add(key);
-      void computeRenderDecoration(key, renderGeneration, {
-        peerId: msg.peerId,
-        messageId: msg.id,
-        chatKind,
-        text: msg.text,
-        outgoing: msg.outgoing,
-        kind: msg.kind,
-        senderName: msg.senderName,
-      });
-    }
-    return null;
+    const ctx: RenderMessageHookCtx = {
+      peerId: msg.peerId,
+      messageId: msg.id,
+      chatKind,
+      text: msg.text,
+      outgoing: msg.outgoing,
+      kind: msg.kind,
+      senderName: msg.senderName,
+    };
+    // Both lookups inspect the same message revision. Hash long bodies only once.
+    const key = messageKey(ctx);
+    const rendered = renderQueue?.get(ctx, visible, key) ?? null;
+    return hasIncomingFilters ? incomingFilters.apply(ctx, rendered, key) : rendered;
   }
 
   async function computeRenderDecoration(
-    key: string,
     gen: number,
     ctx: RenderMessageHookCtx,
-  ): Promise<void> {
-    try {
-      const badges: NonNullable<RenderMessageHookResult["badges"]> = [];
-      let hidden = false;
-      let hideReason: string | undefined;
+  ): Promise<RenderMessageHookResult | null> {
+    const badges: NonNullable<RenderMessageHookResult["badges"]> = [];
+    let hidden = false;
+    let hideReason: string | undefined;
 
-      for (const p of activePlugins) {
-        const builtinAyu = isBuiltinAyuFilter(p);
-        if (!builtinAyu && (
-          !p.grantedPermissions.includes("messages.read") ||
-          (!p.grantedPermissions.includes("render") && !p.grantedPermissions.includes("filters")) ||
-          !/\bonRenderMessage\b/.test(p.source)
-        )) {
-          continue;
+    for (const p of hooks.render) {
+      const builtinAyu = isBuiltinAyuFilter(p);
+      if (gen !== syncGen) return null;
+      const t0 = performance.now();
+      try {
+        let res: RenderMessageHookResult | null;
+        if (builtinAyu) {
+          if (!ayuFilterActive || ctx.outgoing || (ctx.chatKind === "user" && !ayuFilterConfig(p).includePrivate)) continue;
+          const pattern = await ayuFilter.match(ctx.text ?? "");
+          res = pattern === null ? null : { hidden: true, hideReason: `Скрыто фильтром: ${pattern}` };
+        } else {
+          res = await sandbox.callHook<RenderMessageHookResult>(p.id, "onRenderMessage", ctx);
         }
-        if (gen !== renderGeneration) return;
-        const t0 = performance.now();
-        try {
-          let res: RenderMessageHookResult | null;
-          if (builtinAyu) {
-            if (!ayuFilterActive || ctx.outgoing || (ctx.chatKind === "user" && !ayuFilterConfig(p).includePrivate)) continue;
-            const pattern = await ayuFilter.match(ctx.text ?? "");
-            res = pattern === null ? null : { hidden: true, hideReason: `Скрыто фильтром: ${pattern}` };
-          } else {
-            res = await sandbox.callHook<RenderMessageHookResult>(p.id, "onRenderMessage", ctx);
-          }
-          recordStat(p.id, performance.now() - t0, null);
-          if (gen !== renderGeneration) return;
-          if (!res) continue;
-          if (Array.isArray(res.badges) && p.grantedPermissions.includes("render")) {
-            for (const b of res.badges.slice(0, 3)) {
-              if (b && typeof b.label === "string" && b.label.trim()) {
-                badges.push({ label: b.label.trim().slice(0, 24), tone: b.tone });
-              }
+        if (gen !== syncGen) return null;
+        recordStat(p.id, performance.now() - t0, null);
+        if (!res) continue;
+        if (Array.isArray(res.badges) && p.grantedPermissions.includes("render")) {
+          for (const b of res.badges.slice(0, 3)) {
+            if (b && typeof b.label === "string" && b.label.trim()) {
+              badges.push({ label: b.label.trim().slice(0, 24), tone: b.tone });
             }
           }
-          if (res.hidden && p.grantedPermissions.includes("filters")) {
-            hidden = true;
-            if (typeof res.hideReason === "string" && res.hideReason.trim()) {
-              hideReason = res.hideReason.trim().slice(0, 160);
-            }
-          }
-        } catch (err) {
-          if (isSandboxDisposedError(err) || gen !== renderGeneration) return;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          recordStat(p.id, performance.now() - t0, errMsg);
-          await handleRuntimeStrike(p.id, errMsg);
         }
+        if (res.hidden && p.grantedPermissions.includes("filters")) {
+          hidden = true;
+          if (typeof res.hideReason === "string" && res.hideReason.trim()) {
+            hideReason = res.hideReason.trim().slice(0, 160);
+          }
+        }
+      } catch (err) {
+        if (isSandboxDisposedError(err) || gen !== syncGen) return null;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        recordStat(p.id, performance.now() - t0, errMsg);
+        await handleRuntimeStrike(p.id, errMsg);
       }
-
-      if (gen !== renderGeneration) return;
-      if (renderCache.size >= MAX_RENDER_CACHE) {
-        const oldest = renderCache.keys().next().value;
-        if (oldest !== undefined) renderCache.delete(oldest);
-      }
-      renderCache.set(key, {
-        badges: badges.length > 0 ? badges : undefined,
-        hidden: hidden || undefined,
-        hideReason,
-      });
-      renderTick += 1;
-    } finally {
-      if (gen === renderGeneration) pendingRenderKeys.delete(key);
     }
+
+    if (gen !== syncGen) return null;
+    return { badges: badges.length > 0 ? badges : undefined, hidden: hidden || undefined, hideReason };
   }
 
-  function getMenuItems(location: PluginMenuLocation): PluginMenuRegistration[] {
-    if (!hasActivePlugins) return [];
-    const allowedIds = new Set(
-      activePlugins.filter((p) => p.grantedPermissions.includes("menus")).map((p) => p.id),
+  function getMenuItems(location: PluginMenuLocation, context?: PluginMenuContext): PluginMenuRegistration[] {
+    if (!hasActivePlugins || !registeredMenus.length) return [];
+    return registeredMenus.filter((m) =>
+      m.location === location && hooks.byId.get(m.pluginId)?.grantedPermissions.includes("menus") &&
+      (!context || matchesMenuContext(m.when, context)),
     );
-    return registeredMenus.filter((m) => m.location === location && allowedIds.has(m.pluginId));
   }
 
   async function sanitizeActionResult(
     p: PluginRecord,
     res: PluginMenuActionResult | null,
+    generation: number,
+    hook: "onMenuAction" | "onSettingButton",
   ): Promise<PluginMenuActionResult | null> {
-    if (!res) return null;
-    const out: PluginMenuActionResult = { ...res };
-    if (typeof out.insertDraft === "string" && out.insertDraft.length > 0) {
+    if (!res || typeof res !== "object") return null;
+    const valid = () => isPluginActiveWithPermission(p.id, hook === "onMenuAction" ? "menus" : undefined, generation);
+    if (!valid()) return null;
+    const out: PluginMenuActionResult = {};
+    if (typeof res.toast === "string" && res.toast.trim()) out.toast = res.toast.trim().slice(0, 240);
+    if (typeof res.insertDraft === "string" && hook === "onMenuAction") {
       if (!p.grantedPermissions.includes("messages.send")) {
-        delete out.insertDraft;
-        pushActivity(p.id, "sandbox", "insertDraft требует разрешения messages.send", "onMenuAction");
-      } else {
-        const ok = await guardPluginDlp(p, "insertDraft", out.insertDraft, "messages.send");
-        if (!ok) delete out.insertDraft;
+        pushActivity(p.id, "sandbox", "insertDraft требует разрешения messages.send", hook);
+      } else if (await guardPluginDlp(p, "insertDraft", res.insertDraft, "messages.send", generation)) {
+        out.insertDraft = res.insertDraft;
       }
     }
-    if (typeof out.copyText === "string" && out.copyText.length > 0) {
+    if (!valid()) return null;
+    if (typeof res.copyText === "string" && res.copyText.length > 0) {
       if (!p.grantedPermissions.includes("ui")) {
-        delete out.copyText;
-        pushActivity(p.id, "sandbox", "copyText требует разрешения ui", "onMenuAction");
-      } else {
-        const ok = await guardPluginDlp(p, "copyToClipboard", out.copyText, "ui");
-        if (!ok) delete out.copyText;
+        pushActivity(p.id, "sandbox", "copyText требует разрешения ui", hook);
+      } else if (await guardPluginDlp(p, "copyToClipboard", res.copyText, "ui", generation)) {
+        out.copyText = res.copyText;
       }
     }
-    return out;
+    return valid() ? out : null;
   }
 
   async function invokeMenuItem(
@@ -1534,30 +1510,44 @@ function createPluginEngine() {
     menuId: string,
     ctx: PluginMenuActionCtx,
   ): Promise<PluginMenuActionResult | null> {
-    const p = activePlugins.find((item) => item.id === pluginId);
+    const p = hooks.byId.get(pluginId);
     if (!p || !p.grantedPermissions.includes("menus")) return null;
-    const scopedCtx: PluginMenuActionCtx = p.grantedPermissions.includes("messages.read")
-      ? ctx
-      : {
-          peerId: ctx.peerId,
-          messageId: ctx.messageId,
-          chatKind: ctx.chatKind,
-          slot: ctx.slot,
-        };
+    const location = ctx.location ?? (ctx.messageId !== undefined ? "message" : ctx.peerId !== undefined ? "chat_header" : "drawer");
+    const item = registeredMenus.find((m) => m.pluginId === pluginId && m.id === menuId && m.location === location);
+    if (!item || !matchesMenuContext(item.when, {
+      chatKind: ctx.chatKind, kind: ctx.kind, outgoing: ctx.outgoing, hasText: Boolean(ctx.text?.trim()),
+    })) return null;
+    const scopedCtx: PluginMenuActionCtx = { location, slot: ctx.slot };
+    if (location !== "drawer") {
+      scopedCtx.peerId = ctx.peerId;
+      scopedCtx.chatKind = ctx.chatKind;
+    }
+    if (location === "message") {
+      scopedCtx.messageId = ctx.messageId;
+      if (p.grantedPermissions.includes("messages.read")) {
+        scopedCtx.text = ctx.text;
+        scopedCtx.senderName = ctx.senderName;
+        scopedCtx.outgoing = ctx.outgoing;
+        scopedCtx.kind = ctx.kind;
+      }
+    }
     const genAtStart = syncGen;
     const t0 = performance.now();
     try {
-      const res = await sandbox.callHook<PluginMenuActionResult>(pluginId, "onMenuAction", menuId, scopedCtx);
+      const res = item.hostAction === "copySingleLine"
+        ? { copyText: ctx.text?.trim().replace(/\s+/g, " ") }
+        : await sandbox.callHook<PluginMenuActionResult>(pluginId, "onMenuAction", menuId, scopedCtx);
       const elapsed = performance.now() - t0;
+      if (genAtStart !== syncGen) return null;
       recordStat(pluginId, elapsed, null);
       if (!isPluginActiveWithPermission(pluginId, "menus", genAtStart)) {
         pushActivity(pluginId, "sandbox", `Действие меню отклонено (права изменены): ${menuId}`, "onMenuAction", { decision: "deny", durationMs: elapsed });
         return null;
       }
       pushActivity(pluginId, "hook", `Действие меню: ${menuId}`, "onMenuAction", { decision: "allow", durationMs: elapsed });
-      return await sanitizeActionResult(p, res);
+      return await sanitizeActionResult(p, res, genAtStart, "onMenuAction");
     } catch (err) {
-      if (isSandboxDisposedError(err)) return null;
+      if (isSandboxDisposedError(err) || syncGen !== genAtStart) return null;
       const msg = err instanceof Error ? err.message : String(err);
       recordStat(pluginId, performance.now() - t0, msg);
       await handleRuntimeStrike(pluginId, msg);
@@ -1565,39 +1555,46 @@ function createPluginEngine() {
     }
   }
 
-  async function getPluginSettingsSchema(id: string): Promise<PluginSettingItem[]> {
-    if (safeMode) return [];
+  async function loadPluginSettingsSchema(id: string): Promise<PluginSettingsSchemaResult> {
+    if (safeMode) return { ok: true, items: [] };
     const record = plugins.find((p) => p.id === id);
-    if (!record) return [];
-    if (isBuiltinAyuFilter(record)) return AYU_FILTER_SETTINGS;
+    if (!record) return { ok: false, error: "Плагин не найден." };
+    if (isBuiltinAyuFilter(record)) return { ok: true, items: AYU_FILTER_SETTINGS };
+    const generation = syncGen;
     const violation = await checkPluginPolicy(record);
-    if (violation) return [];
-    // If plugin is active in sandbox, call it directly; otherwise use a temporary read-only inspect host.
-    if (record.enabled) {
-      try {
-        const items = await sandbox.callHook<PluginSettingItem[]>(id, "createSettings");
-        return Array.isArray(items) ? items : [];
-      } catch {
-        return [];
-      }
-    }
-    const tempHost = new PluginSandboxHost();
+    if (generation !== syncGen) return { ok: true, items: [], stale: true };
+    if (violation) return { ok: false, error: violation };
+    const host = record.enabled ? sandbox : new PluginSandboxHost();
     try {
-      await tempHost.syncPlugins([
-        {
+      if (host !== sandbox) {
+        inspectors.add(host);
+        const syncRes = await host.syncPlugins([{
           id: record.id,
           source: record.source,
           grantedPermissions: toPermissions(record.grantedPermissions),
           settings: JSON.parse(JSON.stringify(record.settings ?? {})) as Record<string, unknown>,
-        },
-      ]);
-      const items = await tempHost.callHook<PluginSettingItem[]>(id, "createSettings");
-      return Array.isArray(items) ? items : [];
-    } catch {
-      return [];
+        }]);
+        if (generation !== syncGen) return { ok: true, items: [], stale: true };
+        const syncErr = syncRes.errors.find((entry) => entry.id === record.id);
+        if (syncErr) {
+          return { ok: false, error: syncErr.error || "Не удалось запустить песочницу плагина." };
+        }
+      }
+      const items = await host.callHook(id, "createSettings");
+      if (generation !== syncGen) return { ok: true, items: [], stale: true };
+      return { ok: true, items: normalizeSettingsSchema(items) };
+    } catch (err) {
+      if (generation !== syncGen) return { ok: true, items: [], stale: true };
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: message || "Не удалось загрузить настройки плагина." };
     } finally {
-      tempHost.dispose();
+      if (inspectors.delete(host)) host.dispose();
     }
+  }
+
+  async function getPluginSettingsSchema(id: string): Promise<PluginSettingItem[]> {
+    const result = await loadPluginSettingsSchema(id);
+    return result.ok ? result.items : [];
   }
 
   async function invokeSettingButton(id: string, buttonId: string): Promise<PluginMenuActionResult | null> {
@@ -1608,9 +1605,9 @@ function createPluginEngine() {
     try {
       const res = await sandbox.callHook<PluginMenuActionResult>(id, "onSettingButton", buttonId);
       const elapsed = performance.now() - t0;
+      if (genAtStart !== syncGen) return null;
       recordStat(id, elapsed, null);
       const stillActive =
-        syncGen === genAtStart &&
         !safeMode &&
         plugins.some((item) => item.id === id && item.enabled);
       if (!stillActive) {
@@ -1618,9 +1615,9 @@ function createPluginEngine() {
         return null;
       }
       pushActivity(id, "hook", `Кнопка настроек: ${buttonId}`, "onSettingButton", { decision: "allow", durationMs: elapsed });
-      return await sanitizeActionResult(p, res);
+      return await sanitizeActionResult(p, res, genAtStart, "onSettingButton");
     } catch (err) {
-      if (isSandboxDisposedError(err)) return null;
+      if (isSandboxDisposedError(err) || genAtStart !== syncGen) return null;
       const msg = err instanceof Error ? err.message : String(err);
       recordStat(id, performance.now() - t0, msg);
       await handleRuntimeStrike(id, msg);
@@ -1665,6 +1662,11 @@ function createPluginEngine() {
     get hasRenderHooks() {
       return hasRenderHooks;
     },
+    // Aggregate SQL queries cannot reproduce client-side message filters.
+    // Presentation-only hooks (e.g. badges) must not disable the calendar.
+    get hasMessageFilters() {
+      return hasIncomingFilters || hooks.render.some(p => p.grantedPermissions.includes("filters"));
+    },
     get hasComposerHooks() {
       return hasComposerHooks;
     },
@@ -1697,6 +1699,7 @@ function createPluginEngine() {
     toggle,
     setPinned,
     setGrants,
+    setPermission,
     resetAllPermissions,
     setSetting,
     resetSettings,
@@ -1719,6 +1722,7 @@ function createPluginEngine() {
     getRenderDecoration,
     getMenuItems,
     invokeMenuItem,
+    loadPluginSettingsSchema,
     getPluginSettingsSchema,
     invokeSettingButton,
   };

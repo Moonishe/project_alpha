@@ -754,6 +754,36 @@ function isHostInList(host: string, list: readonly string[] | ReadonlySet<string
 // Public Link Guard API
 // ---------------------------------------------------------------------------
 
+function preservesCanonicalTarget(originalHref: string, cleanedHref: string): boolean {
+  try {
+    const original = new URL(originalHref);
+    const cleaned = new URL(cleanedHref);
+    return (
+      original.protocol === cleaned.protocol &&
+      original.hostname === cleaned.hostname &&
+      original.port === cleaned.port &&
+      original.pathname === cleaned.pathname &&
+      original.username === cleaned.username &&
+      original.password === cleaned.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Keep the checked target intact when removing tracking parameters. */
+export function assessLinkForOpen(
+  request: LinkOpenRequest,
+  opts: LinkGuardOptions,
+  clean: (href: string) => string,
+): LinkDecision {
+  const original = assessWebLink(request, opts);
+  if (original.kind === "reject") return original;
+  const href = clean(original.href);
+  if (href === original.href || !preservesCanonicalTarget(original.href, href)) return original;
+  return assessWebLink({ href, label: request.label }, opts);
+}
+
 export function assessWebLink(
   request: LinkOpenRequest,
   opts?: LinkGuardOptions,

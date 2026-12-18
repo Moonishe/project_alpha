@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { fetchProfiles } = vi.hoisted(() => ({ fetchProfiles: vi.fn() }));
-vi.mock("@tauri-apps/plugin-http", () => ({ fetch: fetchProfiles }));
+vi.mock("../publicAssets", () => ({
+  fetchExteraProfilesText: fetchProfiles,
+  fetchTrackingFilterText: vi.fn(),
+}));
 vi.mock("../assets/project-alpha-roles.json", () => ({
   default: { users: [101, 102, 103], supporters: [102, 103], admins: [103] },
 }));
@@ -27,19 +30,17 @@ describe("Client badges", () => {
   });
 
   it("loads the public supporter directory once with no peer-specific request", async () => {
-    fetchProfiles.mockResolvedValue(new Response(JSON.stringify([
+    fetchProfiles.mockResolvedValue(JSON.stringify([
       { id: 102, type: "USER", status: "SUPPORTER" },
       { id: 300, type: "USER", status: "DEVELOPER" },
       { id: 301, type: "CHAT", status: "SUPPORTER" },
       { id: 302, type: "USER", status: "DEFAULT" },
       { id: 303, type: "USER", status: "SUPPORTER", deleted: true },
-    ])));
+    ]));
     const { badgesForPeer, refreshExteraBadges } = await import("../badgeDirectory.svelte");
 
     await Promise.all([refreshExteraBadges(), refreshExteraBadges()]);
-    expect(fetchProfiles).toHaveBeenCalledExactlyOnceWith(
-      "https://api.exteragram.app/api/v1/profiles", expect.objectContaining({ credentials: "omit" }),
-    );
+    expect(fetchProfiles).toHaveBeenCalledExactlyOnceWith();
     expect(badgesForPeer(102)).toEqual(["project_alpha-supporter", "extera-supporter"]);
     expect(badgesForPeer(300)).toEqual(["extera-developer"]);
     expect(badgesForPeer(301)).toEqual([]);

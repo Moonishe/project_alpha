@@ -13,9 +13,19 @@ online: boolean, };
 
 export type AccountPrivacyProfile = { ghostRead: boolean, ghostTyping: boolean, ghostOnline: boolean, markReadAfterSend: boolean, saveDeleted: boolean, saveTtl: boolean, cacheRemovedChats: boolean, spoilerChatIds: Array<number>, };
 
+export type ActivityFilters = { channelAds: boolean, keywords: string, presetIds: Array<string>, customRules: Array<string>, };
+
 export type AddLocalChannelResult = { channel: LocalChannelRow, softWarning: boolean, };
 
+export type AiComposeMode = { "kind": "proofread" } | { "kind": "tone", "value": string } | { "kind": "emojify" } | { "kind": "translate", "value": string };
+
+export type AiTextResult = { text: string, entities: Array<Entity>, };
+
 export type AppSettings = {
+/**
+ * Process-local order of successful saves, for out-of-order IPC replies.
+ */
+revision?: number,
 /**
  * Read messages without sending read receipts to Telegram.
  */
@@ -84,6 +94,10 @@ shredBeforeDelete: boolean,
  * keeps every account fully live so all of them ring from the tray.
  */
 lazyAccounts: boolean,
+/**
+ * Mute newly discovered chats on Telegram after the first complete dialog sync.
+ */
+autoMuteNewChats: boolean,
 /**
  * Show seconds in message timestamps.
  */
@@ -185,7 +199,11 @@ mediaRouteMode: string,
 /**
  * Proxy ID used when `media_route_mode == "proxy"`.
  */
-mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, translationDeeplKey: string, llmProvider: string, llmBaseUrl: string, llmModel: string, llmApiKeys: string, llmSystemPrompt: string, llmTemperatureTenths: number, autoTranslateChats: Array<number>, autoTranslateChatsBySlot: { [key in string]: Array<number> }, spoilerChatsBySlot: { [key in string]: Array<number> }, disableLinkPreviews: boolean, askBeforeSendingSticker: boolean, askBeforeSendingGif: boolean, voiceNoiseSuppression: boolean, voiceEchoCancellation: boolean, voiceAutoGain: boolean, voiceBitrateKbps: number, streamerMode: boolean, ghostReadOnReply: boolean, ghostReadOnReact: boolean, ghostReadOnVoice: boolean, ghostStories: boolean, };
+mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, translationDeeplKey: string, llmProvider: string, llmBaseUrl: string, llmModel: string, llmApiKeys: string, llmSystemPrompt: string,
+/**
+ * Explicit consent to send drafts to the configured LLM. Never implied by translation settings.
+ */
+aiComposeEnabled: boolean, llmTemperatureTenths: number, autoTranslateChats: Array<number>, autoTranslateChatsBySlot: { [key in string]: Array<number> }, spoilerChatsBySlot: { [key in string]: Array<number> }, disableLinkPreviews: boolean, askBeforeSendingSticker: boolean, askBeforeSendingGif: boolean, voiceNoiseSuppression: boolean, voiceEchoCancellation: boolean, voiceAutoGain: boolean, voiceBitrateKbps: number, streamerMode: boolean, ghostReadOnReply: boolean, ghostReadOnReact: boolean, ghostReadOnVoice: boolean, ghostStories: boolean, };
 
 /**
  * Approximate user activity inferred from local messages, read receipts, and
@@ -200,7 +218,17 @@ export type BirthdayEntry = { peerId: number, name: string, photoId: string | nu
 
 export type BotCallbackAnswer = { message: string | null, alert: boolean, url: string | null, };
 
+export type CacheBreakdown = { totalBytes: number, photosBytes: number, videosBytes: number, audioBytes: number, stickersBytes: number, documentsBytes: number, avatarsBytes: number, dbBytes: number, antiDeleteBytes: number, };
+
+/**
+ * Only redownloadable categories are representable in a clear request.
+ * SQLite and anti-delete retention deliberately have no enum variant.
+ */
+export type CacheCategory = "photos" | "videos" | "audio" | "stickers" | "documents" | "avatars";
+
 export type ChannelStatus = { joined: boolean, canPost: boolean, isPublic: boolean, username: string | null, isLocal: boolean, };
+
+export type ChatActivityDay = { date: string, count: number, messageId: number, topicId?: number, };
 
 export type CleanerProgress = { peerId: number, scanned: number, deleted: number, total: number, done: boolean, cancelled: boolean, error: string | null, };
 
@@ -320,7 +348,7 @@ export type Entity = {
  */
 kind: string, offset: number, length: number,
 /**
- * Target of a "textUrl", or the user ID of a "mentionName".
+ * URL, mention user ID, custom emoji document ID, or fenced-code language (pre).
  */
 target?: string, };
 
@@ -357,10 +385,10 @@ export type ForumTopicsPage = { topics: Array<ForumTopic>, deletedIds: Array<num
 
 /**
  * Outcome of a forward. `rows` are the messages that landed; `skipped` counts
- * messages that could not be reproduced on the copy-resend path (polls,
- * service messages, TTL media) OR remained unforwarded after a mid-batch
- * chunk error (in which case `partial_error` carries the reason and
- * `forwarded_source_ids` lists only the IDs confirmed forwarded).
+ * messages a cross-account copy could not reproduce (polls, service messages,
+ * TTL media) or messages left after a partial mid-batch error (in which case
+ * `partial_error` carries the reason and `forwarded_source_ids` lists only
+ * the IDs confirmed forwarded).
  */
 export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwardedSourceIds: Array<number>, partialError?: string | null, };
 
@@ -381,6 +409,14 @@ export type GithubLookupResult = { kind: string, title: string, subtitle: string
  */
 export type GroupMemberRow = { id: number, username: string | null, firstName: string, lastName: string, isBot: boolean, isSelf: boolean, };
 
+export type HistoryPage = { messages: Array<MessageRow>, serverHeadId: number | null, nextBeforeId: number | null, };
+
+export type InlineBotPage = { queryId: string, nextOffset: string | null, gallery: boolean, switchPm: InlineBotSwitch | null, switchWebview: InlineBotSwitch | null, results: Array<InlineBotResult>, };
+
+export type InlineBotResult = { id: string, kind: string, title: string, description: string, url: string | null, hasThumb: boolean, animated: boolean, width: number, height: number, };
+
+export type InlineBotSwitch = { text: string, value: string, };
+
 /**
  * One inline keyboard button under a bot message.
  */
@@ -394,6 +430,12 @@ kind: string, data?: string | null, };
  * A contact's last recorded online status (AyuMode last-seen tracker).
  */
 export type LastSeen = { kind: string, at: number, };
+
+export type LinkPreviewOptions = { url: string, disabled: boolean, aboveText: boolean,
+/**
+ * "auto", "large", or "small". Unknown values fail before sending.
+ */
+mediaSize: string, };
 
 export type LinkedDiscussion = { id: number, title: string, photoId: string | null, };
 
@@ -418,6 +460,12 @@ export type Me = { id: number, name: string, username: string | null, phone: str
 photoId: string | null, };
 
 export type MediaCount = { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif", count: number, };
+
+/**
+ * Metadata of the attachment before an edit. Preserved media paths remain
+ * governed by anti-delete retention; revision metadata never owns files.
+ */
+export type MediaRevision = { kind: string, fileName: string, fileSize: number, imageW: number, imageH: number, duration: number, spoiler: boolean, };
 
 export type MessageDetailsExport = { schemaVersion: number, peerId: string, messageId: number, senderId: string | null, sentAt: number, forwardedFromSentAt: number | null, deletionObservedAt: number | null, serverEditedAt: number | null, forwards: number | null, views: number | null, media: MessageMediaDetailsExport | null, };
 
@@ -499,7 +547,7 @@ poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?:
 /**
  * Inline bot keyboard rows attached to the message, stored as reply_markup_json.
  */
-inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, };
+inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, service?: ServiceAction | null, mediaSpoiler?: boolean, };
 
 export type MessageTechnicalDetails = { peerId: string, messageId: number, serverEditedAt: number | null, views: number | null, forwards: number | null, mimeType: string | null, dcId: number | null, stickerSetId: string | null, width: number | null, height: number | null, durationSeconds: number | null, sizeBytes: number | null, codec: string | null, bitrate: number | null, encoder: string | null, mediaKind: string, pollSummary: string | null, serviceDetail: string | null, cachedFileAvailable: boolean, };
 
@@ -542,7 +590,7 @@ linkedDiscussion?: LinkedDiscussion,
 /**
  * Identifiers and selected Telegram flags for the technical profile view.
  */
-technical?: PeerTechnicalInfo, };
+technical?: PeerTechnicalInfo, showcase?: ProfileShowcase, };
 
 /**
  * How a chat is presented: enough to draw its row in the list.
@@ -616,15 +664,57 @@ kind: "online" | "offline" | "recently" | "week" | "month" | "hidden",
  */
 at: number, };
 
+export type ProfileChannel = { id: number, title: string, photoId: string | null, };
+
+export type ProfileCommonGroup = { id: number, title: string, photoId: string | null, };
+
+export type ProfileCommonGroupsPage = { groups: Array<ProfileCommonGroup>, nextMaxId: number | null, };
+
+export type ProfileGift = { key: string, title: string, number: number | null, artwork: string | null, animation: string | null, pattern: string | null, patternAnimation: string | null, patternColor: string | null, textColor: string | null, modelRarity: ProfileRarity | null, symbolRarity: ProfileRarity | null, backdropRarity: ProfileRarity | null, issued: number | null, supply: number | null, date: number, pinned: boolean, model: string | null, symbol: string | null, backdrop: string | null, center: string | null, edge: string | null, sender: string | null, senderId: number | null, anonymous: boolean, stars: string | null, slug: string | null, };
+
+export type ProfileGiftCollection = { id: number, title: string, count: number, icon: string | null, animation: string | null, };
+
+export type ProfileGiftPage = { gifts: Array<ProfileGift>, total: number, nextOffset: string | null, };
+
+export type ProfileMusicPage = { tracks: Array<ProfileTrack>, total: number, nextOffset: number | null, };
+
+export type ProfilePhoto = { id: string, date: number | null, };
+
+export type ProfilePhotoPage = { photos: Array<ProfilePhoto>, total: number, nextCursor: number | null, };
+
+export type ProfileRarity = { "permille": number } | "uncommon" | "rare" | "epic" | "legendary";
+
+export type ProfileShowcase = { music: ProfileTrack | null, giftCount: number, channel: ProfileChannel | null, accent: string | null, darkAccent: string | null, };
+
+export type ProfileTrack = { id: string, title: string, artist: string | null, duration: number, cover: string | null, position: number, };
+
 export type ProxyEntry = { id: string, label: string, kind: ProxyKind, host: string, port: number, username: string, password: string,
 /**
  * MTProto hex/base64 secret, WebProxy secret, VLESS UUID, or Hysteria2 auth password.
  */
 secret: string, sni: string, transport: string, path: string, wsHost: string, security: string, alpn: string, insecure: boolean, flow: string, subscriptionId: string | null, enabled: boolean, lastPingMs: number | null, lastCheckedAt: number | null, };
 
+export type ProxyHealth = { proxyId: string, latencyMs: number | null, status: ProxyHealthStatus,
+/**
+ * Unix seconds, matching ProxyEntry.last_checked_at.
+ */
+checkedAt: number, };
+
+export type ProxyHealthStatus = "online" | "offline";
+
 export type ProxyKind = "socks5" | "mtproto" | "webProxy" | "tgWsProxy" | "vless" | "hysteria2";
 
 export type ProxySubscription = { id: string, name: string, url: string, userAgent: string, sendHwid: boolean, autoUpdateHours: number, lastUpdatedAt: number | null, lastError: string, uploadBytes: number | null, downloadBytes: number | null, totalBytes: number | null, expireAt: number | null, nodeCount: number, };
+
+export type PublicActivity = { provider: PublicActivityProvider, username: string, total: number | null, days: Array<PublicActivityDay>, week: PublicActivityWeek | null, };
+
+export type PublicActivityDay = { date: string, level: number, value: number | null, };
+
+export type PublicActivityLanguage = { name: string, percent: number, };
+
+export type PublicActivityProvider = "github" | "wakatime";
+
+export type PublicActivityWeek = { totalSeconds: number | null, languages: Array<PublicActivityLanguage>, };
 
 /**
  * Compact reply/quote preview for a message in the local cache: carries only
@@ -672,7 +762,7 @@ export type RepliesPage = { rows: Array<MessageRow>, total: number, nextOffsetId
  * edit history). `date` is the message's own date at that version;
  * `savedAt` is when the edit was observed locally.
  */
-export type Revision = { text: string, entities: Array<Entity>, date: number, savedAt: number, };
+export type Revision = { text: string, entities: Array<Entity>, date: number, savedAt: number, media?: MediaRevision | null, };
 
 export type RichBlockStyle = "paragraph" | "heading" | "quote" | "code";
 
@@ -686,9 +776,9 @@ export type RichMessageBlock = { "kind": "text", style: RichBlockStyle, content:
 
 export type RoundVideoReport = { platform: string, confidence: string, majorBrand: string | null, encoder: string | null, fileName: string, fileSize: number, note: string, };
 
-export type RoundWindowCommand = { command: string, value: number | null, sessionId?: string | null, slot?: string | null, };
+export type RoundWindowCommand = { command: string, value: number | null, sessionId: string | null, slot: string | null, };
 
-export type RoundWindowSession = { sessionId?: string | null, peerId: number, messageId: number, slot: string | null, src: string, title: string, playing: boolean, muted: boolean, positionSec: number, durationSec: number, playbackRate: number, scale: number, };
+export type RoundWindowSession = { sessionId: string | null, peerId: number, messageId: number, slot: string | null, src: string, title: string, playing: boolean, muted: boolean, volume: number, positionSec: number, durationSec: number, playbackRate: number, scale: number, };
 
 export type ScamRegistryEntry = { userId: string, sourceId: string, evidenceUrl: string, expiresAt: number, };
 
@@ -697,6 +787,11 @@ export type ScamRegistryMatch = { userId: string, sourceId: string, evidenceUrl:
 export type ScamRegistryStatus = { entryCount: number, updatedAt: number | null, };
 
 export type SecurityStatus = { hasPin: boolean, hasPanicPin: boolean, revealed: boolean, hiddenSlots: Array<string>, safeSlot: string | null, autoHideTimeoutSec: number, hideNotifications: boolean, hideSettingsWhenMasked: boolean, };
+
+/**
+ * Presentation data derived from the Telegram action, never from localized text.
+ */
+export type ServiceAction = { "kind": "call", video: boolean, } | { "kind": "photo_changed" } | { "kind": "photo_removed" } | { "kind": "gift", title: string, days: number | null, stars: number | null, } | { "kind": "pin" } | { "kind": "boost", boosts: number, } | { "kind": "topic_created", title: string, } | { "kind": "join" } | { "kind": "leave" };
 
 /**
  * Active Telegram authorization metadata for the current session.
@@ -745,7 +840,7 @@ hiddenByBlockList?: boolean,
 /**
  * True when Telegram marked the incoming message as silent (#042).
  */
-silent?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, } | { "type": "connection", online: boolean, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, } | { "type": "resyncRequired" } | { "type": "unreadMark", peerId: number, unreadMark: boolean, } | { "type": "dialogArchived", peerId: number, archived: boolean, } | { "type": "dialogMuted", peerId: number, muted: boolean, } | { "type": "foldersChanged" } | { "type": "draft", peerId: number, topicId?: number, text: string, date: number, replyToId?: number, };
+silent?: boolean, archived?: boolean, muted?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, keepLocally?: boolean, } | { "type": "connection", online: boolean, } | { "type": "proxyHealth", proxyId: string, latencyMs: number | null, status: ProxyHealthStatus, checkedAt: number, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, } | { "type": "resyncRequired" } | { "type": "unreadMark", peerId: number, unreadMark: boolean, } | { "type": "dialogArchived", peerId: number, archived: boolean, } | { "type": "dialogMuted", peerId: number, muted: boolean, } | { "type": "foldersChanged" } | { "type": "draft", peerId: number, topicId?: number, text: string, date: number, replyToId?: number, };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

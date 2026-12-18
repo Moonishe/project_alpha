@@ -30,3 +30,15 @@ export function acceptEphemeralEvent(slot: string, event: EphemeralEvent): void 
 export function ephemeralFor(slot: string, peerId: number, topicId: number | null) {
   return visibleEphemeral(entries.get(slot) ?? [], peerId, topicId, performance.now());
 }
+
+/** Remove account-local ephemeral message text and its expiry timer on logout/wipe. */
+export function clearEphemeralSlot(slot: string): void {
+  if (!slot) return;
+  const timer = expiry.get(slot);
+  if (timer !== undefined) clearTimeout(timer);
+  expiry.delete(slot);
+  if (!entries.has(slot)) return;
+  const next = new Map(entries);
+  next.delete(slot);
+  entries = next;
+}

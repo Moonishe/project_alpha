@@ -1,21 +1,54 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
-    loadGroupMentions,
+    readGroupMentions,
+    mergeGroupMentionChanges,
     parseUsernames,
     saveGroupMentions,
     type GroupMentionsConfig,
     type MentionGroup,
   } from "./groupMentions";
   import Icon from "./Icon.svelte";
+  import Confirm from "./Confirm.svelte";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
 
   let { onclose }: { onclose: () => void } = $props();
+  const formId = $props.id();
 
   let box = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
-  let config = $state<GroupMentionsConfig>(loadGroupMentions());
+  function readGroups(): GroupMentionsConfig | null {
+    const saved = readGroupMentions();
+    if (!saved) return null;
+    // Keep every row editable even if legacy data reused an ID or the editor sentinel.
+    const taken = new Set(["__new__", ...saved.groups.map((group) => group.id)]);
+    const seen = new Set(["__new__"]);
+    for (const group of saved.groups) {
+      if (seen.has(group.id)) {
+        let suffix = 1;
+        while (taken.has(group.id + "-" + suffix)) suffix++;
+        group.id += "-" + suffix;
+        taken.add(group.id);
+      }
+      seen.add(group.id);
+    }
+    return saved;
+  }
+
+  const readError = "Не удалось прочитать группы. Откройте список заново, чтобы повторить попытку.";
+  const initial = readGroups();
+  let config = $state<GroupMentionsConfig>(initial ?? { enabled: true, groupsOnly: true, groups: [] });
+  let unreadable = $state(!initial);
+  let storageError = $state(initial ? "" : readError);
+  let discard = $state<"editor" | "modal" | null>(null);
+  let deleteTarget = $state<MentionGroup | null>(null);
+  let errorEl = $state<HTMLParagraphElement>();
+  let originalDraft = "";
 
   // Editor state for creating or editing a mention group.
   let editingId = $state<string | null>(null);
@@ -27,54 +60,92 @@
 
   const parsedPreview = $derived(parseUsernames(draftUsers));
 
+  $effect(() => {
+    if (errorEl && (formError || storageError)) errorEl.scrollIntoView?.({ block: "nearest" });
+  });
+
+  $effect(() => {
+    if (masked) {
+      discard = null;
+      deleteTarget = null;
+    }
+  });
+
+  function covered() {
+    return overlayAboveDrawerOpen(box) || Array.from(document.querySelectorAll('[role="alertdialog"]'))
+      .some(el => !el.closest('[hidden], [inert], [aria-hidden="true"]'));
+  }
+
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    box?.focus();
+    if (!covered()) box?.focus({ preventScroll: true });
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if (
+        invoker?.isConnected &&
+        (!active || active === document.body || box?.contains(active)) &&
+        !invoker.closest("[inert], [hidden]") && !covered()
+      ) {
+        invoker.focus();
+      }
     };
   });
 
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const items = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      box.focus();
+  function draftSignature() {
+    return JSON.stringify([draftTrigger, draftUsers, draftCooldown, draftEnabled]);
+  }
+
+  function requestClose(scope: "editor" | "modal" = "modal") {
+    if (editingId !== null && draftSignature() !== originalDraft) {
+      discard = scope;
       return;
     }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = active === box || !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
+    if (scope === "editor") cancelEdit();
+    else onclose();
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.key !== "Escape" && event.key !== "Tab") return;
+    if (discard || deleteTarget || covered()) return;
     if (event.key === "Escape") {
+      if (event.repeat) return;
       event.preventDefault();
-      event.stopPropagation();
       event.stopImmediatePropagation();
-      onclose();
-    } else if (event.key === "Tab") {
-      trapTab(event);
+      requestClose(editingId !== null && !masked ? "editor" : "modal");
+    } else {
+      trapFocusInContainer(event, box);
     }
   }
 
   function persist(next: GroupMentionsConfig) {
-    config = next;
-    saveGroupMentions(next);
+    if (masked) return false;
+    const latest = readGroups();
+    if (!latest) {
+      storageError = readError;
+      return false;
+    }
+    if (unreadable) {
+      // The defaults on screen never represented a successful read. Let the
+      // user review the restored settings before changing anything.
+      unreadable = false;
+      config = latest;
+      storageError = "Группы загружены. Проверьте настройки и повторите действие.";
+      return false;
+    }
+    const merged = mergeGroupMentionChanges(config, next, latest);
+    if (!merged) {
+      storageError = "Эта группа уже изменена или удалена. Откройте список заново и проверьте изменения.";
+      return false;
+    }
+    const saved = saveGroupMentions(merged);
+    if (!saved) {
+      storageError = "Не удалось сохранить изменения. Повторите попытку.";
+      return false;
+    }
+    storageError = "";
+    config = saved;
+    return true;
   }
 
   function toggleEnabled() {
@@ -85,13 +156,25 @@
     persist({ ...config, groupsOnly: !config.groupsOnly });
   }
 
+  async function focusAfterRender(groupId?: string) {
+    await tick();
+    if (!box?.isConnected || covered()) return;
+    const target = editingId !== null
+      ? box.querySelector<HTMLInputElement>(".editor input")
+      : Array.from(box.querySelectorAll<HTMLButtonElement>("[data-edit-group]"))
+          .find((button) => button.dataset.editGroup === groupId) ?? box.querySelector<HTMLButtonElement>(".add-group-btn");
+    target?.focus();
+  }
+
   function startNew() {
     editingId = "__new__";
     draftTrigger = "";
     draftUsers = "";
     draftCooldown = 30;
     draftEnabled = true;
+    originalDraft = draftSignature();
     formError = "";
+    void focusAfterRender();
   }
 
   function startEdit(group: MentionGroup) {
@@ -100,17 +183,23 @@
     draftUsers = group.usernames.map((u) => `@${u}`).join(", ");
     draftCooldown = group.cooldownSec;
     draftEnabled = group.enabled;
+    originalDraft = draftSignature();
+    void focusAfterRender();
     formError = "";
   }
 
   function cancelEdit() {
+    void focusAfterRender(editingId ?? undefined);
     editingId = null;
     formError = "";
   }
 
   function saveGroup(event: SubmitEvent) {
     event.preventDefault();
-    const trigger = draftTrigger.trim().replace(/^[@/]+/, "");
+    if (!editingId || masked || discard || deleteTarget) return;
+    formError = "";
+    storageError = "";
+    const trigger = draftTrigger.trim().replace(/^(?:[@/]\s*)+/, "");
     const usernames = parseUsernames(draftUsers);
     if (!trigger) {
       formError = "Укажите слово-триггер (например, команда или all).";
@@ -120,9 +209,11 @@
       formError = "Добавьте хотя бы один корректный @username.";
       return;
     }
-    const cooldownSec = Number.isFinite(Number(draftCooldown))
-      ? Math.max(0, Math.floor(Number(draftCooldown)))
-      : 0;
+    if (!Number.isSafeInteger(draftCooldown) || draftCooldown < 0) {
+      formError = "Укажите задержку целым числом секунд от нуля.";
+      return;
+    }
+    const cooldownSec = draftCooldown;
     const duplicate = config.groups.find(
       (g) => g.id !== editingId && g.trigger.trim().toLowerCase() === trigger.toLowerCase(),
     );
@@ -143,9 +234,9 @@
         cooldownSec,
         enabled: draftEnabled,
       };
-      persist({ ...config, groups: [...config.groups, created] });
+      if (!persist({ ...config, groups: [...config.groups, created] })) return;
     } else if (editingId) {
-      persist({
+      const saved = persist({
         ...config,
         groups: config.groups.map((g) =>
           g.id === editingId
@@ -153,9 +244,9 @@
             : g,
         ),
       });
+      if (!saved) return;
     }
-    editingId = null;
-    formError = "";
+    cancelEdit();
   }
 
   function toggleGroupItem(id: string) {
@@ -166,18 +257,23 @@
   }
 
   function removeGroup(id: string) {
-    if (editingId === id) editingId = null;
-    persist({
+    const prevIndex = config.groups.findIndex((g) => g.id === id);
+    const saved = persist({
       ...config,
       groups: config.groups.filter((g) => g.id !== id),
     });
+    if (saved) {
+      if (editingId === id) editingId = null;
+      const nextGroup = config.groups[Math.min(prevIndex, config.groups.length - 1)];
+      void focusAfterRender(nextGroup?.id);
+    }
   }
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} />
 
 <div class="gm-overlay">
-  <div class="backdrop" onclick={onclose} role="presentation"></div>
+  <div class="backdrop" onclick={() => requestClose()} role="presentation"></div>
   <div
     class="modal glass-panel-static gm-modal"
     role="dialog"
@@ -192,7 +288,7 @@
       <button
         type="button"
         class="sheet-close-btn"
-        onclick={onclose}
+        onclick={() => requestClose()}
         aria-label="Закрыть"
         use:squish={{ dragPull: true, scale: 0.94 }}
       >
@@ -201,10 +297,17 @@
     </header>
 
     <div class="gm-body">
+    {#if masked}
+      <p class="dim hint">Список упоминаний скрыт в режиме стримера</p>
+    {:else}
+    {#if editingId === null}
     <p class="dim hint">
-      Слово-триггер при отправке автоматически заменяется на список @username участников.
+      При отправке слово-триггер заменяется на @имена участников. Группы общие для всех аккаунтов.
     </p>
 
+    {#if storageError}
+      <p class="error" role="alert" bind:this={errorEl}>{storageError}</p>
+    {/if}
     <div class="toggles">
       <div class="toggle-row">
         <span class="toggle-copy">Включить групповые упоминания</span>
@@ -235,8 +338,9 @@
       </div>
     </div>
 
+    {/if}
   {#if editingId !== null}
-    <form class="editor" onsubmit={saveGroup}>
+    <form id={formId} class="editor" novalidate onsubmit={saveGroup}>
       <label class="field">
         <span>Команда / слово-триггер</span>
         <input
@@ -284,24 +388,15 @@
         </div>
       </div>
 
-      {#if formError}
-        <p class="error" role="alert">{formError}</p>
+      {#if formError || storageError}
+        <p class="error" role="alert" bind:this={errorEl}>{formError || storageError}</p>
       {/if}
 
-      <div class="editor-actions">
-        <button
-          type="button"
-          class="ghost"
-          onclick={cancelEdit}
-          use:squish={{ dragPull: true, scale: 0.94 }}
-        >Отмена</button>
-        <button type="submit" use:squish={{ dragPull: true, scale: 0.94 }}>Сохранить группу</button>
-      </div>
     </form>
   {:else}
     <div class="list-head">
       <span>Группы ({config.groups.length})</span>
-      <button type="button" class="add-group-btn" onclick={startNew} use:squish={{ dragPull: true, scale: 0.94 }}>
+      <button type="button" class="add-group-btn" disabled={unreadable} onclick={startNew} use:squish={{ dragPull: true, scale: 0.94 }}>
         <Icon name="plus" size={14} tone="solid" />
         <span>Добавить группу</span>
       </button>
@@ -331,6 +426,7 @@
             <button
               type="button"
               class="ghost small-btn"
+              data-edit-group={group.id}
               onclick={() => startEdit(group)}
               use:squish={{ dragPull: true, scale: 0.94 }}
             >
@@ -339,7 +435,8 @@
             <button
               type="button"
               class="ghost small-btn danger-btn"
-              onclick={() => removeGroup(group.id)}
+              aria-label={`Удалить группу «${group.trigger}»`}
+              onclick={() => (deleteTarget = group)}
               use:squish={{ dragPull: true, scale: 0.94 }}
             >
               Удалить
@@ -353,18 +450,50 @@
       {/each}
     </div>
   {/if}
+    {/if}
     </div>
 
-  <footer class="actions">
-    <button
-      type="button"
-      class="ghost"
-      onclick={onclose}
-      use:squish={{ dragPull: true, scale: 0.94 }}
-    >Закрыть</button>
+  <footer class="actions" class:editing={editingId !== null && !masked}>
+    {#if editingId !== null && !masked}
+      <button type="button" class="ghost" onclick={() => requestClose("editor")}
+        use:squish={{ dragPull: true, scale: 0.94 }}>Отмена</button>
+      <button type="submit" form={formId} use:squish={{ dragPull: true, scale: 0.94 }}>Сохранить группу</button>
+    {:else}
+      <button type="button" class="ghost" onclick={() => requestClose()}
+        use:squish={{ dragPull: true, scale: 0.94 }}>Закрыть</button>
+    {/if}
   </footer>
   </div>
 </div>
+
+{#if discard}
+  <Confirm
+    title="Отменить изменения?"
+    text="Несохранённые изменения группы будут потеряны."
+    confirmLabel="Не сохранять"
+    onconfirm={() => {
+      const scope = discard;
+      discard = null;
+      if (scope === "modal") onclose();
+      else cancelEdit();
+    }}
+    oncancel={() => (discard = null)}
+  />
+{/if}
+
+{#if deleteTarget && !masked}
+  <Confirm
+    title={`Удалить группу «${deleteTarget.trigger}»?`}
+    text={`Триггер «${deleteTarget.trigger}» и список участников (${deleteTarget.usernames.length}) будут удалены навсегда.`}
+    confirmLabel="Удалить"
+    onconfirm={() => {
+      const target = deleteTarget;
+      deleteTarget = null;
+      if (target) removeGroup(target.id);
+    }}
+    oncancel={() => (deleteTarget = null)}
+  />
+{/if}
 
 <style>
   .gm-overlay {
@@ -385,6 +514,7 @@
 
   .gm-modal {
     position: relative;
+    container: mentions / inline-size;
     z-index: 1;
     width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
@@ -643,7 +773,6 @@
     padding-bottom: 6px;
   }
 
-  .editor-actions,
   .actions {
     display: flex;
     justify-content: flex-end;
@@ -656,6 +785,26 @@
     border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
   }
 
+  .gm-body > *, .group-card { flex: none; }
+  .error { margin: 0; overflow-wrap: anywhere; }
+  .editor-meta, .list-head, .group-actions { flex-wrap: wrap; }
+  .field, .toggle-copy, .meta { min-width: 0; overflow-wrap: anywhere; }
+  .actions button, .group-actions button, .add-group-btn {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.2;
+  }
+  @container mentions (max-width: 26em) {
+    .modal-head, .gm-body, footer.actions { padding: 10px 12px; }
+    h2 { font-size: var(--fs-md); line-height: 1.2; }
+    .actions button, .add-group-btn { font-size: var(--fs-xs); padding: 10px 8px; }
+    .actions.editing button[type="submit"] { flex: 1; }
+    .toggle-copy, .hint { font-size: var(--fs-xs); }
+    .gm-body, .toggles, .editor, .list-head { gap: 9px; }
+    .toggles, .editor, .group-card { padding: 9px; }
+    .editor-meta { gap: 8px; }
+  }
   @media (prefers-reduced-motion: reduce) {
     .gm-modal,
     button {

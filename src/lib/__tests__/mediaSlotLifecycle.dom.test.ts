@@ -8,11 +8,13 @@ vi.mock("@tauri-apps/api/core", async () => {
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import Avatar from "../Avatar.svelte";
+import CustomEmoji from "../CustomEmoji.svelte";
 import {
   acquireMessageFileUrl,
   acquireSizedAvatar,
   evictUnreferencedAvatars,
   forgetMediaUrls,
+  invalidateMessageMedia,
   messageImageUrl,
   sizedImageUrl,
 } from "../ipc";
@@ -61,6 +63,32 @@ afterEach(() => {
 });
 
 describe("slot-scoped media invalidation and avatar lifecycle", () => {
+  it("reloads only the affected visible emoji and ignores its pre-clear response", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const stale = deferredInvoke<string>("custom_emoji");
+    stubCommand("custom_emoji", () => "asset://current.webp");
+    const emoji = render(CustomEmoji, { props: { id: "123", slot: "B" } });
+    await settle();
+    expect(callsOf("custom_emoji")).toHaveLength(1);
+    forgetMediaUrls("A");
+    await settle();
+    expect(callsOf("custom_emoji")).toHaveLength(1);
+    forgetMediaUrls("B");
+    await settle();
+    stale.resolve("asset://stale.webp");
+    await settle();
+    expect(callsOf("custom_emoji")).toHaveLength(2);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["asset://current.webp"]);
+    const firstUrl = emoji.container.querySelector("img")?.getAttribute("src");
+    expect(firstUrl).toMatch(/^blob:/);
+    forgetMediaUrls("B");
+    await settle();
+    expect(callsOf("custom_emoji")).toHaveLength(3);
+    const nextUrl = emoji.container.querySelector("img")?.getAttribute("src");
+    expect(nextUrl).toMatch(/^blob:/);
+    expect(nextUrl).not.toBe(firstUrl);
+  });
+
   it("forgetMediaUrls('B') preserves slot A avatars & progress, revokes late B decode, and reloads visible B avatars", async () => {
     stubCommand("avatar", (args: unknown[]) => {
       const payload = args[0] as { slot: string; photoId: string };
@@ -125,12 +153,16 @@ describe("slot-scoped media invalidation and avatar lifecycle", () => {
     expect(progressA).toEqual([128]);
     expect(progressB).toEqual([]);
 
-    // Resolving the late slot B decode revokes its stranded blob and falls back to raw assetUrl.
-    // Note: avatarB's reload after forgetMediaUrls("B") already created blob:mock-3, so lateB gets blob:mock-4.
-    resolveLateB({ width: 800, height: 600, close: vi.fn() });
+    // The obsolete decode closes its bitmap before encoding. B has reloaded once.
+    const close = vi.fn();
+    resolveLateB({ width: 800, height: 600, close });
     const lateB = await lateBPending;
+    await settle();
     expect(lateB.url).toBe("asset://B-late.jpg");
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-4");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(avatarB.container.querySelector("img")?.getAttribute("src")).toBe("blob:mock-3");
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(3);
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
 
     lateB.release();
     fileA.resolve("a.mp4");
@@ -218,7 +250,7 @@ describe("acquireMessageFileUrl shared flight and cancellation", () => {
 
     expect(callsOf("message_file")).toHaveLength(1);
     const chan = (callsOf("message_file")[0].args[0] as {
-      onProgress: { onmessage: ((b: number) => void) | null };
+      onProgress: { id: number; onmessage: ((b: number) => void) | null };
     }).onProgress;
 
     chan.onmessage?.(50);
@@ -242,11 +274,26 @@ describe("acquireMessageFileUrl shared flight and cancellation", () => {
       slot: "A",
       peerId: 7,
       messageId: 99,
+      channelId: chan.id,
     });
 
     download.resolve("late.mp4");
     await expect(first.promise).resolves.toBe("late.mp4");
     await expect(second.promise).resolves.toBe("late.mp4");
+  });
+
+  it("publishes the URL in the same turn that handles the backend reply", async () => {
+    const download = deferredInvoke<string>("message_file");
+    const first = acquireMessageFileUrl(7, 42, undefined, "A");
+    download.resolve("first.mp4");
+    // Another viewer can mount immediately after the IPC promise resolves.
+    await Promise.resolve();
+    first.release();
+    const second = acquireMessageFileUrl(7, 42, undefined, "A");
+    expect(callsOf("cancel_download")).toHaveLength(0);
+    expect(callsOf("message_file")).toHaveLength(1);
+    await expect(second.promise).resolves.toBe("first.mp4");
+    second.release();
   });
 
   it("does not cancel an already-settled download and is immune to imageUrls LRU eviction", async () => {
@@ -275,7 +322,160 @@ describe("acquireMessageFileUrl shared flight and cancellation", () => {
     expect(callsOf("cancel_download")).toHaveLength(0);
   });
 
-  it("deletes the fileProgress entry immediately when acquireMessageFileUrl settles and keeps release() idempotent", async () => {
+  it.each([true, false])("withdraws the correct manual and automatic channels (auto first %s)", async (auto) => {
+    const a = deferredInvoke<string>("message_file");
+    const b = deferredInvoke<string>("message_file");
+    const first = acquireMessageFileUrl(7, 300, undefined, "A", auto);
+    const last = acquireMessageFileUrl(7, 300, undefined, "A", !auto);
+    const ids = callsOf("message_file").map((c) => (c.args[0] as { onProgress: { id: number } }).onProgress.id);
+    expect(ids).toEqual([expect.any(Number), expect.any(Number)]);
+    expect(ids[0]).not.toBe(ids[1]);
+    first.release();
+    expect(callsOf("cancel_download")).toHaveLength(1);
+    last.release();
+    last.release();
+    expect(callsOf("cancel_download").map((c) => c.args[0])).toEqual(
+      ids.map((channelId) => ({ slot: "A", peerId: 7, messageId: 300, channelId })),
+    );
+    a.resolve("first.png");
+    b.resolve("last.png");
+    await Promise.all([first.promise, last.promise]);
+  });
+
+  it("releases every reopened viewer while the same inline file is still loading", async () => {
+    const background = deferredInvoke<string>("message_file");
+    const inline = acquireMessageFileUrl(7, 301, undefined, "A", true);
+    const pending = [];
+    for (let i = 0; i < 6; i++) {
+      const request = deferredInvoke<string>("message_file");
+      const viewer = acquireMessageFileUrl(7, 301, undefined, "A");
+      viewer.release();
+      viewer.release();
+      pending.push({ request, viewer });
+    }
+    const ids = callsOf("message_file").map((c) => (c.args[0] as { onProgress: { id: number } }).onProgress.id);
+    expect(new Set(ids).size).toBe(7);
+    const cancelled = () => callsOf("cancel_download").map((c) => (c.args[0] as { channelId: number }).channelId);
+    expect(cancelled()).toEqual(ids.slice(1));
+    inline.release();
+    expect(cancelled()).toEqual([...ids.slice(1), ids[0]]);
+    for (const { request } of pending) request.resolve("viewer.png");
+    background.resolve("inline.png");
+    await Promise.all([inline.promise, ...pending.map(({ viewer }) => viewer.promise)]);
+  });
+
+  it.each(["message", "slot"])("releases only the detached channel after %s invalidation", async (scope) => {
+    const firstFile = deferredInvoke<string>("message_file");
+    const reopenedFile = deferredInvoke<string>("message_file");
+    const updates = vi.fn();
+    const first = acquireMessageFileUrl(7, 305, updates, "A");
+    const second = acquireMessageFileUrl(7, 305, undefined, "A");
+    if (scope === "message") invalidateMessageMedia(7, 305, "A");
+    else forgetMediaUrls("A");
+    const fresh = acquireMessageFileUrl(7, 305, updates, "A");
+    const [stale, current] = callsOf("message_file").map((call) =>
+      (call.args[0] as { onProgress: { id: number; onmessage(bytes: number): void } }).onProgress,
+    );
+    stale.onmessage(10);
+    first.release();
+    expect(updates).not.toHaveBeenCalled();
+    expect(callsOf("cancel_download")).toHaveLength(0);
+    second.release();
+    second.release();
+    expect(callsOf("cancel_download").map((call) => call.args[0])).toEqual([
+      { slot: "A", peerId: 7, messageId: 305, channelId: stale.id },
+    ]);
+    firstFile.resolve("old.mp4");
+    await first.promise;
+    current.onmessage(20);
+    expect(updates.mock.calls).toEqual([[20]]);
+    reopenedFile.resolve("current.mp4");
+    await expect(fresh.promise).resolves.toBe("current.mp4");
+    fresh.release();
+    expect(callsOf("cancel_download")).toHaveLength(1);
+  });
+
+  it("retries a close that raced registration once, without cancelling the reopened channel", async () => {
+    vi.useFakeTimers();
+    try {
+      stubCommand("cancel_download", false);
+      const oldFile = deferredInvoke<string>("message_file");
+      const freshFile = deferredInvoke<string>("message_file");
+      const old = acquireMessageFileUrl(7, 303, undefined, "A");
+      old.release();
+      const fresh = acquireMessageFileUrl(7, 303, undefined, "A");
+      const [original, replacement] = callsOf("message_file").map((call) =>
+        (call.args[0] as { onProgress: { id: number } }).onProgress.id,
+      );
+      expect(original).not.toBe(replacement);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(callsOf("cancel_download").map((call) => call.args[0])).toEqual(
+        [original, original].map((channelId) => ({ slot: "A", peerId: 7, messageId: 303, channelId })),
+      );
+      oldFile.resolve("stale.mp4");
+      freshFile.resolve("fresh.mp4");
+      await Promise.all([old.promise, fresh.promise]);
+      fresh.release();
+      expect(callsOf("cancel_download")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["success", "failure"])("skips a missed cancel retry after %s", async (outcome) => {
+    vi.useFakeTimers();
+    try {
+      stubCommand("cancel_download", false);
+      const request = deferredInvoke<string>("message_file");
+      const file = acquireMessageFileUrl(7, 304, undefined, "A");
+      file.release();
+      await vi.advanceTimersByTimeAsync(0);
+      if (outcome === "success") request.resolve("cached.mp4");
+      else request.reject(new Error("closed"));
+      await Promise.allSettled([file.promise]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(callsOf("cancel_download")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["success", "failure"])("ignores late %s and progress from a replaced download", async (result) => {
+    const oldFile = deferredInvoke<string>("message_file");
+    const file = deferredInvoke<string>("message_file");
+    const oldProgress = vi.fn();
+    const progress = vi.fn();
+    const old = acquireMessageFileUrl(7, 300, oldProgress, "A");
+    invalidateMessageMedia(7, 300, "A");
+    const fresh = acquireMessageFileUrl(7, 300, progress, "A");
+    const [stale, active] = callsOf("message_file").map((call) =>
+      (call.args[0] as { onProgress: { onmessage(bytes: number): void } }).onProgress,
+    );
+    stale.onmessage(10);
+    active.onmessage(20);
+    if (result === "success") {
+      oldFile.resolve("stale.png");
+      await expect(old.promise).resolves.toBe("stale.png");
+    } else {
+      oldFile.reject(new Error("old"));
+      await expect(old.promise).rejects.toThrow("old");
+    }
+    old.release();
+    const shared = acquireMessageFileUrl(7, 300, progress, "A");
+    active.onmessage(30);
+    fresh.release();
+    active.onmessage(40);
+    expect(oldProgress).not.toHaveBeenCalled();
+    expect(progress.mock.calls).toEqual([[20], [30], [30], [40]]);
+    expect(callsOf("cancel_download")).toHaveLength(0);
+    file.resolve("latest.png");
+    await expect(shared.promise).resolves.toBe("latest.png");
+    await expect(acquireMessageFileUrl(7, 300, undefined, "A").promise).resolves.toBe("latest.png");
+    shared.release();
+    expect(callsOf("message_file")).toHaveLength(2);
+  });
+
+  it("drops a settled file transfer immediately and keeps release() idempotent", async () => {
     const activeDownload = deferredInvoke<string>("message_file");
     const progress: number[] = [];
     const deleteSpy = vi.spyOn(Map.prototype, "delete");

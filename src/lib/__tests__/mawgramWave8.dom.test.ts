@@ -5,6 +5,7 @@ import { collapseSpamItems } from "../antiSpam";
 import { isDiscreteMouseWheel, normalizeWheelDeltaPx } from "../smoothScroll";
 import { sanitizeTextWithEntities } from "../textSanitize";
 import { autoLinkEntities } from "../richText";
+import { computeOwedStatus, loadOwedState } from "../owedTracker";
 import {
   enqueueShellActions,
   pendingShellActionsQueue,
@@ -57,6 +58,32 @@ describe("Wave 8 MawGram adaptations", () => {
     expect(collapsed[1].text).toBe("@alice");
     expect(collapsed[2].text).toBe("https://t.me/test");
     expect(collapsed[3].first.id).toBe(7);
+  });
+
+  it("labels Saved Messages and hides names and avatars inside the streamer dock", async () => {
+    const dialogs = [makeDialog({ id: 10, kind: "saved", title: "" }), makeDialog({ id: 20, title: "Виктор" })];
+    const { container, rerender } = render(QuickChatsDock, {
+      props: { dialogs, activeId: 10, slot: "acc1", onopen: vi.fn(), onremove: vi.fn(), onreorder: vi.fn() },
+    });
+    expect(container.querySelector(".dock-chip")?.getAttribute("aria-label")).toBe("Избранное");
+    expect(container.textContent).toContain("Виктор");
+    await rerender({ streamerMode: true });
+    expect(container.innerHTML).not.toMatch(/Виктор|Избранное/);
+    expect(container.querySelector(".chip-avatar img, .chip-avatar .avatar")).toBeNull();
+    expect(container.querySelector(".dock-chip")?.getAttribute("aria-label")).toBe("Чат 1");
+  });
+
+  it("keeps diagonal trackpad gestures native and handles page scrolling in the quick dock", async () => {
+    const { container } = render(QuickChatsDock, {
+      props: { dialogs: [makeDialog({ id: 10 }), makeDialog({ id: 20 })], activeId: 10,
+        slot: "acc1", onopen: vi.fn(), onremove: vi.fn(), onreorder: vi.fn() },
+    });
+    const dock = container.querySelector<HTMLElement>(".dock-scroll")!;
+    Object.defineProperties(dock, { scrollWidth: { value: 400 }, clientWidth: { value: 150 } });
+    await fireEvent.wheel(dock, { deltaY: 80, deltaX: 12 });
+    expect(dock.scrollLeft).toBe(0);
+    await fireEvent.wheel(dock, { deltaY: 1, deltaMode: 2 });
+    expect(dock.scrollLeft).toBe(150);
   });
 
   it("renders QuickChatsDock with badges and triggers open & middle-click split-view", async () => {
@@ -180,5 +207,46 @@ describe("Wave 8 MawGram adaptations", () => {
     const expandedMixed = collapseSpamItems(mixed, true, new Set([20]), { smartFlood: true, isGroup: true });
     expect(expandedMixed).toHaveLength(4);
     expect(expandedMixed.every((item) => item.spamCount === 1)).toBe(true);
+  });
+
+  it("computes owed reply rings with 1-min grace, night visibility, question exemption, and Ghost Mode locallyViewed", () => {
+    const emptyState = loadOwedState("test-owed-empty");
+    // Night window: 23:30 local -> 00:05 local (35 minutes elapsed across quiet hours)
+    const sentAtNight = new Date(2026, 11, 10, 23, 30, 0).getTime();
+    const nowAtNight = new Date(2026, 11, 11, 0, 5, 0).getTime();
+    const nightDialog = makeDialog({
+      id: 42,
+      kind: "user",
+      unread: 0,
+      lastOutgoing: false,
+      lastText: "Ок?",
+      lastDate: Math.floor(sentAtNight / 1000),
+    });
+
+    // Question mark must NOT be filtered as a low-urgency ack, and night hours must keep the ring visible.
+    const nightOwed = computeOwedStatus(nightDialog, emptyState, nowAtNight, { streamerMode: false });
+    expect(nightOwed).not.toBeNull();
+    expect(nightOwed!.tier).toBe("calm");
+    expect(nightOwed!.ratio).toBeGreaterThanOrEqual(0.16);
+
+    // 1-minute grace threshold: 45s -> null, 65s -> visible.
+    expect(computeOwedStatus(nightDialog, emptyState, sentAtNight + 45_000, { streamerMode: false })).toBeNull();
+    expect(computeOwedStatus(nightDialog, emptyState, sentAtNight + 65_000, { streamerMode: false })).not.toBeNull();
+
+    // Ghost Mode: unread > 0 is hidden until locallyViewed is true.
+    const ghostDialog = makeDialog({
+      id: 43,
+      kind: "user",
+      unread: 2,
+      lastOutgoing: false,
+      lastText: "Привет, когда созвон?",
+      lastDate: Math.floor(sentAtNight / 1000),
+    });
+    expect(
+      computeOwedStatus(ghostDialog, emptyState, nowAtNight, { streamerMode: false, locallyViewed: false }),
+    ).toBeNull();
+    expect(
+      computeOwedStatus(ghostDialog, emptyState, nowAtNight, { streamerMode: false, locallyViewed: true }),
+    ).not.toBeNull();
   });
 });

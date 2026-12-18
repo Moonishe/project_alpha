@@ -4,8 +4,86 @@ import { fireEvent, within } from "@testing-library/svelte";
 vi.mock("@tauri-apps/api/core", async () => (await import("../../lib/test-setup/tauri")).tauriCoreMock());
 
 import { clickSend, mountChat, settle, typeDraft } from "../../lib/test-setup/chat";
-import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
+import { makeMessage } from "../../lib/test-setup/fixtures";
+import { callsOf, deferredOutgoing, stubCommand } from "../../lib/test-setup/tauri";
 import { outboxApi } from "../../lib/outbox";
+import { activateAccount, type ChatUiEvent } from "../../lib/ipc";
+
+it("refreshes the queue once per batch and keeps reordered deliveries unique", async () => {
+  const view = mountChat({ cached: [makeMessage(1)] });
+  await settle();
+  const component = view.component as typeof view.component & { receiveBatch(events: ChatUiEvent[]): void };
+  const initial = callsOf("outgoing_queue").length;
+  component.receiveBatch([2, 4, 3, 4, 5, 3].map((id) => ({
+    type: "outgoingQueue", peerId: 7, topicId: null, messages: [makeMessage(id, { outgoing: true })],
+  })));
+  await settle();
+  expect(callsOf("outgoing_queue")).toHaveLength(initial + 1);
+  expect(view.handlers.onsent).toHaveBeenCalledTimes(4);
+  expect(Array.from(view.target.querySelectorAll<HTMLElement>(".message[data-key]"), (node) => Number(node.dataset.key)))
+    .toEqual([1, 2, 3, 4, 5]);
+});
+
+it.each(["event first", "receipt first", "remount"])("renders outbox acknowledgement exactly once (%s)", async (order) => {
+  const send = deferredOutgoing();
+  const sent = makeMessage(330, { peerId: 7, text: "delivery confirmed", outgoing: true });
+  let view = mountChat();
+  await settle();
+  typeDraft(sent.text);
+  clickSend();
+  await settle();
+  if (order === "remount") {
+    view.unmount();
+    view = mountChat();
+    await settle();
+  }
+  const ack = () => view.component.receive({ type: "outgoingQueue", peerId: 7, topicId: null, messages: [sent] });
+  if (order === "receipt first") send.resolve(sent);
+  else ack();
+  await settle();
+  if (order === "receipt first") ack();
+  else send.resolve(sent);
+  await settle();
+  expect(view.handlers.onsent).toHaveBeenCalledTimes(1);
+  expect(view.target.querySelectorAll('.message[data-key="330"]')).toHaveLength(1);
+});
+
+it.each(["edit", "delete"])("applies live %s before an older direct outbox receipt", async (mode) => {
+  const send = deferredOutgoing();
+  const original = makeMessage(340, { peerId: 7, text: "old text", outgoing: true });
+  const view = mountChat();
+  await settle();
+  typeDraft(original.text);
+  clickSend();
+  await settle();
+  view.component.receive(mode === "edit"
+    ? { type: "edited", message: { ...original, edited: true, text: "updated text" } }
+    : { type: "deleted", peerId: null, ids: [340] });
+  send.resolve(original);
+  await settle();
+  view.component.receive({ type: "outgoingQueue", peerId: 7, topicId: null, messages: [original] });
+  await settle();
+  const bubble = view.target.querySelector('.message[data-key="340"]');
+  if (mode === "edit") {
+    expect(view.handlers.onsent).toHaveBeenCalledWith(expect.objectContaining({ text: "updated text" }));
+    expect(view.handlers.onsent).toHaveBeenCalledTimes(1);
+    expect(bubble?.textContent).toContain("updated text");
+  } else {
+    expect(bubble).toBeNull();
+    expect(view.handlers.onsent).not.toHaveBeenCalled();
+  }
+});
+
+it("keeps cancellation available but hides retry during an interrupted purge", async () => {
+  stubCommand("outgoing_queue", () => [{ id: 18, label: "held", sending: false, error: "PEER_PURGE_INTERRUPTED" }]);
+  const view = mountChat();
+  await settle();
+  const queue = within(within(view.target).getByRole("region", { name: "Очередь отправки" }));
+  await fireEvent.click(queue.getByText("В очереди: 1"));
+  expect(queue.getByText("Отправка остановлена из-за очистки чата.")).toBeTruthy();
+  expect(queue.queryByRole("button", { name: "Повторить" })).toBeNull();
+  expect(queue.getByRole("button", { name: "Отменить отправку" })).toBeTruthy();
+});
 
 it("restores a queued message when the chat remounts and can cancel it", async () => {
   const queued = { id: 77, label: "Сохрани меня", error: null, sending: false };
@@ -46,6 +124,7 @@ it("restores a queued message when the chat remounts and can cancel it", async (
 });
 
 it("stages every group before submitting the selected files as one durable request", async () => {
+  activateAccount("111");
   stubCommand("submit_outgoing", () => {
     expect(callsOf("stage_file")).toHaveLength(2);
     return { queued: true, messages: [] };

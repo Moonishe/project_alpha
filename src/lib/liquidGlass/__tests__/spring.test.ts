@@ -560,7 +560,7 @@ describe("liquidGlass spring physics", () => {
     expect(content.style.transformOrigin).toBe("");
   });
 
-  it("overscroll edge-hit scroll fling injects velocity impulse and settles back to rest", () => {
+  it("overscroll edge-hit scroll fling injects velocity impulse on wheel/touch and settles back to rest", () => {
     const content = makeMockElement({ left: 0, top: 0, width: 300, height: 900 });
     const scroller = {
       ...makeMockElement({ left: 0, top: 0, width: 300, height: 300 }),
@@ -575,7 +575,8 @@ describe("liquidGlass spring physics", () => {
       zoom: true,
     });
 
-    // Fast upward scroll hitting top edge (220 -> 0 in 20ms => -11000 px/s)
+    // Fast upward wheel fling hitting top edge (220 -> 0 in 20ms => -11000 px/s)
+    scroller.dispatch("wheel", { deltaX: 0, deltaY: -120, ctrlKey: false, metaKey: false });
     scroller.scrollTop = 0;
     vi.advanceTimersByTime(20);
     scroller.dispatch("scroll");
@@ -595,7 +596,8 @@ describe("liquidGlass spring physics", () => {
     expect(content.style.transform).toBe("");
     expect(content.style.transformOrigin).toBe("");
 
-    // Fast downward scroll hitting bottom edge (0 -> 600 in 20ms)
+    // Fast downward wheel fling hitting bottom edge (0 -> 600 in 20ms)
+    scroller.dispatch("wheel", { deltaX: 0, deltaY: 120, ctrlKey: false, metaKey: false });
     scroller.scrollTop = 600;
     vi.advanceTimersByTime(20);
     scroller.dispatch("scroll");
@@ -606,6 +608,102 @@ describe("liquidGlass spring physics", () => {
     vi.advanceTimersByTime(1400);
     expect(content.style.transform).toBe("");
     expect(content.style.transformOrigin).toBe("");
+
+    // Touch momentum fling hitting top edge
+    scroller.scrollTop = 300;
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("touchstart", { touches: [{ clientY: 100 }] });
+    scroller.dispatch("touchmove", { touches: [{ clientY: 180 }] });
+    scroller.dispatch("touchend");
+    scroller.scrollTop = 0;
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(16);
+    expect(content.style.transform).toContain("translate3d(0, ");
+    expect(content.style.transformOrigin).toBe("50% 0%");
+
+    vi.advanceTimersByTime(1400);
+    expect(content.style.transform).toBe("");
+    handle.destroy();
+  });
+
+  it("ignores programmatic and keyboard boundary jumps without overscroll bounce (R11-1)", () => {
+    const content = makeMockElement({ left: 0, top: 0, width: 300, height: 900 });
+    const scroller = {
+      ...makeMockElement({ left: 0, top: 0, width: 300, height: 300 }),
+      scrollTop: 220,
+      scrollHeight: 900,
+      clientHeight: 300,
+    };
+    const handle = overscroll(content as unknown as HTMLElement, {
+      scroller: scroller as unknown as HTMLElement,
+      preset: "default",
+      bounce: true,
+      zoom: true,
+    });
+
+    // Programmatic jump straight to top without wheel/touch must NOT bounce.
+    scroller.scrollTop = 0;
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(32);
+    expect(content.style.transform).toBe("");
+    expect(content.style.transformOrigin).toBe("");
+
+    // Programmatic jump straight to bottom must NOT bounce.
+    scroller.scrollTop = 600;
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(32);
+    expect(content.style.transform).toBe("");
+
+    // Even immediately after a wheel event, a keyboard Home/End jump cancels fling inference.
+    scroller.scrollTop = 240;
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(20);
+    scroller.dispatch("wheel", { deltaX: 0, deltaY: -80, ctrlKey: false, metaKey: false });
+    scroller.dispatch("keydown", { key: "Home" });
+    scroller.scrollTop = 0;
+    vi.advanceTimersByTime(16);
+    scroller.dispatch("scroll");
+    vi.advanceTimersByTime(32);
+    expect(content.style.transform).toBe("");
+
+    handle.destroy();
+  });
+
+  it("gives keyboard Space and Enter press squish feedback without dragging (R11-2)", () => {
+    const node = makeMockElement();
+    const handle = squish(node as unknown as HTMLElement, { dragPull: true, scale: 0.92 });
+
+    node.dispatch("keydown", { key: " ", target: node, defaultPrevented: false, repeat: false });
+    expect(node.dataset.pressed).toBe("true");
+    vi.advanceTimersByTime(32);
+    expect(node.style.transform).toContain("scale(");
+    expect(node.style.transform).not.toContain("translate3d(");
+
+    node.dispatch("keyup", { key: " ", target: node });
+    expect(node.dataset.pressed).toBeUndefined();
+    vi.advanceTimersByTime(1500);
+    expect(node.style.transform).toBe("");
+
+    node.dispatch("keydown", { key: "Enter", target: node, defaultPrevented: false, repeat: false });
+    expect(node.dataset.pressed).toBe("true");
+    vi.advanceTimersByTime(32);
+    expect(node.style.transform).toContain("scale(");
+
+    node.dispatch("blur");
+    expect(node.dataset.pressed).toBeUndefined();
+    vi.advanceTimersByTime(1500);
+    expect(node.style.transform).toBe("");
+
+    // Respects reduced motion for keyboard press as well.
+    reducedMotion = true;
+    const before = rafCount;
+    node.dispatch("keydown", { key: " ", target: node, defaultPrevented: false, repeat: false });
+    expect(node.dataset.pressed).toBeUndefined();
+    expect(rafCount).toBe(before);
 
     handle.destroy();
   });

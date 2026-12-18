@@ -114,7 +114,11 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
     });
     await settle();
     const round = view.target.querySelector<HTMLElement>('.message[data-key="11"]')!;
-    const action = openContextMenu(round).find((item) => item.label === "Откуда записан кружок")!;
+    const menu = openContextMenu(round);
+    const action = menu.find((item) => item.label === "Откуда записан кружок")!;
+    expect(action.icon).toBe("video");
+    expect(menu.find((item) => item.label === "Информация о сообщении")?.icon).toBe("info");
+    expect(menu.find((item) => item.label === "Расшифровать (Groq)")?.icon).toBe("transcript");
     await action.action();
     await settle();
     expect(round.querySelector(".round-client-tag")?.getAttribute("aria-label")).toContain("iPad");

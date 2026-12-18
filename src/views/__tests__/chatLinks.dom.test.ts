@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { waitFor } from "@testing-library/svelte";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../../lib/test-setup/tauri");
@@ -90,6 +91,7 @@ describe("Chat link copying", () => {
     const copyButton = document.querySelector<HTMLButtonElement>('.message[data-key="1"] button.code');
     expect(copyButton?.textContent).toBe(url);
     copyButton!.click();
+    await waitFor(() => expect(writes).toEqual([expected]));
     await settle();
 
     expect(writes).toEqual([expected]);
@@ -149,6 +151,7 @@ describe("Chat link copying", () => {
     await settle();
 
     altClick(link());
+    await waitFor(() => expect(writes).toEqual(["https://example.com/item?id=42"]));
     await settle();
 
     expect(writes).toEqual(["https://example.com/item?id=42"]);
@@ -174,8 +177,11 @@ describe("Chat link copying", () => {
     await settle();
 
     const item = contextMenu.items.find((it) => it.label === "Копировать ссылку");
-    expect(item).toBeDefined();
+    expect(item?.icon).toBe("link");
+    expect(contextMenu.items.find((it) => it.label === "Открыть ссылку")?.icon).toBe("open");
+    expect(contextMenu.items.find((it) => it.label === "Проверить ссылки")?.icon).toBe("shield");
     item!.action();
+    await waitFor(() => expect(writes).toEqual(["https://example.com/item?ref=1"]));
     await settle();
 
     expect(writes).toEqual(["https://example.com/item?ref=1"]);
@@ -259,6 +265,7 @@ describe("Chat link copying", () => {
 
       typeDraft("see https://example.com/item?utm_source=test&id=42 now");
       clickSend();
+      await waitFor(() => expect(callsOf("submit_outgoing")).toHaveLength(1));
       await settle();
 
       const sent = callsOf("submit_outgoing");

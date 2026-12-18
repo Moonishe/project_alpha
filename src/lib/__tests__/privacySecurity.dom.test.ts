@@ -6,10 +6,10 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import { cleanup, fireEvent, render } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import PrivacySecuritySection from "../PrivacySecuritySection.svelte";
 import { makeSettings } from "../test-setup/fixtures";
-import { callsOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
+import { callsOf, deferredInvoke, resetTauriMock, stubCommand } from "../test-setup/tauri";
 
 beforeEach(() => {
   resetTauriMock();
@@ -72,11 +72,33 @@ describe("PrivacySecuritySection", () => {
     expect(readAfterSend).toBeTruthy();
     await fireEvent.click(readAfterSend);
     expect(callsOf("set_account_privacy")).toHaveLength(1);
+    expect(callsOf("set_account_privacy")[0].args[0]).toMatchObject({
+      slot: "101", field: "markReadAfterSend", profile: { markReadAfterSend: true },
+    });
 
     const pinInput = container.querySelector('input[placeholder="4–32 символа"]') as HTMLInputElement;
     await fireEvent.input(pinInput, { target: { value: "2468" } });
     await fireEvent.click(getByText("Сохранить"));
     expect(callsOf("security_set_pin")).toHaveLength(1);
+  });
+
+  it("keeps newer account settings when an earlier profile write fails", async () => {
+    const request = deferredInvoke("set_account_privacy");
+    const view = render(PrivacySecuritySection, {
+      props: { privacy: makeSettings({ revision: 1 }), activeSlot: "101", section: "ghost" },
+    });
+    const read = view.getByLabelText("Не отправлять прочтения") as HTMLInputElement;
+    await fireEvent.click(read);
+    expect(read.disabled).toBe(true);
+    const newer = makeSettings({ revision: 2, ghostTyping: true, spoilerChatsBySlot: { "101": [42] } });
+    await view.rerender({ privacy: newer });
+    request.reject(new Error("Storage full"));
+    await waitFor(() => expect(read.disabled).toBe(false));
+    expect(view.getByRole("alert").textContent).toContain("Storage full");
+    expect(read.checked).toBe(false);
+    const typing = view.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[1];
+    expect(typing.checked).toBe(true);
+    expect(view.container.textContent).toContain("Спойлер-чатов: 1");
   });
 
   it("supports scoped section rendering and cleans up long account pill labels", async () => {

@@ -1,4 +1,5 @@
-import type { Message } from "./ipc";
+import type { ActivityFilters, Message } from "./ipc";
+import channelAds from "./assets/channel-ads.json";
 
 export type AdBlockDialogRef = {
   id: number;
@@ -27,23 +28,37 @@ export function isChatFilterExcluded(
   return false;
 }
 
+/** Only forward rules that apply to this dialog. Whitelists do not disable custom regexes. */
+export function activityFilters(dialog: AdBlockDialogRef, cfg: AdBlockConfig & {
+  filterExcludePrivate?: boolean;
+  filterExcludeGroups?: boolean;
+  adRegexPresets: string[];
+  adRegexCustom: string[];
+}): ActivityFilters | undefined {
+  if (isChatFilterExcluded(dialog.kind, cfg)) return;
+  const channelAds = dialog.kind === "channel" && cfg.adBlockEnabled && !cfg.adBlockWhitelist.includes(dialog.id);
+  const presetIds = cfg.adRegexPresets ?? [];
+  const customRules = cfg.adRegexCustom ?? [];
+  if (!channelAds && !presetIds.length && !customRules.length) return;
+  return {
+    channelAds,
+    keywords: channelAds ? cfg.adBlockKeywords : "",
+    presetIds: [...presetIds],
+    customRules: [...customRules],
+  };
+}
+
 export type AdDetectionResult = {
   isAd: boolean;
   reason: string;
 };
 
-const HIGH_CONFIDENCE_MARKERS: readonly { pattern: RegExp; reason: string }[] = [
-  { pattern: /(^|[\s(])#реклама(?=$|[\s.,!?;:)])/iu, reason: "Хэштег #реклама" },
-  { pattern: /(^|[\s(])#ad(?=$|[\s.,!?;:)])/iu, reason: "Хэштег #ad" },
-  { pattern: /(^|[\s(])#партнерский(?=$|[\s.,!?;:)])/iu, reason: "Хэштег #партнерский" },
-  { pattern: /(^|[\s(])#promo(?=$|[\s.,!?;:)])/iu, reason: "Хэштег #promo" },
-  { pattern: /(^|[\s(])erid\s*:\s*[a-z0-9_-]{4,}/iu, reason: "Маркировка erid:" },
-  { pattern: /(^|[\s«"(])о рекламодателе(?=$|[\s»".,!?;:)])/iu, reason: "Метка «о рекламодателе»" },
-];
-
-const PROMO_RE = /(промокод|promo\s*code|скидк[аи]\s+по\s+коду)/i;
-const EXTERNAL_CTA_RE =
-  /(t\.me\/\+|t\.me\/[a-z0-9_]+bot\b|https?:\/\/\S+|переходи(?:те)?|подписывай(?:тесь|ся)|регистрируй(?:тесь|ся)|забирай\s+бонус)/i;
+// Keep the original rules and reasons shared with native activity counting.
+const HIGH_CONFIDENCE_MARKERS = channelAds.markers.map(({ pattern, reason }) => ({
+  pattern: new RegExp(pattern, "iu"), reason,
+}));
+const PROMO_RE = new RegExp(channelAds.promo, "i");
+const EXTERNAL_CTA_RE = new RegExp(channelAds.cta, "i");
 
 /**
  * Pure ad-detection heuristic for channel messages.

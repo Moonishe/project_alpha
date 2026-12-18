@@ -2,6 +2,7 @@
 import { flushSync, mount, tick, unmount as svelteUnmount } from "svelte";
 import { vi, type Mock } from "vitest";
 import Chat from "../../views/Chat.svelte";
+import { messageJump } from "../messageJump";
 import {
   activateAccount,
   type AppSettings,
@@ -14,6 +15,7 @@ import {
 import { closeMenu, contextMenu, type MenuItem } from "../menu.svelte";
 import type { ForumTopic } from "../forum";
 import { flushLazyComponents } from "../lazy.svelte";
+import { clearFailedOutgoing } from "../failedOutgoing.svelte";
 import { onTestCleanup } from "./cleanup";
 import { makeDialog } from "./fixtures";
 import { deferredInvoke } from "./tauri";
@@ -21,6 +23,8 @@ import { deferredInvoke } from "./tauri";
 /** The exports Svelte 5 `mount` returns for Chat.svelte. */
 export type ChatExports = {
   receive: (event: ChatUiEvent) => void;
+  receiveBatch: (events: ChatUiEvent[]) => void;
+  isViewingLatest: (peerId?: number, topicId?: number | null) => boolean;
 };
 
 export type ChatHandlers = {
@@ -29,6 +33,7 @@ export type ChatHandlers = {
   oninfo: Mock<() => void>;
   onforward: Mock<(ids: number[]) => void>;
   onopenchat: Mock<(target: { username?: string; id?: number }) => void>;
+  onopenprofile: Mock<(peerId: number) => void>;
   ondraft: Mock<(text: string, update?: DraftUpdate) => void>;
   onjumped: Mock<() => void>;
 };
@@ -81,6 +86,7 @@ export function mountChat(options: MountChatOptions = {}): MountedChat {
     oninfo: vi.fn<() => void>(),
     onforward: vi.fn<(ids: number[]) => void>(),
     onopenchat: vi.fn<(target: { username?: string; id?: number }) => void>(),
+    onopenprofile: vi.fn<(peerId: number) => void>(),
     ondraft: vi.fn<(text: string, update?: DraftUpdate) => void>(),
     onjumped: vi.fn<() => void>(),
   };
@@ -94,7 +100,7 @@ export function mountChat(options: MountChatOptions = {}): MountedChat {
       now: options.now ?? 1_700_000_000,
       initialDraft: options.initialDraft ?? "",
       appSettings: options.appSettings ?? null,
-      jumpTo: options.jumpTo ?? null,
+      jumpTo: messageJump(slot, dialog.id, options.jumpTo, options.forumTopic?.id),
       typing: options.typing ?? null,
       forumTopic: options.forumTopic,
       ...handlers,
@@ -108,7 +114,10 @@ export function mountChat(options: MountChatOptions = {}): MountedChat {
     svelteUnmount(component as never);
     flushSync();
   };
-  onTestCleanup(unmount);
+  onTestCleanup(() => {
+    unmount();
+    clearFailedOutgoing();
+  });
   return { component, target, dialog, slot, handlers, unmount };
 }
 

@@ -13,13 +13,14 @@ function presetsStorageKey(slot = getCurrentAccountSlot()): string {
   return slot ? `${PRESETS_KEY}:${slot}` : PRESETS_KEY;
 }
 
-export function clearSettingsPresetsSlot(slot: string): void {
-  if (!slot) return;
+export function clearSettingsPresetsSlot(slot: string): boolean {
+  if (!slot) return true;
   try {
     localStorage.removeItem(presetsStorageKey(slot));
     localStorage.removeItem(`${LEGACY_PRESETS_KEY}:${slot}`);
+    return true;
   } catch {
-    // Ignore storage errors.
+    return false;
   }
 }
 
@@ -34,7 +35,28 @@ function sanitizePresetName(name: string): string {
   return name.trim().replace(/\s+/g, " ").slice(0, 48);
 }
 
-function parsePresetsList(rawJson: string | null): SettingsPreset[] {
+function stripDeviceWallpaperAsset(json: string): { json: string; changed: boolean } {
+  try {
+    const parsed = JSON.parse(json) as { settings?: unknown };
+    if (!parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings)) {
+      return { json, changed: false };
+    }
+    const settings = parsed.settings as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(settings, "chatWallpaperCustom")) {
+      return { json, changed: false };
+    }
+    // The wallpaper bytes are device-local and already live in IndexedDB. Keep
+    // the preset's `custom` selection, while importSettingsJson preserves the
+    // current IndexedDB-backed asset when this field is absent.
+    const { chatWallpaperCustom: _deviceAsset, ...portableSettings } = settings;
+    parsed.settings = portableSettings;
+    return { json: JSON.stringify(parsed, null, 2), changed: true };
+  } catch {
+    return { json, changed: false };
+  }
+}
+
+function parsePresetsList(rawJson: string | null, onSanitized?: () => void): SettingsPreset[] {
   if (!rawJson) return [];
   const raw = JSON.parse(rawJson);
   if (!Array.isArray(raw)) return [];
@@ -47,6 +69,9 @@ function parsePresetsList(rawJson: string | null): SettingsPreset[] {
       typeof (item as SettingsPreset).name === "string" &&
       typeof (item as SettingsPreset).json === "string"
     ) {
+      const presetJson = (item as SettingsPreset).json;
+      const sanitized = stripDeviceWallpaperAsset(presetJson);
+      if (sanitized.changed) onSanitized?.();
       out.push({
         id: (item as SettingsPreset).id,
         name: sanitizePresetName((item as SettingsPreset).name) || "Пресет",
@@ -54,7 +79,7 @@ function parsePresetsList(rawJson: string | null): SettingsPreset[] {
           typeof (item as SettingsPreset).createdAt === "number"
             ? (item as SettingsPreset).createdAt
             : 0,
-        json: (item as SettingsPreset).json,
+        json: sanitized.json,
       });
       if (out.length >= MAX_PRESETS) break;
     }
@@ -64,12 +89,22 @@ function parsePresetsList(rawJson: string | null): SettingsPreset[] {
 
 export function listSettingsPresets(slot = getCurrentAccountSlot()): SettingsPreset[] {
   try {
+    return readPresets(slot);
+  } catch {
+    return [];
+  }
+}
+
+// A failed read must never become an empty list for a subsequent write.
+function readPresets(slot: string): SettingsPreset[] {
+  try {
     const key = presetsStorageKey(slot);
     const stored = localStorage.getItem(key);
+    let sanitizedWallpaper = false;
     if (slot && stored === null) {
       const legacyCandidates = [`${LEGACY_PRESETS_KEY}:${slot}`, PRESETS_KEY, LEGACY_PRESETS_KEY];
       for (const candidate of legacyCandidates) {
-        const legacy = parsePresetsList(localStorage.getItem(candidate));
+        const legacy = parsePresetsList(localStorage.getItem(candidate), () => { sanitizedWallpaper = true; });
         if (legacy.length > 0) {
           try {
             localStorage.setItem(key, JSON.stringify(legacy));
@@ -82,9 +117,17 @@ export function listSettingsPresets(slot = getCurrentAccountSlot()): SettingsPre
       }
       return [];
     }
-    return parsePresetsList(stored);
+    const presets = parsePresetsList(stored, () => { sanitizedWallpaper = true; });
+    if (sanitizedWallpaper) {
+      try {
+        localStorage.setItem(key, JSON.stringify(presets));
+      } catch {
+        // The in-memory list is still safe to return if storage is read-only.
+      }
+    }
+    return presets;
   } catch {
-    return [];
+    throw new Error("Не удалось прочитать пресеты настроек");
   }
 }
 
@@ -92,7 +135,7 @@ function writePresets(list: SettingsPreset[], slot = getCurrentAccountSlot()): v
   try {
     localStorage.setItem(presetsStorageKey(slot), JSON.stringify(list.slice(0, MAX_PRESETS)));
   } catch {
-    // Storage full or disabled.
+    throw new Error("Не удалось сохранить изменения в списке пресетов");
   }
 }
 
@@ -102,18 +145,24 @@ export function saveSettingsPreset(name: string, theme?: Theme, slot = getCurren
   if (!cleanName) {
     throw new Error("Введите название пресета");
   }
-  const parsed = JSON.parse(exportSettingsJson(true, theme)) as {
+  const parsed = JSON.parse(exportSettingsJson(true, theme, slot)) as {
     schemaVersion: number;
     themeIncluded: boolean;
     theme?: Theme;
     settings: Record<string, unknown>;
   };
   for (const key of SECRET_SETTING_KEYS) delete parsed.settings[key];
+  // Custom wallpaper bytes live in IndexedDB and are device-local. The importer
+  // preserves the existing local asset when the preset omits this field.
+  delete parsed.settings.chatWallpaperCustom;
   const json = JSON.stringify(parsed, null, 2);
-  const list = listSettingsPresets(slot);
+  const list = readPresets(slot);
   const existingIdx = list.findIndex(
     (p) => p.name.toLocaleLowerCase() === cleanName.toLocaleLowerCase(),
   );
+  if (existingIdx < 0 && list.length >= MAX_PRESETS) {
+    throw new Error(`Уже есть ${MAX_PRESETS} пресетов. Удалите один или обновите существующий`);
+  }
   const preset: SettingsPreset = {
     id: existingIdx >= 0 ? list[existingIdx].id : `preset-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
@@ -128,17 +177,17 @@ export function saveSettingsPreset(name: string, theme?: Theme, slot = getCurren
 }
 
 export function applySettingsPreset(id: string, applyTheme?: (theme: Theme | undefined) => void, slot = getCurrentAccountSlot()): SettingsPreset {
-  const found = listSettingsPresets(slot).find((p) => p.id === id);
+  const found = readPresets(slot).find((p) => p.id === id);
   if (!found) {
     throw new Error("Пресет не найден");
   }
-  const theme = importSettingsJson(found.json);
+  const theme = importSettingsJson(found.json, { slot });
   applyTheme?.(theme);
   return found;
 }
 
 export function deleteSettingsPreset(id: string, slot = getCurrentAccountSlot()): SettingsPreset[] {
-  const next = listSettingsPresets(slot).filter((p) => p.id !== id);
+  const next = readPresets(slot).filter((p) => p.id !== id);
   writePresets(next, slot);
   return next;
 }
@@ -148,9 +197,11 @@ export function deleteSettingsPreset(id: string, slot = getCurrentAccountSlot())
  * Saved Messages (only non-default keys are serialized so it fits easily inside
  * Telegram's 4096-character limit without external bots).
  */
-export function buildSavedMessagesBackupPayload(presetName = "project_alpha", includeTheme = true, theme?: Theme): string {
+export function buildSavedMessagesBackupPayload(
+  presetName = "project_alpha", includeTheme = true, theme?: Theme, slot = getCurrentAccountSlot(),
+): string {
   const cleanName = sanitizePresetName(presetName) || "project_alpha";
-  const parsed = JSON.parse(exportSettingsJson(includeTheme, theme)) as {
+  const parsed = JSON.parse(exportSettingsJson(includeTheme, theme, slot)) as {
     schemaVersion: number;
     themeIncluded: boolean;
     theme?: Theme;
@@ -159,7 +210,7 @@ export function buildSavedMessagesBackupPayload(presetName = "project_alpha", in
   const defaults = getSettingsDefaultsSnapshot();
   const delta: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(parsed.settings)) {
-    if (SECRET_SETTING_KEYS.has(k)) continue;
+    if (SECRET_SETTING_KEYS.has(k) || k === "photoPickerCustomFolders" || k === "chatWallpaperCustom") continue;
     if (JSON.stringify(v) !== JSON.stringify(defaults[k])) {
       delta[k] = v;
     }
@@ -191,16 +242,28 @@ export function parseSavedMessagesBackupPayload(text: string): { name: string; j
   if (!raw) {
     throw new Error("В сообщении нет данных пресета project_alpha");
   }
-  const parsed = JSON.parse(raw) as {
+  let parsed: {
     schemaVersion?: unknown;
     themeIncluded?: unknown;
     theme?: unknown;
     name?: unknown;
     settings?: unknown;
   };
-  if (parsed.schemaVersion !== 1 || !parsed.settings || typeof parsed.settings !== "object") {
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Некорректный JSON пресета");
+  }
+  if (parsed.schemaVersion !== 1 || !parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings)) {
     throw new Error("Неизвестный формат пресета project_alpha");
   }
+  // A legacy backup can be an empty delta. Plain JSON with no settings
+  // should never be mistaken for a request to reset the application.
+  const tagged = [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].some((tag) => text.trimStart().startsWith(tag + " "));
+  if (!tagged && !Object.keys(parsed.settings).length) {
+    throw new Error("В сообщении нет данных пресета project_alpha");
+  }
+  const { photoPickerCustomFolders: _deviceFolders, chatWallpaperCustom: _deviceWallpaper, ...portable } = parsed.settings as Record<string, unknown>;
   const name =
     typeof parsed.name === "string" && parsed.name.trim()
       ? sanitizePresetName(parsed.name)
@@ -211,7 +274,8 @@ export function parseSavedMessagesBackupPayload(text: string): { name: string; j
       schemaVersion: 1,
       themeIncluded: parsed.themeIncluded !== false,
       theme: parsed.theme === "dark" || parsed.theme === "light" ? parsed.theme : undefined,
-      settings: parsed.settings,
+      delta: true,
+      settings: portable,
     }),
   };
 }

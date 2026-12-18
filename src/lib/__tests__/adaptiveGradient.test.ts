@@ -5,6 +5,7 @@ import {
   buildAccentSurfaceBackgrounds,
   buildEffectiveSurfaceBackgrounds,
   buildGlassBackdropIntervals,
+  computeGlassSurfaceAlphas,
   contrastRatio,
   deriveThemePartner,
   gradientMinContrast,
@@ -13,6 +14,22 @@ import {
 } from "../adaptiveGradient";
 
 describe("Adaptive Gradient 2.0 OKLCH engine", () => {
+  it("makes every tier opaque at 0% and progressively transparent for each theme", () => {
+    for (const tier of ["realistic", "natural", "soft"] as const) {
+      for (const theme of ["light", "dark"] as const) {
+        const at = (pct: number) => Object.values(computeGlassSurfaceAlphas(tier, pct, theme));
+        let previous = at(0);
+        expect(previous).toEqual([1, 1, 1, 1]);
+        for (let pct = 1; pct <= 100; pct++) {
+          const levels = at(pct);
+          expect(levels.every((v, i) => v > 0 && v < previous[i])).toBe(true);
+          previous = levels;
+        }
+      }
+    }
+    expect(computeGlassSurfaceAlphas("realistic", 65, "dark").surfaceAlpha).toBeCloseTo(0.3225);
+  });
+
   it("calibrates dark-on-dark and light-on-light extreme stops to WCAG >= 4.5:1 while keeping source untouched", () => {
     const darkOnDark = resolveAdaptiveGradient({
       source: ["#111827", "#1e293b"],

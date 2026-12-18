@@ -9,7 +9,7 @@ import { render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import Avatar from "../Avatar.svelte";
 import { acquireSizedAvatar, forgetMediaUrls } from "../ipc";
-import { stubCommand } from "../test-setup/tauri";
+import { callsOf, stubCommand } from "../test-setup/tauri";
 import { settings } from "../settings.svelte";
 
 // The real ipc chain is exercised (avatarUrl -> acquireSizedAvatar ->
@@ -59,6 +59,47 @@ afterEach(() => {
 });
 
 describe("shared sized avatars", () => {
+  it("defers a hidden avatar without decoding a loaded one again on window restore", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    try {
+      const view = render(Avatar, { props: { peerId: 7, photoId: "photo-1", title: "Ann", size: 42 } });
+      await settle();
+      expect.soft(callsOf("avatar")).toHaveLength(0);
+      expect.soft(bitmapMock).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(() => expect(view.container.querySelector("img")).not.toBeNull());
+      const img = view.container.querySelector("img");
+      visibility.mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+      expect(view.container.querySelector("img")).toBe(img);
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+      expect(bitmapMock).toHaveBeenCalledTimes(1);
+    } finally {
+      visibility.mockRestore();
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+
+  it("ignores an error from an old image after changing the account", async () => {
+    const props = { peerId: 7, photoId: "photo-1", title: "Ann", size: 42, slot: "slot-a" };
+    const view = render(Avatar, { props });
+    const img = () => view.container.querySelector("img");
+    await vi.waitFor(() => expect(img()).not.toBeNull());
+    const old = img()!;
+    await view.rerender({ ...props, slot: "slot-b" });
+    await vi.waitFor(() => expect(img()?.getAttribute("src")).toBe("blob:mock-2"));
+    expect(old.isConnected).toBe(false);
+    old.dispatchEvent(new Event("error"));
+    await settle();
+    expect(img()?.getAttribute("src")).toBe("blob:mock-2");
+    expect(bitmapMock).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a shared blob alive until the last mounted Avatar releases it", async () => {
     const props = { peerId: 7, photoId: "photo-1", title: "Ann", size: 42 };
     const first = render(Avatar, { props });
@@ -119,6 +160,52 @@ describe("shared sized avatars", () => {
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
   });
 
+  it("limits idle blob bytes across accounts without charging mounted or re-acquired images", async () => {
+    const mib = 1024 * 1024;
+    const size = vi.spyOn(Blob.prototype, "size", "get").mockReturnValue(4 * mib);
+    try {
+      const acquire = (id: string, slot: string) => acquireSizedAvatar("asset://" + id, 42, slot);
+      const first = await acquire("first", "A");
+      first.release();
+      const second = await acquire("second", "B");
+      second.release();
+      const pinned = await acquire("first", "A");
+      expect(pinned.url).toBe(first.url);
+      (await acquire("third", "B")).release();
+      expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+      pinned.release();
+      pinned.release();
+      expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith(second.url);
+      forgetMediaUrls("A");
+      (await acquire("fourth", "B")).release();
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
+      size.mockReturnValue(9 * mib);
+      const huge = await acquire("huge", "B");
+      huge.release();
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(3);
+      expect(URL.revokeObjectURL).toHaveBeenLastCalledWith(huge.url);
+    } finally {
+      size.mockRestore();
+    }
+  });
+
+  it("trims a burst of pinned images without scanning the whole cache for each release", async () => {
+    const iter = vi.spyOn(Map.prototype, Symbol.iterator);
+    try {
+      const held = await Promise.all(Array.from({ length: 256 }, (_, i) =>
+        acquireSizedAvatar("asset://burst-" + i, 42, "A")));
+      expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+      for (const image of held.slice(128)) image.release();
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(128);
+      const scans = iter.mock.contexts.filter((cache) => cache instanceof Map && cache.has("A|asset://burst-0|42"));
+      expect(scans.length).toBeLessThanOrEqual(1);
+      for (const image of held.slice(0, 128)) image.release();
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(128);
+    } finally {
+      iter.mockRestore();
+    }
+  });
+
   it("never evicts a referenced entry once the LRU limit is crossed", async () => {
     const held = await acquireSizedAvatar("asset://held.jpg", 42);
     expect(held.url).toBe("blob:mock-1");
@@ -145,7 +232,7 @@ describe("shared sized avatars", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith(held.url);
   });
 
-  it("revokes a blob forgotten mid-decode and decodes afresh on the next acquire", async () => {
+  it("skips encoding a bitmap forgotten mid-decode and decodes afresh on the next acquire", async () => {
     let resolveBitmap!: (value: {
       width: number;
       height: number;
@@ -169,22 +256,88 @@ describe("shared sized avatars", () => {
     resolveBitmap({ width: 800, height: 600, close });
     const held = await pending;
 
-    // The stranded blob may not be reused: it is revoked exactly once and the
-    // waiting holder falls back to the never-revoked asset URL.
     expect(held.url).toBe("asset://slow.jpg");
     expect(close).toHaveBeenCalledTimes(1);
-    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-1");
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
 
-    // A later acquire starts a new decode instead of resurrecting the entry.
     bitmapMock.mockImplementation(async () => ({ width: 800, height: 600, close: vi.fn() }));
     const again = await acquireSizedAvatar("asset://slow.jpg", 42);
-    expect(again.url).toBe("blob:mock-2");
+    expect(again.url).toBe("blob:mock-1");
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
-
     held.release();
     again.release();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("revokes exactly once if invalidation races the final blob URL", async () => {
+    vi.mocked(URL.createObjectURL).mockImplementationOnce(() => {
+      forgetMediaUrls();
+      return "blob:late";
+    });
+    const held = await acquireSizedAvatar("asset://late.jpg", 42);
+    expect(held.url).toBe("asset://late.jpg");
+    held.release();
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:late");
+  });
+
+  it("removes abandoned requests even while all four decoders are busy", async () => {
+    const bitmap = { width: 800, height: 600, close: vi.fn() };
+    const unblock: Array<() => void> = [];
+    bitmapMock.mockImplementation(() => new Promise((resolve) => unblock.push(() => resolve(bitmap))));
+    const busy = Array.from({ length: 4 }, (_, i) => acquireSizedAvatar(
+      "asset://busy-" + i, 42,
+    ));
+    await vi.waitFor(() => expect(unblock).toHaveLength(4));
+    try {
+      const abandoned = Array.from({ length: 150 }, (_, i) => {
+        const controller = new AbortController();
+        const pending = acquireSizedAvatar("asset://old-" + i, 42, "A", controller.signal);
+        controller.abort();
+        return pending;
+      });
+      const handles = await Promise.all(abandoned);
+      handles.forEach((handle, i) => {
+        expect(handle.url).toBe("asset://old-" + i);
+        handle.release();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(bitmapMock).toHaveBeenCalledTimes(4);
+    } finally {
+      bitmapMock.mockResolvedValue(bitmap);
+      unblock.forEach((done) => done());
+      (await Promise.all(busy)).forEach((handle) => handle.release());
+    }
+    const fresh = await acquireSizedAvatar("asset://old-73", 42, "A");
+    expect(fresh.url).toBe("blob:mock-5");
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    fresh.release();
+  });
+
+  it("cancels the underlying fetch only when the last subscriber has left", async () => {
+    const a = new AbortController();
+    const b = new AbortController();
+    const url = "asset://shared-pending.jpg";
+    fetchMock.mockImplementationOnce((_, { signal }: RequestInit) => new Promise((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason));
+    }));
+    const first = acquireSizedAvatar(url, 42, "A", a.signal);
+    const second = acquireSizedAvatar(url, 42, "A", b.signal);
+    const fetchSignal = fetchMock.mock.calls[0][1].signal;
+    a.abort();
+    expect(fetchSignal.aborted).toBe(false);
+    b.abort();
+    expect(fetchSignal.aborted).toBe(true);
+    const fresh = await acquireSizedAvatar(url, 42, "A");
+    for (const handle of await Promise.all([first, second])) {
+      expect(handle.url).toBe(url);
+      handle.release();
+    }
+    expect(fresh.url).toBe("blob:mock-1");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(bitmapMock).toHaveBeenCalledTimes(1);
+    fresh.release();
   });
 
   it("treats a double release as one drop and keeps another holder pinned", async () => {
@@ -244,8 +397,9 @@ describe("shared sized avatars", () => {
     const [first, second] = await Promise.all([firstPending, secondPending]);
     expect(first.url).toBe("asset://slow-shared.jpg");
     expect(second.url).toBe("asset://slow-shared.jpg");
-    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
-    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-1");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
 
     first.release();
     second.release();

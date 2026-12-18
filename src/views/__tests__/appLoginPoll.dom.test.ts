@@ -11,6 +11,7 @@ import type { UiState } from "../../lib/ipc";
 import { settle } from "../../lib/test-setup/chat";
 import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 import App from "../../App.svelte";
+import { WELCOME_SEEN_KEY } from "../../lib/welcome";
 
 type QrState = Extract<UiState, { stage: "needQr" }>;
 
@@ -29,6 +30,81 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+describe("App optional welcome on first login", () => {
+  let previous: string | null;
+  beforeEach(() => {
+    previous = localStorage.getItem(WELCOME_SEEN_KEY);
+    localStorage.removeItem(WELCOME_SEEN_KEY);
+    stubCommand("get_state", qrState);
+    stubCommand("accounts_adding", () => false);
+  });
+
+  afterEach(() => {
+    if (previous === null) localStorage.removeItem(WELCOME_SEEN_KEY);
+    else localStorage.setItem(WELCOME_SEEN_KEY, previous);
+    vi.doUnmock("../../lib/WelcomeIntro.svelte");
+  });
+
+  it("keeps QR sign-in usable if the optional module cannot load", async () => {
+    const failed = vi.fn(() => { throw new Error("welcome unavailable"); });
+    vi.doMock("../../lib/WelcomeIntro.svelte", failed);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { container } = render(App);
+      await settle();
+      expect(failed).toHaveBeenCalledOnce();
+      expect(container.querySelector(".login-body[inert]")).toBeNull();
+      expect(container.querySelector(".qr-img")).not.toBeNull();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each(["Escape", "timeout"])("restores sign-in on %s during a stalled import", async (action) => {
+    const welcome = await vi.importActual<typeof import("../../lib/WelcomeIntro.svelte")>(
+      "../../lib/WelcomeIntro.svelte",
+    );
+    let resume!: () => void;
+    const delay = new Promise<void>((resolve) => { resume = resolve; });
+    const load = vi.fn(async () => {
+      await delay;
+      return welcome;
+    });
+    vi.doMock("../../lib/WelcomeIntro.svelte", load);
+    const { container } = render(App);
+    try {
+      await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+      expect(container.querySelector(".login-body[inert]")).not.toBeNull();
+      if (action === "Escape") window.dispatchEvent(new KeyboardEvent("keydown", { key: action }));
+      await vi.advanceTimersByTimeAsync(action === "Escape" ? 0 : 400);
+      expect(container.querySelector(".login-body[inert]")).toBeNull();
+      expect(localStorage.getItem(WELCOME_SEEN_KEY)).toBe(action === "Escape" ? "1" : null);
+    } finally {
+      resume();
+      await settle();
+    }
+    expect(container.querySelector(".welcome-root")).toBeNull();
+    expect(container.querySelector(".qr-img")).not.toBeNull();
+  });
+
+  it("shows the intro only once and returns control to QR login on Escape", async () => {
+    const view = render(App);
+    await settle();
+    expect(view.container.querySelector(".welcome-root")).not.toBeNull();
+    expect(view.container.querySelector(".login-body[inert]")).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await vi.advanceTimersByTimeAsync(500);
+    await settle();
+    expect(view.container.querySelector(".login-body[inert]")).toBeNull();
+    expect(localStorage.getItem(WELCOME_SEEN_KEY)).toBe("1");
+    view.unmount();
+    const second = render(App);
+    await settle();
+    expect(second.container.querySelector(".welcome-root")).toBeNull();
+    expect(second.container.querySelector(".qr-img")).not.toBeNull();
+  });
 });
 
 describe("App adding-account status refetch during QR polling", () => {

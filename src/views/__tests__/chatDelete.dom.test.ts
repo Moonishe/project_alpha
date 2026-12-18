@@ -17,13 +17,14 @@ import {
   settle,
   typeDraft,
 } from "../../lib/test-setup/chat";
-import { makeMessage } from "../../lib/test-setup/fixtures";
+import { makeMessage, makeSettings } from "../../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, deferredOutgoing, lastCallOf } from "../../lib/test-setup/tauri";
 
 describe("Chat delete account binding (N-02/N-11)", () => {
-  it("carries the captured slot and publishes nothing after a switch", async () => {
+  it.each([false, true])("sends the confirmed keepLocally=%s even when it matches the default", async (saveDeleted) => {
     const del = deferredInvoke<void>("delete_messages");
-    const view = mountChat({ slot: "111", cached: [makeMessage(1, { text: "delete me" })] });
+    const view = mountChat({ slot: "111", appSettings: makeSettings({ saveDeleted }),
+      cached: [makeMessage(1, { text: "delete me" })] });
     await settle();
 
     messageMenuAction(1, "Удалить");
@@ -37,6 +38,7 @@ describe("Chat delete account binding (N-02/N-11)", () => {
       peerId: 7,
       ids: [1],
       forEveryone: false,
+      keepLocally: saveDeleted,
     });
 
     // The account changes while the irreversible RPC is in flight.
@@ -66,6 +68,68 @@ describe("Chat delete account binding (N-02/N-11)", () => {
 
     expect(query(".error[role=alert]")).toBeNull();
     expect(maybeMessageElement(1)).not.toBeNull();
+  });
+
+  it("drops a selection confirmed after returning to the same account", async () => {
+    mountChat({ slot: "111", cached: [makeMessage(1), makeMessage(2)] });
+    await settle();
+    messageMenuAction(1, "Выделить");
+    click('.row[data-row-key="2"] .row-check');
+    click(".select-bar .danger-text");
+    activateAccount("222");
+    activateAccount("111");
+    click(".confirm .danger");
+    await settle();
+    expect(callsOf("delete_messages")).toHaveLength(0);
+    expect(maybeMessageElement(1)).not.toBeNull();
+    expect(maybeMessageElement(2)).not.toBeNull();
+  });
+
+  it.each([true, false])("removes only a confirmed batch when the error arrives first=%s", async (errorFirst) => {
+    const del = deferredInvoke<void>("delete_messages");
+    const ids = Array.from({ length: 101 }, (_, i) => i + 1);
+    // Ten albums and one text row keep both endpoints in the mounted window.
+    const cached = ids.map(id => id === 101 ? makeMessage(id) : makeMessage(id, {
+      groupedId: String(Math.ceil(id / 10)), kind: "photo", text: "",
+    }));
+    const view = mountChat({ slot: "111", cached });
+    await settle();
+    messageMenuAction(101, "Выделить");
+    click('.row[data-row-key="1"] .row-check');
+    click(".select-bar .sb-action");
+    click(".select-bar .danger-text");
+    click(".confirm .danger");
+    await settle();
+    expect(callsOf("delete_messages")[0].args[0]).toMatchObject({ slot: "111", peerId: 7, ids });
+    const reject = () => del.reject({ code: "PARTIAL_DELETE", message: "Удалено 100 из 101 сообщений" });
+    const deliver = () => view.component.receive({ type: "deleted", peerId: 7, ids: ids.slice(0, 100), keepLocally: false });
+    if (errorFirst) reject();
+    else deliver();
+    await settle();
+    if (errorFirst) deliver();
+    else reject();
+    await settle();
+    expect(view.target.textContent).toContain("Удалено 100 из 101 сообщений");
+    expect(view.target.querySelectorAll(".message[data-key]")).toHaveLength(1);
+    expect(maybeMessageElement(101)).not.toBeNull();
+  });
+
+  it("blocks overlapping deletes until the original request has failed or succeeded", async () => {
+    const del = deferredInvoke<void>("delete_messages");
+    mountChat({ slot: "111", cached: [makeMessage(1), makeMessage(2)] });
+    await settle();
+    messageMenuAction(1, "Удалить");
+    click(".confirm .danger");
+    await settle();
+    messageMenuAction(1, "Выделить");
+    click('.row[data-row-key="2"] .row-check');
+    click(".select-bar .danger-text");
+    expect(query(".confirm .danger")).toBeNull();
+    expect(callsOf("delete_messages")).toHaveLength(1);
+    del.reject(new Error("retry"));
+    await settle();
+    click(".select-bar .danger-text");
+    expect(query(".confirm h2")?.textContent).toContain("Удалить 2 сообщ.");
   });
 
   it("removes the row when no switch happens", async () => {

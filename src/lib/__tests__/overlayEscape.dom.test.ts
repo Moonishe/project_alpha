@@ -107,6 +107,49 @@ describe.each([
   });
 });
 
+it("ignores Escape while composing, repeating or covered by another overlay", async () => {
+  const recorder = mountRecorder();
+  await settle();
+  const surface = document.querySelector(".recorder")!;
+  for (const props of [{ isComposing: true }, { repeat: true }]) {
+    surface.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape", ...props }));
+  }
+  const covering = document.createElement("div");
+  covering.className = "viewer";
+  document.body.append(covering);
+  try {
+    press(surface, "Escape");
+    expect(recorder.oncancel).not.toHaveBeenCalled();
+  } finally {
+    covering.remove();
+  }
+});
+
+it("keeps a covered send dialog open and the newer dialog focused", async () => {
+  const invoker = document.createElement("button");
+  document.body.append(invoker);
+  invoker.focus();
+  const onclose = vi.fn();
+  const overlay = render(SendFiles, { props: {
+    files: [new File(["x"], "a.txt")], onsend: vi.fn(), onadd: vi.fn(), onpick: vi.fn(), onremove: vi.fn(), onclose,
+  } });
+  await settle();
+  const covering = document.createElement("button");
+  covering.className = "viewer";
+  covering.style.zIndex = "500";
+  document.body.append(covering);
+  try {
+    covering.focus();
+    press(covering, "Escape");
+    expect(onclose).not.toHaveBeenCalled();
+    overlay.unmount();
+    expect(document.activeElement).toBe(covering);
+  } finally {
+    covering.remove();
+    invoker.remove();
+  }
+});
+
 describe("VoiceRecorder alone", () => {
   it("Escape still cancels when no overlay is open", async () => {
     const recorder = mountRecorder();

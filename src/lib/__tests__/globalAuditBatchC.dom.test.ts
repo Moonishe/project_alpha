@@ -128,6 +128,56 @@ describe("Global audit Batch C regressions", () => {
     await settle();
   });
 
+  async function selectMirrorPair(srcVal: string, dstVal: string) {
+    const selects = document.querySelectorAll<HTMLSelectElement>("select");
+    for (const [sel, val] of [[selects[0], srcVal], [selects[1], dstVal]] as const) {
+      const idx = Array.from(sel.options).findIndex((o) => o.value === val);
+      sel.selectedIndex = idx;
+      const orig = sel.querySelector.bind(sel);
+      const spy = vi.spyOn(sel, "querySelector").mockImplementation((s: string) =>
+        s === ":checked" ? sel.options[sel.selectedIndex] : orig(s));
+      await fireEvent.change(sel);
+      spy.mockRestore();
+      await settle();
+    }
+  }
+
+  it("MirrorModal follows a hidden page and stops on a non-advancing cursor", async () => {
+    localStorage.clear();
+    const pages = [
+      { messages: [makeMessage(97, { peerId: 10 })], serverHeadId: 97, nextBeforeId: 95 },
+      { messages: [], serverHeadId: 94, nextBeforeId: 79 },
+      { messages: [makeMessage(77, { peerId: 10 })], serverHeadId: 77, nextBeforeId: 79 },
+    ];
+    stubCommand("history", () => pages.shift() ?? { messages: [], serverHeadId: null, nextBeforeId: null });
+    stubCommand("forward_messages", { rows: [], skipped: 0, forwardedSourceIds: [77, 97] });
+    render(MirrorModal, {
+      props: {
+        dialogs: [makeDialog({ id: 10, title: "Source" }), makeDialog({ id: 20, title: "Target" })],
+        accountSlot: "slot-a",
+        onclose: vi.fn(),
+      },
+    });
+    await settle();
+    await selectMirrorPair("10", "20");
+    const prepareBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Подготовить",
+    );
+    await fireEvent.click(prepareBtn!);
+    await settle();
+    expect(callsOf("forward_messages")).toHaveLength(0);
+    const confirmBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => /^Копировать \d+ сообщ\. в/.test(b.textContent?.trim() ?? ""),
+    );
+    await fireEvent.click(confirmBtn!);
+    await settle();
+    expect(callsOf("history").map((call) => call.args[0])).toEqual(
+      [null, 95, 79].map((beforeId) => ({ slot: "slot-a", peerId: 10, beforeId, limit: 100 })),
+    );
+    expect(callsOf("forward_messages")).toHaveLength(1);
+    expect(callsOf("forward_messages")[0].args[0]).toMatchObject({ ids: [77, 97], slot: "slot-a" });
+  });
+
   it("MirrorModal persists dedup strictly under the captured source slot when switching mid-forward", async () => {
     localStorage.clear();
     const fwdDef = deferredInvoke<{ rows: unknown[]; skipped: number; forwardedSourceIds: number[] }>(
@@ -151,14 +201,22 @@ describe("Global audit Batch C regressions", () => {
       },
     });
     await settle();
+    await selectMirrorPair("10", "20");
 
-    const startBtn = Array.from(document.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "Начать",
+    const prepareBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Подготовить",
     );
-    expect(startBtn).toBeTruthy();
-    await fireEvent.click(startBtn!);
+    expect(prepareBtn).toBeTruthy();
+    await fireEvent.click(prepareBtn!);
     await settle();
     expect(callsOf("history")).toHaveLength(1);
+    expect(callsOf("forward_messages")).toHaveLength(0);
+    const confirmBtn = Array.from(document.querySelectorAll("button")).find(
+      (b) => /^Копировать \d+ сообщ\. в/.test(b.textContent?.trim() ?? ""),
+    );
+    expect(confirmBtn).toBeTruthy();
+    await fireEvent.click(confirmBtn!);
+    await settle();
     expect(callsOf("forward_messages")).toHaveLength(1);
 
     // Switch account slot while forward_messages is still in flight.

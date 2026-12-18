@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { flushSync } from "svelte";
+import { EST_ROW_H } from "../../lib/windowing";
 import { forgetMediaUrls, type ChatUiEvent, type Message } from "../../lib/ipc";
 import { closeMenu, contextMenu, openMenu } from "../../lib/menu.svelte";
 import {
@@ -134,4 +135,59 @@ describe("Chat RAM cleanup and bounded windowing", () => {
 
     expect(messageElement(3).textContent).toContain("after batch");
   });
+
+  it("mounts distant scroll targets before the next frame without expanding the window", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      const history = Array.from({ length: 500 }, (_, i) => makeMessage(i + 1));
+      stubCommand("history", () => [...history].reverse());
+      const view = mountChat({ slot: "111", cached: history });
+      const scroller = view.target.querySelector<HTMLElement>(".messages")!;
+      Object.defineProperties(scroller, {
+        clientHeight: { value: 600 }, scrollHeight: { value: EST_ROW_H * history.length },
+      });
+      await settle();
+      vi.advanceTimersToNextFrame();
+      await settle();
+      for (const id of [201, 451, 51]) {
+        expect(maybeMessageElement(id)).toBeNull();
+        scroller.scrollTop = (id - 1) * EST_ROW_H;
+        scroller.dispatchEvent(new Event("scroll"));
+        flushSync();
+        expect(maybeMessageElement(id) !== null).toBe(true);
+        expect(scroller.querySelectorAll("[data-key]").length).toBeLessThan(70);
+      }
+      vi.advanceTimersToNextFrame();
+      await settle();
+      expect(maybeMessageElement(51) !== null).toBe(true);
+      expect(callsOf("mark_read")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds mounted DOM and cleans up floating-day timers across repeated long-chat open/close cycles", async () => {
+    const longHistory = Array.from({ length: 500 }, (_, i) =>
+      makeMessage(i + 1, { peerId: 7, text: `long-msg-${i + 1}` }),
+    );
+    stubCommand("history", () => [...longHistory].reverse());
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      for (let cycle = 0; cycle < 10; cycle += 1) {
+        const view = mountChat({ slot: "111", cached: longHistory, dialog: { id: 7 } });
+        await settle();
+        const mounted = document.querySelectorAll("[data-key]").length;
+        expect(mounted).toBeGreaterThan(0);
+        expect(mounted).toBeLessThan(120);
+        const scroller = view.target.querySelector<HTMLElement>(".messages")!;
+        scroller.dispatchEvent(new Event("scroll"));
+        await settle();
+        view.unmount();
+      }
+      expect(document.querySelectorAll("[data-key]").length).toBe(0);
+      expect(clearSpy).toHaveBeenCalled();
+    } finally {
+      clearSpy.mockRestore();
+    }
+  }, 30_000);
 });

@@ -2,12 +2,14 @@
 // the components that need them.
 
 import { refreshAllGlass } from "./liquidGlass/optics";
+import { createIdleTimer } from "./idleTimer";
 import { ICON_PACKS, type IconPack } from "./iconPacks";
 import { readMigratedStorage } from "./storageMigration";
-import { resolveDesktopIcon, syncDesktopAppearance } from "./desktopAppearance";
+import { desktopAppearanceNeedsRetry, resolveDesktopIcon, syncDesktopAppearance } from "./desktopAppearance";
 import {
   TRAY_SURFACE_BACKGROUNDS,
   buildAccentSurfaceBackgrounds,
+  computeGlassSurfaceAlphas,
   resolveAdaptiveGradient,
   resolveAdaptiveGradientForGlass,
 } from "./adaptiveGradient";
@@ -16,9 +18,12 @@ import { PLUGIN_PROTECTION_LEVELS, type PluginProtectionLevel } from "./plugins/
 import { NOTIFY_SOUND_PRESETS, type NotifySoundPreset } from "./notifySound";
 import { AUDIO_CROSSFADE_OPTIONS, type AudioCrossfadeMs } from "./audioCrossfade";
 import { setUnicodeShieldEnabled } from "./textSanitize";
+import { normalizeWallpaperOpacity, normalizeWallpaperPattern, wallpaperBackground, WALLPAPER_DEFAULT_OPACITY, type WallpaperPattern } from "./wallpaperPattern";
+import { isWallpaperStorageAvailable, loadWallpaperCustom, normalizeWallpaperCustom, storeWallpaperCustom } from "./wallpaperUpload";
 
 const KEY = "project_alpha.settings";
 const LEGACY_KEY = "kyus.settings";
+let legacyWallpaperToMigrate = "";
 
 export type TextSize = "small" | "normal" | "large";
 export type GlassTier = "realistic" | "natural" | "soft";
@@ -169,6 +174,9 @@ type Stored = {
   glassTier: GlassTier;
   glassTransparency: number;
   atmosphere: Atmosphere;
+  chatWallpaperPattern: WallpaperPattern;
+  chatWallpaperOpacity: number;
+  chatWallpaperCustom: string;
   folderPosition: FolderPosition;
   accentPalette: AccentPalette;
   customAccentColor: string;
@@ -247,6 +255,7 @@ type Stored = {
   chatHeaderStyle: ChatHeaderStyle;
   chatHeaderUnreadBadge: boolean;
   chatEnterAnim: boolean;
+  sendWithCtrlEnter: boolean;
   photoPickerPlus: boolean;
   photoPickerDatePill: boolean;
   photoPickerCustomFolders: string[];
@@ -255,6 +264,8 @@ type Stored = {
   doubleTapOutgoing: DoubleTapAction;
   zalgoFilter: boolean;
   codeSyntaxHighlight: boolean;
+  renderLatex: boolean;
+  composerMarkdownHighlight: boolean;
   hideBotsInBlacklist: boolean;
   currencyLensEnabled: boolean;
   currencyLensTarget: CurrencyLensTarget;
@@ -287,6 +298,7 @@ type Stored = {
   stickerSizePx: number;
   autoSaveTtlDownloads: boolean;
   customNotifySound: NotifySoundPreset;
+  customNotifications: boolean;
   zeroNotifyDelay: boolean;
   countMutedInFolders: boolean;
   glassGlareEnabled: boolean;
@@ -400,6 +412,9 @@ const DEFAULTS: Stored = {
   glassTier: "realistic",
   glassTransparency: 65,
   atmosphere: "aurora",
+  chatWallpaperPattern: "doodles",
+  chatWallpaperOpacity: WALLPAPER_DEFAULT_OPACITY,
+  chatWallpaperCustom: "",
   folderPosition: "side",
   accentPalette: "glacier",
   customAccentColor: "#e8edf7",
@@ -468,6 +483,7 @@ const DEFAULTS: Stored = {
   chatHeaderStyle: "capsule",
   chatHeaderUnreadBadge: true,
   chatEnterAnim: true,
+  sendWithCtrlEnter: false,
   photoPickerPlus: true,
   photoPickerDatePill: true,
   photoPickerCustomFolders: [],
@@ -475,6 +491,8 @@ const DEFAULTS: Stored = {
   doubleTapOutgoing: "reply",
   zalgoFilter: true,
   codeSyntaxHighlight: true,
+  renderLatex: true,
+  composerMarkdownHighlight: true,
   hideBotsInBlacklist: true,
   currencyLensEnabled: true,
   currencyLensTarget: "RUB",
@@ -504,6 +522,7 @@ const DEFAULTS: Stored = {
   stickerSizePx: 168,
   autoSaveTtlDownloads: false,
   customNotifySound: "default",
+  customNotifications: true,
   zeroNotifyDelay: false,
   countMutedInFolders: false,
   glassGlareEnabled: true,
@@ -600,10 +619,13 @@ const BOOL_KEYS = [
   "overscrollZoom",
   "chatHeaderUnreadBadge",
   "chatEnterAnim",
+  "sendWithCtrlEnter",
   "photoPickerPlus",
   "photoPickerDatePill",
   "zalgoFilter",
   "codeSyntaxHighlight",
+  "renderLatex",
+  "composerMarkdownHighlight",
   "hideBotsInBlacklist",
   "currencyLensEnabled",
   "hideBubbleTails",
@@ -619,6 +641,7 @@ const BOOL_KEYS = [
   "inlineMathEnabled",
   "feedIncludeArchived",
   "autoSaveTtlDownloads",
+  "customNotifications",
   "zeroNotifyDelay",
   "countMutedInFolders",
   "glassGlareEnabled",
@@ -946,7 +969,11 @@ function load(): Stored {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("Settings root is not an object");
     }
-    return parseFromRaw(parsed as Record<string, unknown>);
+    const raw = parsed as Record<string, unknown>;
+    if (typeof raw.chatWallpaperCustom === "string" && raw.chatWallpaperCustom) {
+      legacyWallpaperToMigrate = raw.chatWallpaperCustom;
+    }
+    return parseFromRaw(raw);
   } catch {
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri && rawStr && rawStr.trim().length > 0) {
@@ -986,6 +1013,9 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
     pickNum(raw.glassTransparency, 0, 100, DEFAULTS.glassTransparency),
   );
   out.atmosphere = pickEnum(raw.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
+  out.chatWallpaperPattern = normalizeWallpaperPattern(raw.chatWallpaperPattern);
+  out.chatWallpaperOpacity = normalizeWallpaperOpacity(raw.chatWallpaperOpacity);
+  out.chatWallpaperCustom = normalizeWallpaperCustom(raw.chatWallpaperCustom);
   out.folderPosition = pickEnum(raw.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
   out.accentPalette = pickEnum(raw.accentPalette, ACCENT_PALETTES, DEFAULTS.accentPalette);
   out.customAccentColor = normalizeHexColor(raw.customAccentColor, DEFAULTS.customAccentColor);
@@ -1223,6 +1253,85 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
 export const settings = $state<Stored>(load());
 setUnicodeShieldEnabled(settings.zalgoFilter);
 
+let wallpaperStoredInIndexedDb = false;
+let wallpaperStorageRevision = 0;
+let wallpaperHydrationPending = false;
+
+/** Persist a custom tile outside the settings JSON before saving its selection. */
+export async function storeCustomWallpaperAsset(
+  value: string,
+  revision = cancelPendingWallpaperPersistence(),
+): Promise<string> {
+  if (!isWallpaperStorageAvailable()) throw new Error("Локальное хранилище обоев недоступно.");
+  const write = wallpaperWriteChain.catch(() => undefined).then(async () => {
+    if (revision !== wallpaperStorageRevision) return settings.chatWallpaperCustom;
+    const stored = await storeWallpaperCustom(value);
+    if (revision !== wallpaperStorageRevision) {
+      // A newer import or a manual selection won while the transaction was open.
+      // Restore the still-active asset before the next queued writer starts.
+      await storeWallpaperCustom(settings.chatWallpaperCustom);
+      return settings.chatWallpaperCustom;
+    }
+    wallpaperStoredInIndexedDb = true;
+    legacyWallpaperToMigrate = "";
+    return stored;
+  });
+  wallpaperWriteChain = write.then(() => undefined, () => undefined);
+  return write;
+}
+
+export function cancelPendingWallpaperPersistence(): number {
+  wallpaperHydrationPending = false;
+  return ++wallpaperStorageRevision;
+}
+
+export function getWallpaperPersistenceRevision(): number {
+  return wallpaperStorageRevision;
+}
+
+let wallpaperWriteChain: Promise<void> = Promise.resolve();
+
+function hydrateCustomWallpaper() {
+  if (typeof window === "undefined" || !isWallpaperStorageAvailable()) return;
+  const legacyAsset = legacyWallpaperToMigrate;
+  const revision = ++wallpaperStorageRevision;
+  wallpaperHydrationPending = true;
+  if (legacyAsset) {
+    const write = storeCustomWallpaperAsset(legacyAsset, revision);
+    void write.then((stored) => {
+      if (revision !== wallpaperStorageRevision) return;
+      wallpaperHydrationPending = false;
+      settings.chatWallpaperCustom = stored;
+      applyVisualSettings();
+      persistSettingsNow();
+    }).catch(() => {
+      if (revision === wallpaperStorageRevision) wallpaperHydrationPending = false;
+      // Keep the legacy inline value in localStorage if migration cannot finish.
+    });
+    return;
+  }
+  void loadWallpaperCustom().then((asset) => {
+    if (revision !== wallpaperStorageRevision) return;
+    wallpaperHydrationPending = false;
+    wallpaperStoredInIndexedDb = true;
+    if (asset) {
+      settings.chatWallpaperCustom = asset;
+      applyVisualSettings();
+    } else if (settings.chatWallpaperPattern === "custom") {
+      settings.chatWallpaperPattern = "doodles";
+      applyVisualSettings();
+    }
+  }).catch(() => {
+    if (revision === wallpaperStorageRevision) wallpaperHydrationPending = false;
+    // Keep the empty settings field until IndexedDB is available again.
+  });
+}
+
+function setVar(name: string, value: string) {
+  const style = document.documentElement.style;
+  if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
+}
+
 /** Applies the text size to the whole interface. */
 export function applyTextSize() {
   const rawPct =
@@ -1233,10 +1342,9 @@ export function applyTextSize() {
   const textScale = pct >= 50 ? pct / 100 : 0.35 + (pct / 50) * 0.15;
   const textScaleStr = String(Number(textScale.toFixed(4)));
   const uiScaleStr = String(Number(Math.max(0.85, Math.min(1.35, pct / 100)).toFixed(4)));
-  const style = document.documentElement.style;
-  style.setProperty("--scale", textScaleStr);
-  style.setProperty("--text-scale", textScaleStr);
-  style.setProperty("--ui-scale", uiScaleStr);
+  setVar("--scale", textScaleStr);
+  setVar("--text-scale", textScaleStr);
+  setVar("--ui-scale", uiScaleStr);
 }
 
 export const visualTransition = $state({
@@ -1250,26 +1358,32 @@ let lastAppliedChatBg = "";
 let themeReadyScheduled = false;
 let atmClearTimer: ReturnType<typeof setTimeout> | null = null;
 
+let lastGlassInputs = "";
+let lastPaletteInputs = "";
+const NAMED_ACCENTS = {
+  light: { glacier: "#2c558c", emerald: "#12784e", violet: "#6338c8", amber: "#a35600", rose: "#b82555", graphite: "#434e5a" },
+  dark: { glacier: "#9bc8ff", emerald: "#3ecf8e", violet: "#a78bfa", amber: "#f0a43c", rose: "#f47296", graphite: "#b6c2cf" },
+};
+
 /** Applies visual texture, glow, atmosphere, and folder layout attributes to `:root`. */
 export function applyVisualSettings(themeOverride?: "dark" | "light") {
   if (typeof document === "undefined") return;
   const ds = document.documentElement.dataset;
   const style = document.documentElement.style;
+  const removeVar = (name: string) => {
+    if (style.getPropertyValue(name)) style.removeProperty(name);
+  };
+  const setData = (key: string, value: string) => {
+    if (ds[key] !== value) ds[key] = value;
+  };
   const isLight = (themeOverride ?? ds.theme) === "light";
   const currentTheme = isLight ? "light" : "dark";
+  setVar("--chat-pattern", wallpaperBackground(settings.chatWallpaperPattern, settings.chatWallpaperOpacity, currentTheme, settings.chatWallpaperCustom));
   const nextAtm = pickEnum(settings.atmosphere, ATMOSPHERES, DEFAULTS.atmosphere);
-  const reducedMotion =
-    ds.reducedMotion === "true" ||
-    ds.eco === "true" ||
-    (typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-
-  if (
-    ds.themeReady === "true" &&
-    !reducedMotion &&
-    ((lastAtmosphere !== null && lastAtmosphere !== nextAtm) ||
-      (lastTheme !== null && lastTheme !== currentTheme))
-  ) {
+  const backgroundChanged = lastAtmosphere !== nextAtm || lastTheme !== currentTheme;
+  if (backgroundChanged && ds.themeReady === "true" && lastTheme !== null &&
+      ds.reducedMotion !== "true" && ds.eco !== "true" && ds.bgIdle !== "true" &&
+      !(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)) {
     const prevChatBg =
       lastAppliedChatBg ||
       getComputedStyle(document.documentElement).getPropertyValue("--chat-bg").trim();
@@ -1284,28 +1398,17 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
     }
   }
 
-  ds.hq = settings.highQuality ? "true" : "false";
+  setData("hq", settings.highQuality ? "true" : "false");
   const tier = pickEnum(settings.glassTier, GLASS_TIERS, DEFAULTS.glassTier);
-  ds.glass = tier;
+  setData("glass", tier);
   const transparencyPct = Math.round(pickNum(settings.glassTransparency, 0, 100, DEFAULTS.glassTransparency));
   const t = transparencyPct / 100;
-  ds.glassTransparency = String(transparencyPct);
-  style.setProperty("--glass-transparency", String(Number(t.toFixed(3))));
-  style.setProperty("--glass-frost", String(Number((1 - t).toFixed(3))));
-  // Continuous transparency modulation: crystal clarity in realistic tier + rich depth in natural/soft.
-  const surfaceMin = tier === "realistic" ? (isLight ? 0.24 : 0.13) : tier === "natural" ? (isLight ? 0.44 : 0.30) : (isLight ? 0.70 : 0.64);
-  const surfaceMax = tier === "realistic" ? (isLight ? 0.78 : 0.68) : tier === "natural" ? (isLight ? 0.88 : 0.84) : (isLight ? 0.96 : 0.94);
-  const panelMin = tier === "realistic" ? (isLight ? 0.46 : 0.36) : tier === "natural" ? (isLight ? 0.60 : 0.50) : (isLight ? 0.82 : 0.78);
-  const panelMax = 0.94;
-  const elevatedMin = tier === "realistic" ? (isLight ? 0.62 : 0.50) : tier === "natural" ? (isLight ? 0.76 : 0.66) : (isLight ? 0.90 : 0.88);
-  const elevatedMax = 0.96;
-  const drawerMin = tier === "realistic" ? (isLight ? 0.70 : 0.60) : tier === "natural" ? (isLight ? 0.82 : 0.74) : 0.90;
-  const drawerMax = 0.96;
-
-  const surfaceAlpha = surfaceMax + (surfaceMin - surfaceMax) * t;
-  const panelAlpha = panelMax + (panelMin - panelMax) * t;
-  const elevatedAlpha = elevatedMax + (elevatedMin - elevatedMax) * t;
-  const drawerAlpha = drawerMax + (drawerMin - drawerMax) * t;
+  setData("glassTransparency", String(transparencyPct));
+  setVar("--glass-transparency", String(Number(t.toFixed(3))));
+  setVar("--glass-frost", String(Number((1 - t).toFixed(3))));
+  const glassEnabled = settings.highQuality && transparencyPct > 0;
+  const { surfaceAlpha, panelAlpha, elevatedAlpha, drawerAlpha } =
+    computeGlassSurfaceAlphas(tier, transparencyPct, currentTheme);
 
   const baseBlur = tier === "realistic" ? 8 : tier === "natural" ? 16 : 24;
   const blurPx = Math.max(tier === "realistic" ? 7 : 12, Math.round((baseBlur + (tier === "realistic" ? 8 : 6) * (1 - t)) * 10) / 10);
@@ -1314,18 +1417,22 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
   const bright = tier === "realistic" ? (isLight ? 1.04 : 1.08) : isLight ? 1.01 : 1.03;
   const contrastPart = tier === "realistic" ? (isLight ? " contrast(1.03)" : " contrast(1.06)") : "";
 
-  style.setProperty("--glass-surface-alpha", surfaceAlpha.toFixed(3));
-  style.setProperty("--glass-panel-alpha", panelAlpha.toFixed(3));
-  style.setProperty("--glass-elevated-alpha", elevatedAlpha.toFixed(3));
-  style.setProperty("--glass-drawer-alpha", drawerAlpha.toFixed(3));
-  if (!settings.highQuality || ds.eco === "true") {
-    style.removeProperty("--glass-blur");
-    style.removeProperty("--glass-panel-blur");
+  setVar("--glass-surface-alpha", surfaceAlpha.toFixed(3));
+  setVar("--glass-panel-alpha", panelAlpha.toFixed(3));
+  setVar("--glass-elevated-alpha", elevatedAlpha.toFixed(3));
+  setVar("--glass-drawer-alpha", drawerAlpha.toFixed(3));
+  // Eco suppresses these filters in CSS. Keep the latest settings ready for restore.
+  if (!settings.highQuality) {
+    removeVar("--glass-blur");
+    removeVar("--glass-panel-blur");
+  } else if (!glassEnabled) {
+    setVar("--glass-blur", "none");
+    setVar("--glass-panel-blur", "none");
   } else {
-    style.setProperty("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
-    style.setProperty("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
+    setVar("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
+    setVar("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
   }
-  ds.atmosphere = nextAtm;
+  setData("atmosphere", nextAtm);
   lastAtmosphere = nextAtm;
   lastTheme = currentTheme;
   if (!themeReadyScheduled) {
@@ -1338,71 +1445,84 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
       ds.themeReady = "true";
     }
   }
-  ds.folders = pickEnum(settings.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition);
-  const iconPack = pickEnum(settings.iconPack, ICON_PACKS, DEFAULTS.iconPack);
-  ds.iconPack = iconPack;
-  const iconTint = pickEnum(settings.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
-  ds.iconTint = iconTint;
-  const accent = pickEnum(settings.accentPalette, ACCENT_PALETTES, DEFAULTS.accentPalette);
-  ds.accent = accent;
-  if (accent === "custom") {
-    const cleanHex = normalizeHexColor(settings.customAccentColor, DEFAULTS.customAccentColor);
-    const derived = deriveCustomAccentTokens(cleanHex, isLight ? "light" : "dark");
-    style.setProperty("--accent", derived.accent);
-    style.setProperty("--accent-text", derived.accentText);
-    style.setProperty("--bg-active", derived.bgActive);
-    style.setProperty("--bubble-out", derived.bubbleOut);
-    style.setProperty("--link", derived.link);
-    style.setProperty("--irid-cyan", derived.iridCyan);
-    style.setProperty("--irid-violet", derived.iridViolet);
-    style.setProperty("--stage-accent", derived.stageAccent);
-  } else {
-    for (const prop of ["--accent", "--accent-text", "--bg-active", "--bubble-out", "--link", "--irid-cyan", "--irid-violet", "--stage-accent"]) {
-      style.removeProperty(prop);
-    }
-  }
+  setData("folders", pickEnum(settings.folderPosition, FOLDER_POSITIONS, DEFAULTS.folderPosition));
   const enumRadius = pickEnum(settings.bubbleRadius, BUBBLE_RADII, DEFAULTS.bubbleRadius);
   let bubblePct = Math.round(pickNum(settings.bubbleRadiusPct, 0, 100, bubbleRadiusToPct(enumRadius)));
   if (pctToBubbleRadius(bubblePct) !== enumRadius) {
     bubblePct = bubbleRadiusToPct(enumRadius);
   }
   const { outer, inner } = bubblePctToPx(bubblePct);
-  style.setProperty("--bubble-radius", `${outer}px`);
-  style.setProperty("--bubble-inner-radius", `${inner}px`);
+  setVar("--bubble-radius", `${outer}px`);
+  setVar("--bubble-inner-radius", `${inner}px`);
   const enumDensity = pickEnum(settings.listDensity, LIST_DENSITIES, DEFAULTS.listDensity);
   let densityPct = Math.round(pickNum(settings.listDensityPct, 0, 100, listDensityToPct(enumDensity)));
   if (pctToListDensity(densityPct) !== enumDensity) {
     densityPct = listDensityToPct(enumDensity);
   }
-  ds.density = enumDensity;
+  setData("density", enumDensity);
   const densityMetrics = listDensityPctToMetrics(densityPct);
-  style.setProperty("--list-row-height", `${densityMetrics.rowHeight}px`);
-  style.setProperty("--list-avatar-size", `${densityMetrics.avatarSize}px`);
-  style.setProperty("--list-row-pad-x", `${densityMetrics.padX}px`);
-  style.setProperty("--list-row-gap", `${densityMetrics.gap}px`);
-  style.setProperty("--list-row-radius", `${densityMetrics.radius}px`);
+  setVar("--list-row-height", `${densityMetrics.rowHeight}px`);
+  setVar("--list-avatar-size", `${densityMetrics.avatarSize}px`);
+  setVar("--list-row-pad-x", `${densityMetrics.padX}px`);
+  setVar("--list-row-gap", `${densityMetrics.gap}px`);
+  setVar("--list-row-radius", `${densityMetrics.radius}px`);
   const avatarRadius = Math.round(pickNum(settings.avatarRadiusPct, 0, 50, DEFAULTS.avatarRadiusPct));
-  style.setProperty("--avatar-radius", `${avatarRadius}%`);
+  setVar("--avatar-radius", `${avatarRadius}%`);
   const roundPx = roundVideoSizeToPx(pickEnum(settings.roundVideoSize, ROUND_VIDEO_SIZES, DEFAULTS.roundVideoSize));
-  style.setProperty("--round-size", `${roundPx}px`);
+  setVar("--round-size", `${roundPx}px`);
   const stickerPx = Math.round(pickNum(settings.stickerSizePx, 120, 260, DEFAULTS.stickerSizePx));
-  style.setProperty("--sticker-size", `${stickerPx}px`);
-  ds.hideBubbleTails = settings.hideBubbleTails ? "true" : "false";
+  setVar("--sticker-size", `${stickerPx}px`);
+  setData("hideBubbleTails", settings.hideBubbleTails ? "true" : "false");
   setUnicodeShieldEnabled(settings.zalgoFilter);
   const glarePct = Math.round(pickNum(settings.glassGlareIntensity, 0, 100, DEFAULTS.glassGlareIntensity));
-  const glareFactor = settings.glassGlareEnabled ? glarePct / 100 : 0;
-  ds.glare = glareFactor > 0 ? "on" : "off";
-  style.setProperty("--glass-glare-opacity", (0.78 * glareFactor).toFixed(3));
-  style.setProperty("--glass-panel-glare-opacity", (0.72 * glareFactor).toFixed(3));
-  style.setProperty("--glass-chromatic-glare-opacity", (0.86 * glareFactor).toFixed(3));
+  const glareFactor = glassEnabled && settings.glassGlareEnabled ? glarePct / 100 : 0;
+  setData("glare", glareFactor > 0 ? "on" : "off");
+  setVar("--glass-glare-opacity", (0.78 * glareFactor).toFixed(3));
+  setVar("--glass-panel-glare-opacity", (0.72 * glareFactor).toFixed(3));
+  setVar("--glass-chromatic-glare-opacity", (0.86 * glareFactor).toFixed(3));
   const pressStyle = pickEnum(settings.pressStyle, PRESS_STYLES, DEFAULTS.pressStyle);
   const animSpeed = pickEnum(settings.animSpeed, ANIM_SPEEDS, DEFAULTS.animSpeed);
-  ds.pressStyle = pressStyle;
-  ds.animSpeed = animSpeed;
-  ds.touchShine = settings.glassTouchShine && settings.highQuality && ds.eco !== "true" ? "on" : "off";
-  ds.glassSelection = settings.glassSelectionFrame ? "on" : "off";
-  style.setProperty("--anim-speed-scale", animSpeed === "fast" ? "0.72" : animSpeed === "smooth" ? "1.35" : "1");
+  setData("pressStyle", pressStyle);
+  setData("animSpeed", animSpeed);
+  setData("touchShine", settings.glassTouchShine && glassEnabled ? "on" : "off");
+  setData("glassSelection", settings.glassSelectionFrame ? "on" : "off");
+  setVar("--anim-speed-scale", animSpeed === "fast" ? "0.72" : animSpeed === "smooth" ? "1.35" : "1");
+  // perfEco evicts on hide and refreshes once on restore, using the current settings.
+  const glassInputs = [glassEnabled, tier].join("|");
+  if (lastGlassInputs !== glassInputs) {
+    if (ds.eco !== "true") refreshAllGlass();
+    lastGlassInputs = glassInputs;
+  }
+
+  const iconPack = pickEnum(settings.iconPack, ICON_PACKS, DEFAULTS.iconPack);
+  setData("iconPack", iconPack);
+  const iconTint = pickEnum(settings.iconTint, ICON_TINT_MODES, DEFAULTS.iconTint);
+  setData("iconTint", iconTint);
+  const accent = pickEnum(settings.accentPalette, ACCENT_PALETTES, DEFAULTS.accentPalette);
+  setData("accent", accent);
   const effectiveGradient = iconTint !== "mono" ? settings.iconGradients[currentTheme] : null;
+  const desktopTheme = (ds.iconTheme ?? ds.theme) === "light" ? "light" : "dark";
+  const rawDesktopGradient = iconTint !== "mono" ? settings.iconGradients[desktopTheme] : null;
+  // Keep only the last values. Gradient pairs can be edited in place.
+  const paletteInputs = JSON.stringify([
+    currentTheme, ds.theme, desktopTheme, iconPack, iconTint, accent,
+    accent === "custom" ? settings.customAccentColor : null,
+    effectiveGradient, rawDesktopGradient, effectiveGradient && tier, effectiveGradient && transparencyPct,
+  ]);
+  if (!backgroundChanged && paletteInputs === lastPaletteInputs && !desktopAppearanceNeedsRetry) return;
+  const derived = accent === "custom" ? deriveCustomAccentTokens(settings.customAccentColor, currentTheme) : null;
+  if (derived) {
+    setVar("--accent", derived.accent);
+    setVar("--accent-text", derived.accentText);
+    setVar("--bg-active", derived.bgActive);
+    setVar("--bubble-out", derived.bubbleOut);
+    setVar("--link", derived.link);
+    setVar("--stage-accent", derived.stageAccent);
+  } else {
+    for (const prop of ["--accent", "--accent-text", "--bg-active", "--bubble-out", "--link", "--stage-accent"]) {
+      removeVar(prop);
+    }
+  }
   if (effectiveGradient) {
     const tintStrength = iconTint === "accent" ? "accent" : "adaptive";
     const resolved = resolveAdaptiveGradientForGlass({
@@ -1415,95 +1535,68 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
     const [iStart, iEnd] = resolved.icon;
     const [gStart, gEnd] = resolved.glass;
     const [pStart, pEnd] = resolved.prism;
-    const namedAccentHex: Record<AccentPalette, string> = isLight
-      ? {
-          glacier: "#2c558c",
-          emerald: "#12784e",
-          violet: "#6338c8",
-          amber: "#a35600",
-          rose: "#b82555",
-          graphite: "#434e5a",
-          custom: normalizeHexColor(settings.customAccentColor, DEFAULTS.customAccentColor),
-        }
-      : {
-          glacier: "#9bc8ff",
-          emerald: "#3ecf8e",
-          violet: "#a78bfa",
-          amber: "#f0a43c",
-          rose: "#f47296",
-          graphite: "#b6c2cf",
-          custom: normalizeHexColor(settings.customAccentColor, DEFAULTS.customAccentColor),
-        };
-    const activeAccentHex =
-      accent === "custom"
-        ? deriveCustomAccentTokens(namedAccentHex.custom, currentTheme).accent
-        : namedAccentHex[accent];
+    const activeAccentHex = accent === "custom" ? derived!.accent : NAMED_ACCENTS[currentTheme][accent];
     const accentResolved = resolveAdaptiveGradient({
       source: effectiveGradient,
       theme: currentTheme,
       tint: tintStrength,
       backgrounds: buildAccentSurfaceBackgrounds(activeAccentHex),
     });
-    ds.iconGradientBacking = resolved.useBacking ? "true" : "false";
-    style.setProperty("--icon-gradient-start", iStart);
-    style.setProperty("--icon-gradient-end", iEnd);
-    style.setProperty("--icon-gradient-start-default", iStart);
-    style.setProperty("--icon-gradient-end-default", iEnd);
-    style.setProperty("--icon-gradient-start-on-accent", accentResolved.icon[0]);
-    style.setProperty("--icon-gradient-end-on-accent", accentResolved.icon[1]);
-    style.setProperty(
+    setData("iconGradientBacking", resolved.useBacking ? "true" : "false");
+    setVar("--icon-gradient-start", iStart);
+    setVar("--icon-gradient-end", iEnd);
+    setVar("--icon-gradient-start-default", iStart);
+    setVar("--icon-gradient-end-default", iEnd);
+    setVar("--icon-gradient-start-on-accent", accentResolved.icon[0]);
+    setVar("--icon-gradient-end-on-accent", accentResolved.icon[1]);
+    setVar(
       "--theme-glass-tint",
       `linear-gradient(132deg, color-mix(in srgb, ${gStart} ${isLight ? "6%" : "8%"}, transparent), transparent 50%, color-mix(in srgb, ${gEnd} ${isLight ? "5%" : "7%"}, transparent))`,
     );
-    style.setProperty(
+    setVar(
       "--theme-glass-tint-panel",
       `linear-gradient(135deg, color-mix(in srgb, ${gStart} ${isLight ? "4%" : "5%"}, transparent), transparent 52%, color-mix(in srgb, ${gEnd} ${isLight ? "3.5%" : "4.5%"}, transparent))`,
     );
-    style.setProperty(
+    setVar(
       "--theme-glass-tint-static",
       `linear-gradient(140deg, color-mix(in srgb, ${gStart} ${isLight ? "2.5%" : "3.5%"}, transparent), transparent 56%, color-mix(in srgb, ${gEnd} ${isLight ? "2%" : "3%"}, transparent))`,
     );
-    style.setProperty("--irid-cyan", `color-mix(in srgb, ${pStart} ${isLight ? "12%" : "18%"}, transparent)`);
-    style.setProperty("--irid-violet", `color-mix(in srgb, ${pEnd} ${isLight ? "10%" : "14%"}, transparent)`);
+    setVar("--irid-cyan", `color-mix(in srgb, ${pStart} ${isLight ? "12%" : "18%"}, transparent)`);
+    setVar("--irid-violet", `color-mix(in srgb, ${pEnd} ${isLight ? "10%" : "14%"}, transparent)`);
   } else {
-    ds.iconGradientBacking = "false";
-    style.removeProperty("--icon-gradient-start");
-    style.removeProperty("--icon-gradient-end");
-    style.removeProperty("--icon-gradient-start-default");
-    style.removeProperty("--icon-gradient-end-default");
-    style.removeProperty("--icon-gradient-start-on-accent");
-    style.removeProperty("--icon-gradient-end-on-accent");
-    style.removeProperty("--theme-glass-tint");
-    style.removeProperty("--theme-glass-tint-panel");
-    style.removeProperty("--theme-glass-tint-static");
+    if (derived) {
+      setVar("--irid-cyan", derived.iridCyan);
+      setVar("--irid-violet", derived.iridViolet);
+    } else {
+      removeVar("--irid-cyan");
+      removeVar("--irid-violet");
+    }
+    setData("iconGradientBacking", "false");
+    removeVar("--icon-gradient-start");
+    removeVar("--icon-gradient-end");
+    removeVar("--icon-gradient-start-default");
+    removeVar("--icon-gradient-end-default");
+    removeVar("--icon-gradient-start-on-accent");
+    removeVar("--icon-gradient-end-on-accent");
+    removeVar("--theme-glass-tint");
+    removeVar("--theme-glass-tint-panel");
+    removeVar("--theme-glass-tint-static");
   }
-  const desktopTheme = (ds.iconTheme ?? ds.theme) === "light" ? "light" : "dark";
-  const rawDesktopGradient = iconTint !== "mono" ? settings.iconGradients[desktopTheme] : null;
-  const calibratedDesktopGradient: IconGradient | null = rawDesktopGradient
-    ? (() => {
-        const res = resolveAdaptiveGradient({
-          source: rawDesktopGradient,
-          theme: desktopTheme,
-          tint: iconTint === "accent" ? "accent" : "adaptive",
-          backgrounds: TRAY_SURFACE_BACKGROUNDS[desktopTheme],
-        });
-        return [res.icon[0], res.icon[1]];
-      })()
-    : null;
-  syncDesktopAppearance(
-    document.documentElement,
-    resolveDesktopIcon(iconPack),
-    calibratedDesktopGradient,
-  );
-  refreshAllGlass();
+  const tray = rawDesktopGradient && resolveAdaptiveGradient({
+    source: rawDesktopGradient,
+    theme: desktopTheme,
+    tint: iconTint === "accent" ? "accent" : "adaptive",
+    backgrounds: TRAY_SURFACE_BACKGROUNDS[desktopTheme],
+  });
+  syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack), tray && [...tray.icon]);
+  lastPaletteInputs = paletteInputs;
+  // Several chat backgrounds reference the active accent or gradient via CSS variables.
   if (typeof getComputedStyle === "function") {
-    lastAppliedChatBg = getComputedStyle(document.documentElement)
-      .getPropertyValue("--chat-bg")
-      .trim();
+    lastAppliedChatBg = getComputedStyle(document.documentElement).getPropertyValue("--chat-bg").trim();
   }
 }
 
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
+const persistTimer = createIdleTimer(180, persistSettingsNow);
 
 let confirmedMirroredGroqKey: string | null = null;
 let pendingMirroredGroqKey: string | null = null;
@@ -1511,34 +1604,78 @@ let secretsHydrated = false;
 let groqKeyGen = 0;
 let secretChain: Promise<void> = Promise.resolve();
 
-function mirrorGroqKeyToVault(keyVal: string) {
-  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+export const groqKeyVaultState = $state<{ error: string | null; saving: boolean }>({
+  error: null,
+  saving: false,
+});
+
+/** Only direct edits can supersede an outstanding read from the OS vault. */
+export function editGroqKey(raw: string): Promise<boolean> {
+  settings.groqApiKey = raw.trim();
+  const res = mirrorGroqKeyToVault(settings.groqApiKey, true);
+  saveSettings();
+  return res;
+}
+
+/** Retries persisting the current in-memory Groq API key to the OS vault after a write error. */
+export function retryGroqKeyVaultSave(): Promise<boolean> {
+  return mirrorGroqKeyToVault(settings.groqApiKey, true);
+}
+
+function mirrorGroqKeyToVault(keyVal: string, explicit = false): Promise<boolean> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    groqKeyVaultState.error = null;
+    groqKeyVaultState.saving = false;
+    return Promise.resolve(true);
+  }
   const trimmed = keyVal.trim();
-  // Never delete a saved key from DPAPI vault because of an unrelated `saveSettings()`
-  // (e.g. `syncSystemAccentIfEnabled`) firing BEFORE `hydrateSettingsSecretsFromVault()`.
-  if (!secretsHydrated && trimmed === "") return;
-  if (trimmed === confirmedMirroredGroqKey && pendingMirroredGroqKey === null) return;
-  if (trimmed === pendingMirroredGroqKey) return;
+  // Before the first vault read the in-memory value may be stale legacy data.
+  if (!secretsHydrated && !explicit && groqKeyGen === 0) return Promise.resolve(true);
+  if (trimmed === confirmedMirroredGroqKey && pendingMirroredGroqKey === null && !groqKeyVaultState.error) {
+    return Promise.resolve(true);
+  }
+  if (trimmed === pendingMirroredGroqKey) return secretChain.then(() => !groqKeyVaultState.error);
   pendingMirroredGroqKey = trimmed;
   const myGen = ++groqKeyGen;
-  secretChain = secretChain
-    .then(async () => {
-      if (myGen !== groqKeyGen) return;
-      const { api } = await import("./ipc");
-      if (myGen !== groqKeyGen) return;
+  if (explicit) {
+    groqKeyVaultState.error = null;
+    groqKeyVaultState.saving = true;
+  }
+  const write = secretChain.then(async (): Promise<boolean> => {
+    if (myGen !== groqKeyGen) return true;
+    const { api, describeError } = await import("./ipc");
+    if (myGen !== groqKeyGen) return true;
+    try {
       if (trimmed) await api.secretSet("groq_api_key", trimmed);
       else await api.secretDelete("groq_api_key");
       if (myGen === groqKeyGen) {
         confirmedMirroredGroqKey = trimmed;
         pendingMirroredGroqKey = null;
+        groqKeyVaultState.error = null;
+        groqKeyVaultState.saving = false;
+        if (!secretsHydrated) {
+          secretsHydrated = true;
+          persistSettingsNow();
+        }
       }
-    })
-    .catch(() => {
-      // Clear pending marker so the next `saveSettings()` can retry failed IPC.
+      return true;
+    } catch (err) {
+      // Clear pending marker so retry / next `saveSettings()` can retry failed IPC.
       if (myGen === groqKeyGen) {
         pendingMirroredGroqKey = null;
+        groqKeyVaultState.saving = false;
+        if (explicit) {
+          groqKeyVaultState.error = describeError(err);
+        }
       }
-    });
+      return false;
+    }
+  });
+  secretChain = write.then(
+    () => {},
+    () => {},
+  );
+  return write;
 }
 
 /** Hydrates groqApiKey from the DPAPI-encrypted Rust vault and scrubs any legacy plaintext localStorage copy. */
@@ -1554,11 +1691,7 @@ export async function hydrateSettingsSecretsFromVault(): Promise<void> {
     .then(async () => {
       const { api } = await import("./ipc");
       const vaulted = (await api.secretGet("groq_api_key"))?.trim() ?? "";
-      if (startGen !== groqKeyGen) {
-        // User explicitly entered a key while hydration was in flight.
-        secretsHydrated = true;
-        return;
-      }
+      if (startGen !== groqKeyGen || (!secretsHydrated && startGen > 0)) return;
       const inMem = settings.groqApiKey.trim();
       if (vaulted && !inMem) {
         confirmedMirroredGroqKey = vaulted;
@@ -1567,6 +1700,7 @@ export async function hydrateSettingsSecretsFromVault(): Promise<void> {
         settings.groqApiKey = vaulted;
       } else if (!vaulted && inMem) {
         await api.secretSet("groq_api_key", inMem);
+        if (startGen !== groqKeyGen) return;
         confirmedMirroredGroqKey = inMem;
         pendingMirroredGroqKey = null;
         secretsHydrated = true;
@@ -1594,6 +1728,8 @@ export async function hydrateSettingsSecretsFromVault(): Promise<void> {
 /** Resets secret hydration tracking and returns the pending queue (tests only). */
 export function _resetSettingsSecretsForTest(): void {
   confirmedMirroredGroqKey = null;
+  groqKeyVaultState.error = null;
+  groqKeyVaultState.saving = false;
   pendingMirroredGroqKey = null;
   secretsHydrated = false;
   groqKeyGen = 0;
@@ -1604,40 +1740,57 @@ export function _flushSettingsSecretsForTest(): Promise<void> {
   return secretChain;
 }
 
+export const settingsStorage = $state({ failed: false });
+
 function persistSettingsNow() {
-  if (persistTimer !== null) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
+  persistTimer.cancel();
   try {
+    let settingsCopy: Record<string, unknown> = { ...settings };
+    const pendingLegacyWallpaper = !wallpaperStoredInIndexedDb ? legacyWallpaperToMigrate : "";
+    const { chatWallpaperCustom: _wallpaper, ...withoutWallpaper } = settingsCopy;
+    settingsCopy = pendingLegacyWallpaper ? { ...withoutWallpaper, chatWallpaperCustom: pendingLegacyWallpaper } : withoutWallpaper;
     const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (inTauri) {
       mirrorGroqKeyToVault(settings.groqApiKey);
-      const { groqApiKey: _redacted, ...safeCopy } = settings;
+      // Do not rewrite a legacy plaintext record until a durable copy exists.
+      // No new plaintext copy is created. A successful migration flushes the pending preferences.
+      if (!secretsHydrated && JSON.parse(localStorage.getItem(KEY) ?? "{}")?.groqApiKey) return;
+      const { groqApiKey: _redacted, ...safeCopy } = settingsCopy;
       localStorage.setItem(KEY, JSON.stringify(safeCopy));
     } else {
-      localStorage.setItem(KEY, JSON.stringify(settings));
+      localStorage.setItem(KEY, JSON.stringify(settingsCopy));
     }
+    settingsStorage.failed = false;
   } catch {
-    // Kept for this session only.
+    settingsStorage.failed = true;
   }
 }
 
 /** Schedules settings persistence without blocking continuous slider drags. */
-export function saveSettingsDebounced(delayMs = 180) {
-  if (persistTimer !== null) clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    persistSettingsNow();
-  }, delayMs);
+export function saveSettingsDebounced(delayMs?: number) {
+  persistTimer.schedule(delayMs);
 }
 
 export function flushSettings() {
-  if (persistTimer !== null) persistSettingsNow();
+  if (persistTimer.pending || settingsStorage.failed) persistSettingsNow();
 }
 
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", flushSettings);
+}
+
+export function saveSettingsOnly() {
+  persistSettingsNow();
+}
+
+/** Removes one account's pinned peers while preserving the rest of settings. */
+export function clearQuickChatsBarSlot(slot: string): boolean {
+  if (!slot || !Object.prototype.hasOwnProperty.call(settings.quickChatsBarPeersBySlot, slot)) return true;
+  const next = { ...settings.quickChatsBarPeersBySlot };
+  delete next[slot];
+  settings.quickChatsBarPeersBySlot = next;
+  saveSettingsOnly();
+  return !settingsStorage.failed;
 }
 
 export function saveSettings() {
@@ -1651,6 +1804,8 @@ function saveSettingsWithTheme(themeOverride?: "dark" | "light") {
   applyVisualSettings(themeOverride);
   persistSettingsNow();
 }
+
+hydrateCustomWallpaper();
 
 export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
   return {
@@ -1671,15 +1826,78 @@ export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
 
 const BACKUP_APPEARANCE_KEYS = [
   "textSize", "textScalePct", "highQuality", "glassTier", "glassTransparency", "atmosphere",
+  "chatWallpaperPattern", "chatWallpaperOpacity", "chatWallpaperCustom",
   "glassGlareEnabled", "glassGlareIntensity", "pressStyle", "animSpeed", "glassTouchShine",
   "glassSelectionFrame", "peerTintedGlass", "profileAccentBackground", "pauseAnimationsOnScroll",
   "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint", "iconGradients",
   "bubbleRadius", "bubbleRadiusPct", "listDensity", "listDensityPct", "avatarRadiusPct",
   "hideBubbleTails", "chatHeaderStyle", "chatHeaderUnreadBadge", "chatEnterAnim",
   "overscrollPreset", "overscrollBounce", "overscrollZoom", "roundVideoSize", "stickerSizePx",
+  "systemAccentSync", "neuralTyping", "touchRippleFx", "wideChannelPosts", "replaceEditedWithIcon",
+  "smoothWheelScroll", "smoothWheelSpeed", "photoPickerDatePill", "photoPickerPlus",
 ] as const satisfies readonly (keyof Stored)[];
 
-export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"): string {
+// A visual preset is a narrow patch, never a whole-settings import.
+// Keep theme, zoom, saved custom colours and animation preferences intact.
+export const TELEGRAM_APPEARANCE = {
+  atmosphere: "classic",
+  accentPalette: "glacier",
+  systemAccentSync: false,
+  iconPack: "default",
+  iconTint: "mono",
+  chatHeaderStyle: "bar",
+  avatarRadiusPct: 50,
+  bubbleRadius: "compact",
+  bubbleRadiusPct: 30,
+  hideBubbleTails: false,
+  listDensity: "comfortable",
+  listDensityPct: 35,
+  glassTier: "soft",
+  glassTransparency: 0,
+  glassGlareEnabled: false,
+  glassSelectionFrame: false,
+  peerTintedGlass: false,
+  profileAccentBackground: false,
+  glassTouchShine: false,
+  pressStyle: "soft",
+  touchRippleFx: false,
+} as const satisfies Partial<Pick<Stored, typeof BACKUP_APPEARANCE_KEYS[number]>>;
+
+type AppearanceKey = keyof typeof TELEGRAM_APPEARANCE;
+const telegramKeys = Object.keys(TELEGRAM_APPEARANCE) as AppearanceKey[];
+
+export function matchesTelegramAppearance(): boolean {
+  return telegramKeys.every((key) => settings[key] === TELEGRAM_APPEARANCE[key]);
+}
+
+export function applyTelegramAppearance(): () => void {
+  const previous = telegramKeys.map((key) => [key, settings[key]] as const);
+  Object.assign(settings, TELEGRAM_APPEARANCE);
+  saveSettings();
+  return () => {
+    // Preserve subsequent manual edits. A slider and its enum form one value.
+    const changed = new Set(telegramKeys.filter((key) => settings[key] !== TELEGRAM_APPEARANCE[key]));
+    for (const [key, pct] of [["bubbleRadius", "bubbleRadiusPct"], ["listDensity", "listDensityPct"]] as const) {
+      if (changed.has(key) || changed.has(pct)) {
+        changed.add(key);
+        changed.add(pct);
+      }
+    }
+    Object.assign(settings, Object.fromEntries(previous.filter(([key]) => !changed.has(key))));
+    saveSettings();
+  };
+}
+
+export const SETTINGS_BACKUP_MAX_BYTES = 512 * 1024;
+export const BACKUP_SIZE_ERROR = "Размер копии настроек превышает 512 КБ";
+
+function exceedsBackupLimit(raw: string): boolean {
+  // Avoid a second, potentially unbounded allocation for oversized pasted text.
+  return raw.length > SETTINGS_BACKUP_MAX_BYTES ||
+    (raw.length > SETTINGS_BACKUP_MAX_BYTES / 3 && new TextEncoder().encode(raw).byteLength > SETTINGS_BACKUP_MAX_BYTES);
+}
+
+export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light", slot?: string): string {
   const snapshot: Record<string, unknown> = {
     ...settings,
     iconGradients: {
@@ -1695,26 +1913,36 @@ export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"
     linkGuardAllowlist: [...settings.linkGuardAllowlist],
     photoPickerCustomFolders: [...settings.photoPickerCustomFolders],
     neuralTyping: { ...settings.neuralTyping },
-    quickChatsBarPeersBySlot: Object.fromEntries(
-      Object.entries(settings.quickChatsBarPeersBySlot).map(([k, v]) => [k, [...v]]),
-    ),
+    // A portable backup may only include bindings for the displayed account.
+    quickChatsBarPeersBySlot: slot ? { [slot]: [...(settings.quickChatsBarPeersBySlot[slot] ?? [])] } : undefined,
     // Redact sensitive API token from portable backups.
     groqApiKey: "",
   };
   if (!includeTheme) {
     for (const key of BACKUP_APPEARANCE_KEYS) delete snapshot[key];
   }
-  return JSON.stringify({ schemaVersion: 1, themeIncluded: includeTheme, theme: includeTheme ? theme : undefined, settings: snapshot }, null, 2);
+  const envelope = { schemaVersion: 1, themeIncluded: includeTheme, theme: includeTheme ? theme : undefined, settings: snapshot };
+  const pretty = JSON.stringify(envelope, null, 2);
+  if (!exceedsBackupLimit(pretty)) return pretty;
+  const compact = JSON.stringify(envelope);
+  if (exceedsBackupLimit(compact)) throw new Error(BACKUP_SIZE_ERROR);
+  return compact;
 }
 
 export function importSettingsJson(
   rawJson: string,
-  options?: { includeSecurity?: boolean },
+  options?: { includeSecurity?: boolean; slot?: string },
 ): "dark" | "light" | undefined {
-  if (!rawJson.trim() || rawJson.length > 512 * 1024) {
+  if (exceedsBackupLimit(rawJson)) throw new Error(BACKUP_SIZE_ERROR);
+  if (!rawJson.trim()) {
     throw new Error("Некорректный размер файла настроек");
   }
-  const parsed = JSON.parse(rawJson) as { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown };
+  let parsed: { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown; delta?: unknown };
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("Некорректный JSON настроек");
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Некорректный JSON настроек");
   }
@@ -1731,16 +1959,37 @@ export function importSettingsJson(
     payload = parsed.settings as Record<string, unknown>;
   } else {
     payload = parsed as Record<string, unknown>;
-    if (!Object.keys(payload).some((key) => Object.prototype.hasOwnProperty.call(DEFAULTS, key))) {
-      throw new Error("Файл не содержит известных настроек project_alpha");
-    }
+  }
+  const keys = Object.keys(payload);
+  // Only a compact Saved Messages preset can legitimately have no changed settings.
+  if (!(wrapped && parsed.delta === true && keys.length === 0) &&
+      !keys.some((key) => Object.prototype.hasOwnProperty.call(DEFAULTS, key))) {
+    throw new Error("Файл не содержит известных настроек project_alpha");
   }
   const preservedGroqKey = settings.groqApiKey;
   const input = { ...payload };
+  // Older backups predate wallpaper support. Missing fields preserve this device's
+  // tile; an explicit empty asset is still an intentional removal.
+  for (const key of ["chatWallpaperPattern", "chatWallpaperOpacity", "chatWallpaperCustom"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) input[key] = settings[key];
+  }
   if (wrapped && parsed.themeIncluded === false) {
     for (const key of BACKUP_APPEARANCE_KEYS) input[key] = settings[key];
   }
   const next = parseFromRaw(input);
+  // Old exports contained every account. Never clear a different slot or a missing list.
+  const slot = options?.slot;
+  const source = input.quickChatsBarPeersBySlot as Record<string, unknown> | undefined;
+  const incoming = slot ? source?.[slot] : undefined;
+  const merged = { ...settings.quickChatsBarPeersBySlot };
+  if (slot && Array.isArray(incoming)) {
+    if (incoming.length === 0) delete merged[slot];
+    else if (next.quickChatsBarPeersBySlot[slot]?.length) merged[slot] = next.quickChatsBarPeersBySlot[slot];
+  }
+  next.quickChatsBarPeersBySlot = merged;
+  if (!Array.isArray(input.photoPickerCustomFolders)) {
+    next.photoPickerCustomFolders = [...settings.photoPickerCustomFolders];
+  }
   // Never import a foreign Groq API key from an external settings backup.
   next.groqApiKey = preservedGroqKey;
   // Preserve active security posture unless the caller explicitly opted into importing security settings.
@@ -1753,13 +2002,61 @@ export function importSettingsJson(
     next.linkGuardAllowlist = [...settings.linkGuardAllowlist];
     next.scamRegistryEnabled = settings.scamRegistryEnabled;
     next.hidePhoneMode = settings.hidePhoneMode;
+    next.streamerMode = settings.streamerMode;
     next.zalgoFilter = settings.zalgoFilter;
   }
   const importedTheme =
     wrapped && parsed.themeIncluded !== false && (parsed.theme === "light" || parsed.theme === "dark")
       ? parsed.theme
       : undefined;
+  const preservedWallpaperCustom = settings.chatWallpaperCustom;
+  const preservedWallpaperPattern = settings.chatWallpaperPattern;
+  const importedWallpaper = next.chatWallpaperCustom;
+  // A backup from before wallpaper support may be imported while the startup
+  // IndexedDB read is still pending. Preserve that read unless the backup
+  // explicitly supplies a replacement/removal asset.
+  const hasImportedWallpaperAsset = Object.prototype.hasOwnProperty.call(payload, "chatWallpaperCustom") &&
+    !(wrapped && parsed.themeIncluded === false);
+  const preserveWallpaperHydration = wallpaperHydrationPending && !hasImportedWallpaperAsset;
+  // Do not mistake the temporarily empty in-memory value for a missing saved
+  // asset while the startup IndexedDB read is still pending.
+  if (next.chatWallpaperPattern === "custom" && !next.chatWallpaperCustom && !preserveWallpaperHydration) {
+    next.chatWallpaperPattern = "doodles";
+  }
+  const importedWallpaperPattern = next.chatWallpaperPattern;
+  const wallpaperChanged = importedWallpaper !== preservedWallpaperCustom ||
+    (wallpaperHydrationPending && hasImportedWallpaperAsset);
+  const revision = preserveWallpaperHydration
+    ? wallpaperStorageRevision
+    : cancelPendingWallpaperPersistence();
+  if (preserveWallpaperHydration) {
+    // The IndexedDB result is still authoritative for the missing asset. Avoid
+    // treating its temporary empty in-memory value as a request to remove it.
+    if (next.chatWallpaperPattern === "custom" && !next.chatWallpaperCustom) {
+      next.chatWallpaperPattern = preservedWallpaperPattern;
+    }
+  }
+  if (wallpaperChanged) {
+    next.chatWallpaperCustom = preservedWallpaperCustom;
+    next.chatWallpaperPattern = preservedWallpaperPattern;
+  }
   Object.assign(settings, next);
+  if (wallpaperChanged) {
+    const write = storeCustomWallpaperAsset(importedWallpaper, revision);
+    void write.then((stored) => {
+      if (revision !== wallpaperStorageRevision) return;
+      settings.chatWallpaperCustom = stored;
+      settings.chatWallpaperPattern = importedWallpaperPattern;
+      applyVisualSettings(importedTheme);
+      persistSettingsNow();
+    }).catch(() => {
+      if (revision !== wallpaperStorageRevision) return;
+      settings.chatWallpaperCustom = preservedWallpaperCustom;
+      settings.chatWallpaperPattern = preservedWallpaperPattern;
+      applyVisualSettings(importedTheme);
+      persistSettingsNow();
+    });
+  }
   saveSettingsWithTheme(importedTheme);
   return importedTheme;
 }

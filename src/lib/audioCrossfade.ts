@@ -34,6 +34,7 @@ export function startAudioFadeIn(
   let cancelled = false;
   const start = performance.now();
   audio.volume = 0;
+  let lastApplied = audio.volume;
 
   const onVisibilityChange = () => {
     if (typeof document !== "undefined" && document.hidden) onInterrupt();
@@ -52,7 +53,8 @@ export function startAudioFadeIn(
   };
 
   const onInterrupt = () => {
-    audio.volume = safeTarget;
+    if (cancelled) return;
+    if (audio.volume === lastApplied) audio.volume = safeTarget;
     stop();
   };
 
@@ -65,12 +67,16 @@ export function startAudioFadeIn(
 
   const step = (now: number) => {
     if (cancelled) return;
+    if (audio.volume !== lastApplied) {
+      stop();
+      return;
+    }
     const t = Math.max(0, Math.min(1, (now - start) / durationMs));
     // Smooth ease-out curve for natural perceptual loudness fade-in.
     const eased = 1 - (1 - t) * (1 - t);
     audio.volume = Math.max(0, Math.min(safeTarget, safeTarget * eased));
+    lastApplied = audio.volume;
     if (t >= 1) {
-      audio.volume = safeTarget;
       stop();
       return;
     }
@@ -78,9 +84,5 @@ export function startAudioFadeIn(
   };
 
   rafId = requestAnimationFrame(step);
-  return () => {
-    if (cancelled) return;
-    audio.volume = safeTarget;
-    stop();
-  };
+  return onInterrupt;
 }

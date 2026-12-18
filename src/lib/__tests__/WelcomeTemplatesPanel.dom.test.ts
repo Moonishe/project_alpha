@@ -10,7 +10,8 @@ import EphemeralChatOverlay from "../EphemeralChatOverlay.svelte";
 import WelcomeTemplatesPanel from "../WelcomeTemplatesPanel.svelte";
 import { activateAccount } from "../ipc";
 import { callsOf, stubCommand } from "../test-setup/tauri";
-import { acceptEphemeralEvent } from "../welcomeMessages.svelte";
+import { acceptEphemeralEvent, ephemeralFor } from "../welcomeMessages.svelte";
+import { clearSlotWebData } from "../slotWipe";
 import type { EphemeralChatMessage, WelcomeTemplate } from "../welcomeMessages";
 
 const peerId = -1000000001234;
@@ -58,6 +59,33 @@ describe("welcome templates", () => {
     expect(await screen.findByText("Новое приветствие")).toBeTruthy();
   });
 
+  it("focuses the draft and protects it from an unrelated row action", async () => {
+    stubCommand("welcome_templates", [{ id: 8, text: "Привет", editable: true, hasExtraContent: false }]);
+    render(WelcomeTemplatesPanel, { props: { slot: "101", peerId } });
+    await fireEvent.click(screen.getByRole("button", { name: /Приветственные сообщения/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Добавить сообщение" }));
+    const field = screen.getByRole("textbox");
+    expect(document.activeElement).toBe(field);
+    await fireEvent.input(field, { target: { value: "Черновик" } });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Удалить" }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Изменить" }).disabled).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: /Приветственные сообщения/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Приветственные сообщения/ }));
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("Черновик");
+  });
+
+  it("does not save an editor from an earlier account visit", async () => {
+    stubCommand("welcome_templates", []);
+    render(WelcomeTemplatesPanel, { props: { slot: "101", peerId } });
+    await fireEvent.click(screen.getByRole("button", { name: /Приветственные сообщения/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Добавить сообщение" }));
+    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Черновик" } });
+    activateAccount("202");
+    activateAccount("101");
+    await fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    expect(callsOf("welcome_template_save")).toHaveLength(0);
+  });
+
   it("shows received private content only in the active account and matching peer", async () => {
     const message: EphemeralChatMessage = {
       id: 21, peerId, senderId: 7, topicId: null, anchorMessageId: null, sentAt: 123,
@@ -69,8 +97,16 @@ describe("welcome templates", () => {
     expect(screen.queryByText(message.text)).toBeNull();
     acceptEphemeralEvent("101", { type: "ephemeralMessage", message, edited: false });
     expect(await screen.findByText(message.text)).toBeTruthy();
+    expect(ephemeralFor("101", peerId, null)).toHaveLength(1);
     await fireEvent.click(screen.getByRole("button", { name: "Скрыть сообщение" }));
-    expect(screen.queryByText(message.text)).toBeNull();
-    acceptEphemeralEvent("101", { type: "ephemeralMessagesDeleted", peerId: -17, ids: [21] });
+    acceptEphemeralEvent("101", { type: "ephemeralMessage", message: { ...message, id: 23 }, edited: false });
+    activateAccount("202");
+    acceptEphemeralEvent("202", { type: "ephemeralMessage", message: { ...message, id: 22 }, edited: false });
+    activateAccount("101");
+    expect(await screen.findByText(message.text)).toBeTruthy();
+    expect(clearSlotWebData("101")).toBe(true);
+    await waitFor(() => expect(screen.queryByText(message.text)).toBeNull());
+    expect(ephemeralFor("101", peerId, null)).toHaveLength(0);
+    expect(ephemeralFor("202", peerId, null)).toHaveLength(1);
   });
 });

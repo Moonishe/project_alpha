@@ -1,8 +1,11 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
-  import { api, type PeerStoryGroup, type StoryRow } from "./ipc";
-  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
+  import { api, describeError, type PeerStoryGroup, type StoryRow } from "./ipc";
+  import { subscribeOverlayMutations, trapFocusInContainer } from "./overlay";
+  import { stopChatPlayback } from "./chatPlayback";
+  import { mediaInputBlocked, mediaKeyBlocked, stopVideo } from "./mediaOverlay";
+  import { screenMask } from "./streamer";
   import { squish } from "./liquidGlass/spring";
   import Icon from "./Icon.svelte";
   import Avatar from "./Avatar.svelte";
@@ -25,6 +28,8 @@
     onread?: (peerId: number, maxId: number) => void;
   } = $props();
 
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
   let box = $state<HTMLElement>();
   let videoEl = $state<HTMLVideoElement>();
   let groupIndex = $state(0);
@@ -34,6 +39,8 @@
   let lastInitPeerId = $state<number | null>(null);
   let lastInitSlot = $state<string | null>(null);
   let paused = $state(false);
+  // Keep user pause separate from a temporary suspension while minimized.
+  let hidden = $state(typeof document !== "undefined" && document.visibilityState === "hidden");
   let progress = $state(0);
   let mediaSrc = $state<string | null>(null);
   let mediaLoading = $state(false);
@@ -42,25 +49,38 @@
   let confirmedPeerKeys = $state<Set<string>>(new Set());
   let initializedForEmpty = $state(false);
   let mediaSeq = 0;
+  let retryNeedsRefresh = false;
   let viewerAlive = true;
+  let deferredEnd: HTMLVideoElement | null = null;
+
+  function currentVideo(video: HTMLVideoElement) {
+    return !masked && viewerAlive && video === videoEl && box?.contains(video);
+  }
+
+  function handleVideoEnd(video: HTMLVideoElement) {
+    if (!currentVideo(video) || paused) return;
+    if (hidden) deferredEnd = video;
+    else goNext();
+  }
 
   function videoTeardown(node: HTMLVideoElement) {
     return {
       destroy() {
-        node.pause();
+        stopVideo(node);
         node.removeAttribute("src");
         node.load();
       },
     };
   }
 
+  $effect(() => {
+    if (masked) untrack(onclose);
+  });
+
   onDestroy(() => {
     viewerAlive = false;
-    if (videoEl) {
-      videoEl.pause();
-      videoEl.removeAttribute("src");
-      videoEl.load();
-    }
+    mediaSeq += 1;
+    deferredEnd = null; // The video action releases its decoder on every removal.
   });
 
   $effect(() => {
@@ -112,14 +132,14 @@
     // Clamp indices if the currently viewed peer itself disappeared.
     if (groupIndex >= len) {
       groupIndex = len - 1;
-      storyIndex = 0;
-    } else {
-      const itemLen = groups[groupIndex]?.items.length ?? 0;
-      if (itemLen > 0 && storyIndex >= itemLen) {
-        storyIndex = itemLen - 1;
-      }
     }
     const clampedGrp = groups[groupIndex];
+    if (clampedGrp) {
+      const firstUnread = clampedGrp.items.findIndex((s) => s.id > clampedGrp.maxReadId && !s.out);
+      storyIndex = firstUnread >= 0 ? firstUnread : 0;
+    } else {
+      storyIndex = 0;
+    }
     trackedPeerId = clampedGrp?.peerId ?? null;
     trackedStoryId = clampedGrp?.items[storyIndex]?.id ?? null;
   });
@@ -128,8 +148,11 @@
     const v = videoEl;
     if (!v) return;
     let cancelled = false;
-    if (paused) {
+    if (masked || hidden || paused) {
       v.pause();
+    } else if (deferredEnd === v) {
+      deferredEnd = null;
+      untrack(() => handleVideoEnd(v));
     } else {
       void v.play().catch(() => {
         if (cancelled || videoEl !== v) return;
@@ -152,6 +175,16 @@
         !confirmedPeerKeys.has(`${slot}:${currentGroup.peerId}`),
     ),
   );
+  // Announced once per story change (independent of 50ms progress ticks).
+  const storyAnnouncement = $derived.by(() => {
+    if (masked || needsConfirm || !currentGroup || !currentStory) return "";
+    const total = currentGroup.items.length;
+    const pos = storyIndex + 1;
+    const caption = currentStory.caption?.trim();
+    const kindLabel = currentStory.kind === "video" ? "Видео" : "Фото";
+    const base = `${currentGroup.title}: Story ${pos} из ${total}`;
+    return caption ? `${base}. ${caption}` : `${base}, ${kindLabel}`;
+  });
 
   function confirmCurrentPeer() {
     if (!currentGroup) return;
@@ -187,6 +220,7 @@
   }
 
   function goPrev() {
+    if (groupIndex === 0 && storyIndex === 0) return;
     paused = false;
     if (storyIndex > 0) {
       storyIndex -= 1;
@@ -207,13 +241,24 @@
 
   const activePeerId = $derived(currentGroup?.peerId ?? null);
   const activeStoryId = $derived(currentStory?.id ?? null);
+  const activeMediaKey = $derived(currentStory?.mediaKey);
+  const mediaRequest = $derived({ peerId: activePeerId, storyId: activeStoryId, slot, mediaKey: activeMediaKey });
+  let requestedMedia: typeof mediaRequest | undefined;
+  // Within this viewer, going back while a retry is pending must wait for the
+  // same replacement instead of reopening the known-bad file.
+  const mediaInFlight = new Map<string, { promise: Promise<string | null>; refresh: boolean }>();
   const sentReadReceipts = new Set<string>();
 
   function maybeMarkCurrentStoryRead() {
-    if (ghostStories || needsConfirm) return;
+    if (masked || !viewerAlive || hidden || ghostStories || needsConfirm) return;
+    // Media events can fire before a newly opened overlay's mutation callback.
+    if (mediaInputBlocked(box)) {
+      hidden = true;
+      return;
+    }
     const grp = untrack(() => currentGroup);
     const story = untrack(() => currentStory);
-    if (!grp || !story) return;
+    if (!grp || !story || story.out) return;
     const requestSlot = slot;
     const key = `${requestSlot}:${grp.peerId}:${story.id}`;
     if (sentReadReceipts.has(key) || story.id <= grp.maxReadId) return;
@@ -222,6 +267,7 @@
     api
       .storiesMarkRead(grp.peerId, story.id, requestSlot)
       .then((sent) => {
+        if (!sent) sentReadReceipts.delete(key);
         if (sent && viewerAlive && slot === requestSlot) {
           onread?.(grp.peerId, story.id);
         }
@@ -231,11 +277,13 @@
       });
   }
 
-  $effect(() => {
-    const peerId = activePeerId;
-    const storyId = activeStoryId;
-    const currentSlot = slot;
-    const blocked = needsConfirm;
+  $effect(() => loadMedia());
+
+  function loadMedia(refresh = false) {
+    requestedMedia = mediaRequest;
+    const { peerId, storyId, slot: currentSlot, mediaKey } = requestedMedia;
+    const blocked = masked || needsConfirm;
+    deferredEnd = null;
     photoReady = false;
     if (peerId === null || storyId === null || blocked) {
       mediaSeq += 1;
@@ -250,20 +298,37 @@
     mediaSrc = null;
     progress = 0;
 
-    api
-      .storyMedia(peerId, storyId, currentSlot)
+    const args = [peerId, storyId, currentSlot, mediaKey] as const;
+    const key = JSON.stringify(args);
+    let request = mediaInFlight.get(key);
+    if (!request) {
+      const promise = refresh ? api.storyMedia(...args, true) : api.storyMedia(...args);
+      request = { promise, refresh };
+      mediaInFlight.set(key, request);
+    }
+    retryNeedsRefresh = request.refresh;
+    request.promise
       .then((path) => {
         if (seq !== mediaSeq) return;
         mediaSrc = path ? convertFileSrc(path) : null;
       })
       .catch((err) => {
         if (seq !== mediaSeq) return;
-        mediaError = err instanceof Error ? err.message : String(err);
+        mediaError = err instanceof Error ? err.message : describeError(err);
       })
       .finally(() => {
+        if (mediaInFlight.get(key) === request) mediaInFlight.delete(key);
         if (seq === mediaSeq) mediaLoading = false;
       });
-  });
+  }
+
+  function retryMedia() {
+    if (!viewerAlive || mediaLoading || masked || needsConfirm || requestedMedia !== mediaRequest) return;
+    box?.focus({ preventScroll: true });
+    // The normal cache hit failed to decode. Keep bypassing it if the fresh
+    // download itself fails, without affecting subsequent stories.
+    loadMedia(retryNeedsRefresh || Boolean(mediaSrc && mediaError));
+  }
 
   // Photo auto-advance timer (videos advance on `onended` / `ontimeupdate`).
   $effect(() => {
@@ -271,6 +336,8 @@
     if (
       !story ||
       story.kind !== "photo" ||
+      masked ||
+      hidden ||
       paused ||
       needsConfirm ||
       mediaLoading ||
@@ -297,8 +364,8 @@
     const invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector(".lock-overlay, .security-curtain")) return;
-      if (overlayAboveDrawerOpen(box)) return;
+      if (e.key !== "Escape" && e.key !== "Tab" && e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== " ") return;
+      if (mediaKeyBlocked(e, box)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -314,7 +381,7 @@
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
-        if (target?.closest("button, a, input, textarea, select, video")) return;
+        if (target?.closest("a, input, textarea, select, video, [contenteditable=true]")) return;
         e.preventDefault();
         if (e.key === "ArrowRight") goNext();
         else goPrev();
@@ -324,10 +391,33 @@
         paused = !paused;
       }
     };
+    let focused = document.hasFocus();
+    const onVisibility = () => {
+      if (!viewerAlive) return;
+      const wasHidden = hidden;
+      hidden = !focused || document.visibilityState === "hidden" || mediaInputBlocked(box);
+      if (wasHidden && !hidden && photoReady && !mediaError) maybeMarkCurrentStoryRead();
+    };
+    const onFocus = () => { focused = true; onVisibility(); };
+    const onBlur = () => { focused = false; onVisibility(); };
+    // An app lock or a second viewer can cover the story without a visibility
+    // event. Reuse the shared, scoped observer for portal and Main layers.
+    const unsubscribeOverlay = subscribeOverlayMutations(() => onVisibility(), [box]);
+    onVisibility();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
     window.addEventListener("keydown", onKey, true);
     return () => {
+      unsubscribeOverlay?.();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
       window.removeEventListener("keydown", onKey, true);
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) {
+        invoker.focus();
+      }
     };
   });
 
@@ -341,7 +431,7 @@
   }
 </script>
 
-<div class="stories-backdrop" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) onclose(); }}>
+<div class="stories-backdrop" inert={masked} role="presentation" onclick={(e) => { if (e.target === e.currentTarget) onclose(); }}>
   <div
     class="stories-modal"
     bind:this={box}
@@ -350,6 +440,7 @@
     aria-label={currentGroup ? `Stories: ${currentGroup.title}` : "Stories"}
     tabindex="-1"
   >
+    <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{storyAnnouncement}</div>
     {#if needsConfirm && currentGroup}
       <div class="stories-confirm">
         <div class="stories-confirm-icon"><Icon name="eye" size={26} /></div>
@@ -384,13 +475,17 @@
             size={28}
             {slot}
           />
-          <span class="stories-title">{currentGroup.title}</span>
-          <span class="stories-time">{formatTime(currentStory.date)}</span>
-          {#if ghostStories}
-            <span class="stories-ghost-pill" title="Просмотр скрыт на уровне Rust">
-              <Icon name="ghost" size={12} /> Ghost
-            </span>
-          {/if}
+          <div class="stories-details">
+            <span class="stories-title" title={currentGroup.title}>{currentGroup.title}</span>
+            <div class="stories-meta">
+              <span class="stories-time">{formatTime(currentStory.date)}</span>
+              {#if ghostStories}
+                <span class="stories-ghost-pill" title="Просмотр скрыт на уровне Rust">
+                  <Icon name="ghost" size={12} /> Ghost
+                </span>
+              {/if}
+            </div>
+          </div>
         </div>
         <div class="stories-controls">
           <button
@@ -409,7 +504,7 @@
       </header>
 
       <div class="stories-stage">
-        <button type="button" class="stories-nav prev" aria-label="Предыдущая Story" onclick={goPrev}>
+        <button type="button" class="stories-nav prev" aria-label="Предыдущая Story" disabled={groupIndex === 0 && storyIndex === 0} onclick={goPrev}>
           <Icon name="chevron-left" size={22} />
         </button>
 
@@ -421,7 +516,8 @@
         {:else if mediaError}
           <div class="stories-placeholder">
             <Icon name="alert-circle" size={24} />
-            <span>{mediaError}</span>
+            <span role="status">{mediaError}</span>
+            <button type="button" class="st-btn" onclick={retryMedia} use:squish>Повторить</button>
           </div>
         {:else if mediaSrc && currentStory.kind === "video"}
           <!-- svelte-ignore a11y_media_has_caption -->
@@ -430,26 +526,32 @@
             use:videoTeardown
             bind:this={videoEl}
             src={mediaSrc}
-            autoplay
             playsinline
             controls
-            onplay={() => {
+            onplay={(e) => {
+              if (!currentVideo(e.currentTarget) || hidden) return e.currentTarget.pause();
+              if (e.currentTarget.paused) return;
+              stopChatPlayback();
               paused = false;
             }}
-            onplaying={() => {
+            onplaying={(e) => {
+              if (!currentVideo(e.currentTarget) || hidden) return e.currentTarget.pause();
+              if (e.currentTarget.paused) return;
               paused = false;
               maybeMarkCurrentStoryRead();
             }}
             onpause={(e) => {
-              if (!e.currentTarget.ended) paused = true;
+              if (currentVideo(e.currentTarget) && !hidden && e.currentTarget.paused && !e.currentTarget.ended) paused = true;
             }}
             ontimeupdate={(e) => {
               const v = e.currentTarget;
-              if (v.duration > 0) progress = Math.min(1, v.currentTime / v.duration);
+              if (currentVideo(v) && v.duration > 0) progress = Math.min(1, v.currentTime / v.duration);
             }}
-            onended={goNext}
-            onerror={() => {
-              mediaError = "Не удалось воспроизвести видео Story";
+            onended={(event) => handleVideoEnd(event.currentTarget)}
+            onerror={(event) => {
+              if (event.currentTarget instanceof HTMLVideoElement && currentVideo(event.currentTarget)) {
+                mediaError = "Не удалось воспроизвести видео Story";
+              }
             }}
           ></video>
         {:else if mediaSrc && currentStory.kind === "photo"}
@@ -458,11 +560,14 @@
             src={mediaSrc}
             alt={currentStory.caption || currentGroup.title}
             draggable="false"
-            onload={() => {
+            onload={(event) => {
+              // A detached image can finish after navigation or after the viewer closes.
+              if (!viewerAlive || !box?.contains(event.currentTarget)) return;
               photoReady = true;
               maybeMarkCurrentStoryRead();
             }}
-            onerror={() => {
+            onerror={(event) => {
+              if (!viewerAlive || !box?.contains(event.currentTarget)) return;
               photoReady = false;
               mediaError = "Не удалось загрузить изображение Story";
             }}
@@ -470,7 +575,8 @@
         {:else}
           <div class="stories-placeholder">
             <Icon name="image" size={24} />
-            <span>Медиа недоступно</span>
+            <span role="status">Медиа недоступно</span>
+            <button type="button" class="st-btn" onclick={retryMedia} use:squish>Повторить</button>
           </div>
         {/if}
 
@@ -501,6 +607,7 @@
 </div>
 
 <style>
+  .stories-backdrop[inert] { display: none; }
   .stories-backdrop {
     position: fixed;
     inset: 0;
@@ -510,8 +617,8 @@
     justify-content: center;
     padding: 16px;
     background: rgba(5, 8, 15, 0.82);
-    backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
     overscroll-behavior: contain;
     animation: st-fade-in calc(180ms * var(--anim-speed-scale, 1)) ease-out;
   }
@@ -539,6 +646,19 @@
     z-index: 3;
   }
 
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .stories-bar-track {
     flex: 1;
     height: 3px;
@@ -557,7 +677,6 @@
 
   .stories-head {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -566,11 +685,25 @@
   }
 
   .stories-author {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  .stories-details {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+  }
+
+  .stories-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .stories-title {
@@ -648,7 +781,12 @@
     gap: 10px;
     color: rgba(248, 250, 252, 0.7);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    padding: 16px;
+    max-height: 100%;
+    max-width: calc(100% - 96px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+    padding: 12px 4px;
     text-align: center;
   }
 
@@ -671,6 +809,8 @@
     transition: opacity 140ms ease, background-color 140ms ease;
   }
 
+  .stories-nav:disabled { visibility: hidden; }
+
   .stories-nav:hover {
     opacity: 1;
     background: rgba(0, 0, 0, 0.56);
@@ -692,8 +832,9 @@
     margin: 0;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     line-height: 1.45;
-    max-height: 110px;
+    max-height: min(110px, 17dvh);
     overflow-y: auto;
+    overscroll-behavior: contain;
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -790,14 +931,20 @@
   :global(:root[data-eco="true"]) .stories-backdrop,
   :global(:root[data-hq="false"]) .stories-backdrop,
   :global(:root[data-bg-idle="true"]) .stories-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  @media (max-height: 580px) {
+    .stories-head { padding-block: 3px 7px; }
+    .stories-foot { padding-block: 7px; gap: 2px; }
+    .stories-placeholder { padding-block: 4px; gap: 6px; }
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .stories-backdrop {
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
       background: #05080f;
     }
   }

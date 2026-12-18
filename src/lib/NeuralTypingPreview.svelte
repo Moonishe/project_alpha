@@ -224,12 +224,12 @@
   .nt-bubble.out {
     border-radius: var(--bubble-radius, 18px) var(--bubble-radius, 18px) var(--bubble-inner-radius, 6px) var(--bubble-radius, 18px);
     background: var(--bubble-out, #2b5278);
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .nt-bubble.out {
     background: var(--bubble-out, #d9e7f8);
-    color: var(--bubble-out-text, var(--text));
+    color: var(--text);
   }
 
   .nt-meta {

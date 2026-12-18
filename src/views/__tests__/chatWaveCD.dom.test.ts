@@ -98,6 +98,61 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     expect(pill?.title).toContain("Пользователь 99");
   });
 
+  async function openKeyboardInfo() {
+    mountChat({ slot: "111", dialog: { id: 7, kind: "user", title: "Alice" }, cached: [makeMessage(5)] });
+    await settle();
+    const input = document.querySelector<HTMLTextAreaElement>("footer textarea")!;
+    input.focus();
+    openContextMenu(messageElement(5));
+    runMenuAction("Информация о сообщении");
+    await settle();
+    const dialog = document.querySelector<HTMLElement>('.revisions[aria-label="Информация о сообщении"]')!;
+    expect(dialog).toBeTruthy();
+    return { input, dialog };
+  }
+
+  it.each(["repeat", "composing", "prevented", "higher"])("leaves message info open for %s Escape", async (kind) => {
+    const { input, dialog } = await openKeyboardInfo();
+    const above = document.createElement("button");
+    if (kind === "higher") {
+      above.className = "modal";
+      above.style.zIndex = "9999";
+      document.body.appendChild(above);
+      above.focus();
+    }
+    try {
+      const esc = new KeyboardEvent("keydown", {
+        key: "Escape", bubbles: true, cancelable: true, repeat: kind === "repeat", isComposing: kind === "composing",
+      });
+      if (kind === "prevented") esc.preventDefault();
+      window.dispatchEvent(esc);
+      await settle();
+      expect(dialog.isConnected).toBe(true);
+      if (kind === "higher") expect(document.activeElement).toBe(above);
+    } finally {
+      above.remove();
+    }
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await settle();
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("wraps keyboard focus around visible controls in message info", async () => {
+    const { dialog } = await openKeyboardInfo();
+    const box = dialog.querySelector<HTMLElement>(".revisions-box")!;
+    const first = box.querySelector<HTMLButtonElement>("button")!;
+    const last = document.createElement("button");
+    const hidden = document.createElement("button");
+    hidden.hidden = true;
+    box.append(last, hidden);
+    first.focus();
+    first.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    expect(document.activeElement === last).toBe(true);
+    last.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    expect(document.activeElement === first).toBe(true);
+  });
+
   it("#5a shows read receipt timestamp in extended Info card when message_read_at resolves", async () => {
     stubCommand("message_read_at", () => 1_700_000_500);
 

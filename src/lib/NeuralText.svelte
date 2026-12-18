@@ -17,6 +17,7 @@
     type NeuralWordGroup,
   } from "./neuralTyping";
   import { settings, type NeuralTypingSettings } from "./settings.svelte";
+  import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
 
   let {
     text,
@@ -36,29 +37,7 @@
     };
     syncMotion();
 
-    let observer: MutationObserver | null = null;
-    if (typeof document !== "undefined" && typeof MutationObserver !== "undefined" && document.documentElement) {
-      observer = new MutationObserver(syncMotion);
-      observer.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["data-reduced-motion", "data-eco", "data-bg-idle", "data-hq"],
-      });
-    }
-
-    let mql: MediaQueryList | null = null;
-    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-      try {
-        mql = window.matchMedia("(prefers-reduced-motion: reduce)");
-        mql.addEventListener?.("change", syncMotion);
-      } catch {
-        mql = null;
-      }
-    }
-
-    return () => {
-      observer?.disconnect();
-      mql?.removeEventListener?.("change", syncMotion);
-    };
+    return subscribeMotionPolicy(syncMotion);
   });
 
   const reduced = $derived(!config.enabled || motionReduced || text.length === 0);
@@ -376,16 +355,8 @@
     color: color-mix(in srgb, var(--nt-glow-a, var(--accent)) 68%, var(--text));
   }
 
-  .nt-root.nt-no-blur .nt-tok {
-    animation-name: nt-ink-bloom-flat;
-  }
-
   .nt-root:not(.nt-done) .nt-tok.fresh {
     will-change: transform, opacity;
-  }
-
-  .nt-root:not(.nt-done):not(.nt-no-blur) .nt-tok.fresh {
-    will-change: transform, opacity, filter;
   }
 
   .nt-tok.fresh {
@@ -422,21 +393,6 @@
   }
 
   @keyframes nt-ink-bloom {
-    from {
-      opacity: 0;
-      filter: blur(var(--nt-blur, 5px));
-      transform: translate3d(var(--nt-dx, 0px), var(--nt-dy, 8px), 0)
-        scale(var(--nt-scale, 0.92))
-        rotate(var(--nt-rot, 0deg));
-    }
-    to {
-      opacity: 1;
-      filter: blur(0);
-      transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
-    }
-  }
-
-  @keyframes nt-ink-bloom-flat {
     from {
       opacity: 0;
       transform: translate3d(var(--nt-dx, 0px), var(--nt-dy, 8px), 0)

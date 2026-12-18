@@ -1,26 +1,34 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
-  import { api, formatDay, formatTime, type LocalChannelRow } from "./ipc";
+  import { screenMask } from "./streamer";
+  import { api, describeError, formatCount, formatDay, formatTime, type LocalChannelRow } from "./ipc";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
-  import { trapFocusInContainer } from "./overlay";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
 
   let {
     open,
     accountSlot,
     onopenchannel,
     onchanged,
+    oninvalidated,
     onclose,
   }: {
     open: boolean;
     accountSlot: string | number;
-    onopenchannel: (peerId: number) => void;
-    onchanged?: (unreadTotal: number) => void;
+    onopenchannel: (peerId: number, channel: LocalChannelRow) => void;
+    onchanged?: (channels: LocalChannelRow[]) => void;
+    oninvalidated?: () => void;
     onclose: () => void;
   } = $props();
 
-  let channels = $state<LocalChannelRow[]>([]);
+  const idPrefix = $props.id();
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+  let channels = $state.raw<LocalChannelRow[]>([]);
+  let removingPeer = $state<number | null>(null);
+  let listError = $state("");
   let loading = $state(false);
   let refreshing = $state(false);
   let adding = $state(false);
@@ -29,28 +37,41 @@
   let noticeText = $state("");
   let softWarning = $state(false);
 
+  const busy = $derived(adding || refreshing || removingPeer !== null);
   const slotKey = $derived(String(accountSlot));
   let alive = true;
   let loadSeq = 0;
   let opSeq = 0;
+  let visit = 0;
   let loadedForSlot = "";
   onDestroy(() => {
     alive = false;
+    restoreFocus();
   });
 
-  function totalUnread(list: LocalChannelRow[]): number {
-    return list.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount), 0);
+  function errorMessage(err: unknown) {
+    return err instanceof Error ? err.message : describeError(err);
   }
 
   $effect(() => {
     void slotKey;
-    opSeq += 1;
+    ++visit;
+  });
+
+  // A close/reopen or A → B → A switch starts a new visit.
+  $effect(() => {
+    void slotKey;
+    void open;
+    ++opSeq;
+    ++loadSeq;
     adding = false;
     refreshing = false;
+    removingPeer = null;
+    loading = false;
+    input = "";
     channels = [];
     loadedForSlot = "";
-    errorText = "";
-    noticeText = "";
+    errorText = listError = noticeText = "";
     softWarning = false;
   });
 
@@ -58,25 +79,42 @@
     const reqSlot = slotKey;
     const seq = ++loadSeq;
     loading = true;
-    errorText = "";
+    listError = "";
     try {
       const list = await api.listLocalChannels(reqSlot);
       if (!alive || slotKey !== reqSlot || seq !== loadSeq) return;
+      if (!Array.isArray(list)) throw new Error("Не удалось загрузить локальные каналы");
       channels = list;
       loadedForSlot = reqSlot;
       softWarning = list.length > 30;
-      onchanged?.(totalUnread(list));
+      onchanged?.(list);
     } catch (err) {
       if (!alive || slotKey !== reqSlot || seq !== loadSeq) return;
-      errorText = err instanceof Error ? err.message : String(err);
+      listError = errorMessage(err);
     } finally {
       if (alive && slotKey === reqSlot && seq === loadSeq) loading = false;
     }
   }
 
+  // A successful write can outlive its panel. Refresh the current snapshot
+  // without replaying the previous panel's notice or clearing a new draft.
+  async function refreshAfterWrite(slot: string, account: number) {
+    if (!alive || slot !== slotKey || account !== visit) return;
+    if (open) await loadChannels();
+    if (alive && !open && slot === slotKey && account === visit) oninvalidated?.();
+  }
+
   let panelEl = $state<HTMLDivElement>();
   let invokerEl: HTMLElement | null = null;
   let wasOpen = false;
+
+  function restoreFocus() {
+    const ret = invokerEl;
+    invokerEl = null;
+    if (ret?.isConnected) void tick().then(() => {
+      if (document.activeElement === document.body && ret.isConnected) ret.focus();
+    });
+  }
 
   $effect(() => {
     if (open) {
@@ -84,7 +122,7 @@
         wasOpen = true;
         invokerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         void tick().then(() => {
-          if (open && panelEl && !panelEl.contains(document.activeElement)) {
+          if (alive && open && panelEl && !panelEl.contains(document.activeElement) && !overlayAboveDrawerOpen(panelEl.parentElement)) {
             panelEl.focus();
           }
         });
@@ -92,100 +130,94 @@
       void loadChannels();
     } else if (wasOpen) {
       wasOpen = false;
-      const ret = invokerEl;
-      invokerEl = null;
-      if (ret?.isConnected) void tick().then(() => ret.focus());
+      restoreFocus();
     }
   });
 
   async function handleAdd(event: Event) {
     event.preventDefault();
     const raw = input.trim();
-    if (!raw || adding) return;
+    if (!open || masked || !raw || busy) return;
     const reqSlot = slotKey;
     const op = ++opSeq;
+    const account = visit;
     adding = true;
     errorText = "";
     noticeText = "";
     try {
       const res = await api.addLocalChannel(raw, reqSlot);
-      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
-      input = "";
-      if (res.softWarning) softWarning = true;
-      await loadChannels();
+      if (alive && slotKey === reqSlot && op === opSeq) {
+        input = "";
+        if (res.softWarning) softWarning = true;
+      }
+      await refreshAfterWrite(reqSlot, account);
     } catch (err) {
       if (!alive || slotKey !== reqSlot || op !== opSeq) return;
-      errorText = err instanceof Error ? err.message : String(err);
+      errorText = errorMessage(err);
     } finally {
       if (alive && op === opSeq) adding = false;
     }
   }
 
   async function handleRefresh() {
-    if (refreshing) return;
+    if (!open || masked || busy) return;
     const reqSlot = slotKey;
     const op = ++opSeq;
+    const account = visit;
     refreshing = true;
     errorText = "";
     noticeText = "";
     try {
       const res = await api.refreshLocalChannels(reqSlot);
-      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
-      if (res.floodWaitSec !== null) {
-        noticeText = `FLOOD_WAIT: обновлено ${res.refreshed}, пауза ${res.floodWaitSec} с`;
-      } else {
-        noticeText = `Обновлено каналов: ${res.refreshed}, новых постов: ${res.newMessages}`;
+      if (alive && slotKey === reqSlot && op === opSeq) {
+        if (res.floodWaitSec !== null) {
+          noticeText = `Обновлено каналов — ${res.refreshed}. Повторите через ${res.floodWaitSec} с.`;
+        } else {
+          noticeText = `Обновлено каналов — ${res.refreshed}. Новых постов — ${res.newMessages}.`;
+        }
       }
-      await loadChannels();
+      await refreshAfterWrite(reqSlot, account);
     } catch (err) {
       if (!alive || slotKey !== reqSlot || op !== opSeq) return;
-      errorText = err instanceof Error ? err.message : String(err);
+      errorText = errorMessage(err);
     } finally {
       if (alive && op === opSeq) refreshing = false;
     }
   }
 
-  async function handleOpen(ch: LocalChannelRow) {
-    const reqSlot = slotKey;
-    if (loadedForSlot !== reqSlot) return;
-    try {
-      if (ch.unreadCount > 0) {
-        await api.markLocalChannelRead(ch.peerId, reqSlot);
-        if (!alive || slotKey !== reqSlot) return;
-        channels = channels.map((item) =>
-          item.peerId === ch.peerId ? { ...item, unreadCount: 0 } : item,
-        );
-        void loadChannels();
-        onchanged?.(totalUnread(channels));
-      }
-    } catch {
-      if (!alive || slotKey !== reqSlot) return;
-      // Opening the channel still proceeds.
-    }
-    if (!alive || slotKey !== reqSlot) return;
-    onopenchannel(ch.peerId);
+  function handleOpen(ch: LocalChannelRow) {
+    if (!open || loadedForSlot !== slotKey || removingPeer === ch.peerId) return;
+    // Only the visible history can acknowledge a local read.
+    onopenchannel(ch.peerId, ch);
   }
 
-  async function handleRemove(peerId: number, event: Event) {
-    event.stopPropagation();
+  async function handleRemove(peerId: number) {
     const reqSlot = slotKey;
-    if (loadedForSlot !== reqSlot) return;
-    errorText = "";
+    if (!open || masked || busy || loadedForSlot !== reqSlot) return;
+    const op = ++opSeq;
+    const account = visit;
+    removingPeer = peerId;
+    errorText = noticeText = "";
     try {
       await api.removeLocalChannel(peerId, reqSlot);
-      if (!alive || slotKey !== reqSlot) return;
-      channels = channels.filter((ch) => ch.peerId !== peerId);
-      softWarning = channels.length > 30;
-      void loadChannels();
-      onchanged?.(totalUnread(channels));
+      if (alive && slotKey === reqSlot && op === opSeq) {
+        channels = channels.filter((ch) => ch.peerId !== peerId);
+        softWarning = channels.length > 30;
+        onchanged?.(channels);
+      }
+      await refreshAfterWrite(reqSlot, account);
     } catch (err) {
-      if (!alive || slotKey !== reqSlot) return;
-      errorText = err instanceof Error ? err.message : String(err);
+      if (!alive || slotKey !== reqSlot || op !== opSeq) return;
+      errorText = errorMessage(err);
+    } finally {
+      if (alive && op === opSeq) removingPeer = null;
     }
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (!open) return;
+    if (!open || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      (event.key !== "Escape" && event.key !== "Tab") || panelEl?.closest("[inert]") ||
+      overlayAboveDrawerOpen(panelEl?.parentElement)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -215,20 +247,25 @@
           <h2>Локальные каналы</h2>
           {#if softWarning || channels.length > 30}
             <span class="warn-badge" title="Большое число каналов замедляет фоновое обновление">
-              {channels.length} / 30+
+              Всего {formatCount(channels.length)}
             </span>
           {/if}
         </div>
         <div class="head-actions">
-          <button
-            type="button"
-            class="ghost refresh-btn"
-            use:squish={{ dragPull: true, scale: 0.94 }}
-            onclick={handleRefresh}
-            disabled={refreshing}
-          >
-            {refreshing ? "Обновление…" : "Обновить сейчас"}
-          </button>
+          {#if !masked}
+            <button
+              type="button"
+              class="ghost refresh-btn"
+              aria-label={refreshing ? "Обновление…" : "Обновить сейчас"}
+              title="Обновить сейчас"
+              use:squish={{ dragPull: true, scale: 0.94 }}
+              onclick={handleRefresh}
+              disabled={busy}
+            >
+              <Icon name="refresh" size={17} />
+              <span>{refreshing ? "Обновление…" : "Обновить сейчас"}</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="sheet-close-btn"
@@ -241,64 +278,78 @@
         </div>
       </header>
 
-      <form class="add-form" onsubmit={handleAdd}>
-        <input
-          type="text"
-          bind:value={input}
-          placeholder="@username или t.me/channel"
-          disabled={adding}
-        />
-        <button
-          type="submit"
-          class="primary"
-          use:squish={{ dragPull: true, scale: 0.94 }}
-          disabled={adding || !input.trim()}
-        >
-          {adding ? "…" : "Добавить"}
-        </button>
-      </form>
-
-      {#if noticeText}
-        <div class="notice">{noticeText}</div>
+      {#if !masked}
+        <form class="add-form" onsubmit={handleAdd}>
+          <input
+            type="text"
+            bind:value={input}
+            aria-label="Имя или ссылка на канал"
+            placeholder="@имя или ссылка"
+            disabled={adding}
+          />
+          <button
+            type="submit"
+            class="primary"
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            aria-label="Добавить канал"
+            title="Добавить канал"
+            disabled={busy || !input.trim()}
+          >
+            <Icon name="plus" size={18} />
+            <span>{adding ? "…" : "Добавить"}</span>
+          </button>
+        </form>
       {/if}
-      {#if errorText}
-        <div class="error">{errorText}</div>
+
+      {#if listError || (errorText && !masked)}
+        <div class="error" role="alert">
+          {masked ? "Не удалось загрузить каналы" : listError || errorText}
+          {#if listError}
+            <button type="button" class="ghost" onclick={() => void loadChannels()}>Повторить</button>
+          {/if}
+        </div>
+      {:else if noticeText && !masked}
+        <div class="notice" role="status">{noticeText}</div>
       {/if}
 
       <div class="list">
         {#if loading && channels.length === 0}
           <div class="empty">Загрузка…</div>
-        {:else if channels.length === 0}
+        {:else if channels.length === 0 && !listError}
           <div class="empty">
-            Добавьте публичный канал по @username. Его посты будут обновляться локально без подписки.
+            {masked ? "Нет локальных каналов" : "Добавьте публичный канал по @username. Его посты будут обновляться локально без подписки."}
           </div>
         {:else}
-          {#each channels as ch (ch.peerId)}
+          {#each channels as ch, index (ch.peerId)}
             <div class="row">
-              <button type="button" class="row-main" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => void handleOpen(ch)}>
+              <button type="button" class="row-main" use:squish={{ dragPull: true, scale: 0.94 }} disabled={removingPeer === ch.peerId} onclick={() => handleOpen(ch)}>
                 <div class="row-top">
-                  <span class="row-title">{ch.title || `@${ch.username}`}</span>
-                  {#if ch.lastDate > 0}
+                  <span id={`${idPrefix}-title-${index}`} class="row-title" title={masked ? undefined : ch.title}>{masked ? mask.label(ch.peerId) : ch.title || `@${ch.username}`}</span>
+                  {#if !masked && ch.lastDate > 0}
                     <span class="row-date">{formatDay(ch.lastDate)} {formatTime(ch.lastDate)}</span>
                   {/if}
                 </div>
                 <div class="row-sub">
-                  <span class="row-preview">{ch.lastText || `@${ch.username}`}</span>
+                  <span class="row-preview">{masked ? "Содержимое скрыто" : ch.lastText || `@${ch.username}`}</span>
                   {#if ch.unreadCount > 0}
-                    <span class="unread-badge">{ch.unreadCount}</span>
+                    <span class="unread-badge">{formatCount(ch.unreadCount)}</span>
                   {/if}
                 </div>
               </button>
-              <button
-                type="button"
-                class="del-btn"
-                use:squish={{ dragPull: true, scale: 0.94 }}
-                onclick={(e) => void handleRemove(ch.peerId, e)}
-                aria-label="Удалить канал"
-                title="Удалить"
-              >
-                <Icon name="close" size={14} />
-              </button>
+              {#if !masked}
+                <button
+                  type="button"
+                  class="del-btn"
+                  use:squish={{ dragPull: true, scale: 0.94 }}
+                  disabled={busy}
+                  onclick={() => void handleRemove(ch.peerId)}
+                  aria-label="Удалить канал"
+                  aria-describedby={`${idPrefix}-title-${index}`}
+                  title="Удалить из локальных каналов"
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              {/if}
             </div>
           {/each}
         {/if}
@@ -326,7 +377,8 @@
 
   .panel {
     position: relative;
-    width: min(480px, 100%);
+    width: min(540px, 100%);
+    container: local-channels / inline-size;
     max-height: calc(100dvh - 32px);
     display: flex;
     flex-direction: column;
@@ -346,6 +398,7 @@
 
   .title-wrap {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     min-width: 0;
@@ -353,11 +406,14 @@
 
   h2 {
     margin: 0;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
     font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
 
   .warn-badge {
+    white-space: nowrap;
     padding: 2px 8px;
     border-radius: var(--radius-pill, 9999px);
     background: color-mix(in srgb, var(--warning-bg, #f59e0b) 72%, transparent);
@@ -375,6 +431,16 @@
     flex-shrink: 0;
   }
 
+  .refresh-btn,
+  .add-form button {
+    min-width: 36px;
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: var(--fs-sm);
+  }
   .refresh-btn {
     padding: 6px 10px;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
@@ -392,6 +458,7 @@
   }
 
   .add-form input {
+    text-overflow: ellipsis;
     flex: 1;
     min-width: 0;
     padding: 8px 12px;
@@ -416,6 +483,11 @@
     color: var(--accent-text);
   }
 
+  .notice, .error {
+    overflow: auto;
+    max-height: 20dvh;
+    overflow-wrap: anywhere;
+  }
   .notice {
     flex: none;
     padding: 8px 12px;
@@ -440,7 +512,7 @@
 
   .list {
     flex: 1;
-    min-height: 120px;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
@@ -457,6 +529,7 @@
   }
 
   .row {
+    flex: none;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -469,7 +542,7 @@
       inset 0 1px 0 rgb(255 255 255 / 9%),
       0 2px 10px rgb(0 0 0 / 14%);
     padding: 4px 8px 4px 4px;
-    transition: border-color 140ms ease, background 140ms ease;
+    transition: border-color var(--dur-ui) var(--ease-ui), background var(--dur-ui) var(--ease-ui);
   }
 
   .row-main {
@@ -485,7 +558,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    transition: background 140ms ease;
+    transition: background var(--dur-ui) var(--ease-ui);
   }
 
   .row-main:hover {
@@ -510,6 +583,8 @@
 
   .row-date {
     flex: none;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
@@ -526,7 +601,8 @@
   .unread-badge {
     flex: none;
     min-width: 18px;
-    height: 18px;
+    min-height: max(18px, 1.35em);
+    white-space: nowrap;
     padding: 0 6px;
     border-radius: var(--radius-pill, 9999px);
     background: var(--accent);
@@ -542,8 +618,8 @@
 
   .del-btn {
     flex: none;
-    width: 28px;
-    height: 28px;
+    width: 34px;
+    height: 34px;
     padding: 0;
     display: inline-flex;
     align-items: center;
@@ -590,6 +666,29 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 75%);
   }
 
+  @media (max-width: 500px), (max-height: 540px) {
+    .local-modal { padding: 8px; }
+    .panel { max-height: calc(100dvh - 16px); padding: 12px; gap: 8px; }
+  }
+  @container local-channels (max-width: 31em) {
+    .refresh-btn span, .add-form button span { display: none; }
+    .refresh-btn, .add-form button { padding: 6px 10px; }
+    .row-top { flex-direction: column; align-items: stretch; gap: 2px; }
+    .head { gap: 6px; }
+    .title-wrap { gap: 4px 8px; }
+  }
+  @container local-channels (max-width: 16em) {
+    .head { align-items: flex-start; }
+    .head-actions { gap: 4px; }
+    .warn-badge { font-size: var(--fs-xs); }
+    .row { gap: 0; padding-right: 4px; }
+    .row-sub { flex-wrap: wrap; gap: 4px 8px; }
+    .row-preview { flex: 1 1 5em; }
+  }
+  .row-main:focus-visible, .del-btn:focus-visible { outline-offset: -2px; }
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"], [data-bg-idle="true"])) :is(.row, .row-main) {
+    transition: none;
+  }
   @media (prefers-reduced-motion: reduce) {
     .row,
     .row-main,

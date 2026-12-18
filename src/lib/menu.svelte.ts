@@ -1,3 +1,11 @@
+import type { ReadParticipant } from "./ipc";
+
+export type MessageSeenMenuRow = {
+  slot: string;
+  load: (signal: AbortSignal) => Promise<ReadParticipant[] | null>;
+  action: () => void;
+};
+
 export type MenuHoldVariant = {
   label: string;
   icon?: string;
@@ -11,6 +19,8 @@ export type MenuItem = {
   label: string;
   action: () => void;
   danger?: boolean;
+  /** Only these named built-ins can be moved to the quick bar. */
+  quickId?: string;
   /** Key into the icon set of ContextMenu. */
   icon?: string;
   /** Optional keyboard shortcut hint shown right-aligned. */
@@ -27,11 +37,45 @@ export type MenuItem = {
 
 export type MenuQuickAction = {
   id: string;
+  holdVariant?: MenuHoldVariant;
   label: string;
   icon: string;
   danger?: boolean;
   action: () => void;
 };
+
+/** Reuse the handlers and eligibility of the original commands, in the user's order. */
+export function buildMenuQuickActions(items: MenuItem[], order: readonly string[]): MenuQuickAction[] {
+  const result: MenuQuickAction[] = [];
+  for (const id of new Set(order)) {
+    const item = items.find(row => row.quickId === id);
+    if (!item?.icon || item.disabled || item.submenu?.length) continue;
+    const { label, icon, action, danger, holdVariant } = item;
+    result.push({ id, label, icon, action, danger, holdVariant });
+    if (result.length === 5) break;
+  }
+  return result;
+}
+
+/** Hide only promoted commands. Keep their alternatives reachable without a long press. */
+export function menuRows(items: MenuItem[], quick: MenuQuickAction[]): MenuItem[] {
+  if (!quick.length) return items;
+  const rows: MenuItem[] = [];
+  let separator = false;
+  for (const item of items) {
+    if (item.separator) separator = true;
+    let row = item;
+    if (item.quickId && quick.some(q => q.id === item.quickId && q.action === item.action)) {
+      const alt = item.holdVariant;
+      if (!alt || items.some(other => other.action === alt.action)) continue;
+      row = { label: alt.label, icon: alt.icon ?? item.icon, action: alt.action, danger: item.danger };
+    }
+    const divide = separator && rows.length > 0;
+    rows.push(divide === Boolean(row.separator) ? row : { ...row, separator: divide });
+    separator = false;
+  }
+  return rows;
+}
 
 /** A row of quick reactions shown at the top of the menu. */
 export type MenuStrip = {
@@ -41,11 +85,12 @@ export type MenuStrip = {
   pick: (emoji: string) => void;
 };
 
-/** The one context menu of the app; empty `items` means it is closed. */
+/** The app-wide menu can contain commands, quick actions and reactions independently. */
 export const contextMenu = $state<{
   items: MenuItem[];
   strip: MenuStrip | null;
   quickActions: MenuQuickAction[];
+  seenRow: MessageSeenMenuRow | null;
   onRepeatRmb: ((event: MouseEvent) => boolean) | null;
   x: number;
   y: number;
@@ -53,6 +98,7 @@ export const contextMenu = $state<{
   items: [],
   strip: null,
   quickActions: [],
+  seenRow: null,
   onRepeatRmb: null,
   x: 0,
   y: 0,
@@ -68,13 +114,24 @@ export function openMenu(
   owner?: symbol,
   quickActions: MenuQuickAction[] = [],
   onRepeatRmb: ((event: MouseEvent) => boolean) | null = null,
+  seenRow: MessageSeenMenuRow | null = null,
 ) {
   event.preventDefault();
-  if (items.length === 0 && !strip && quickActions.length === 0) return;
+  // Keyed rows require unique keys. Keep the first command for each ID and
+  // do not let an empty strip create a menu without actionable content.
+  const emojis = strip ? [...new Set(strip.emojis.filter(Boolean))] : [];
+  const quick: MenuQuickAction[] = [];
+  for (const command of quickActions) {
+    if (quick.some((existing) => existing.id === command.id)) continue;
+    quick.push(command);
+    if (quick.length === 5) break;
+  }
+  if (!items.length && !emojis.length && !quick.length && !seenRow) return;
   currentOwner = owner ?? null;
-  contextMenu.strip = strip;
-  contextMenu.quickActions = quickActions.slice(0, 5);
+  contextMenu.strip = strip && emojis.length ? { ...strip, emojis } : null;
+  contextMenu.quickActions = quick;
   contextMenu.onRepeatRmb = onRepeatRmb;
+  contextMenu.seenRow = seenRow;
   contextMenu.items = items;
   if (
     event.detail === 0 &&
@@ -105,12 +162,14 @@ export function closeMenu() {
     contextMenu.items.length > 0 ||
     contextMenu.strip ||
     contextMenu.quickActions.length > 0 ||
-    contextMenu.onRepeatRmb
+    contextMenu.onRepeatRmb ||
+    contextMenu.seenRow
   ) {
     contextMenu.items = [];
     contextMenu.strip = null;
     contextMenu.quickActions = [];
     contextMenu.onRepeatRmb = null;
+    contextMenu.seenRow = null;
   }
 }
 

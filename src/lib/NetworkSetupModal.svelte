@@ -19,18 +19,29 @@
   let loadErr = $state("");
   let invoker: HTMLElement | null = null;
 
+  let alive = false;
+  let loading = $state(false);
+  async function loadSettings() {
+    if (!alive || loading) return;
+    loading = true;
+    loadErr = "";
+    try {
+      const next = await api.getSettings();
+      if (!alive) return;
+      if (!next) throw new Error("Не удалось загрузить настройки сети");
+      loaded = next;
+    } catch (err) {
+      if (alive) loadErr = describeError(err) || "Не удалось загрузить настройки сети";
+    } finally {
+      if (alive) loading = false;
+    }
+  }
+
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
-    let alive = true;
-    void api
-      .getSettings()
-      .then((res) => {
-        if (alive && res && loaded === null) loaded = res;
-      })
-      .catch((err) => {
-        if (alive) loadErr = describeError(err);
-      });
+    alive = true;
+    void loadSettings();
     return () => {
       alive = false;
       if (invoker?.isConnected) invoker.focus();
@@ -39,6 +50,7 @@
 
   function onkeydown(event: KeyboardEvent) {
     // Only intercept Escape/Tab when no higher overlay (confirm/lock/alertdialog/menu) sits above us.
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || (event.key === "Escape" && event.repeat)) return;
     if (overlayAboveDrawerOpen(box)) return;
     if (document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
     if (event.key === "Escape") {
@@ -86,14 +98,18 @@
   <div class="net-modal-body">
     {#if loadErr}
       <p class="net-load-err" role="alert">{loadErr}</p>
+      <button type="button" class="ghost" onclick={() => void loadSettings()}>Повторить загрузку</button>
+    {:else if loaded}
+      <NetworkSettingsSection
+        privacy={loaded}
+        onupdated={(next) => {
+          loaded = next;
+          onupdated?.(next);
+        }}
+      />
+    {:else}
+      <p role="status">Загружаем настройки сети…</p>
     {/if}
-    <NetworkSettingsSection
-      privacy={loaded}
-      onupdated={(next) => {
-        loaded = next;
-        onupdated?.(next);
-      }}
-    />
   </div>
 </div>
 
@@ -103,15 +119,15 @@
     inset: 0;
     z-index: var(--z-modal, 50);
     background: var(--scrim, rgba(5, 10, 18, 0.52));
-    backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
     animation: net-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease) both;
   }
 
   :global(:root[data-eco="true"]) .net-backdrop,
   :global(:root[data-hq="false"]) .net-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .net-modal {
@@ -131,7 +147,7 @@
     overflow: hidden;
     outline: none;
     color: var(--text);
-    animation: net-modal-in calc(var(--dur-modal, 220ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: net-modal-in var(--dur-modal, 220ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   @keyframes net-backdrop-in {
@@ -233,6 +249,7 @@
   }
 
   .net-modal-body {
+    container: settings-stage / inline-size;
     flex: 1;
     min-height: 0;
     overflow-y: auto;
@@ -240,7 +257,14 @@
     padding: 16px 20px 22px;
   }
 
+  @media (max-height: 560px) {
+    .net-modal-head { padding: 10px 14px; }
+    .net-modal-body { padding: 12px 14px 16px; }
+    .net-modal-sub { display: none; }
+  }
+
   .net-load-err {
+    overflow-wrap: anywhere;
     margin: 0 0 10px;
     padding: 8px 10px;
     border-radius: 10px;

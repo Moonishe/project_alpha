@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import Avatar from "./Avatar.svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { mediaKeyBlocked } from "./mediaOverlay";
   import Icon from "./Icon.svelte";
   import RichText from "./RichText.svelte";
   import { formatTime, kindLabel, type Message, type RepliesPage } from "./ipc";
@@ -61,6 +63,9 @@
   let draft = $state("");
   let sending = $state(false);
   let replyTarget = $state<Message | null>(null);
+  let highlightedCommentId = $state<number | null>(null);
+  let jumpNotice = $state<string | null>(null);
+  let jumpingToId = $state<number | null>(null);
   let listEl = $state<HTMLDivElement>();
   let inputEl = $state<HTMLTextAreaElement>();
   let boxEl = $state<HTMLDivElement>();
@@ -69,12 +74,17 @@
 
   let alive = true;
   let scrollRaf: number | null = null;
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  const MAX_JUMP_PAGES = 10;
 
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     boxEl?.focus();
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if ((!active || active === document.body || boxEl?.contains(active)) && invoker?.isConnected) {
+        invoker.focus();
+      }
     };
   });
 
@@ -155,7 +165,7 @@
     if (Array.isArray(res)) {
       const oldest = res.reduce((min, m) => (m.id > 0 && m.id < min ? m.id : min), Number.MAX_SAFE_INTEGER);
       const next = oldest < beforeId ? oldest : null;
-      return { rows: res, total: Math.max(serverTotal ?? 0, replies.length + res.length), nextOffsetId: next, hasMore: res.length > 0 && next !== null };
+      return { rows: res, total: Math.max(serverTotal ?? 0, mergeChronological(replies, res).length), nextOffsetId: next, hasMore: res.length > 0 && next !== null };
     }
     return res;
   }
@@ -184,9 +194,29 @@
     }
   }
 
+  function retryInitial() {
+    if (!alive || loading || loaded) return;
+    loading = true;
+    error = null;
+    void loadInitial(post.peerId, post.id, ++threadGen);
+  }
+
+  let lastThreadKey: string | null = null;
+
   $effect(() => {
     const currentPeerId = post.peerId;
     const currentPostId = post.id;
+    const key = `${currentPeerId}:${currentPostId}`;
+    if (key === lastThreadKey) return;
+    lastThreadKey = key;
+    if (scrollRaf !== null) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = null;
+    }
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
     const gen = ++threadGen;
     loading = true;
     loaded = false;
@@ -194,6 +224,9 @@
     sending = false;
     error = null;
     sendError = null;
+    jumpNotice = null;
+    highlightedCommentId = null;
+    jumpingToId = null;
     replies = [];
     serverTotal = null;
     nextOffsetId = null;
@@ -210,6 +243,10 @@
       cancelAnimationFrame(scrollRaf);
       scrollRaf = null;
     }
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
     replies = [];
   });
 
@@ -219,6 +256,7 @@
     const currentPostId = post.id;
     const gen = threadGen;
     const beforeId = nextOffsetId;
+    const totalAtRequest = serverTotal;
     loadingMore = true;
     error = null;
     try {
@@ -231,7 +269,9 @@
         replies = mergeChronological(replies, [...page.rows].reverse());
       }
       if (typeof page.total === "number" && page.total >= 0) {
-        serverTotal = Math.max(page.total, replies.length);
+        // A send may have completed since this page was requested.
+        const localFloor = serverTotal === totalAtRequest ? 0 : (serverTotal ?? 0);
+        serverTotal = Math.max(page.total, replies.length, localFloor);
       }
       // #069: Advance strictly by raw server cursor (independent of visible/filtered row count).
       const nextCursor = page.nextOffsetId !== null && page.nextOffsetId < beforeId ? page.nextOffsetId : null;
@@ -255,7 +295,7 @@
   }
 
   function onListScroll() {
-    if (!hasMore || loadingMore || !loaded || scrollRaf !== null) return;
+    if (error || !hasMore || loadingMore || !loaded || scrollRaf !== null) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = null;
       if (!alive || !listEl || !hasMore || loadingMore || !loaded) return;
@@ -272,6 +312,7 @@
     const currentPostId = post.id;
     const gen = threadGen;
     const targetId = replyTarget?.id ?? null;
+    const countAtStart = totalCount;
     sending = true;
     sendError = null;
     try {
@@ -280,10 +321,10 @@
       const alreadyHad = replies.some((r) => r.id === created.id);
       replies = mergeChronological(replies, [created]);
       if (!alreadyHad) {
-        serverTotal = (serverTotal ?? totalCount) + 1;
+        serverTotal = Math.max(countAtStart + 1, serverTotal ?? 0, replies.length);
       }
       draft = "";
-      replyTarget = null;
+      if ((replyTarget?.id ?? null) === targetId) replyTarget = null;
       await tick();
       if (!alive || threadGen !== gen || post.peerId !== currentPeerId || post.id !== currentPostId) return;
       scrollToBottom();
@@ -298,39 +339,15 @@
   }
 
   function onComposerKeydown(event: KeyboardEvent) {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !event.repeat && !mediaKeyBlocked(event, boxEl)) {
       event.preventDefault();
+      event.stopPropagation();
       void handleSend();
     }
   }
 
-  function trapTab(event: KeyboardEvent) {
-    if (!boxEl) return;
-    const items = [
-      ...boxEl.querySelectorAll<HTMLElement>(
-        'button:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      boxEl.focus();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = active === boxEl || !boxEl.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
   function handleKeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if ((event.key !== "Tab" && event.key !== "Escape") || mediaKeyBlocked(event, boxEl)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -341,13 +358,79 @@
         onclose();
       }
     } else if (event.key === "Tab") {
-      trapTab(event);
+      trapFocusInContainer(event, boxEl);
     }
   }
 
   function startReply(comment: Message) {
     replyTarget = comment;
     inputEl?.focus();
+  }
+
+  function revealLoadedComment(targetId: number) {
+    const row = listEl?.querySelector<HTMLElement>(`[data-comment-id="${targetId}"]`);
+    if (row) {
+      const reduced =
+        document.documentElement.dataset.reducedMotion === "true" ||
+        (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      row.scrollIntoView?.({ block: "center", behavior: reduced ? "auto" : "smooth" });
+    }
+    highlightedCommentId = targetId;
+    if (highlightTimer !== null) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      if (highlightedCommentId === targetId) highlightedCommentId = null;
+    }, 1800);
+  }
+
+  async function jumpToComment(targetId: number) {
+    if (!loaded || jumpingToId !== null) return;
+    const currentPeerId = post.peerId;
+    const currentPostId = post.id;
+    const gen = threadGen;
+    const isCurrent = () =>
+      alive && threadGen === gen && post.peerId === currentPeerId && post.id === currentPostId;
+
+    jumpNotice = null;
+    if (replyById.has(targetId)) {
+      revealLoadedComment(targetId);
+      return;
+    }
+    if (replies.some((r) => r.id === targetId)) {
+      jumpNotice = "Исходный комментарий скрыт чёрным списком";
+      return;
+    }
+
+    jumpingToId = targetId;
+    try {
+      for (let page = 0; page < MAX_JUMP_PAGES; page += 1) {
+        if (!isCurrent() || !hasMore || nextOffsetId === null || nextOffsetId <= targetId) break;
+        const prevCursor = nextOffsetId;
+        await handleLoadMore();
+        if (!isCurrent()) return;
+        if (error) return;
+        if (replyById.has(targetId)) {
+          await tick();
+          if (!isCurrent()) return;
+          revealLoadedComment(targetId);
+          return;
+        }
+        if (replies.some((r) => r.id === targetId)) {
+          jumpNotice = "Исходный комментарий скрыт чёрным списком";
+          return;
+        }
+        if (nextOffsetId === prevCursor) break;
+      }
+      if (!isCurrent()) return;
+      jumpNotice =
+        hasMore && nextOffsetId !== null && nextOffsetId > targetId
+          ? "Исходный комментарий находится слишком далеко в истории — загрузите более ранние"
+          : "Исходный комментарий недоступен или удалён";
+    } finally {
+      if (isCurrent() && jumpingToId === targetId) {
+        jumpingToId = null;
+      }
+    }
   }
 </script>
 
@@ -394,6 +477,7 @@
         <p class="comments-note">Загрузка…</p>
       {:else if error && visibleReplies.length === 0 && !hasMore}
         <p class="comments-note error" role="alert">{error}</p>
+        <button type="button" class="load-more-btn" onclick={retryInitial}>Повторить</button>
       {:else if visibleReplies.length === 0 && !hasMore}
         <p class="comments-note">{replies.length > 0 ? "Комментарии скрыты чёрным списком" : "Комментариев пока нет"}</p>
       {:else}
@@ -412,6 +496,18 @@
           <p class="comments-note error" role="alert">{error}</p>
         {/if}
 
+        {#if jumpNotice}
+          <div class="jump-notice" role="status">
+            <span>{jumpNotice}</span>
+            <button
+              type="button"
+              class="jump-notice-close"
+              aria-label="Скрыть уведомление"
+              onclick={() => (jumpNotice = null)}
+            ><Icon name="close" size={12} /></button>
+          </div>
+        {/if}
+
         {#if visibleReplies.length === 0}
           <p class="comments-note">Комментарии на этой странице скрыты чёрным списком</p>
         {/if}
@@ -425,6 +521,7 @@
             class:group-start={isFirstInGroup}
             class:group-end={isLastInGroup}
             class:grouped={!isFirstInGroup}
+            class:highlighted={highlightedCommentId === reply.id}
             data-comment-id={reply.id}
           >
             <div class="comment-avatar-slot">
@@ -452,14 +549,24 @@
               {/if}
 
               {#if reply.replyToId && reply.replyToId !== topMsgId}
-                <div class="comment-reply-quote">
+                {@const targetReplyId = reply.replyToId}
+                <button
+                  type="button"
+                  class="comment-reply-quote"
+                  disabled={jumpingToId !== null}
+                  title="Перейти к исходному комментарию"
+                  aria-label={parent
+                    ? `Перейти к комментарию: ${sanitizeDisplayLabel(parent.senderName) || "Пользователь"}`
+                    : `Перейти к комментарию #${targetReplyId}`}
+                  onclick={() => void jumpToComment(targetReplyId)}
+                >
                   {#if parent}
                     <span class="reply-quote-author">{sanitizeDisplayLabel(parent.senderName)}</span>
                     <span class="reply-quote-text">{sanitizeDisplayLabel(parent.text) || kindLabel(parent.kind) || ""}</span>
                   {:else}
-                    <span class="reply-quote-text">Ответ #{reply.replyToId}</span>
+                    <span class="reply-quote-text">{jumpingToId === targetReplyId ? `Поиск #${targetReplyId}…` : `Ответ #${targetReplyId}`}</span>
                   {/if}
-                </div>
+                </button>
               {/if}
 
               <div class="comment-content">
@@ -598,7 +705,9 @@
 
   :global(:root[data-reduced-motion="true"]) .reply-btn,
   :global(:root[data-reduced-motion="true"]) .reply-chip-cancel,
-  :global(:root[data-reduced-motion="true"]) .send-btn {
+  :global(:root[data-reduced-motion="true"]) .send-btn,
+  :global(:root[data-reduced-motion="true"]) .comment-bubble,
+  :global(:root[data-reduced-motion="true"]) .comment-reply-quote {
     transition: none;
   }
 
@@ -773,6 +882,50 @@
     background: var(--bubble-in);
     border: 1px solid var(--contour-edge);
     box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
+    transition: border-color 180ms ease, background-color 180ms ease;
+  }
+
+  .comment-row.highlighted .comment-bubble {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--bubble-in));
+  }
+
+  .jump-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--contour-edge);
+    background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .jump-notice-close {
+    flex: none;
+    border: none;
+    background: transparent;
+    color: inherit;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .jump-notice-close:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .jump-notice-close:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .comment-row.grouped .comment-bubble {
@@ -811,16 +964,37 @@
   .comment-reply-quote {
     display: flex;
     flex-direction: column;
+    align-items: flex-start;
     gap: 1px;
+    width: 100%;
     max-width: 100%;
     overflow: hidden;
     padding: 3px 8px;
+    border: none;
     border-left: 2.5px solid var(--accent);
     background: var(--quote-tint, color-mix(in srgb, var(--accent) 10%, transparent));
     border-radius: 6px;
+    font: inherit;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
+    text-align: left;
+    cursor: pointer;
     min-width: 0;
+    transition: background-color 140ms ease;
+  }
+
+  .comment-reply-quote:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
+  .comment-reply-quote:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .comment-reply-quote:disabled {
+    opacity: 0.7;
+    cursor: wait;
   }
 
   .reply-quote-author {
@@ -1122,7 +1296,9 @@
     }
     .reply-btn,
     .reply-chip-cancel,
-    .send-btn {
+    .send-btn,
+    .comment-bubble,
+    .comment-reply-quote {
       transition: none;
     }
   }

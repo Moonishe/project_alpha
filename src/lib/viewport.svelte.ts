@@ -50,6 +50,17 @@ export function pageVisible(): boolean {
   return visibleState;
 }
 
+/** Svelte attachment for looping CSS effects that can keep the compositor busy off screen. */
+export function pauseOutsideViewport(node: HTMLElement): () => void {
+  const stop = observeInViewport(node, "0px", (entry) => {
+    node.style.animationPlayState = entry.isIntersecting ? "" : "paused";
+  });
+  return () => {
+    stop();
+    node.style.animationPlayState = "";
+  };
+}
+
 /**
  * Drops subscribers whose element left the document without unsubscribing.
  * Svelte effects normally clean up on unmount, but a wiped DOM (tests, or a

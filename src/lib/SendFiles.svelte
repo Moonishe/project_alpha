@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rangeFill } from "./rangeFill";
   import { onMount, untrack } from "svelte";
   import { formatFileSize } from "./ipc";
   import {
@@ -13,6 +14,8 @@
   import { saveSettings, settings } from "./settings.svelte";
   import { stripImageMetadataFile, supportsMetadataStrip } from "./metadataStrip";
   import Icon from "./Icon.svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { mediaInputBlocked, mediaKeyBlocked } from "./mediaOverlay";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
 
@@ -24,10 +27,12 @@
     onremove,
     onclose,
     initialCaption = "",
+    mode = "send",
+    initialSpoiler = false,
   }: {
     files: File[];
     /** `asPhoto`: send pictures compressed as photos rather than as files. */
-    onsend: (files: File[], caption: string, asPhoto: boolean) => void;
+    onsend: (files: File[], caption: string, asPhoto: boolean, spoiler?: boolean) => void | Promise<void>;
     /** Opens the file picker to add more. */
     onadd: () => void;
     /** Files pasted while the box is open. */
@@ -35,12 +40,16 @@
     onremove: (index: number) => void;
     onclose: () => void;
     initialCaption?: string;
+    mode?: "send" | "replace";
+    initialSpoiler?: boolean;
   } = $props();
 
   let box = $state<HTMLDivElement>();
   let captionInput = $state<HTMLTextAreaElement>();
   let compressionDetailsEl = $state<HTMLDetailsElement>();
   let invoker: HTMLElement | null = null;
+  const itemLabelPrefix = $props.id();
+  let reorderStatus = $state("");
 
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -51,37 +60,14 @@
       estimatorGen += 1;
       purgeCancelledJobs();
       clearAllReencodeCaches();
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) invoker.focus();
     };
   });
 
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const items = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      box.focus();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = active === box || !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
   function onpaste(event: ClipboardEvent) {
-    if (encoding || document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (encoding || event.defaultPrevented || mediaInputBlocked(box)) return;
+    if (event.target instanceof HTMLElement && event.target !== document.body && !box?.contains(event.target)) return;
     // The caption textarea pastes text. When the clipboard also carries an
     // image (copied rich content), let the text reach the field instead of
     // silently attaching the image and swallowing the text.
@@ -118,24 +104,26 @@
   const pictures = $derived(files.filter((file) => isPictureFile(file)));
   let asPhoto = $state(settings.sendImagesCompressed);
   let caption = $state(untrack(() => initialCaption));
+  let spoiler = $state(untrack(() => initialSpoiler));
   let jpegQuality = $state(Math.max(10, Math.min(100, settings.defaultJpegQuality || 88)));
   let rememberChoice = $state(settings.rememberImageCompression);
   let flipped = $state<Record<number, boolean>>({});
   let rotations = $state<Record<number, RotateDeg>>({});
   let order = $state<number[]>([]);
   let prevFiles: File[] = [];
+  let selectionGeneration = 0;
   let encoding = $state(false);
   let encodeFallbackWarning = $state("");
   let pendingFallbackFiles = $state<File[] | null>(null);
-  let pendingFallbackAsPhoto = $state(false);
   let estimatedCompressedBytes = $state<number | null>(null);
 
   $effect(() => {
-    void files;
-    void order;
+    void files.slice();
+    void order.join(",");
     void asPhoto;
-    void rotations;
-    void flipped;
+    void jpegQuality;
+    void JSON.stringify(rotations);
+    void JSON.stringify(flipped);
     encodeFallbackWarning = "";
     pendingFallbackFiles = null;
   });
@@ -157,9 +145,10 @@
   };
 
   type CachedReencode = {
-    result: ReencodeResult;
+    file: File;
+    key: string;
     bytes: number;
-    seq: number;
+    result?: ReencodeResult;
   };
 
   type InFlightReencode = {
@@ -174,12 +163,11 @@
   let jobSeq = 0;
   const heavyQueue: QueuedJob[] = [];
 
-  const reencodeCache = new WeakMap<File, Map<string, CachedReencode>>();
-  const cachedFiles = new Set<File>();
+  const reencodeCache = new Map<File, Map<string, CachedReencode>>();
+  // Keep lightweight sizes after eviction. Only entries in this LRU hold output files.
+  const cachedOutputs = new Set<CachedReencode>();
   let totalCacheBytes = 0;
-  let cacheOrderSeq = 0;
-  const inFlightReencodes = new WeakMap<File, Map<string, InFlightReencode>>();
-  const inFlightFiles = new Set<File>();
+  const inFlightReencodes = new Map<File, Map<string, InFlightReencode>>();
 
   function purgeCancelledJobs() {
     for (let i = heavyQueue.length - 1; i >= 0; i -= 1) {
@@ -266,12 +254,8 @@
     return `${output}:${clampedQuality}:${flipHorizontal ? 1 : 0}:${rot}:${maxSide}`;
   }
 
-  function cachedEntryBytes(result: ReencodeResult): number {
-    return Math.max(0, result.compressedBytes || result.file.size);
-  }
-
-  function getActiveVariantKeys(): Map<File, Set<string>> {
-    const active = new Map<File, Set<string>>();
+  const activeVariantKeys = $derived.by(() => {
+    const active = new WeakMap<File, Set<string>>();
     const sendAsPhoto = asPhoto && pictures.length > 0;
     for (let i = 0; i < files.length; i += 1) {
       const f = files[i];
@@ -290,118 +274,68 @@
       set.add(key);
     }
     return active;
-  }
+  });
 
-  function getCachedReencode(file: File, key: string): ReencodeResult | undefined {
-    const map = reencodeCache.get(file);
-    const entry = map?.get(key);
-    if (!entry || !map) return undefined;
-    entry.seq = ++cacheOrderSeq;
-    map.delete(key);
-    map.set(key, entry);
-    return entry.result;
-  }
-
-  function evictExcessCacheBytes(preserveFile: File, preserveKey: string) {
-    if (totalCacheBytes <= MAX_TOTAL_CACHE_BYTES) return;
-    const activeKeys = getActiveVariantKeys();
-    while (totalCacheBytes > MAX_TOTAL_CACHE_BYTES) {
-      let oldestFile: File | null = null;
-      let oldestKey: string | null = null;
-      let oldestSeq = Infinity;
-      let oldestBytes = 0;
-
-      for (const f of cachedFiles) {
-        const map = reencodeCache.get(f);
-        if (!map) continue;
-        const activeForFile = activeKeys.get(f);
-        for (const [k, entry] of map) {
-          if (f === preserveFile && k === preserveKey) continue;
-          if (activeForFile?.has(k)) continue;
-          if (entry.seq < oldestSeq) {
-            oldestSeq = entry.seq;
-            oldestFile = f;
-            oldestKey = k;
-            oldestBytes = entry.bytes;
-          }
-        }
-      }
-
-      if (!oldestFile || oldestKey === null) break;
-      const targetMap = reencodeCache.get(oldestFile);
-      targetMap?.delete(oldestKey);
-      totalCacheBytes = Math.max(0, totalCacheBytes - oldestBytes);
-      if (targetMap && targetMap.size === 0) {
-        reencodeCache.delete(oldestFile);
-        cachedFiles.delete(oldestFile);
-      }
-    }
+  function releaseOutput(entry: CachedReencode) {
+    if (!cachedOutputs.delete(entry)) return;
+    totalCacheBytes -= entry.bytes;
+    entry.result = undefined;
   }
 
   function setCachedReencode(file: File, key: string, result: ReencodeResult) {
-    if (unmounted) return;
-    let map = reencodeCache.get(file);
-    if (!map) {
-      map = new Map();
-      reencodeCache.set(file, map);
-      cachedFiles.add(file);
+    let variants = reencodeCache.get(file);
+    if (!variants) {
+      variants = new Map();
+      reencodeCache.set(file, variants);
     }
-    const existing = map.get(key);
-    if (existing) {
-      totalCacheBytes = Math.max(0, totalCacheBytes - existing.bytes);
-      map.delete(key);
-    } else if (map.size >= MAX_CACHE_PER_FILE) {
-      const activeForFile = getActiveVariantKeys().get(file);
-      let evictKey: string | undefined;
-      for (const k of map.keys()) {
-        if (!activeForFile?.has(k)) {
-          evictKey = k;
-          break;
-        }
-      }
-      if (evictKey === undefined) evictKey = map.keys().next().value;
-      if (evictKey !== undefined) {
-        const evicted = map.get(evictKey);
-        if (evicted) totalCacheBytes = Math.max(0, totalCacheBytes - evicted.bytes);
-        map.delete(evictKey);
-      }
+    const previous = variants.get(key);
+    if (previous) {
+      releaseOutput(previous);
+      variants.delete(key);
+    } else if (variants.size >= MAX_CACHE_PER_FILE) {
+      const active = activeVariantKeys.get(file);
+      const oldest = [...variants.values()].find((entry) => !active?.has(entry.key))
+        ?? variants.values().next().value!;
+      releaseOutput(oldest);
+      variants.delete(oldest.key);
     }
-    const bytes = cachedEntryBytes(result);
-    map.set(key, { result, bytes, seq: ++cacheOrderSeq });
+
+    const bytes = result.compressedBytes;
+    const entry: CachedReencode = { file, key, bytes };
+    variants.set(key, entry);
+    if (bytes > MAX_TOTAL_CACHE_BYTES) return;
+    entry.result = result;
+    cachedOutputs.add(entry);
     totalCacheBytes += bytes;
-    evictExcessCacheBytes(file, key);
+    if (totalCacheBytes <= MAX_TOTAL_CACHE_BYTES) return;
+
+    // Prefer the current selection, but even a single large batch must fit the budget.
+    for (const candidate of cachedOutputs) {
+      if (activeVariantKeys.get(candidate.file)?.has(candidate.key)) continue;
+      releaseOutput(candidate);
+      if (totalCacheBytes <= MAX_TOTAL_CACHE_BYTES) return;
+    }
+    for (const candidate of cachedOutputs) {
+      releaseOutput(candidate);
+      if (totalCacheBytes <= MAX_TOTAL_CACHE_BYTES) return;
+    }
   }
 
   function clearFileCache(file: File) {
-    const map = reencodeCache.get(file);
-    if (map) {
-      for (const entry of map.values()) {
-        totalCacheBytes = Math.max(0, totalCacheBytes - entry.bytes);
-      }
-      map.clear();
-    }
+    const variants = reencodeCache.get(file);
+    if (variants) for (const entry of variants.values()) releaseOutput(entry);
     reencodeCache.delete(file);
-    cachedFiles.delete(file);
-    inFlightReencodes.get(file)?.clear();
     inFlightReencodes.delete(file);
-    inFlightFiles.delete(file);
   }
 
   function clearAllReencodeCaches() {
-    for (const file of cachedFiles) {
-      reencodeCache.get(file)?.clear();
-      reencodeCache.delete(file);
-    }
-    cachedFiles.clear();
+    reencodeCache.clear();
+    cachedOutputs.clear();
     totalCacheBytes = 0;
-    for (const file of inFlightFiles) {
-      inFlightReencodes.get(file)?.clear();
-      inFlightReencodes.delete(file);
-    }
-    inFlightFiles.clear();
+    inFlightReencodes.clear();
   }
 
-  async function reencodeWithQueue(
+  async function reencodeWithQueue<T>(
     file: File,
     opts: {
       quality: number;
@@ -412,26 +346,37 @@
     },
     priority: JobPriority,
     isCancelled: () => boolean,
-  ): Promise<ReencodeResult | undefined> {
+    select: (result: ReencodeResult | undefined, bytes: number) => T | undefined,
+  ): Promise<T | undefined> {
     const maxSide = opts.maxSide ?? DEFAULT_MAX_SIDE;
     const output: ReencodeOutput = opts.output ?? "jpeg";
     const key = reencodeKey(opts.quality, opts.flipHorizontal, opts.rotateDeg, maxSide, output);
 
-    const cached = getCachedReencode(file, key);
-    if (cached) return cached;
+    const readCached = () => {
+      const variants = reencodeCache.get(file);
+      const entry = variants?.get(key);
+      if (!variants || !entry) return undefined;
+      variants.delete(key);
+      variants.set(key, entry);
+      if (cachedOutputs.delete(entry)) cachedOutputs.add(entry);
+      return select(entry.result, entry.bytes);
+    };
+    const selectFresh = (res: ReencodeResult) => select(res, res.compressedBytes);
+    const cached = readCached();
+    if (cached !== undefined) return cached;
 
     const existingFlight = inFlightReencodes.get(file)?.get(key);
     if (existingFlight) {
       const res = await existingFlight.promise;
-      return isCancelled() ? undefined : res;
+      return isCancelled() ? undefined : selectFresh(res);
     }
 
     return enqueueHeavyJob(priority, isCancelled, async () => {
-      const cachedNow = getCachedReencode(file, key);
-      if (cachedNow) return cachedNow;
+      const cachedNow = readCached();
+      if (cachedNow !== undefined) return cachedNow;
 
       const flightNow = inFlightReencodes.get(file)?.get(key);
-      if (flightNow) return flightNow.promise;
+      if (flightNow) return selectFresh(await flightNow.promise);
 
       const token = Symbol("reencode");
       const promise = reencodeImageFile(file, {
@@ -451,42 +396,50 @@
       if (!flightMap) {
         flightMap = new Map();
         inFlightReencodes.set(file, flightMap);
-        inFlightFiles.add(file);
       }
       flightMap.set(key, { token, promise });
 
       try {
-        return await promise;
+        return selectFresh(await promise);
       } finally {
         const curMap = inFlightReencodes.get(file);
         if (curMap?.get(key)?.token === token) {
           curMap.delete(key);
-          if (curMap.size === 0) {
-            inFlightReencodes.delete(file);
-            inFlightFiles.delete(file);
-          }
+          if (curMap.size === 0) inFlightReencodes.delete(file);
         }
       }
     });
   }
 
   $effect(() => {
-    const currentFiles = files;
+    const currentFiles = files.slice();
     untrack(() => {
+      if (prevFiles.length !== currentFiles.length || prevFiles.some((file, i) => file !== currentFiles[i])) {
+        selectionGeneration++;
+        purgeCancelledJobs();
+      }
       if (prevFiles.length === 0) {
         order = currentFiles.map((_, idx) => idx);
         rotations = {};
         flipped = {};
-        prevFiles = [...currentFiles];
+        prevFiles = currentFiles;
         return;
       }
 
+      // Match each occurrence once, including repeated references to the same File.
+      // Reverse insertion makes pop() return the earliest unused index.
+      const indices = new Map<File, number[]>();
+      for (let i = currentFiles.length - 1; i >= 0; i--) {
+        const file = currentFiles[i];
+        const slots = indices.get(file);
+        if (slots) slots.push(i);
+        else indices.set(file, [i]);
+      }
       const usedNew = new Set<number>();
       const oldToNew = new Map<number, number>();
       for (let oldIdx = 0; oldIdx < prevFiles.length; oldIdx += 1) {
-        const oldFile = prevFiles[oldIdx];
-        const newIdx = currentFiles.findIndex((f, idx) => !usedNew.has(idx) && f === oldFile);
-        if (newIdx !== -1) {
+        const newIdx = indices.get(prevFiles[oldIdx])?.pop();
+        if (newIdx !== undefined) {
           oldToNew.set(oldIdx, newIdx);
           usedNew.add(newIdx);
         }
@@ -515,9 +468,8 @@
         if (newIdx !== undefined && val) nextFlipped[newIdx] = true;
       }
 
-      const currentSet = new Set(currentFiles);
       for (const oldFile of prevFiles) {
-        if (!currentSet.has(oldFile)) {
+        if (!indices.has(oldFile)) {
           clearFileCache(oldFile);
         }
       }
@@ -525,7 +477,7 @@
       order = nextOrder;
       rotations = nextRotations;
       flipped = nextFlipped;
-      prevFiles = [...currentFiles];
+      prevFiles = currentFiles;
     });
   });
 
@@ -558,6 +510,8 @@
     const [item] = current.splice(pos, 1);
     current.splice(targetPos, 0, item);
     order = current;
+    const movedName = files[item]?.name || "Файл";
+    reorderStatus = `${movedName}: позиция ${targetPos + 1} из ${current.length}`;
   }
 
   function previewTransform(index: number): string {
@@ -629,7 +583,7 @@
     const timer = setTimeout(() => {
       if (isStale()) return;
       void (async () => {
-        const results = await Promise.all(
+        const sizes = await Promise.all(
           targets.map((item) =>
             reencodeWithQueue(
               item.file,
@@ -641,14 +595,15 @@
               },
               PRIORITY_ESTIMATOR,
               isStale,
+              (_, bytes) => bytes,
             ),
           ),
         );
         if (isStale()) return;
         let total = 0;
-        for (const res of results) {
-          if (!res) return;
-          total += res.compressedBytes;
+        for (const bytes of sizes) {
+          if (bytes === undefined) return;
+          total += bytes;
         }
         if (!isStale()) estimatedCompressedBytes = total;
       })().catch(() => {});
@@ -750,8 +705,10 @@
         publish(out ? URL.createObjectURL(out) : URL.createObjectURL(file), index);
       });
     };
-    previews = new Array(currentFiles.length).fill(null);
-    currentFiles.forEach((file, index) => void make(file, index));
+    untrack(() => {
+      previews = new Array(currentFiles.length).fill(null);
+      currentFiles.forEach((file, index) => void make(file, index));
+    });
     return () => {
       current = false;
       if (previewGen === gen) previewGen += 1;
@@ -771,6 +728,7 @@
   }
 
   const title = $derived.by(() => {
+    if (mode === "replace") return "Заменить вложение";
     if (files.length === 1) return pictures.length === 1 && asPhoto ? "Отправить фото" : "Отправить файл";
     return `Отправить ${files.length} ${fileWord(files.length)}`;
   });
@@ -779,7 +737,17 @@
   let stripMetadata = $state(settings.stripMediaMetadata);
   const hasStrippableImages = $derived(files.some((f) => supportsMetadataStrip(f)));
 
-  async function prepareAndDispatchSend(list: File[], photoMode: boolean) {
+  // The parent can still replace the selection by drag/drop while heavy work
+  // is in flight. Never submit a previous selection or offer stale originals.
+  function selectionIsCurrent(generation: number): boolean {
+    if (unmounted) return false;
+    if (generation === selectionGeneration && prevFiles.length === files.length &&
+        prevFiles.every((file, i) => file === files[i])) return true;
+    encodeFallbackWarning = "Список файлов изменился. Проверьте вложения и нажмите «Отправить» ещё раз.";
+    return false;
+  }
+
+  async function prepareAndDispatchSend(list: File[], photoMode: boolean, generation: number) {
     let finalList = list;
     if (stripMetadata) {
       const strippedFiles: File[] = [];
@@ -790,7 +758,7 @@
           continue;
         }
         const res = await stripImageMetadataFile(f);
-        if (unmounted) return;
+        if (!selectionIsCurrent(generation)) return;
         if (!res.stripped && res.reason) {
           failedCount += 1;
         } else {
@@ -806,19 +774,20 @@
       }
       finalList = strippedFiles;
     }
-    if (unmounted) return;
-    await Promise.resolve(onsend(finalList, caption, photoMode));
+    if (!selectionIsCurrent(generation)) return;
+    await Promise.resolve(mode === "replace"
+      ? onsend(finalList, caption, photoMode, spoiler)
+      : onsend(finalList, caption, photoMode));
   }
 
   async function confirmFallbackSend() {
     if (!pendingFallbackFiles || encoding) return;
     const filesToSend = pendingFallbackFiles;
-    const photoMode = pendingFallbackAsPhoto;
     encodeFallbackWarning = "";
     pendingFallbackFiles = null;
     encoding = true;
     try {
-      await prepareAndDispatchSend(filesToSend, photoMode);
+      await prepareAndDispatchSend(filesToSend, false, selectionGeneration);
     } catch (err) {
       console.warn("SendFiles fallback send failed:", err);
       if (!unmounted) {
@@ -836,6 +805,7 @@
     if (pictures.length > 0) {
       persistCompressionChoice();
     }
+    const generation = selectionGeneration;
     const orderedIndices = displayOrder;
     const orderedFiles = orderedIndices.map((idx) => files[idx]);
     const sendAsPhoto = asPhoto && pictures.length > 0;
@@ -845,7 +815,7 @@
     if (!sendAsPhoto && !hasImageTransform) {
       encoding = true;
       try {
-        await prepareAndDispatchSend(orderedFiles, false);
+        await prepareAndDispatchSend(orderedFiles, false, generation);
       } catch (err) {
         console.warn("SendFiles send failed:", err);
         if (!unmounted) {
@@ -885,7 +855,8 @@
                   output: "source",
                 },
             PRIORITY_SUBMIT,
-            () => unmounted,
+            () => unmounted || selectionGeneration !== generation,
+            (result) => result,
           );
           if (!res || res.fallback) {
             if (rot !== 0 || flip) transformFallbackCount += 1;
@@ -894,14 +865,15 @@
           return res ? res.file : file;
         }),
       );
-      if (unmounted) return;
+      if (!selectionIsCurrent(generation)) return;
       const totalFallbacks = transformFallbackCount + encodeFallbackCount;
       if (totalFallbacks > 0) {
-        pendingFallbackFiles = processed;
-        // When compression failed and the user is promised "original without compression",
-        // confirm dispatch must send as uncompressed document (`false`), not compressed photo.
-        pendingFallbackAsPhoto = transformFallbackCount > 0 ? sendAsPhoto : false;
-        if (transformFallbackCount > 0) {
+        // One send has one mode. Never mix transformed JPEGs into an originals batch.
+        pendingFallbackFiles = orderedFiles;
+        if (orderedFiles.length > 1) {
+          encodeFallbackWarning =
+            "Не удалось обработать часть изображений. Можно отправить все файлы без сжатия, поворота и отражения.";
+        } else if (transformFallbackCount > 0) {
           encodeFallbackWarning =
             transformFallbackCount === 1
               ? "Не удалось применить поворот/отражение к изображению. Вы можете отменить или отправить оригинал без изменений."
@@ -914,7 +886,7 @@
         }
         return;
       }
-      await prepareAndDispatchSend(processed, sendAsPhoto);
+      await prepareAndDispatchSend(processed, sendAsPhoto, generation);
     } catch (err) {
       console.warn("SendFiles reencode failed:", err);
       if (!unmounted) {
@@ -926,7 +898,8 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (event.key !== "Escape" && event.key !== "Tab" && event.key !== "Enter") return;
+    if (mediaKeyBlocked(event, box)) return;
     if (event.key === "Escape") {
       // Capture + stopImmediate: a live VoiceRecorder underneath also listens
       // on the window bubble phase; stopPropagation alone would not stop it,
@@ -945,13 +918,13 @@
       }
       onclose();
     } else if (event.key === "Tab") {
-      trapTab(event);
+      trapFocusInContainer(event, box);
     } else if (
       event.key === "Enter" &&
       !event.shiftKey &&
       !event.isComposing &&
       !event.repeat &&
-      event.target instanceof HTMLTextAreaElement
+      event.target === captionInput
     ) {
       // Enter sends only from the caption. On «Убрать», «Добавить» or
       // «Отмена» it must activate that button, not send the files by accident.
@@ -966,7 +939,7 @@
 <div class="sendfiles">
   <div class="backdrop" onclick={onclose} role="presentation"></div>
   <div
-    class="sendbox glass-panel-static"
+    class="sendbox glass-panel-static glass-sheet"
     role="dialog"
     aria-modal="true"
     aria-label={title}
@@ -990,12 +963,22 @@
     <div class="items">
       {#each displayOrder as origIndex, pos (origIndex)}
         {@const file = files[origIndex]}
+        {@const itemName = file.name || "Файл"}
+        {@const itemLabelId = `${itemLabelPrefix}-item-${origIndex}`}
         {@const transformStyle = previewTransform(origIndex)}
-        <div class="item" class:photo={!!previews[origIndex] && asPhoto}>
+        <div
+          class="item"
+          class:photo={!!previews[origIndex] && asPhoto}
+          role="group"
+          aria-labelledby={itemLabelId}
+        >
+          <span id={itemLabelId} class="sr-only">
+            {itemName}{files.length > 1 ? `, позиция ${pos + 1} из ${displayOrder.length}` : ""}, {formatFileSize(file.size)}
+          </span>
           {#if previews[origIndex]}
             <img
               src={previews[origIndex]}
-              alt=""
+              alt={itemName}
               decoding="async"
               style:transform={transformStyle || undefined}
             />
@@ -1006,7 +989,7 @@
           {/if}
           {#if !previews[origIndex] || !asPhoto}
             <span class="meta">
-              <span class="name">{file.name || "Файл"}</span>
+              <span class="name">{itemName}</span>
               <span class="size">{formatFileSize(file.size)}</span>
             </span>
           {/if}
@@ -1026,8 +1009,9 @@
                 type="button"
                 class="item-icon-btn"
                 onclick={() => moveItem(pos, -1)}
-                disabled={pos === 0}
+                disabled={encoding || pos === 0}
                 aria-label="Переместить влево"
+                aria-describedby={itemLabelId}
                 title="Переместить влево"
                 use:squish={{ dragPull: true, scale: 0.94 }}
               >
@@ -1037,8 +1021,9 @@
                 type="button"
                 class="item-icon-btn"
                 onclick={() => moveItem(pos, 1)}
-                disabled={pos === displayOrder.length - 1}
+                disabled={encoding || pos === displayOrder.length - 1}
                 aria-label="Переместить вправо"
+                aria-describedby={itemLabelId}
                 title="Переместить вправо"
                 use:squish={{ dragPull: true, scale: 0.94 }}
               >
@@ -1050,8 +1035,10 @@
                 type="button"
                 class="item-icon-btn"
                 class:active={(rotations[origIndex] ?? 0) !== 0}
+                disabled={encoding}
                 onclick={() => rotateImage(origIndex)}
                 aria-label="Повернуть на 90°"
+                aria-describedby={itemLabelId}
                 title="Повернуть 90°"
                 use:squish={{ dragPull: true, scale: 0.94 }}
               >
@@ -1061,8 +1048,10 @@
                 type="button"
                 class="flip-btn"
                 class:active={Boolean(flipped[origIndex])}
+                disabled={encoding}
                 onclick={() => toggleFlip(origIndex)}
                 aria-pressed={Boolean(flipped[origIndex])}
+                aria-describedby={itemLabelId}
                 title="Отразить по горизонтали"
                 use:squish={{ dragPull: true, scale: 0.94 }}
               >
@@ -1076,6 +1065,7 @@
               disabled={encoding}
               onclick={() => { if (!encoding) onremove(origIndex); }}
               aria-label="Убрать"
+              aria-describedby={itemLabelId}
               use:squish={{ dragPull: true, scale: 0.94 }}
             >
               <Icon name="close" size={14} />
@@ -1084,6 +1074,7 @@
         </div>
       {/each}
     </div>
+    <span class="sr-only" role="status" aria-live="polite">{reorderStatus}</span>
 
     {#if pictures.length > 0}
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1122,6 +1113,7 @@
             <button
               type="button"
               role="radio"
+              disabled={encoding}
               aria-checked={asPhoto}
               tabindex={asPhoto ? 0 : -1}
               class="seg-btn"
@@ -1132,6 +1124,7 @@
             <button
               type="button"
               role="radio"
+              disabled={encoding}
               aria-checked={!asPhoto}
               tabindex={!asPhoto ? 0 : -1}
               class="seg-btn"
@@ -1147,11 +1140,14 @@
                 <span>Качество JPEG: <strong>{jpegQuality}%</strong></span>
               </div>
               <input
+                use:rangeFill={jpegQuality}
+                aria-valuetext="{jpegQuality}%"
                 type="range"
                 class="os-range quality-slider"
                 min="10"
                 max="100"
                 step="1"
+                disabled={encoding}
                 bind:value={jpegQuality}
                 onchange={() => {
                   if (rememberChoice) persistCompressionChoice();
@@ -1159,11 +1155,12 @@
                 aria-label="Качество JPEG"
               />
               <div class="quality-chips">
-                {#each [60, 80, 90, 100] as preset}
+                {#each [60, 80, 90, 100] as preset (preset)}
                   <button
                     type="button"
                     class="chip"
                     class:active={jpegQuality === preset}
+                    disabled={encoding}
                     onclick={() => setJpegQuality(preset)}
                     use:squish={{ dragPull: true, scale: 0.94 }}
                   >{preset}%</button>
@@ -1199,12 +1196,13 @@
           <span>Очистить метаданные</span>
           <small>EXIF, GPS, XMP · JPEG/PNG/WebP · поворот EXIF может сброситься</small>
         </span>
-        <input type="checkbox" class="sr-only-input" bind:checked={stripMetadata} />
+        <input type="checkbox" class="sr-only-input" disabled={encoding} bind:checked={stripMetadata} />
         <span class="os-switch compact" class:on={stripMetadata} aria-hidden="true"></span>
       </label>
     {/if}
 
     <textarea
+      readonly={encoding}
       bind:this={captionInput}
       bind:value={caption}
       rows="1"
@@ -1228,18 +1226,22 @@
             type="button"
             class="ghost warn-send-original"
             onclick={confirmFallbackSend}
-          >Отправить оригинал</button>
+          >{pendingFallbackFiles.length > 1 ? "Отправить все оригиналы" : "Отправить оригинал"}</button>
         {/if}
       </div>
     {/if}
 
+    {#if mode === "replace"}
+      <label class="spoiler-choice"><input type="checkbox" bind:checked={spoiler} disabled={encoding} /> Спойлер</label>
+    {/if}
     <div class="actions">
       <button
         type="button"
         class="ghost add"
+        disabled={encoding}
         onclick={onadd}
         use:squish={{ dragPull: true, scale: 0.94 }}
-      >Добавить</button>
+      >{mode === "replace" ? "Выбрать другой" : "Добавить"}</button>
       <button
         type="button"
         class="ghost"
@@ -1253,7 +1255,7 @@
         onclick={submit}
         use:squish={{ dragPull: true, scale: 0.94 }}
       >
-        {encoding ? "Сжатие…" : "Отправить"}
+        {encoding ? "Подготовка…" : mode === "replace" ? "Сохранить" : "Отправить"}
       </button>
     </div>
   </div>
@@ -1338,6 +1340,18 @@
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .item-pills {

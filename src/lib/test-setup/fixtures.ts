@@ -57,6 +57,7 @@ export function makeMessage(id: number, overrides: Partial<Message> = {}): Messa
 
 export function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
   return {
+    aiComposeEnabled: false,
     ghostRead: false,
     ghostTyping: false,
     ghostOnline: false,
@@ -72,6 +73,7 @@ export function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings 
     unlimitedPins: false,
     showSeconds: false,
     lazyAccounts: false,
+    autoMuteNewChats: false,
     shredBeforeDelete: false,
     proxyUrl: "",
     deviceModel: "",

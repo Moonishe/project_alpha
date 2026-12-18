@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   checkPluginOutboundDlp,
+  DLP_PROMPT_TIMEOUT_MS,
+  isDlpPromptExpired,
   registerPluginDlpHandler,
   scanPluginDlp,
+  type PluginDlpDecision,
+  type PluginDlpPrompt,
 } from "../dlp";
 
 describe("plugin DLP secret, phone & login-code protection", () => {
@@ -108,5 +112,46 @@ describe("plugin DLP secret, phone & login-code protection", () => {
     const paddedSecret = `${"x".repeat(512 * 1024)}\n-----BEGIN PRIVATE KEY-----`;
     const blocked = await checkPluginOutboundDlp("p1", "P1", "sendMessage", paddedSecret);
     expect(blocked.decision).toBe("deny");
+  });
+
+  it("marks timed-out DLP prompts expired, aborts their signal, and ignores stale approvals (R29-1)", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedPrompt: PluginDlpPrompt | null = null;
+      let resolveUi!: (d: PluginDlpDecision) => void;
+      let abortEvents = 0;
+
+      registerPluginDlpHandler((prompt) => {
+        capturedPrompt = prompt;
+        prompt.signal?.addEventListener("abort", () => {
+          abortEvents += 1;
+        });
+        return new Promise<PluginDlpDecision>((resolve) => {
+          resolveUi = resolve;
+        });
+      });
+
+      const pending = checkPluginOutboundDlp("p1", "P1", "sendMessage", "Код входа: 54321");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(capturedPrompt).not.toBeNull();
+      expect(isDlpPromptExpired(capturedPrompt!)).toBe(false);
+      expect(capturedPrompt!.signal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(DLP_PROMPT_TIMEOUT_MS);
+      const res = await pending;
+      expect(res.decision).toBe("deny");
+      expect(res.expired).toBe(true);
+      expect(capturedPrompt!.expired).toBe(true);
+      expect(capturedPrompt!.signal?.aborted).toBe(true);
+      expect(isDlpPromptExpired(capturedPrompt!)).toBe(true);
+      expect(abortEvents).toBe(1);
+
+      // Stale decision submitted after timeout must not override deny.
+      resolveUi("once");
+      await Promise.resolve();
+      expect(res.decision).toBe("deny");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

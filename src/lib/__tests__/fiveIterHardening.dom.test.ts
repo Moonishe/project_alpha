@@ -135,6 +135,63 @@ describe("5-iteration audit hardening regressions", () => {
     expect(merged.richContent).toEqual(oldMsg.richContent);
   });
 
+  it("mergeEditedMessage clears stale media caches when an attachment is replaced", () => {
+    const oldMsg = makeMsg({
+      edited: true,
+      kind: "photo",
+      imageW: 640,
+      imageH: 480,
+      fileName: "photo.jpg",
+      fileSize: 4096,
+      mediaPath: "/cache/old-photo.jpg",
+      stripped: "old-blurry-preview",
+    });
+    const fresh = makeMsg({
+      edited: true,
+      kind: "document",
+      imageW: 0,
+      imageH: 0,
+      fileName: "replacement.pdf",
+      fileSize: 8192,
+      mediaPath: null,
+      stripped: null,
+    });
+
+    const merged = mergeEditedMessage(oldMsg, fresh);
+    expect(merged.kind).toBe("document");
+    expect(merged.mediaPath).toBeNull();
+    expect(merged.stripped).toBeNull();
+  });
+
+  it("mergeEditedMessage retains cached media during a caption-only edit", () => {
+    const oldMsg = makeMsg({
+      edited: true,
+      kind: "photo",
+      imageW: 640,
+      imageH: 480,
+      fileName: "photo.jpg",
+      fileSize: 4096,
+      mediaPath: "/cache/photo.jpg",
+      stripped: "blur-preview",
+    });
+    const fresh = makeMsg({
+      edited: true,
+      kind: "photo",
+      imageW: 640,
+      imageH: 480,
+      fileName: "photo.jpg",
+      fileSize: 4096,
+      mediaPath: null,
+      stripped: "blur-preview",
+      text: "updated caption",
+    });
+
+    const merged = mergeEditedMessage(oldMsg, fresh);
+    expect(merged.mediaPath).toBe("/cache/photo.jpg");
+    expect(merged.stripped).toBe("blur-preview");
+    expect(merged.text).toBe("updated caption");
+  });
+
   it("overlay visibleTabbables excludes disabled and inert descendants", () => {
     const root = document.createElement("div");
     const activeBtn = document.createElement("button");

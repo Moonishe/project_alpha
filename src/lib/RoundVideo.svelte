@@ -1,16 +1,17 @@
 <script lang="ts">
+  import { rangeFill } from "./rangeFill";
   import { onDestroy, untrack } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
-  import type { RoundWindowCommand, RoundWindowSession } from "./generated-types";
   import {
     acquireMessageFileUrl,
-    api,
     deletedMediaUrl,
     messageImageUrl,
     formatDuration,
     getCurrentAccountSlot,
+    invalidateMessageMedia,
+    subscribeMediaInvalidation,
     type Message,
   } from "./ipc";
+  import { floatingRound, type RoundFileHandle } from "./floatingRoundController.svelte";
   import { skipsPosterFetch } from "./mediaPoster";
   import { allowMessageCacheLoad, messageCacheState } from "./messageMediaCache.svelte";
   import { roundPlayback, roundSessionId, type RoundSession } from "./roundPlayback.svelte";
@@ -18,25 +19,25 @@
   import { sanitizeDisplayLabel } from "./textSanitize";
   import { observeInViewport, pageVisible } from "./viewport.svelte";
   import Icon from "./Icon.svelte";
+  import { screenMask } from "./streamer";
 
-  type RoundApiExt = {
-    roundWindowOpen?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
-    roundWindowUpdate?: (scale?: number | null, session?: RoundWindowSession | null) => Promise<void>;
-    roundWindowClose?: (sessionId?: string | null) => Promise<void>;
-  };
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
 
   let {
     message,
     active = false,
     slot = undefined,
     onstart,
+    onplaying,
     onopen,
   }: {
     message: Message;
     active?: boolean;
     slot?: string;
     onstart?: () => void;
-    onopen?: (message: Message) => void;
+    onplaying?: () => void;
+    onopen?: (message: Message, resumeAt?: number) => void;
   } = $props();
 
   let box = $state<HTMLDivElement>();
@@ -45,21 +46,47 @@
   let src = $state<string | null>(null);
   let loading = $state(false);
   let error = $state("");
+  let pipNotice = $state("");
+  let pipNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let playing = $state(false);
+
+  function clearPipNotice(): void {
+    if (pipNoticeTimer !== null) {
+      clearTimeout(pipNoticeTimer);
+      pipNoticeTimer = null;
+    }
+    pipNotice = "";
+  }
+
+  function showPipNotice(messageText: string): void {
+    if (pipNoticeTimer !== null) {
+      clearTimeout(pipNoticeTimer);
+    }
+    pipNotice = messageText;
+    pipNoticeTimer = setTimeout(() => {
+      pipNotice = "";
+      pipNoticeTimer = null;
+    }, 4500);
+  }
   let position = $state(0);
   let duration = $state(0);
   let inPip = $state(false);
-  let fileHandle: { promise: Promise<string>; release: () => void } | null = null;
+  let fileHandle: RoundFileHandle | null = null;
   function releaseFileHandle() {
     fileHandle?.release();
     fileHandle = null;
   }
 
   const preserved = $derived(message.deleted && !!message.mediaPath);
+  const peer = $derived(message.peerId);
+  const id = $derived(message.id);
   const cacheSlot = $derived(slot ?? getCurrentAccountSlot());
-  const cacheState = $derived(preserved ? null : messageCacheState(cacheSlot, message.peerId, message.id));
+  const cacheState = $derived(preserved ? null : messageCacheState(cacheSlot, peer, id));
   let loadSeq = 0;
   let suppressAutoplayOnce = false;
+  let suppressAutoFloatOnce = false;
+  let restoredVolume: number | null = null;
+  let restoredMuted: boolean | null = null;
   const allowSession = $derived(!message.ephemeral && !message.deleted);
   const canPip = $derived(
     Boolean(
@@ -77,8 +104,22 @@
 
   let destroyed = false;
   let withinFar = true;
-  let handoffBusy = false;
+  let withinNear = true;
+  let wantPlay = false;
+  let pendingFloating = false;
   let registeredInController = false;
+
+  const floatingSessionId = $derived(
+    roundPlayback.session &&
+      roundPlayback.session.slot === (slot ?? "") &&
+      roundPlayback.session.peerId === message.peerId &&
+      roundPlayback.session.messageId === message.id &&
+      roundPlayback.session.owner === "floating"
+      ? roundSessionId(roundPlayback.session)
+      : null,
+  );
+  const isFloatingOwned = $derived(floatingSessionId !== null);
+  const listenEligible = $derived(!masked && allowSession && (active || playing || wantPlay || isFloatingOwned));
 
   function matchesSession(sess: RoundSession | null): sess is RoundSession {
     return Boolean(
@@ -92,50 +133,6 @@
   function isFloatingOwner(): boolean {
     const sess = roundPlayback.session;
     return matchesSession(sess) && sess.owner === "floating";
-  }
-
-  function openRoundWindow(scale: number, session: RoundWindowSession): Promise<void> {
-    const fn = (api as unknown as RoundApiExt).roundWindowOpen;
-    return fn ? fn(scale, session) : invoke<void>("round_window_open", { scale, session });
-  }
-
-  function updateRoundWindow(session: RoundWindowSession, scale: number): Promise<void> {
-    const fn = (api as unknown as RoundApiExt).roundWindowUpdate;
-    return fn ? fn(scale, session) : invoke<void>("round_window_update", { scale, session });
-  }
-
-  function closeRoundWindow(sessionId?: string | null): Promise<void> {
-    const fn = (api as unknown as RoundApiExt).roundWindowClose;
-    return fn
-      ? fn(sessionId ?? null)
-      : invoke<void>("round_window_close", { sessionId: sessionId ?? null });
-  }
-
-  function buildFloatingPayload(
-    isPlaying: boolean,
-    pos: number,
-    muted: boolean,
-    rate: number,
-    sessionId?: string | null,
-  ): RoundWindowSession | null {
-    if (!src) return null;
-    const activeSess = roundPlayback.session;
-    const resolvedId =
-      sessionId ?? (matchesSession(activeSess) ? roundSessionId(activeSess) : null);
-    return {
-      sessionId: resolvedId,
-      peerId: message.peerId,
-      messageId: message.id,
-      slot: slot ?? null,
-      src,
-      title: sanitizeDisplayLabel(message.senderName) || "Видеосообщение",
-      playing: isPlaying,
-      muted,
-      positionSec: pos,
-      durationSec: total || 0,
-      playbackRate: rate,
-      scale: settings.floatingRoundScale,
-    };
   }
 
   function exitBrowserPip(target = video): void {
@@ -152,7 +149,7 @@
 
   async function togglePip(event: MouseEvent): Promise<void> {
     event.stopPropagation();
-    if (!video || !src || !allowSession || isFloatingOwner()) return;
+    if (masked || !video || !src || !allowSession || isFloatingOwner()) return;
     if (
       inPip ||
       (typeof document !== "undefined" && document.pictureInPictureElement === video)
@@ -161,16 +158,31 @@
       return;
     }
     if (typeof video.requestPictureInPicture === "function") {
+      clearPipNotice();
       try {
-        await video.requestPictureInPicture();
+        const requested = video;
+        await requested.requestPictureInPicture();
+        if (masked || destroyed || video !== requested) exitBrowserPip(requested);
       } catch {
-        // Browser rejected PiP request.
+        if (!destroyed && !masked) {
+          showPipNotice(
+            video.readyState < 1 ? "Видео ещё загружается для PiP" : "Не удалось открыть PiP",
+          );
+        }
       }
     }
   }
 
   async function initiateFloatingHandoff(): Promise<void> {
-    if (handoffBusy || !allowSession || !settings.floatingRoundVideo || inPip || !src || !video) {
+    if (
+      masked ||
+      floatingRound.isBusy ||
+      !allowSession ||
+      !settings.floatingRoundVideo ||
+      inPip ||
+      !src ||
+      !video
+    ) {
       return;
     }
     const sess = roundPlayback.session;
@@ -184,188 +196,171 @@
     const currentRate =
       Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
 
-    let inlineSess = matchesSession(sess) ? sess : null;
-    if (!inlineSess) {
-      inlineSess = roundPlayback.activateInline(
-        slot ?? "",
-        message.peerId,
-        message.id,
-        currentPos,
-        currentVol,
-        true,
-      );
-      registeredInController = true;
-    } else {
-      roundPlayback.updateProgress(inlineSess.generation, currentPos, currentVol, true);
-    }
-
-    handoffBusy = true;
-    // Pause inline video first before transferring ownership to the floating window.
+    // Pause inline video before transferring ownership and media handle to the global controller.
     video.pause();
     playing = false;
     position = currentPos;
+    pendingFloating = false;
+    registeredInController = true;
 
-    const handedOff = roundPlayback.handoffToFloating(
-      settings.floatingRoundScale,
-      inlineSess.generation,
-    );
-    if (!handedOff) {
-      handoffBusy = false;
-      return;
-    }
+    const transferredHandle = fileHandle;
+    fileHandle = null;
 
-    const payload = buildFloatingPayload(
-      true,
-      currentPos,
-      currentMuted,
-      currentRate,
-      roundSessionId(handedOff),
-    );
-    if (!payload) {
-      roundPlayback.rollback(handedOff.generation);
-      handoffBusy = false;
-      return;
-    }
-
-    try {
-      await openRoundWindow(settings.floatingRoundScale, payload);
-      roundPlayback.confirmHandoff(handedOff.generation);
-      const activeSess = roundPlayback.session;
-      if (!destroyed && video && matchesSession(activeSess) && activeSess.owner === "floating") {
-        // Release the inline video decoder while the floating window owns playback
-        // so WebView2 does not retain two decoded 640x640 round video pipelines.
-        releaseVideo(video);
-      }
-    } catch {
-      const rolledBack = roundPlayback.rollback(handedOff.generation);
-      if (rolledBack && !destroyed && video && src && active) {
-        position = rolledBack.position;
-        video.currentTime = rolledBack.position;
-        video.volume = rolledBack.volume;
-        if (rolledBack.playing) {
-          video.play().catch(() => {});
-        }
-      }
-    } finally {
-      handoffBusy = false;
-    }
-  }
-
-  async function reverseHandoff(resumeIfPlaying: boolean): Promise<void> {
-    const sess = roundPlayback.session;
-    if (!matchesSession(sess) || sess.owner !== "floating") return;
-
-    const wasPlaying = sess.playing;
-    const pos = sess.position;
-    const vol = sess.volume;
-    const closingSessionId = roundSessionId(sess);
-    const handedBack = roundPlayback.handoffToInline(sess.generation);
-
-    handoffBusy = true;
-    try {
-      await closeRoundWindow(closingSessionId).catch(() => {});
-    } finally {
-      handoffBusy = false;
-    }
-
-    if (destroyed) return;
-    const current = roundPlayback.session;
-    if (!handedBack || !matchesSession(current) || current.generation !== handedBack.generation) {
-      return;
-    }
-    roundPlayback.confirmHandoff(handedBack.generation);
-    if (!resumeIfPlaying) {
-      roundPlayback.updateProgress(handedBack.generation, pos, vol, false);
-    }
-
-    position = pos;
-    if (video && src) {
-      video.volume = vol;
-      if (!video.getAttribute("src")) {
-        suppressAutoplayOnce = !(resumeIfPlaying && wasPlaying && active);
-        video.src = src;
-        video.load();
-      } else {
-        video.currentTime = pos;
-        if (resumeIfPlaying && wasPlaying && active) {
-          video.play().catch(() => {});
-        } else {
-          video.pause();
-          playing = false;
-        }
-      }
-    }
-  }
-
-  async function closeFloatingSession(reason: "close" | "ended"): Promise<void> {
-    const sess = roundPlayback.session;
-    if (!matchesSession(sess)) return;
-    const pos = reason === "ended" ? 0 : sess.position;
-    const vol = sess.volume;
-    const closingSessionId = roundSessionId(sess);
-
-    handoffBusy = true;
-    try {
-      if (sess.owner === "floating") {
-        await closeRoundWindow(closingSessionId).catch(() => {});
-      }
-    } finally {
-      handoffBusy = false;
-    }
-
-    const current = roundPlayback.session;
-    if (destroyed || !matchesSession(current) || current.generation !== sess.generation) return;
-    roundPlayback.clearSession(reason);
-    registeredInController = false;
-    position = pos;
-    playing = false;
-    if (video) {
-      video.pause();
-      if (!withinFar && !inPip) {
-        releaseFileHandle();
-        releaseVideo(video);
-        src = null;
-      } else if (src) {
-        video.currentTime = pos;
-        video.volume = vol;
-      }
-    } else if (!withinFar && !inPip) {
-      releaseFileHandle();
-      src = null;
-    }
-  }
-
-  // Poster (thumbnail) loads lazily near the viewport; a preserved video file
-  // is not worth fetching just to draw a poster (the viewer loads it on play).
-  $effect(() => {
-    const peerId = message.peerId;
-    const msgId = message.id;
-    const currentSlot = slot;
-    const isPreserved = preserved;
-    if (!box || cacheState || skipsPosterFetch(message)) return;
-    const el = box;
-    let current = true;
-    const load = () => {
-      if (poster) return;
-      const fn = isPreserved ? deletedMediaUrl : messageImageUrl;
-      fn(peerId, msgId, currentSlot).then(
-        (url) => {
-          if (current) poster = url;
-        },
-        () => {},
-      );
-    };
-    const stopNear = observeInViewport(el, "400px", (entry) => {
-      if (entry.isIntersecting) load();
+    await floatingRound.initiateFloatingHandoff({
+      slot: slot ?? "",
+      peerId: message.peerId,
+      messageId: message.id,
+      src,
+      title: sanitizeDisplayLabel(message.senderName) || "Видеосообщение",
+      duration: total || 0,
+      position: currentPos,
+      volume: currentVol,
+      muted: currentMuted,
+      playbackRate: currentRate,
+      fileHandle: transferredHandle,
+      inlineGeneration: matchesSession(sess) ? sess.generation : undefined,
     });
-    return () => {
-      current = false;
-      stopNear();
-    };
+  }
+
+  async function reverseHandoff(resumeIfPlaying: boolean, explicit = false): Promise<void> {
+    if (!isFloatingOwner()) return;
+    await floatingRound.reverseHandoff(resumeIfPlaying, explicit);
+  }
+
+  function ensureInlineSource() {
+    if (!video || !src) return;
+    if (!video.getAttribute("src")) {
+      video.src = src;
+      video.load();
+    }
+  }
+
+  // Registration checks for a pending handoff. Do not subscribe every mounted
+  // row to the controller's session and re-register it on each progress tick.
+  $effect(() => {
+    const currentSlot = slot ?? "";
+    const peerId = peer;
+    const messageId = id;
+    return untrack(() => floatingRound.registerInlineHost({
+      slot: currentSlot,
+      peerId,
+      messageId,
+      getSrc: () => src,
+      getTitle: () => sanitizeDisplayLabel(message.senderName) || "Видеосообщение",
+      getDuration: () => total || 0,
+      getVolume: () => (video && Number.isFinite(video.volume) ? video.volume : 1),
+      getMuted: () => Boolean(video?.muted),
+      getPlaybackRate: () =>
+        video && Number.isFinite(video.playbackRate) && video.playbackRate > 0
+          ? video.playbackRate
+          : settings.voicePlaybackRate || 1,
+      isWithinNear: () => withinNear,
+      onFloatingProgress: (pos, vol) => {
+        if (destroyed) return;
+        position = pos;
+        if (video && Number.isFinite(vol)) {
+          video.volume = Math.max(0, Math.min(1, vol));
+        }
+      },
+      onFloatingPlaying: () => {
+        if (!destroyed && !masked && active && isFloatingOwner()) onplaying?.();
+      },
+      onFloatingConfirmed: () => {
+        if (!destroyed && video) {
+          releaseVideo(video);
+        }
+      },
+      onFloatingRollback: (rolledBack, returnedHandle) => {
+        if (returnedHandle) {
+          releaseFileHandle();
+          fileHandle = returnedHandle;
+        }
+        if (!destroyed && !masked && video && src && active) {
+          position = rolledBack.position;
+          video.currentTime = rolledBack.position;
+          video.volume = rolledBack.volume;
+          video.muted = Boolean(rolledBack.muted) || rolledBack.volume === 0;
+          if (rolledBack.playing) {
+            video.play().catch(() => {});
+          }
+        }
+      },
+      acceptInlineReturn: (state) => {
+        if (destroyed || masked) {
+          state.fileHandle?.release();
+          return;
+        }
+        if (state.fileHandle) {
+          releaseFileHandle();
+          fileHandle = state.fileHandle;
+        }
+        if (!src && state.src) {
+          src = state.src;
+        }
+        const shouldPlay = state.resumeIfPlaying && state.playing;
+        wantPlay = shouldPlay;
+        position = state.position;
+        restoredVolume = state.volume;
+        restoredMuted = state.muted;
+        registeredInController = true;
+        if (shouldPlay) {
+          onstart?.();
+        }
+        if (video && src) {
+          video.volume = state.volume;
+          video.muted = state.muted;
+          if (!video.getAttribute("src")) {
+            suppressAutoplayOnce = !shouldPlay;
+            suppressAutoFloatOnce = state.explicit && !suppressAutoplayOnce;
+            video.src = src;
+            video.load();
+          } else {
+            video.currentTime = state.position;
+            if (shouldPlay && (active || state.explicit)) {
+              video.play().catch(() => {});
+            } else {
+              video.pause();
+              playing = false;
+            }
+          }
+        } else if (src) {
+          // Newly mounted element whose <video> renders on the next microtask from `{#if src}`.
+          suppressAutoplayOnce = !shouldPlay;
+          suppressAutoFloatOnce = state.explicit && !suppressAutoplayOnce;
+        }
+      },
+    }));
+  });
+
+  // Keep the poster between the near (400px) and far (600px) margins.
+  // A preserved video file is loaded on play, never just to draw a poster.
+  let posterNear = $state(false);
+  const skipPoster = $derived(skipsPosterFetch(message));
+  // Refresh the thumbnail independently of the playing file and its handoff.
+  let posterEpoch = $state(0);
+  $effect(() => {
+    const ownerSlot = cacheSlot;
+    return subscribeMediaInvalidation((clearedSlot) => {
+      if (clearedSlot !== null && clearedSlot !== ownerSlot) return;
+      posterEpoch = untrack(() => posterEpoch) + 1;
+      poster = null;
+    });
+  });
+
+  $effect(() => {
+    if (poster || !posterNear || cacheState || skipPoster || !pageVisible()) return;
+    const epoch = posterEpoch;
+    let current = true;
+    const getPoster = preserved ? deletedMediaUrl : messageImageUrl;
+    getPoster(peer, id, cacheSlot).then(
+      (url) => { if (current && epoch === posterEpoch && posterNear) poster = url; },
+      () => {},
+    );
+    return () => { current = false; };
   });
 
   function releaseVideo(el: HTMLVideoElement | undefined) {
-    if (!el) return;
+    if (!el?.hasAttribute("src")) return;
     el.pause();
     el.removeAttribute("src");
     el.load();
@@ -382,13 +377,17 @@
       src = null;
       loading = false;
       error = "";
+      clearPipNotice();
       playing = false;
       position = 0;
       duration = 0;
       const session = roundPlayback.session;
       if (matchesSession(session)) {
-        roundPlayback.clearSession("close");
-        if (session.owner === "floating") void closeRoundWindow().catch(() => {});
+        if (session.owner === "floating") {
+          void floatingRound.closeFloatingSession("close");
+        } else {
+          roundPlayback.clearSession("close");
+        }
       }
     });
   });
@@ -402,20 +401,53 @@
   }
 
   // Release the full file well off-screen so a long scrollback does not retain
-  // every decoded video; the poster stays and re-entry reloads on play.
+  // every decoded video; NEVER unload during minimize or while floating/handoff is active!
   $effect(() => {
     if (!box) return;
     const el = box;
+    const stopPoster = observeInViewport(el, "400px", (entry) => {
+      posterNear = entry.isIntersecting;
+    });
     const stopFar = observeInViewport(el, "600px", (entry) => {
       withinFar = entry.isIntersecting;
-      if (!entry.isIntersecting && !inPip && !isFloatingOwner()) {
+      if (!entry.isIntersecting) {
+        posterNear = false;
+        poster = null;
+        // Windows minimize shrinks client rect to 0x0 and fires non-intersecting before blur/visibility.
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          if (allowSession && settings.floatingRoundVideo && (playing || wantPlay) && src && !inPip) {
+            void initiateFloatingHandoff();
+          }
+          return;
+        }
+        if (floatingRound.isBusy || inPip || isFloatingOwner()) return;
+        if (loading && wantPlay && allowSession && settings.floatingRoundVideo) return;
+        if (allowSession && settings.floatingRoundVideo && (playing || wantPlay) && src) {
+          void initiateFloatingHandoff();
+          return;
+        }
         releaseFileHandle();
         releaseVideo(video);
         src = null;
         playing = false;
+        wantPlay = false;
       }
     });
-    return stopFar;
+    const stopNear = observeInViewport(el, "0px", (entry) => {
+      withinNear = entry.isIntersecting;
+      if (!entry.isIntersecting) {
+        if (allowSession && settings.floatingRoundVideo && !inPip && !floatingRound.isBusy && !isFloatingOwner() && playing && src) {
+          void initiateFloatingHandoff();
+        }
+      } else if (isFloatingOwner()) {
+        floatingRound.requestAutoReturn(slot ?? "", message.peerId, message.id);
+      }
+    });
+    return () => {
+      stopPoster();
+      stopFar();
+      stopNear();
+    };
   });
 
   // Track browser PiP enter/leave events on the mounted video element.
@@ -423,6 +455,8 @@
     const el = video;
     if (!el) return;
     const onEnter = () => {
+      if (masked) return exitBrowserPip(el);
+      clearPipNotice();
       inPip = true;
     };
     const onLeave = () => {
@@ -446,8 +480,9 @@
   let prevIdentity: string | null = null;
   let prevSessionKey: { slot: string; peerId: number; messageId: number } | null = null;
   $effect(() => {
-    const nextIdentity = `${cacheSlot}:${message.peerId}:${message.id}`;
-    const nextSessionKey = { slot: slot ?? "", peerId: message.peerId, messageId: message.id };
+    // Once a preserved copy exists, an older live fetch must never supply its source.
+    const nextIdentity = JSON.stringify([cacheSlot, peer, id, preserved]);
+    const nextSessionKey = { slot: slot ?? "", peerId: peer, messageId: id };
     const isDeleted = message.deleted;
     const isEphemeral = Boolean(message.ephemeral);
     if (prevIdentity === null) {
@@ -460,11 +495,9 @@
           oldSess &&
           oldSess.slot === prevSessionKey.slot &&
           oldSess.peerId === prevSessionKey.peerId &&
-          oldSess.messageId === prevSessionKey.messageId
+          oldSess.messageId === prevSessionKey.messageId &&
+          oldSess.owner !== "floating"
         ) {
-          if (oldSess.owner === "floating") {
-            void closeRoundWindow().catch(() => {});
-          }
           roundPlayback.clearSession("switch");
         }
       }
@@ -472,6 +505,9 @@
       prevSessionKey = nextSessionKey;
       loadSeq += 1;
       registeredInController = false;
+      wantPlay = pendingFloating = false;
+      suppressAutoplayOnce = suppressAutoFloatOnce = false;
+      restoredVolume = restoredMuted = null;
       exitBrowserPip(video);
       releaseFileHandle();
       releaseVideo(video);
@@ -479,21 +515,28 @@
       src = null;
       loading = false;
       error = "";
+      clearPipNotice();
       playing = false;
       position = 0;
       duration = 0;
     }
     if (isDeleted || isEphemeral) {
       exitBrowserPip(video);
-      if (isDeleted) {
+      if (isDeleted && !preserved) {
+        if (loading) {
+          loadSeq += 1;
+          releaseFileHandle();
+          loading = false;
+        }
         video?.pause();
         playing = false;
       }
       if (matchesSession(roundPlayback.session)) {
         if (roundPlayback.session.owner === "floating") {
-          void closeRoundWindow().catch(() => {});
+          void floatingRound.closeFloatingSession(isDeleted ? "delete" : "ttl");
+        } else {
+          roundPlayback.clearSession(isDeleted ? "delete" : "ttl");
         }
-        roundPlayback.clearSession(isDeleted ? "delete" : "ttl");
       }
     }
   });
@@ -501,194 +544,196 @@
   // Sync with app-level roundPlayback controller (external audio stop, account/chat clear).
   $effect(() => {
     const sess = roundPlayback.session;
+    if (!floatingRound.hasGlobalMount) {
+      floatingRound.syncSessionSideEffects(sess);
+    }
     if (!allowSession) return;
     if (matchesSession(sess)) {
-      if (sess.owner === "inline" && !sess.playing && playing && !handoffBusy) {
-        video?.pause();
+      if (sess.owner === "inline") {
+        if (!sess.playing && playing && !floatingRound.isBusy) {
+          video?.pause();
+        }
       }
-    } else if (registeredInController) {
-      registeredInController = false;
-      if (playing && !inPip) {
-        video?.pause();
+    } else {
+      wantPlay = false;
+      pendingFloating = false;
+      if (registeredInController) {
+        registeredInController = false;
+        if (playing && !inPip) {
+          video?.pause();
+        }
       }
     }
   });
 
-  // Only one round plays at a time: a different active round pauses this one.
+  function revokeStart() {
+    wantPlay = pendingFloating = false;
+    suppressAutoFloatOnce = false;
+    suppressAutoplayOnce = true;
+    if (loading) {
+      loadSeq += 1;
+      releaseFileHandle();
+      loading = false;
+    }
+    video?.pause();
+    playing = false;
+  }
+
+  // Revoke a pending start even before the first metadata/play event. Keep
+  // an already loaded position for a subsequent explicit click.
   $effect(() => {
-    if (!active && playing) video?.pause();
+    const covered = masked;
+    if (active && !covered) return;
+    untrack(() => {
+      revokeStart();
+      if (!covered) return;
+      exitBrowserPip(video);
+      const session = roundPlayback.session;
+      if (matchesSession(session)) {
+        if (session.owner === "floating") void floatingRound.closeFloatingSession("close");
+        else roundPlayback.clearSession("close");
+      }
+    });
   });
   // IntersectionObserver alone keeps reporting "visible" while the window is
   // hidden, so pause or hand off to floating PiP when page visibility drops.
   $effect(() => {
-    if (!pageVisible()) {
-      if (inPip || isFloatingOwner()) return;
-      if (allowSession && settings.floatingRoundVideo && playing && src) {
-        void initiateFloatingHandoff();
+    if (!masked && !pageVisible()) {
+      if (inPip || isFloatingOwner() || floatingRound.isBusy) return;
+      if (allowSession && settings.floatingRoundVideo && (playing || wantPlay)) {
+        if (src) void initiateFloatingHandoff();
+        else pendingFloating = true;
         return;
       }
-      video?.pause();
+      untrack(revokeStart);
     }
   });
 
-  // Window focus/blur & visibilitychange listeners — attach only for the active, playing, or floating round.
+  // Window focus/blur, visibilitychange, and native minimize ("project_alpha:eco") listeners.
   $effect(() => {
-    if (typeof window === "undefined") return;
-    if (!allowSession || (!active && !playing && !isFloatingOwner())) return;
-    const onBlur = () => {
-      if (allowSession && settings.floatingRoundVideo && playing && src && !inPip) {
-        void initiateFloatingHandoff();
-      }
+    if (typeof window === "undefined" || !listenEligible) return;
+    const releaseGlobal = floatingRound.retainListeners();
+    const requestFloat = () => {
+      if (!allowSession || !settings.floatingRoundVideo || inPip || floatingRound.isBusy || isFloatingOwner()) return;
+      if (!playing && !wantPlay) return;
+      if (src) void initiateFloatingHandoff();
+      else pendingFloating = true;
     };
-    const onFocus = () => {
+    const requestReturn = () => {
+      if (withinNear && document.visibilityState === "visible" && document.hasFocus()) {
+        pendingFloating = false;
+      }
       if (isFloatingOwner()) {
-        void reverseHandoff(true);
+        floatingRound.requestAutoReturn(slot ?? "", message.peerId, message.id);
       }
     };
+    const onBlur = () => requestFloat();
+    const onFocus = () => requestReturn();
     const onVisibility = () => {
-      if (document.visibilityState === "visible" && isFloatingOwner()) {
-        void reverseHandoff(true);
-      }
+      if (document.visibilityState === "hidden") requestFloat();
+      else if (document.visibilityState === "visible") requestReturn();
     };
     window.addEventListener("blur", onBlur);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
+
+    let ecoCancelled = false;
+    let unlistenEco: (() => void) | null = null;
+    if ("__TAURI_INTERNALS__" in window) {
+      import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<boolean>("project_alpha:eco", (event) => {
+            if (ecoCancelled || destroyed) return;
+            if (event.payload) requestFloat();
+            else requestReturn();
+          }),
+        )
+        .then((fn) => {
+          if (ecoCancelled) fn();
+          else unlistenEco = fn;
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      ecoCancelled = true;
+      unlistenEco?.();
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
-    };
-  });
-
-  // Listen to commands emitted from the floating "round-pip" window (only when active/playing/floating).
-  $effect(() => {
-    if (typeof window === "undefined" || !allowSession) return;
-    if (!active && !playing && !isFloatingOwner()) return;
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<RoundWindowCommand>("round:command", (event) => {
-          if (cancelled || destroyed) return;
-          const sess = roundPlayback.session;
-          if (!matchesSession(sess)) return;
-          const cmd = event.payload;
-          if (!cmd || typeof cmd.command !== "string") return;
-          const expectedId = roundSessionId(sess);
-          const expectedSlot = sess.slot || null;
-          if (cmd.command === "ready") {
-            if (
-              cmd.sessionId != null &&
-              (cmd.sessionId !== expectedId || (cmd.slot ?? null) !== expectedSlot)
-            ) {
-              return;
-            }
-            if (sess.owner === "floating") {
-              const payload = buildFloatingPayload(
-                handoffBusy ? true : sess.playing,
-                sess.position,
-                Boolean(video?.muted),
-                video && Number.isFinite(video.playbackRate) && video.playbackRate > 0
-                  ? video.playbackRate
-                  : 1,
-                expectedId,
-              );
-              if (payload) {
-                void updateRoundWindow(payload, settings.floatingRoundScale).catch(() => {});
-              }
-            }
-            return;
-          }
-          if (
-            cmd.sessionId !== expectedId ||
-            (cmd.slot ?? null) !== expectedSlot
-          ) {
-            return;
-          }
-
-          if (cmd.command === "play") {
-            if (cmd.value !== null && Number.isFinite(cmd.value)) position = cmd.value;
-            roundPlayback.updateProgress(
-              sess.generation,
-              cmd.value ?? sess.position,
-              sess.volume,
-              true,
-            );
-            return;
-          }
-
-          if (cmd.command === "pause") {
-            if (cmd.value !== null && Number.isFinite(cmd.value)) position = cmd.value;
-            roundPlayback.updateProgress(
-              sess.generation,
-              cmd.value ?? sess.position,
-              sess.volume,
-              false,
-            );
-            return;
-          }
-
-          if (cmd.command === "progress") {
-            if (cmd.value !== null && Number.isFinite(cmd.value)) {
-              position = cmd.value;
-              roundPlayback.updateProgress(sess.generation, cmd.value, sess.volume, sess.playing);
-            }
-            return;
-          }
-
-          if (cmd.command === "return" || cmd.command === "toggle") {
-            if (cmd.value !== null && Number.isFinite(cmd.value)) {
-              roundPlayback.updateProgress(sess.generation, cmd.value, sess.volume, sess.playing);
-            }
-            void reverseHandoff(true);
-            return;
-          }
-
-          if (cmd.command === "close" || cmd.command === "error") {
-            if (cmd.value !== null && Number.isFinite(cmd.value)) {
-              roundPlayback.updateProgress(sess.generation, cmd.value, sess.volume, false);
-            }
-            void closeFloatingSession("close");
-            return;
-          }
-
-          if (cmd.command === "ended") {
-            void closeFloatingSession("ended");
-          }
-        }),
-      )
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      unlisten?.();
+      releaseGlobal();
     };
   });
 
   onDestroy(() => {
     destroyed = true;
     loadSeq += 1;
-    releaseFileHandle();
+    clearPipNotice();
     exitBrowserPip(video);
+
+    const sess = roundPlayback.session;
+    // Floating playback is owned by the global controller: keep it alive across chat switches
+    // and virtualizer unmounts without closing the native window or releasing its media handle.
+    if (matchesSession(sess) && sess.owner === "floating") {
+      releaseVideo(video);
+      return;
+    }
+
+    // If this round is actively playing inline when switching chats / scrolling out of DOM
+    // and floating rounds are enabled, seamlessly promote it to the global floating window.
+    if (
+      !masked &&
+      allowSession &&
+      settings.floatingRoundVideo &&
+      playing &&
+      src &&
+      video &&
+      !inPip &&
+      matchesSession(sess) &&
+      sess.owner === "inline" &&
+      sess.playing &&
+      !floatingRound.isBusy
+    ) {
+      const currentPos = Number.isFinite(video.currentTime) ? video.currentTime : position;
+      const currentVol = Number.isFinite(video.volume) ? video.volume : 1;
+      const currentMuted = Boolean(video.muted);
+      const currentRate =
+        Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+      const transferredHandle = fileHandle;
+      fileHandle = null;
+      releaseVideo(video);
+      void floatingRound.initiateFloatingHandoff({
+        slot: slot ?? "",
+        peerId: message.peerId,
+        messageId: message.id,
+        src,
+        title: sanitizeDisplayLabel(message.senderName) || "Видеосообщение",
+        duration: total || 0,
+        position: currentPos,
+        volume: currentVol,
+        muted: currentMuted,
+        playbackRate: currentRate,
+        fileHandle: transferredHandle,
+        inlineGeneration: sess.generation,
+      });
+      return;
+    }
+
+    releaseFileHandle();
     releaseVideo(video);
-    if (matchesSession(roundPlayback.session)) {
-      if (roundPlayback.session.owner === "floating") {
-        void closeRoundWindow().catch(() => {});
-      }
+    if (matchesSession(sess) && sess.owner === "inline") {
       roundPlayback.clearSession("switch");
     }
   });
 
   async function start() {
+    if (masked) return;
+    suppressAutoplayOnce = false;
     if (!preserved && !allowMessageCacheLoad(cacheSlot, message.peerId, message.id)) return;
+    wantPlay = true;
     onstart?.();
     if (src) {
+      ensureInlineSource();
       video?.play().catch(() => {});
       return;
     }
@@ -709,7 +754,8 @@
         resolved = await handle.promise;
       }
       if (seq !== loadSeq) return;
-      if (destroyed || !withinFar || message.peerId !== reqPeer || message.id !== reqId) {
+      const allowOffscreenFloating = allowSession && settings.floatingRoundVideo && wantPlay;
+      if (destroyed || (!withinFar && !allowOffscreenFloating) || message.peerId !== reqPeer || message.id !== reqId) {
         releaseFileHandle();
         return;
       }
@@ -717,6 +763,7 @@
     } catch {
       if (seq !== loadSeq) return;
       releaseFileHandle();
+      wantPlay = false;
       if (!destroyed) error = "Не удалось загрузить";
     } finally {
       if (seq === loadSeq) loading = false;
@@ -724,15 +771,20 @@
   }
 
   function toggle() {
+    if (masked) return;
     if (isFloatingOwner()) {
       void reverseHandoff(true);
       return;
     }
     if (video && src) {
       if (video.paused) {
+        suppressAutoplayOnce = false;
+        wantPlay = true;
         onstart?.();
+        ensureInlineSource();
         video.play().catch(() => {});
       } else {
+        wantPlay = false;
         video.pause();
       }
     } else {
@@ -740,22 +792,14 @@
     }
   }
 
+  function expand() {
+    const time = video && video.getAttribute("src") && Number.isFinite(video.currentTime) ? video.currentTime : position;
+    onopen?.(message, time > 0 && (!total || time < total) ? time : undefined);
+  }
+
   function seek(seconds: number) {
     position = seconds;
-    const sess = roundPlayback.session;
-    if (allowSession && matchesSession(sess) && sess.owner === "floating") {
-      roundPlayback.updateProgress(sess.generation, seconds, sess.volume, sess.playing);
-      const payload = buildFloatingPayload(
-        sess.playing,
-        seconds,
-        Boolean(video?.muted),
-        video && Number.isFinite(video.playbackRate) && video.playbackRate > 0
-          ? video.playbackRate
-          : 1,
-      );
-      if (payload) {
-        void updateRoundWindow(payload, settings.floatingRoundScale).catch(() => {});
-      }
+    if (allowSession && floatingRound.seekFloating(slot ?? "", message.peerId, message.id, seconds)) {
       return;
     }
     if (video && src) {
@@ -764,11 +808,18 @@
       void start();
     }
   }
-  // Keep round video playback speed synced with voice playback rate setting.
+
+  // Keep inline playback speed synced with voice playback rate setting (and fallback-sync floating in isolated tests).
   $effect(() => {
     const rate = settings.voicePlaybackRate;
-    if (video && Number.isFinite(rate) && rate > 0 && video.playbackRate !== rate) {
+    const fSid = floatingSessionId;
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    if (video && video.playbackRate !== rate) {
       video.playbackRate = rate;
+    }
+    if (!floatingRound.hasGlobalMount && fSid) {
+      const sess = untrack(() => roundPlayback.session);
+      floatingRound.syncPlaybackRate(rate, sess);
     }
   });
 </script>
@@ -786,8 +837,8 @@
         preload="metadata"
         disablePictureInPicture={Boolean(message.ephemeral || message.deleted)}
         onclick={toggle}
-        ontimeupdate={() => {
-          if (!video) return;
+        ontimeupdate={(event) => {
+          if (destroyed || !video || event.currentTarget !== video) return;
           position = video.currentTime;
           const sess = roundPlayback.session;
           if (allowSession && matchesSession(sess) && sess.owner === "inline") {
@@ -795,49 +846,97 @@
               sess.generation,
               position,
               Number.isFinite(video.volume) ? video.volume : 1,
-              playing,
             );
           }
         }}
-        onvolumechange={() => {
-          if (!video) return;
+        onvolumechange={(event) => {
+          if (destroyed || !video || event.currentTarget !== video) return;
           const sess = roundPlayback.session;
           if (allowSession && matchesSession(sess) && sess.owner === "inline") {
             roundPlayback.updateProgress(
               sess.generation,
               Number.isFinite(video.currentTime) ? video.currentTime : position,
               Number.isFinite(video.volume) ? video.volume : 1,
-              playing,
+              undefined,
+              Boolean(video.muted),
             );
           }
         }}
-        onloadedmetadata={() => {
-          if (video) {
+        onloadedmetadata={(event) => {
+          if (!destroyed && video && event.currentTarget === video) {
             duration = video.duration || message.duration;
             const rate = settings.voicePlaybackRate;
             if (Number.isFinite(rate) && rate > 0) video.playbackRate = rate;
+            if (restoredVolume !== null) {
+              video.volume = restoredVolume;
+              restoredVolume = null;
+            }
+            if (restoredMuted !== null) {
+              video.muted = restoredMuted;
+              restoredMuted = null;
+            }
             if (video.currentTime === 0 && position > 0) video.currentTime = position;
             // Only play if still the active round (another may have taken over
             // while the file loaded).
-            if (suppressAutoplayOnce) {
+            if (masked || suppressAutoplayOnce) {
               suppressAutoplayOnce = false;
-            } else if (active && pageVisible() && !isFloatingOwner()) {
-              video.play().catch(() => {});
+              suppressAutoFloatOnce = false;
+            } else if ((active || suppressAutoFloatOnce) && !isFloatingOwner()) {
+              const hasFocus = typeof document === "undefined" || document.hasFocus();
+              const explicitReturn = suppressAutoFloatOnce;
+              suppressAutoFloatOnce = false;
+              if (!pendingFloating && pageVisible() && hasFocus && (withinNear || explicitReturn)) {
+                video.play().catch(() => {});
+              } else if (allowSession && settings.floatingRoundVideo && (wantPlay || pendingFloating) && !inPip && !floatingRound.isBusy) {
+                playing = true;
+                void initiateFloatingHandoff();
+              }
             }
           }
         }}
-        onerror={() => {
+        onplaying={(event) => {
+          // A queued event can outlive a native pause or an external player taking over.
+          if (masked || destroyed || event.currentTarget !== video || !active || !playing || event.currentTarget.paused ||
+              (!pageVisible() && !inPip)) return;
+          const sess = roundPlayback.session;
+          if (!allowSession || (matchesSession(sess) && sess.owner === "inline" && sess.playing)) onplaying?.();
+        }}
+        onerror={(event) => {
+          if (destroyed || event.currentTarget !== video || !src || isFloatingOwner()) return;
+          const sess = roundPlayback.session;
+          if (matchesSession(sess) && sess.owner === "inline") {
+            roundPlayback.clearSession("close");
+            registeredInController = false;
+          }
+          invalidateMessageMedia(message.peerId, message.id, slot);
+          wantPlay = false;
           error = "Не удалось воспроизвести";
           src = null;
           playing = false;
           exitBrowserPip(video);
           releaseFileHandle();
         }}
-        onplay={() => {
+        onplay={(event) => {
+          if (destroyed || event.currentTarget !== video || event.currentTarget.paused) return;
+          if (masked || !active || !src || (!pageVisible() && !inPip)) {
+            event.currentTarget.pause();
+            return;
+          }
           const sess = roundPlayback.session;
           if (allowSession && matchesSession(sess) && sess.owner === "floating") {
             video?.pause();
             playing = false;
+            return;
+          }
+          // Never allow a second round to play simultaneously while another round is mid-handoff.
+          if (allowSession && floatingRound.isBusy && !matchesSession(sess)) {
+            video?.pause();
+            playing = false;
+            floatingRound.deferInlineActivation(() => {
+              if (!masked && !destroyed && active && video && src && !isFloatingOwner()) {
+                video.play().catch(() => {});
+              }
+            });
             return;
           }
           playing = true;
@@ -847,7 +946,7 @@
           if (matchesSession(sess) && sess.owner === "inline") {
             registeredInController = true;
             roundPlayback.updateProgress(sess.generation, currentPos, currentVol, true);
-          } else if (!handoffBusy) {
+          } else if (!floatingRound.isBusy) {
             registeredInController = true;
             roundPlayback.activateInline(
               slot ?? "",
@@ -859,10 +958,11 @@
             );
           }
         }}
-        onpause={() => {
+        onpause={(event) => {
+          if (destroyed || event.currentTarget !== video || !event.currentTarget.paused) return;
           playing = false;
           const sess = roundPlayback.session;
-          if (!handoffBusy && allowSession && matchesSession(sess) && sess.owner === "inline") {
+          if (!floatingRound.isBusy && allowSession && matchesSession(sess) && sess.owner === "inline") {
             roundPlayback.updateProgress(
               sess.generation,
               video && Number.isFinite(video.currentTime) ? video.currentTime : position,
@@ -871,15 +971,15 @@
             );
           }
         }}
-        onended={() => {
+        onended={(event) => {
+          if (destroyed || event.currentTarget !== video) return;
+          if (isFloatingOwner()) return;
           playing = false;
+          wantPlay = false;
           position = 0;
           if (video) video.currentTime = 0;
           exitBrowserPip(video);
           if (matchesSession(roundPlayback.session)) {
-            if (roundPlayback.session.owner === "floating") {
-              void closeRoundWindow().catch(() => {});
-            }
             roundPlayback.clearSession("ended");
             registeredInController = false;
           }
@@ -921,6 +1021,8 @@
     <div class="scrub">
       <input
         class="os-range"
+        use:rangeFill={[position, total]}
+        aria-valuetext="{formatDuration(position)} из {formatDuration(total)}"
         type="range"
         min="0"
         max={Math.max(1, total)}
@@ -931,7 +1033,11 @@
         oninput={(e) => seek(Number(e.currentTarget.value))}
       />
     </div>
-    {#if error}<span class="err">{error}</span>{/if}
+    {#if error}
+      <span class="err" role="alert">{error}</span>
+    {:else if pipNotice}
+      <span class="err pip-status" role="status" aria-live="polite">{pipNotice}</span>
+    {/if}
   </div>
   <span class="time">{formatDuration(playing || position > 0 ? position : total)}</span>
   {#if canPip}
@@ -948,7 +1054,7 @@
     </button>
   {/if}
   {#if onopen}
-    <button class="expand" aria-label="Развернуть" onclick={() => onopen?.(message)}>
+    <button class="expand" aria-label="Развернуть" onclick={expand}>
       <Icon name="expand" size={14} tone="solid" />
     </button>
   {/if}
@@ -1035,17 +1141,19 @@
     left: 22%;
     right: 22%;
     bottom: 12%;
-    height: 22px;
+    height: 26px;
     display: flex;
     align-items: center;
     opacity: 0.55;
     transition: opacity 0.15s;
   }
+  .scrub:focus-within,
   .round-player:hover .scrub,
   .round-player:not(.playing) .scrub {
     opacity: 1;
   }
   .scrub input {
+    --range-rest: rgb(0 0 0 / 55%);
     width: 100%;
     margin: 0;
     cursor: pointer;

@@ -2,16 +2,20 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
-import { cleanup, render } from "@testing-library/svelte";
+import { cleanup, render, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it } from "vitest";
 import Icon, { ICON_PATHS } from "../Icon.svelte";
 import { ICON_PACK_OPTIONS, ICON_PACKS, PACK_ICONS, packIconUrl } from "../iconPacks";
 import { settings } from "../settings.svelte";
 import { HELLAS_FILLED_PATHS, HELLAS_ICON_PATHS, HELLAS_MOTION_PARTS, HELLAS_SMALL_ICONS } from "../hellasIconPaths";
-import { HELLAS_ICON_MOTION } from "../hellasIconMotion";
+import { hellasMotionStyle } from "../hellasIconMotion";
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+async function waitForHellas(container: HTMLElement) {
+  await waitFor(() => expect(container.querySelector('svg[data-icon-pack="hellas"] path')).not.toBeNull());
+}
 
 function pngAlphaBoundingBox(bytes: Buffer): {
   imgWidth: number;
@@ -184,11 +188,39 @@ describe("iconPacks", () => {
     upixelView.unmount();
   });
 
+  it("keeps UPixel grid snapping for full-size masks and preserves strokes while shrinking", async () => {
+    const view = render(Icon, { props: { name: "search", pack: "upixel", size: 14 } });
+    const mask = view.container.querySelector(".ox-icon-pack")!;
+    expect(mask.classList.contains("pixel-grid")).toBe(false);
+    await view.rerender({ size: 18 });
+    expect(mask.classList.contains("pixel-grid")).toBe(true);
+    await view.rerender({ size: 24 });
+    expect(mask.classList.contains("pixel-grid")).toBe(true);
+    await view.rerender({ pack: "nothing" });
+    expect(mask.classList.contains("pixel-grid")).toBe(false);
+    await view.rerender({ pack: "upixel", size: 17 });
+    expect(mask.classList.contains("pixel-grid")).toBe(false);
+  });
+
+  it("honors static loading indicators across all icon packs", async () => {
+    for (const pack of ["default", "nothing", "upixel", "hellas"] as const) {
+      const view = render(Icon, { props: { name: "loading-ring", animate: false, pack } });
+      const indicator = view.container.querySelector(".ox-icon")!;
+      expect(indicator.classList.contains("loading")).toBe(false);
+      await view.rerender({ animate: true });
+      expect(indicator.classList.contains("loading")).toBe(true);
+      await view.rerender({ animate: false });
+      expect(indicator.classList.contains("loading")).toBe(false);
+      view.unmount();
+    }
+  });
+
   it("uses the Hellas drawing at small sizes and switches an existing icon with its pack", async () => {
     const view = render(Icon, { props: { name: "theme-day", size: 12, pack: "default" } });
     const ordinary = view.container.querySelector("path")?.getAttribute("d");
 
     await view.rerender({ pack: "hellas" });
+    await waitForHellas(view.container);
     const greek = view.container.querySelector('svg[data-icon-pack="hellas"]');
     expect(greek?.getAttribute("width")).toBe("12");
     expect(greek?.querySelector("path")?.getAttribute("d")).toBeTruthy();
@@ -202,12 +234,63 @@ describe("iconPacks", () => {
       path + (HELLAS_FILLED_PATHS[name as keyof typeof HELLAS_ICON_PATHS] ?? ""),
     );
     expect(new Set(artwork).size).toBe(artwork.length);
-    expect(Object.keys(HELLAS_ICON_MOTION)).toEqual(Object.keys(ICON_PATHS));
-    expect(new Set(Object.values(HELLAS_ICON_MOTION)).size).toBe(artwork.length);
+    const motion = Object.keys(ICON_PATHS).map((name) => hellasMotionStyle(name as keyof typeof ICON_PATHS));
+    expect(new Set(motion).size).toBe(artwork.length);
+  });
+
+  it("shares one motion rule per active glyph and leaves static artwork free of animation data", async () => {
+    const view = render(Icon, { props: { name: "clock", pack: "hellas", animate: false } });
+    await waitForHellas(view.container);
+    const svg = () => view.container.querySelector("svg")!;
+    expect(svg().getAttribute("style") ?? "").not.toContain("--glyph-");
+    expect(svg().hasAttribute("data-hellas-motion")).toBe(false);
+    await view.rerender({ animate: true });
+    render(Icon, { props: { name: "clock", pack: "hellas" } });
+    expect(svg().getAttribute("data-hellas-motion")).toBe("clock");
+    const styles = document.head.querySelectorAll<HTMLStyleElement>("style[data-hellas-motion]");
+    expect(styles).toHaveLength(1);
+    const rules = () => [...styles[0].sheet!.cssRules] as CSSStyleRule[];
+    const matches = () => rules().filter((rule) => svg().matches(rule.selectorText));
+    expect(matches()).toHaveLength(1);
+    expect(matches()[0].style.getPropertyValue("--glyph-hover")).toContain("translate");
+    await view.rerender({ name: "bell" });
+    expect(svg().getAttribute("data-hellas-motion")).toBe("bell");
+    expect(matches()).toHaveLength(1);
+    await view.rerender({ pack: "default" });
+    expect(matches()).toHaveLength(0);
+    expect(svg().hasAttribute("data-hellas-motion")).toBe(false);
+  });
+
+  it.each([
+    ["eco", "true"],
+    ["bgIdle", "true"],
+    ["reducedMotion", "true"],
+    ["hq", "false"],
+  ])("skips the initial Hellas reveal when %s suppresses motion, even on a quick return", async (key, value) => {
+    const root = document.documentElement.dataset;
+    const previous = root[key];
+    try {
+      root[key] = value;
+      const view = render(Icon, { props: { name: "activity", pack: "hellas" } });
+      await waitForHellas(view.container);
+      const svg = () => view.container.querySelector("svg")!;
+      expect(svg().hasAttribute("data-hellas-skip-entry")).toBe(true);
+      delete root[key];
+      await view.rerender({ size: 22 });
+      expect(svg().hasAttribute("data-hellas-skip-entry")).toBe(true);
+      expect(svg().querySelector(".hellas-interactive")).toBeTruthy();
+      await view.rerender({ name: "qr-code" });
+      expect(svg().hasAttribute("data-hellas-skip-entry")).toBe(false);
+      expect(svg().getAttribute("data-hellas-motion")).toBe("qr-code");
+    } finally {
+      if (previous === undefined) delete root[key];
+      else root[key] = previous;
+    }
   });
 
   it("uses the same artwork with static and separately animated parts", async () => {
     const view = render(Icon, { props: { name: "music", pack: "hellas", animate: false } });
+    await waitForHellas(view.container);
     expect(view.container.querySelector("path")?.getAttribute("d")).toBe(HELLAS_ICON_PATHS.music);
     expect(view.container.querySelector(".hellas-part")).toBeNull();
 
@@ -218,8 +301,23 @@ describe("iconPacks", () => {
     expect(parts[1].getAttribute("d")).toBe(HELLAS_MOTION_PARTS.music?.part);
   });
 
+  it("keeps small action silhouettes distinct and switches to full contours at 15px", async () => {
+    const view = render(Icon, { props: { name: "pin", size: 12, pack: "hellas", animate: false } });
+    await waitForHellas(view.container);
+    for (const name of ["eye", "pin", "bell-off", "archive", "menu", "info", "mic", "user", "settings", "puzzle", "chat", "lock", "ghost", "smile"] as const) {
+      const compact = HELLAS_SMALL_ICONS[name];
+      expect(compact, name).toBeDefined();
+      expect(compact!.path).not.toBe(HELLAS_ICON_PATHS[name]);
+      await view.rerender({ name, size: 14 });
+      expect(view.container.querySelector("path")?.getAttribute("d")).toBe(compact!.path);
+      await view.rerender({ size: 15 });
+      expect(view.container.querySelector("path")?.getAttribute("d")).toBe(HELLAS_ICON_PATHS[name]);
+    }
+  });
+
   it("renders compact artwork and restarts motion only when the glyph changes", async () => {
     const view = render(Icon, { props: { name: "reaction-unread", size: 12, pack: "hellas" } });
+    await waitForHellas(view.container);
     const compact = HELLAS_SMALL_ICONS["reaction-unread"]!;
     const glyph = view.container.querySelector("g.hellas-motion");
     expect(glyph?.namespaceURI).toBe("http://www.w3.org/2000/svg");
@@ -275,9 +373,9 @@ describe("iconPacks", () => {
     }
   });
 
-  it("articulates 27 Hellas signature icons losslessly with exact relative-m pen anchors and 3-layer SVG", async () => {
+  it("articulates 43 Hellas signature icons losslessly with exact relative-m pen anchors and 3-layer SVG", async () => {
     const entries = Object.entries(HELLAS_MOTION_PARTS) as [keyof typeof HELLAS_ICON_PATHS, NonNullable<(typeof HELLAS_MOTION_PARTS)[keyof typeof HELLAS_ICON_PATHS]>][];
-    expect(entries.length).toBe(27);
+    expect(entries.length).toBe(43);
 
     const expectedAnchors: Partial<Record<keyof typeof HELLAS_ICON_PATHS, string>> = {
       bell: "M6 15.25",
@@ -303,10 +401,11 @@ describe("iconPacks", () => {
         expect(spec.partD).toBe(`${expectedAnchors[name]}${spec.part}`);
       }
     }
-    expect(families.size).toBe(12);
+    expect(families.size).toBe(15);
 
     // Every Hellas icon exposes interactive hover/press/selected/part/detail CSS tokens.
-    for (const css of Object.values(HELLAS_ICON_MOTION)) {
+    for (const name of Object.keys(ICON_PATHS)) {
+      const css = hellasMotionStyle(name as keyof typeof ICON_PATHS);
       expect(css).toContain("--glyph-hover:");
       expect(css).toContain("--glyph-press:");
       expect(css).toContain("--glyph-selected:");
@@ -316,6 +415,7 @@ describe("iconPacks", () => {
 
     // 3-layer decoupled SVG preserves entrance group across size updates and uses anchored partD on relative-m icons.
     const view = render(Icon, { props: { name: "clock", pack: "hellas", size: 18 } });
+    await waitForHellas(view.container);
     const interactive = view.container.querySelector("g.hellas-interactive");
     const motion = view.container.querySelector("g.hellas-motion");
     const partWrap = view.container.querySelector("g.hellas-part-interactive");

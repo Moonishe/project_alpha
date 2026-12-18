@@ -23,6 +23,13 @@ describe("groupMentions", () => {
     vi.unstubAllGlobals();
   });
 
+  it("distinguishes denied storage from a successfully saved default configuration", () => {
+    const initial = loadGroupMentions();
+    vi.stubGlobal("localStorage", { setItem() { throw new Error("denied"); } });
+    expect(saveGroupMentions(initial)).toBeNull();
+    expect(loadGroupMentions()).toEqual(initial);
+  });
+
   it("parses, cleans, and deduplicates usernames", () => {
     expect(
       parseUsernames("@Alice, https://t.me/bob; @alice\ncharlie_1 x"),
@@ -30,7 +37,7 @@ describe("groupMentions", () => {
   });
 
   it("loads and saves sanitized config in localStorage", () => {
-    saveGroupMentions({
+    const saved = saveGroupMentions({
       enabled: true,
       groupsOnly: true,
       groups: [
@@ -51,6 +58,7 @@ describe("groupMentions", () => {
       ],
     });
     const loaded = loadGroupMentions();
+    expect(saved).toEqual(loaded);
     expect(loaded.groups).toHaveLength(1);
     expect(loaded.groups[0].usernames).toEqual(["ivan", "olga"]);
   });

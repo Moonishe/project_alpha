@@ -169,6 +169,96 @@ describe("MessageImage late resize revoke", () => {
     expect(document.querySelector("img")).toBeNull();
   });
 
+  it.each(["video", "sticker"] as const)("keeps a loaded %s poster when preservation supplies a video, but never across slots", async (kind) => {
+    const autoplay = settings.autoplayGifs;
+    settings.autoplayGifs = false;
+    try {
+      const message = makeMessage(62, { ...photo, kind, playable: true, stripped: null, fileSize: 0 });
+      vi.mocked(sizedImageUrl).mockResolvedValue("blob:poster");
+      const view = render(MessageImage, { props: { message, slot: "A" } });
+      flushSync();
+      fire("400px", true);
+      await settle();
+      const poster = () => view.container.querySelector("img")?.getAttribute("src");
+      expect(poster()).toBe("blob:poster");
+      const deleted = { ...message, deleted: true };
+      await view.rerender({ message: deleted, slot: "A" });
+      const kept = { ...deleted, mediaPath: kind === "video" ? "62.mp4" : "62.webm" };
+      await view.rerender({ message: kept, slot: "A" });
+      await settle();
+      expect(poster()).toBe("blob:poster");
+      expect(callsOf("deleted_media_path")).toHaveLength(0);
+      expect(URL.revokeObjectURL).not.toHaveBeenCalledWith("blob:poster");
+      fire("400px", false);
+      await view.rerender({ message: kept, slot: "B" });
+      expect(poster()).toBeUndefined();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:poster");
+    } finally {
+      settings.autoplayGifs = autoplay;
+    }
+  });
+
+  it.each([true, false])("refreshes a recovered local copy without losing the user's request (autoload %s)", async (auto) => {
+    settings.autoloadImages = auto;
+    const first = deferredInvoke<string>("deleted_media_path");
+    const second = deferredInvoke<string>("deleted_media_path");
+    const message = makeMessage(61, { ...photo, deleted: true, mediaPath: "61.jpg" });
+    vi.mocked(sizedImageUrl).mockResolvedValue("blob:recovered");
+    const view = render(MessageImage, { props: { message, slot: "A" } });
+    flushSync();
+    if (!auto) await fireEvent.click(view.getByRole("button"));
+    fire("400px", true);
+    await settle();
+    expect(callsOf("deleted_media_path")).toHaveLength(1);
+
+    invalidateMessageMedia(message.peerId, message.id, "A");
+    await view.rerender({ message: { ...message, mediaPath: "61.recovered.jpg" }, slot: "A" });
+    first.reject(new Error("old file is empty"));
+    second.resolve("asset://61.recovered.jpg");
+    await settle();
+    expect(callsOf("deleted_media_path")).toHaveLength(2);
+    expect(callsOf("message_image")).toHaveLength(0);
+    expect(view.container.querySelector("img")?.getAttribute("src")).toBe("blob:recovered");
+  });
+
+  it("keeps the same resize and observers when only the message text changes", async () => {
+    const late = defer<string>();
+    vi.mocked(sizedImageUrl).mockReturnValue(late.promise);
+    const message = makeMessage(31, photo);
+    const view = render(MessageImage, { props: { message } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(sizedImageUrl).toHaveBeenCalledTimes(1));
+    const count = ios.length;
+    await view.rerender({ message: { ...message, text: "edited caption" } });
+    await settle();
+    expect(ios).toHaveLength(count);
+    expect(vi.mocked(sizedImageUrl).mock.calls[0][2]?.aborted).toBe(false);
+    late.resolve("blob:same");
+    await settle();
+    expect(view.container.querySelector("img")?.getAttribute("src")).toBe("blob:same");
+    expect(sizedImageUrl).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts fresh on quick re-entry and discards an obsolete resize", async () => {
+    const late = defer<string>();
+    vi.mocked(sizedImageUrl).mockReturnValueOnce(late.promise).mockResolvedValue("blob:fresh");
+    const view = render(MessageImage, { props: { message: makeMessage(32, photo) } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(sizedImageUrl).toHaveBeenCalledTimes(1));
+    fire("400px", false);
+    fire("800px", false);
+    expect(vi.mocked(sizedImageUrl).mock.calls[0][2]?.aborted).toBe(true);
+    fire("800px", true);
+    fire("400px", true);
+    await vi.waitFor(() => expect(sizedImageUrl).toHaveBeenCalledTimes(2));
+    late.resolve("blob:aborted");
+    await settle();
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:aborted");
+    expect(view.container.querySelector("img")?.getAttribute("src")).toBe("blob:fresh");
+  });
+
   it("revokes the stale blob when the message row is replaced mid-resize", async () => {
     const late = defer<string>();
     vi.mocked(sizedImageUrl)
@@ -272,7 +362,7 @@ describe("MessageImage delayed IPC decode guard and invalidation", () => {
     await settle();
 
     expect(sizedImageUrl).toHaveBeenCalledTimes(1);
-    expect(sizedImageUrl).not.toHaveBeenCalledWith("asset://stale-23.jpg", expect.anything());
+    expect(vi.mocked(sizedImageUrl).mock.calls[0][0]).not.toBe("asset://stale-23.jpg");
     expect(createBitmapSpy).not.toHaveBeenCalled();
     expect(document.querySelector("img")!.getAttribute("src")).toBe("asset://photo.jpg");
   });
@@ -308,6 +398,7 @@ describe("MessageImage delayed IPC decode guard and invalidation", () => {
       "asset://photo.jpg",
       expect.any(Number),
       "slot-a",
+      expect.any(AbortSignal),
     );
   });
 
@@ -344,6 +435,28 @@ describe("MessageImage delayed IPC decode guard and invalidation", () => {
     await vi.waitFor(() =>
       expect(document.querySelector("img")?.getAttribute("src")).toBe("asset://photo-global.jpg"),
     );
+  });
+
+  it("ignores a late error after scrolling away and remounting a photo", async () => {
+    vi.mocked(sizedImageUrl).mockResolvedValueOnce("blob:first").mockResolvedValue("blob:second");
+    const view = render(MessageImage, { props: { message: makeMessage(28, photo), slot: "slot-a" } });
+    const img = () => view.container.querySelector("img");
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => expect(img()?.getAttribute("src")).toBe("blob:first"));
+    const old = img()!;
+    fire("400px", false);
+    fire("800px", false);
+    await settle();
+    expect(old.isConnected).toBe(false);
+    fire("800px", true);
+    fire("400px", true);
+    await vi.waitFor(() => expect(img()?.getAttribute("src")).toBe("blob:second"));
+    await fireEvent.error(old);
+    await settle();
+    expect(invalidateMessageMedia).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith("blob:second");
+    expect(img()?.getAttribute("src")).toBe("blob:second");
   });
 
   it("retries once on img onerror by invalidating message media and stops at failed on second error", async () => {

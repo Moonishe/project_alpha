@@ -5,6 +5,10 @@
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
+  import { screenMask } from "./streamer";
+  import { normalizeListQuery, normalizedDialogTitle } from "./listSearch";
+  import { scrollStripWithWheel } from "./smoothScroll";
   import ForumSidebar from "./ForumSidebar.svelte";
   import { forumApi, isPossibleForum, mergeForumTopics, type ForumCursor, type ForumTopic } from "./forum";
 
@@ -27,7 +31,12 @@
     onclose: () => void;
   } = $props();
 
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
   const LIMIT = 100;
+  let limit = $state(LIMIT);
+  let listEl = $state<HTMLDivElement>();
+  let foreignError = $state("");
   const RECENT_KEY_PREFIX = "project_alpha.recentForwards.v1:";
   const RECENT_MAX = 15;
 
@@ -36,7 +45,7 @@
       const raw = localStorage.getItem(`${RECENT_KEY_PREFIX}${slotKey || "default"}`);
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed)
-        ? parsed.filter((x): x is number => typeof x === "number" && Number.isFinite(x))
+        ? [...new Set(parsed.filter((x): x is number => typeof x === "number" && Number.isSafeInteger(x)))].slice(0, RECENT_MAX)
         : [];
     } catch {
       return [];
@@ -69,11 +78,34 @@
   let dropCaption = $state(false);
   // svelte-ignore state_referenced_locally
   let selectedSlot = $state(activeSlot);
-  let foreignDialogs = $state<Dialog[] | null>(null);
+  let foreignDialogs = $state.raw<Dialog[] | null>(null);
   let loadingForeign = $state(false);
+  let foreignServerStarted = $state(false);
+  let foreignServerDone = $state(false);
+  let foreignLoadingMore = $state(false);
+  let foreignMoreError = $state("");
   let foreignLoadSeq = 0;
   let topicSeq = 0;
   let forumDestination = $state.raw<{ dialog: Dialog; topics: ForumTopic[]; next: ForumCursor | null; loading: boolean; error: string } | null>(null);
+
+  function mergeForeignDialogs(existing: Dialog[], incoming: Dialog[]): { dialogs: Dialog[]; added: number } {
+    if (incoming.length === 0) return { dialogs: existing, added: 0 };
+    const next = existing.slice();
+    const indexById = new Map<number, number>();
+    for (let i = 0; i < next.length; i += 1) indexById.set(next[i].id, i);
+    let added = 0;
+    for (const dialog of incoming) {
+      const idx = indexById.get(dialog.id);
+      if (idx === undefined) {
+        indexById.set(dialog.id, next.length);
+        next.push(dialog);
+        added += 1;
+      } else {
+        next[idx] = dialog;
+      }
+    }
+    return { dialogs: next, added };
+  }
 
   const signedInAccounts = $derived(
     activeSlot ? accounts.filter((a) => Boolean(a.slot) && a.userId > 0) : [],
@@ -94,20 +126,46 @@
       topicSeq += 1;
       forumDestination = null;
       selectedSlot = activeSlot;
+      query = "";
+      tab = "all";
+      foreignError = "";
+      dropAuthor = initialDropAuthor;
       dropCaption = false;
       recentIds = loadRecentForwardIds(activeSlot);
       foreignDialogs = null;
       loadingForeign = false;
+      foreignServerStarted = false;
+      foreignServerDone = false;
+      foreignLoadingMore = false;
+      foreignMoreError = "";
     }
   });
 
-  async function selectTargetAccount(slot: string) {
+  $effect(() => {
+    if (!masked) return;
+    // A non-forum result normally completes the selection automatically.
+    // A hidden picker must never finish the previous user's selection.
+    ++topicSeq;
+    forumDestination = null;
+  });
+
+  async function selectTargetAccount(slot: string, retry = false) {
+    if (masked || (!retry && slot === selectedSlot)) return;
+    foreignError = "";
+    if (!retry) {
+      query = "";
+      tab = "all";
+    }
     topicSeq += 1;
     forumDestination = null;
     dropCaption = false;
     const seq = ++foreignLoadSeq;
     selectedSlot = slot;
     recentIds = loadRecentForwardIds(slot || activeSlot);
+    foreignServerStarted = false;
+    foreignServerDone = false;
+    foreignLoadingMore = false;
+    foreignMoreError = "";
     if (!slot || slot === activeSlot) {
       foreignDialogs = null;
       loadingForeign = false;
@@ -121,17 +179,57 @@
       if (list.length === 0) {
         const page = await api.loadDialogs(true, slot);
         if (seq !== foreignLoadSeq) return;
-        list = page.dialogs;
+        foreignServerStarted = true;
+        foreignServerDone = Boolean(page.done);
+        list = mergeForeignDialogs([], page.dialogs).dialogs;
       }
       foreignDialogs = list;
-    } catch {
-      if (seq === foreignLoadSeq) foreignDialogs = [];
+    } catch (err) {
+      if (seq !== foreignLoadSeq) return;
+      foreignDialogs = [];
+      foreignError = err instanceof Error ? err.message : describeError(err);
     } finally {
       if (seq === foreignLoadSeq) loadingForeign = false;
     }
   }
 
+  async function loadMoreForeignDialogs() {
+    if (!isCrossAccount || masked || loadingForeign || foreignLoadingMore || foreignServerDone) return;
+    const seq = foreignLoadSeq;
+    const slot = selectedSlot;
+    foreignLoadingMore = true;
+    foreignMoreError = "";
+    try {
+      let current = foreignDialogs ?? [];
+      let reset = !foreignServerStarted;
+      let done = false;
+      let totalAdded = 0;
+      let fetches = 0;
+      // If cached dialogs already contain page 1, advance up to 3 server pages so the user sees new chats or reaches done.
+      while (fetches < 3 && !done) {
+        const page = await api.loadDialogs(reset, slot);
+        if (seq !== foreignLoadSeq || slot !== selectedSlot) return;
+        fetches += 1;
+        reset = false;
+        foreignServerStarted = true;
+        done = Boolean(page.done);
+        const merged = mergeForeignDialogs(current, page.dialogs);
+        current = merged.dialogs;
+        totalAdded += merged.added;
+        if (totalAdded > 0) break;
+      }
+      foreignDialogs = current;
+      foreignServerDone = done;
+    } catch (err) {
+      if (seq !== foreignLoadSeq || slot !== selectedSlot) return;
+      foreignMoreError = err instanceof Error ? err.message : describeError(err);
+    } finally {
+      if (seq === foreignLoadSeq && slot === selectedSlot) foreignLoadingMore = false;
+    }
+  }
+
   function finishPick(dialog: Dialog, topicId?: number) {
+    if (masked || activeSlot !== prevActiveSlot) return;
     recentIds = recordRecentForward(selectedSlot || activeSlot, dialog.id);
     if (!isCrossAccount && dropCaption) {
       onpick(dialog, dropAuthor, undefined, topicId, true);
@@ -141,6 +239,7 @@
   }
 
   function pickDialog(dialog: Dialog) {
+    if (masked || forumDestination) return;
     if (!isPossibleForum(dialog)) {
       finishPick(dialog);
       return;
@@ -158,11 +257,11 @@
 
   async function loadDestinationTopics() {
     const state = forumDestination;
-    if (!state || state.loading) return;
+    if (!state || state.loading || masked) return;
     const seq = ++topicSeq;
     const slot = selectedSlot || activeSlot;
     const job = startAccountJob(activeSlot);
-    const live = () => seq === topicSeq && slot === (selectedSlot || activeSlot) && accountJobIsCurrent(job);
+    const live = () => !masked && seq === topicSeq && slot === (selectedSlot || activeSlot) && accountJobIsCurrent(job);
     forumDestination = { ...state, loading: true, error: "" };
     try {
       const page = await forumApi.topics(slot, state.dialog.id, state.next);
@@ -181,72 +280,72 @@
     }
   }
 
-  $effect(() => {
-    recentIds = loadRecentForwardIds(selectedSlot || activeSlot);
-  });
-
   const recentDialogs = $derived.by(() => {
-    const byId = new Map(activeDialogs.map((d) => [d.id, d]));
+    if (!recentIds.length) return [];
+    const wanted = new Set(recentIds);
+    const byId = new Map<number, Dialog>();
+    for (const dialog of activeDialogs) {
+      if (!wanted.has(dialog.id)) continue;
+      byId.set(dialog.id, dialog);
+      if (byId.size === wanted.size) break;
+    }
     return recentIds.map((id) => byId.get(id)).filter((d): d is Dialog => Boolean(d));
   });
 
-  const shown = $derived.by(() => {
-    const needle = query.trim().toLocaleLowerCase();
+  const matching = $derived.by(() => {
+    const needle = normalizeListQuery(query);
     const base = tab === "recent" ? recentDialogs : activeDialogs;
-    const all = needle
-      ? base.filter((dialog) => dialogTitle(dialog).toLocaleLowerCase().includes(needle))
-      : base;
-    return all.slice(0, LIMIT);
+    return needle ? base.filter((dialog) => normalizedDialogTitle(dialog).includes(needle)) : base;
   });
+  const shown = $derived(matching.slice(0, limit));
+  const canLoadMoreForeign = $derived(
+    isCrossAccount && !loadingForeign && !foreignError && !foreignServerDone && tab === "all",
+  );
+
+  $effect(() => {
+    void query;
+    void tab;
+    void selectedSlot;
+    limit = LIMIT;
+    if (listEl) listEl.scrollTop = 0;
+  });
+
+  async function showMore() {
+    const next = shown.length;
+    limit += LIMIT;
+    await tick();
+    listEl?.querySelectorAll<HTMLButtonElement>(".row")[next]?.focus();
+  }
 
   // Focus enters on open and returns to the invoking row on close, like Confirm.
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    input?.focus();
+    if (masked) box?.focus();
+    else input?.focus();
     return () => {
       foreignLoadSeq += 1;
       topicSeq += 1;
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) {
+        invoker.focus();
+      }
     };
   });
-
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const items = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      box.focus();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = active === box || !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
 
   // Capture + stopImmediatePropagation, like Confirm: the recorder underneath
   // listens on the window bubble phase, and a plain stopPropagation there
   // would still let its Escape handler cancel the recording.
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      (event.key !== "Escape" && event.key !== "Tab") || box?.closest("[inert]") ||
+      overlayAboveDrawerOpen(box?.parentElement)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (forumDestination) backToDialogs();
       else onclose();
     } else if (event.key === "Tab") {
-      trapTab(event);
+      trapFocusInContainer(event, box);
     }
   }
 </script>
@@ -256,7 +355,7 @@
 <div class="picker">
   <button type="button" class="backdrop" tabindex="-1" aria-hidden="true" onclick={onclose}></button>
   <div
-    class="box glass-panel-static"
+    class="box glass-panel-static glass-sheet"
     role="dialog"
     aria-modal="true"
     aria-label="Переслать"
@@ -276,9 +375,12 @@
         <Icon name="close" size={16} />
       </button>
     </header>
-    {#if forumDestination}
+    {#if masked}
+      <p class="empty" role="status">Получатели скрыты в режиме стримера</p>
+    {:else if forumDestination}
       <div class="destination-topics">
         <ForumSidebar
+          peerId={forumDestination.dialog.id}
           title={dialogTitle(forumDestination.dialog)}
           slot={selectedSlot || activeSlot}
           topics={forumDestination.topics}
@@ -296,12 +398,13 @@
       </div>
     {:else}
     {#if signedInAccounts.length > 1}
-      <div class="acct-strip" role="group" aria-label="Аккаунт получателя">
+      <div class="acct-strip" onwheel={scrollStripWithWheel} role="group" aria-label="Аккаунт получателя">
         {#each signedInAccounts as acc (acc.slot)}
           <button
             type="button"
             class="acct-chip"
             class:on={selectedSlot === acc.slot}
+            title={acc.name || acc.username || acc.slot}
             aria-pressed={selectedSlot === acc.slot}
             onclick={() => void selectTargetAccount(acc.slot)}
           >
@@ -346,7 +449,7 @@
         </label>
       {/if}
     </div>
-    <div class="acct-strip" role="group" aria-label="Раздел чатов для пересылки">
+    <div class="acct-strip" onwheel={scrollStripWithWheel} role="group" aria-label="Раздел чатов для пересылки">
       <button
         type="button"
         aria-pressed={tab === "all"}
@@ -366,14 +469,18 @@
         Недавние ({recentDialogs.length})
       </button>
     </div>
-    <div class="list">
+    <div class="list" bind:this={listEl} aria-busy={loadingForeign}>
       {#if loadingForeign}
-        <p class="empty">Загрузка чатов аккаунта…</p>
+        <p class="empty" role="status">Загрузка чатов аккаунта…</p>
+      {:else if foreignError}
+        <p class="empty" role="alert">{foreignError}</p>
+        <button class="ghost more" type="button" onclick={() => void selectTargetAccount(selectedSlot, true)}>Повторить</button>
       {:else}
         {#each shown as dialog (dialog.id)}
           <button
             type="button"
             class="row"
+            title={dialogTitle(dialog)}
             onclick={() => pickDialog(dialog)}
             use:squish={{ dragPull: true, scale: 0.94 }}
           >
@@ -389,9 +496,33 @@
           </button>
         {:else}
           <p class="empty">
-            {tab === "recent" && !query.trim() ? "Нет недавних пересылок" : "Ничего не найдено"}
+            {#if tab === "recent" && !query.trim()}
+              Нет недавних пересылок
+            {:else if canLoadMoreForeign}
+              {query.trim() ? "Среди загруженных чатов ничего не найдено" : "Список загруженных чатов пуст"}
+            {:else}
+              Ничего не найдено
+            {/if}
           </p>
         {/each}
+        {#if matching.length > shown.length}
+          <button type="button" class="ghost more" onclick={showMore}>Показать ещё</button>
+        {:else if canLoadMoreForeign}
+          {#if foreignMoreError}
+            <p class="empty" role="alert">{foreignMoreError}</p>
+          {/if}
+          <p class="load-hint" role="status">
+            Загружено чатов аккаунта: {activeDialogs.length}. Остальные чаты можно подгрузить с сервера.
+          </p>
+          <button
+            type="button"
+            class="ghost more"
+            disabled={foreignLoadingMore}
+            onclick={() => void loadMoreForeignDialogs()}
+          >
+            {foreignLoadingMore ? "Загрузка…" : foreignMoreError ? "Повторить загрузку" : "Загрузить ещё чаты"}
+          </button>
+        {/if}
       {/if}
     </div>
     {/if}
@@ -421,14 +552,15 @@
 
   .box {
     position: relative;
-    width: min(392px, 100%);
-    max-height: min(520px, calc(100dvh - 32px));
+    width: min(432px, 100%);
+    max-height: min(640px, calc(100dvh - 32px));
     display: flex;
     flex-direction: column;
     gap: 12px;
     padding: 20px 20px 12px;
     border-radius: var(--radius-sheet, 22px);
-    overflow: hidden;
+    overflow: hidden auto;
+    overscroll-behavior: contain;
   }
 
   .picker-head {
@@ -457,7 +589,7 @@
     width: auto;
     min-width: 0;
     margin: 0;
-    height: 36px;
+    min-height: max(36px, 1.6em);
     padding: 0 12px;
     border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
@@ -489,10 +621,9 @@
 
   .list {
     flex: 1;
-    min-height: 0;
+    min-height: 56px;
     margin: 0 -10px;
     overflow-y: auto;
-    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -513,7 +644,7 @@
     color: var(--text);
     font-weight: 400;
     text-align: left;
-    transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    transition: background var(--dur-ui) var(--ease-ui), border-color var(--dur-ui) var(--ease-ui), box-shadow var(--dur-ui) var(--ease-ui);
     content-visibility: auto;
     contain-intrinsic-size: auto 52px;
   }
@@ -551,7 +682,17 @@
     unicode-bidi: isolate;
   }
 
+  .more { flex: none; align-self: center; }
+  .load-hint {
+    margin: 4px 0 2px;
+    padding: 0 16px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    overflow-wrap: anywhere;
+  }
   .empty {
+    overflow-wrap: anywhere;
     margin: 0;
     padding: 20px 16px;
     text-align: center;
@@ -567,6 +708,7 @@
   }
 
   .acct-chip {
+    min-height: 32px;
     flex: none;
     border: 1px solid rgb(255 255 255 / 12%);
     background: color-mix(in srgb, var(--bg-input) 70%, transparent);
@@ -579,7 +721,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition: background var(--dur-ui) var(--ease-ui), border-color var(--dur-ui) var(--ease-ui), color var(--dur-ui) var(--ease-ui);
   }
 
   .acct-chip:hover {
@@ -617,11 +759,25 @@
     color: var(--text);
   }
 
-  :global(:root[data-reduced-motion="true"]) .row,
-  :global(:root[data-reduced-motion="true"]) .acct-chip {
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"], [data-bg-idle="true"])) .destination-topics {
+      animation: destination-in var(--dur-ui) var(--ease-ui);
+    }
+  }
+  @keyframes destination-in {
+    from { opacity: 0; transform: translateX(5px); }
+    to { opacity: 1; transform: none; }
+  }
+  .row:focus-visible, .acct-chip:focus-visible { outline-offset: -3px; }
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"], [data-bg-idle="true"])) :is(.row, .acct-chip) {
     transition: none;
   }
 
+  @media (max-width: 500px), (max-height: 540px) {
+    .picker { padding: 8px; }
+    .box { padding: 12px 14px; max-height: calc(100dvh - 16px); gap: 8px; }
+    .drop-options { row-gap: 4px; }
+  }
   @media (prefers-reduced-motion: reduce) {
     .row,
     .acct-chip {

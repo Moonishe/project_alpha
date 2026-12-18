@@ -1,0 +1,503 @@
+<script lang="ts">
+  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { api, formatCount, type ProfileGift, type ProfileGiftCollection, type ProfileRarity } from "./ipc";
+  import { pageVisible } from "./viewport.svelte";
+  import { getMotionPolicySnapshot, subscribeMotionPolicy, type MotionPolicySnapshot } from "./liquidGlass/motionPolicy";
+  import { sanitizeDisplayLabel } from "./textSanitize";
+  import Icon from "./Icon.svelte";
+  import GiftPlate from "./GiftPlate.svelte";
+  import GiftAlbumIcon from "./GiftAlbumIcon.svelte";
+  import type { GiftQr } from "./giftQr";
+
+  let { slot, peerId, count, current, oncopy, copied, onprofileqr, onopensender }: {
+    slot: string;
+    peerId: number;
+    count: number;
+    current: () => boolean;
+    oncopy: (value: string, key: string) => void;
+    copied: string | null;
+    onprofileqr?: (art: GiftQr) => void;
+    onopensender?: (id: number) => void;
+  } = $props();
+
+  type Listing = {
+    gifts: ProfileGift[];
+    total: number | null;
+    offset: string | null;
+    loading: boolean;
+    failed: boolean;
+    visited: Set<string>;
+  };
+  const fresh = (): Listing => ({ gifts: [], total: null, offset: "", loading: false, failed: false, visited: new Set() });
+  // Preserve the first page, scroll target and cursor when returning from an album.
+  const listings = new Map<string, Listing>();
+  let list = $state.raw<Listing>(fresh());
+  let albums = $state.raw<ProfileGiftCollection[]>([]);
+  let album = $state<number | null>(null);
+  let byValue = $state(false);
+  let albumsBusy = $state(false);
+  let albumsFailed = $state(false);
+  let albumsLoaded = false;
+  let expanded = $state(false);
+  let selected = $state.raw<ProfileGift | null>(null);
+  let hovered = $state<string | null>(null);
+  let allowMotion = $state(false);
+  let alive = true;
+  let backButton = $state<HTMLButtonElement>();
+  let detailPlate = $state<ReturnType<typeof GiftPlate>>();
+  let gallery = $state<HTMLDivElement>();
+  let section = $state<HTMLElement>();
+  let focusKey = "";
+  let generation = 0;
+  const valid = () => alive && current();
+  const hasMore = $derived(list.gifts.length > 3 || !!list.offset || (list.total ?? count) > 3);
+  const canExpand = $derived(expanded || list.gifts.length > 0 || hasMore);
+  const shown = $derived(expanded ? list.gifts : list.gifts.slice(0, 3));
+  const selectedIndex = $derived(selected ? list.gifts.findIndex(g => g.key === selected?.key) : -1);
+  const endOfPage = $derived(selectedIndex === list.gifts.length - 1);
+  const date = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+  const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+  const name = (gift: ProfileGift) => sanitizeDisplayLabel(gift.title) || "Подарок";
+  const tag = (gift: ProfileGift) => gift.number ? " #" + gift.number : "";
+  const senderName = (gift: ProfileGift) => gift.anonymous ? "" : sanitizeDisplayLabel(gift.sender || "").trim();
+  function senderId(gift: ProfileGift) {
+    const id = gift.senderId;
+    return onopensender && senderName(gift) && id && id !== peerId && Number.isSafeInteger(id) ? id : null;
+  }
+  function openSender(gift: ProfileGift) {
+    const id = senderId(gift);
+    if (id != null && selected === gift && valid()) onopensender?.(id);
+  }
+
+  // The same poster can appear in several albums, the grid and the inspector.
+  // Keep only a small set of local URLs for this mounted profile and coalesce IPC.
+  const artwork = new Map<string, Promise<string | null>>();
+  function loadArtwork(id: string, animation = false) {
+    if (!valid()) return Promise.resolve(null);
+    const key = [slot, peerId, Number(animation), id].join("/");
+    const cached = artwork.get(key);
+    if (cached) return cached;
+    const request = api.profileArtwork(peerId, slot, id, animation).catch(() => null).then(url => {
+      if (!url && artwork.get(key) === request) artwork.delete(key);
+      return valid() ? url : null;
+    });
+    if (artwork.size >= 64) artwork.delete(artwork.keys().next().value!);
+    artwork.set(key, request);
+    return request;
+  }
+
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  function preview(key: string | null) {
+    clearTimeout(hoverTimer);
+    hovered = null;
+    if (key && allowMotion) {
+      hoverTimer = setTimeout(() => {
+        if (valid() && allowMotion && pageVisible()) hovered = key;
+      }, 90);
+    }
+  }
+  const labels = { uncommon: "Необычный", rare: "Редкий", epic: "Эпический", legendary: "Легендарный" };
+  const rarity = (value: ProfileRarity) => typeof value === "string" ? labels[value] :
+    value.permille === 0 ? "< 0,1 %" : number.format(value.permille / 10) + " %";
+
+  onMount(() => {
+    const update = (policy: MotionPolicySnapshot) => {
+      allowMotion = !policy.reducedMotion && !policy.eco && !policy.bgIdle;
+    };
+    update(getMotionPolicySnapshot());
+    return subscribeMotionPolicy(update);
+  });
+  onDestroy(() => { alive = false; clearTimeout(hoverTimer); listings.clear(); artwork.clear(); });
+  $effect(() => {
+    if (pageVisible()) untrack(() => { if (list.offset === "" && !list.failed) void loadPage(); });
+  });
+
+  async function loadPage() {
+    if (!valid() || list.loading || list.offset == null || list.visited.has(list.offset)) return;
+    const from = list.offset;
+    const visit = generation;
+    list = { ...list, loading: true, failed: false };
+    try {
+      const page = await api.profileGifts(peerId, slot, from, album, byValue);
+      if (!valid() || visit !== generation) return;
+      list.visited.add(from);
+      const merged = new Map(list.gifts.map(item => [item.key, item]));
+      for (const item of page.gifts) merged.set(item.key, item);
+      // A later page can repeat the selected gift with updated pin, label or sender.
+      if (selected) selected = merged.get(selected.key) ?? selected;
+      const gifts = [...merged.values()];
+      if (!album && !byValue) gifts.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+      // Remember a public model only after its own album loads. No extra page
+      // requests just to decorate a tab, and an explicit Telegram icon wins.
+      if (album && albums.some(a => a.id === album && !a.icon)) {
+        const first = gifts.find(g => g.artwork);
+        if (first) albums = albums.map(a => a.id === album ? { ...a, icon: first.artwork, animation: first.animation } : a);
+      }
+      const offset = page.nextOffset && !list.visited.has(page.nextOffset) ? page.nextOffset : null;
+      list = { ...list, gifts, offset, loading: false, total: offset ? Math.max(gifts.length, page.total) : gifts.length };
+    } catch {
+      if (valid() && visit === generation) list = { ...list, loading: false, failed: true };
+    }
+  }
+
+  async function loadAlbums() {
+    if (!valid() || albumsBusy || albumsLoaded) return;
+    albumsBusy = true;
+    albumsFailed = false;
+    try {
+      const result = await api.profileGiftCollections(peerId, slot);
+      if (valid()) {
+        albums = result;
+        albumsLoaded = true;
+        albumsFailed = false;
+      }
+    } catch {
+      if (valid()) albumsFailed = true;
+    } finally {
+      if (valid()) albumsBusy = false;
+    }
+  }
+
+  function revealAlbum({ target }: FocusEvent) {
+    if (target instanceof HTMLButtonElement) target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+
+  function changeView(nextAlbum: number | null, nextOrder: boolean) {
+    if (!valid() || (album === nextAlbum && byValue === nextOrder)) return;
+    const key = (id: number | null, order: boolean) => String(id ?? 0) + "/" + Number(order);
+    const old = key(album, byValue);
+    listings.set(old, { ...list, loading: false });
+    // Bound the number of retained album pages, keeping the main gallery hot.
+    if (listings.size > 8) {
+      const oldest = [...listings.keys()].find(k => k !== "0/0");
+      if (oldest) listings.delete(oldest);
+    }
+    generation++;
+    album = nextAlbum;
+    byValue = nextOrder;
+    preview(null);
+    list = listings.get(key(album, byValue)) ?? fresh();
+    if (list.offset === "") void loadPage();
+  }
+
+  async function inspect(item: ProfileGift | null) {
+    if (!valid()) return;
+    if (item) focusKey = item.key;
+    selected = item;
+    preview(null);
+    await tick();
+    if (!valid() || selected?.key !== item?.key) return;
+    if (item) {
+      backButton?.focus({ preventScroll: true });
+      section?.scrollIntoView?.({ block: "nearest" });
+    } else {
+      const index = shown.findIndex(g => g.key === focusKey);
+      gallery?.querySelectorAll("button")[Math.max(index, 0)]?.focus();
+    }
+  }
+  export function closeDetail() {
+    if (!selected || !valid()) return false;
+    // The preview is compact, but inspection can reach the whole collection.
+    // Reveal the actual tile before restoring focus, even after late pin updates.
+    if (!expanded && selectedIndex >= 3) {
+      expanded = true;
+      void loadAlbums();
+    }
+    void inspect(null);
+    return true;
+  }
+  async function step(delta: number) {
+    if (!valid() || !selected) return;
+    if (delta > 0 && endOfPage && list.offset) {
+      if (list.loading) return;
+      const from = selected.key;
+      await loadPage();
+      if (!valid() || selected?.key !== from) return;
+    }
+    const item = list.gifts[selectedIndex + delta];
+    if (!valid() || !item) return;
+    focusKey = item.key;
+    selected = item;
+    // The last/first arrow becomes disabled. Browsers otherwise move focus
+    // to the body and Escape would reach the unrelated conversation.
+    await tick();
+    if (valid() && selected?.key === item.key && document.activeElement === document.body) {
+      backButton?.focus({ preventScroll: true });
+    }
+  }
+  function giftKeys(node: HTMLElement) {
+    function navigate(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !valid()) return;
+      const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+      if (!delta || !(event.target instanceof HTMLButtonElement)) return;
+      if (selected) void step(delta);
+      else if (event.target.closest(".albums, .gallery")) {
+        const next = delta > 0 ? event.target.nextElementSibling : event.target.previousElementSibling;
+        if (next instanceof HTMLButtonElement) next.focus();
+      } else return;
+      event.stopPropagation();
+      event.preventDefault();
+    }
+    node.addEventListener("keydown", navigate);
+    return { destroy: () => node.removeEventListener("keydown", navigate) };
+  }
+  function toggleGallery() {
+    if (!valid()) return;
+    preview(null);
+    expanded = !expanded;
+    if (!expanded) { changeView(null, false); return; }
+    void loadAlbums();
+    if (list.gifts.length <= 3 && list.offset) void loadPage();
+  }
+</script>
+
+{#snippet attribute(title: string, text: string | null, rate: ProfileRarity | null)}
+  {#if text}
+    <div><dt>{title}</dt><dd><bdi>{sanitizeDisplayLabel(text)}</bdi>
+      {#if rate != null}<small class="rarity" data-tier={typeof rate === "string" ? rate : undefined}>{rarity(rate)}</small>{/if}
+    </dd></div>
+  {/if}
+{/snippet}
+
+{#if list.total !== 0 || list.offset || list.failed || expanded}
+  <section class="profile-gifts" data-detail={selected ? "true" : undefined} aria-label="Подарки" bind:this={section} use:giftKeys>
+    {#if selected}
+      {@const item = selected}
+      <div class="detail-head">
+        <button type="button" class="back" aria-label="К подаркам" title="К подаркам" bind:this={backButton} onclick={closeDetail}>
+          <Icon name="chevron-left" size={16} tone="solid" /> <span>К подаркам</span>
+        </button>
+        {#if list.gifts.length > 1 || list.offset}
+          <div class="pager" aria-busy={list.loading}>
+            <button type="button" aria-label="Предыдущий подарок" disabled={selectedIndex <= 0} onclick={() => step(-1)}><Icon name="chevron-left" size={16} tone="solid" /></button>
+            <span>{selectedIndex + 1} / {formatCount(list.total ?? list.gifts.length)}</span>
+            <button type="button" aria-label="Следующий подарок" disabled={endOfPage && !list.offset} onclick={() => step(1)}><Icon name="chevron-right" size={16} tone="solid" /></button>
+          </div>
+        {/if}
+      </div>
+      {#if endOfPage && list.failed}
+        <div class="notice" role="status">Не удалось загрузить подарки <button type="button" onclick={() => step(1)}>Повторить</button></div>
+      {:else if endOfPage && list.loading}
+        <div class="notice" role="status">Загружаем подарки…</div>
+      {/if}
+      <div class="inspect">
+        <div class="gift-summary">
+          {#key item.key}
+            <GiftPlate bind:this={detailPlate} {peerId} {slot} current={valid} {loadArtwork} gift={item} detail play {allowMotion} />
+          {/key}
+          <div class="metadata" aria-live="polite" aria-atomic="true">
+            <h3 dir="auto">{name(item)}</h3>
+            {#if item.number}<span class="collectible"><span>Коллекционный подарок</span> <bdi>#{item.number}</bdi></span>{/if}
+            {#if item.stars}<span class="stars"><Icon name="star" size={14} tone="solid" filled />{item.stars} Stars</span>{/if}
+          </div>
+        </div>
+        <dl>
+          {#if item.anonymous || senderName(item)}
+            <div class="sender"><dt>От кого</dt><dd>
+              {#if item.anonymous}
+                <span>Отправитель скрыт</span>
+              {:else if senderId(item) != null}
+                <button type="button" class="gift-sender" aria-label={"Открыть профиль дарителя " + senderName(item)} onclick={() => openSender(item)}>
+                  <bdi>{senderName(item)}</bdi><Icon name="chevron-right" size={14} tone="solid" />
+                </button>
+              {:else}
+                <bdi>{senderName(item)}</bdi>
+              {/if}
+            </dd></div>
+          {/if}
+          {#if item.date > 0}<div><dt>Получен</dt><dd><time datetime={new Date(item.date * 1000).toISOString()}>{date.format(item.date * 1000)}</time></dd></div>{/if}
+          {@render attribute("Модель", item.model, item.modelRarity)}
+          {@render attribute("Фон", item.backdrop, item.backdropRarity)}
+          {@render attribute("Узор", item.symbol, item.symbolRarity)}
+          {#if item.supply}
+            <div><dt>Тираж</dt><dd>{item.issued ? number.format(item.issued) + " из " : ""}{number.format(item.supply)}</dd></div>
+          {/if}
+        </dl>
+        {#if item.slug && /^[a-zA-Z0-9-]{1,120}$/.test(item.slug)}
+          {@const key = "gift-" + item.key}
+          <div class="gift-actions">
+            {#if onprofileqr && item.number && item.number > 0}
+              <button type="button" class="gift-qr" aria-haspopup="dialog" aria-label="QR-код профиля с подарком" title="QR-код профиля с подарком"
+                onclick={() => { if (valid() && detailPlate) onprofileqr?.(detailPlate.qrArtwork()); }}>
+                <Icon name="command" size={15} tone="solid" /> QR-код
+              </button>
+            {/if}
+            <button type="button" class="copy" aria-label={copied === key ? "Ссылка скопирована" : "Скопировать ссылку"} onclick={() => { if (valid()) oncopy("https://t.me/nft/" + item.slug, key); }}>
+              <Icon name={copied === key ? "check-circle" : "link"} size={15} tone="solid" />
+              {copied === key ? "Ссылка скопирована" : "Скопировать ссылку"}
+            </button>
+          </div>
+        {/if}
+      </div>
+    {:else}
+      <div class="gift-list" class:preview={!expanded && shown.length > 0}>
+        <div class="heading">
+          <h3>Подарки <span>{formatCount(album ? (list.total ?? albums.find(a => a.id === album)?.count ?? 0) : list.total ?? count)}</span></h3>
+          {#if canExpand}
+            <button type="button" aria-expanded={expanded} onclick={toggleGallery} aria-label={expanded ? "Свернуть подарки" : hasMore ? "Все подарки" : "Коллекции подарков"}>
+              {expanded ? "Свернуть" : hasMore ? "Все" : "Коллекции"} <Icon name={expanded ? "chevron-up" : "chevron-down"} size={14} tone="solid" />
+            </button>
+          {/if}
+        </div>
+        {#if expanded}
+          <div class="controls">
+            {#if albums.length}
+              <div class="albums" role="group" aria-label="Коллекции подарков" onfocusin={revealAlbum}>
+                <button type="button" aria-pressed={album === null} onclick={() => changeView(null, byValue)}>Все</button>
+                {#each albums as a (a.id)}
+                  {@const title = sanitizeDisplayLabel(a.title)}
+                  <button type="button" {title} aria-pressed={album === a.id} onclick={() => changeView(a.id, byValue)}>
+                    {#if a.icon}<GiftAlbumIcon item={a} {loadArtwork} current={valid} />{/if}
+                    <bdi>{title}</bdi><span>{formatCount(a.count)}</span>
+                  </button>
+                {/each}
+              </div>
+            {:else if albumsBusy}
+              <div class="albums-status" role="status">Загружаем коллекции…</div>
+            {:else if albumsFailed}
+              <div class="albums-status albums-error" role="alert">
+                <span>Не удалось загрузить коллекции</span>
+                <button type="button" class="albums-retry" onclick={() => void loadAlbums()}>Повторить</button>
+              </div>
+            {/if}
+            <button class="sort" type="button" aria-label="Сортировать по стоимости" aria-pressed={byValue} onclick={() => changeView(album, !byValue)}>
+              <Icon name={byValue ? "star" : "clock"} size={14} tone="solid" />{byValue ? "По стоимости" : "По дате"}
+            </button>
+          </div>
+        {/if}
+        <div class="gallery" bind:this={gallery} class:expanded aria-busy={list.loading}>
+          {#each shown as gift (gift.key)}
+            <button type="button" class="gift-tile" title={name(gift) + tag(gift)}
+              aria-label={name(gift) + tag(gift) + (gift.pinned ? ", закреплён" : "")}
+              onpointerenter={(event) => { if (event.pointerType !== "touch") preview(gift.key); }} onpointerleave={() => preview(null)}
+              onfocus={(event) => { if (event.currentTarget.matches(":focus-visible")) preview(gift.key); }} onblur={() => preview(null)}
+              onclick={() => void inspect(gift)}>
+              <GiftPlate {peerId} {slot} current={valid} {loadArtwork} {gift} {allowMotion} play={hovered === gift.key} />
+            </button>
+          {/each}
+        </div>
+      </div>
+      {#if list.failed}
+        <div class="notice" role="status">Не удалось загрузить подарки <button type="button" onclick={loadPage}>Повторить</button></div>
+      {:else if list.loading}
+        <div class="notice" role="status">Загружаем подарки…</div>
+      {:else if list.offset && expanded}
+        <button type="button" class="more" onclick={loadPage}>Ещё подарки</button>
+      {:else if !list.gifts.length && expanded}
+        <div class="notice" role="status">В коллекции нет доступных подарков</div>
+      {/if}
+    {/if}
+  </section>
+{/if}
+
+<style>
+  .profile-gifts {
+    container-type: inline-size;
+    margin: 0 var(--info-gutter, 12px) 8px;
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 12px);
+    background: color-mix(in srgb, var(--bg-input) 62%, transparent);
+  }
+  button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    cursor: pointer; padding: 0; border: 0; background: none; color: var(--accent);
+    font: inherit; font-size: var(--fs-sm); font-weight: 600; border-radius: 8px;
+    min-height: 30px; min-width: 0; overflow-wrap: anywhere;
+    transition: background-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui);
+  }
+  button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+  button:not(.gift-tile):not(:disabled):hover { background: var(--bg-hover); }
+  button:disabled { opacity: .45; cursor: default; }
+  .heading, .stars, .notice, h3, .controls, .albums, .pager, .detail-head, .gift-actions { display: flex; align-items: center; }
+  .heading, .detail-head { flex-wrap: wrap; justify-content: space-between; gap: 2px 6px; min-height: 30px; }
+  h3 { font-size: var(--fs-md); font-weight: 600; color: var(--text); margin: 0; gap: 5px; min-width: 0; flex-wrap: wrap; overflow-wrap: anywhere; }
+  h3 span, .pager { color: var(--text-dim); font-weight: 500; font-size: var(--fs-sm); }
+  .pager { gap: 2px; font-variant-numeric: tabular-nums; margin-inline-start: auto; }
+  .pager button { width: 30px; }
+  .heading button, .back, .sort { padding: 0 5px; }
+  .controls { gap: 1px 6px; justify-content: space-between; flex-wrap: wrap; margin: 1px 0 5px; }
+  .albums { gap: 4px; overflow-x: auto; padding: 3px; scrollbar-width: thin; max-width: 100%; overscroll-behavior-inline: contain; }
+  .albums button { flex: none; max-width: 95%; padding: 0 9px; border-radius: 999px; color: var(--text-dim); }
+  .albums bdi { white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .albums button > span:last-child { font-size: var(--fs-xs); flex: none; white-space: nowrap; }
+  .albums button[aria-pressed="true"], .copy { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .albums-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: var(--fs-xs); color: var(--text-dim); padding: 2px 3px; min-width: 0; }
+  .albums-error { color: var(--danger, var(--text-dim)); }
+  .albums-retry { min-height: 26px; padding: 0 6px; font-size: var(--fs-xs); }
+  .sort { margin-left: auto; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(88px, 100%), 1fr)); gap: 10px; }
+  .gift-tile {
+    display: block; width: 100%; max-width: 132px; justify-self: center; border-radius: 14px;
+    outline: 1px solid transparent;
+    outline-offset: 2px;
+    transition: transform calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui), outline-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .gift-tile:not(:disabled):hover { transform: translateY(-1px); outline-color: color-mix(in srgb, var(--accent) 54%, transparent); }
+  }
+  .gift-tile:not(:disabled):active { transform: scale(.96); transition-duration: var(--dur-press); }
+  .preview { display: grid; gap: 10px; }
+  .preview .heading { min-width: 0; gap: 8px; }
+  .preview .gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 100%; }
+  .preview .gift-tile { max-width: 120px; }
+  .more { width: 100%; margin-top: 5px; }
+  .gift-summary { display: grid; grid-template-columns: clamp(88px, 32cqi, 132px) minmax(0, 1fr); gap: 14px; align-items: center; margin: 12px 0; }
+  .metadata { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+  .metadata h3 { display: block; font-size: var(--fs-lg); line-height: 1.2; }
+  .stars { gap: 4px; }
+  .notice, .metadata span, dl { color: var(--text-dim); font-size: var(--fs-sm); }
+  .notice { flex-wrap: wrap; justify-content: center; gap: 6px; padding: 6px 0; }
+  dl { margin: 0; padding: 0; }
+  dl div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr); align-items: center; gap: 5px; padding: 5px 0; overflow-wrap: anywhere; }
+  dl .sender { padding-block: 2px; min-height: 32px; }
+  dl div + div { border-top: 1px solid color-mix(in srgb, var(--text-dim) 13%, transparent); }
+  dd { color: var(--text); text-align: right; margin: 0; display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px; }
+  .gift-sender { text-align: right; gap: 2px; padding-left: 5px; max-width: 100%; }
+  .gift-sender bdi { min-width: 0; }
+  .gift-actions { gap: 5px; flex-wrap: wrap; margin-top: 6px; }
+  .gift-actions button { min-height: 34px; padding: 5px 7px; }
+  .gift-qr { flex: 1 1 auto; border: 1px solid var(--contour-edge); }
+  .copy { flex: 2 1 auto; }
+  .rarity { --ink: var(--accent); display: inline-block; border-radius: 6px; padding: 2px 5px; color: var(--ink); background: color-mix(in srgb, var(--ink) 12%, transparent); font-size: var(--fs-xs); font-weight: 600; }
+  .rarity[data-tier="uncommon"] { --ink: color-mix(in srgb, #14b587 64%, var(--text)); }
+  .rarity[data-tier="epic"] { --ink: color-mix(in srgb, #9950ef 52%, var(--text)); }
+  .rarity[data-tier="legendary"] { --ink: color-mix(in srgb, #dc810d 50%, var(--text)); }
+  @container (min-width: 12.5em) and (max-width: 16em) {
+    .preview .gallery { gap: 6px; }
+    .preview .heading h3 { font-size: var(--fs-sm); }
+  }
+  @container (width < 12.5em) {
+    .preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .preview .heading { flex-direction: row; align-items: center; margin: 0; gap: 3px; }
+    .preview .heading button { margin: 0; }
+    .preview .gallery { gap: 5px; }
+  }
+  @container (max-width: 15em) {
+    .gallery.expanded { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+    .pager { gap: 0; }
+    .back { min-width: 30px; }
+    .back span, .collectible > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    dl div { display: flex; flex-wrap: wrap; gap: 1px 7px; }
+    dt { flex: none; }
+    dd { margin-inline-start: auto; min-width: 0; max-width: 100%; }
+    .gift-sender { padding-left: 0; }
+    .gift-summary { gap: 7px; }
+    .metadata h3 { font-size: var(--fs-md); }
+  }
+  @container (max-width: 10.5em) {
+    .gift-summary { grid-template-columns: 48px minmax(0, 1fr); gap: 5px; }
+    .metadata h3 { font-size: var(--fs-sm); }
+    dl div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
+    dt { font-size: var(--fs-xs); }
+    dd { margin-inline-start: 0; justify-content: flex-start; text-align: left; }
+    .gift-sender { text-align: left; }
+    .preview .heading { justify-content: space-between; }
+    .preview .heading button { padding-inline: 1px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .gift-tile, .gift-tile:is(:hover, :focus-visible, :active) { transition: none; transform: none; }
+  }
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .gift-tile { transition: none; transform: none; }
+</style>

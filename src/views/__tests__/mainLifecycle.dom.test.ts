@@ -9,11 +9,14 @@ vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.1.0" }));
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import Main from "../Main.svelte";
-import { makeDialog } from "../../lib/test-setup/fixtures";
+import { makeDialog, makeMessage, makePeer, makeSettings } from "../../lib/test-setup/fixtures";
 import { settle } from "../../lib/test-setup/chat";
 import { callsOf, deferredInvoke, stubCommand, type MockChannel } from "../../lib/test-setup/tauri";
 import { forgetMediaUrls, type AccountInfo, type UiEventEnvelope, api } from "../../lib/ipc";
 import * as dialogBatch from "../../lib/dialogBatch";
+import * as dialogUpdates from "../../lib/dialogUpdates";
+import { settings } from "../../lib/settings.svelte";
+import * as sound from "../../lib/notifySound";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
@@ -49,7 +52,640 @@ afterEach(() => {
   cleanup();
 });
 
+it("uses an outbox confirmation in the closed chat preview without replaying stale rows", async () => {
+  mountMain();
+  await settle();
+  const channel = eventChannel();
+  const ack = (id: number, text: string, account = "42"): UiEventEnvelope => ({
+    account, event: { type: "outgoingQueue", peerId: 7, topicId: null,
+      messages: [makeMessage(id, { peerId: 7, outgoing: true, text })] },
+  });
+  emit(channel, [ack(120, "delivered offline")]);
+  const preview = () => document.querySelector(".dialog")?.textContent;
+  expect(preview()).toContain("delivered offline");
+  emit(channel, [ack(119, "old"), ack(120, "duplicate"), ack(121, "other account", "99")]);
+  expect(preview()).toContain("delivered offline");
+  emit(channel, [
+    { account: "42", event: { type: "deleted", peerId: null, ids: [121] } }, ack(121, "late deletion"),
+  ]);
+  expect(preview()).toContain("delivered offline");
+  emit(channel, [
+    { account: "42", event: { type: "edited", message: makeMessage(122, {
+      peerId: 7, text: "new revision", outgoing: true, edited: true,
+    }) } }, ack(122, "before edit"),
+  ]);
+  expect(preview()).toContain("new revision");
+});
+
+describe("live dialog previews", () => {
+  const message = (id: number, peerId = 7, text = "received"): UiEventEnvelope => ({
+    account: "42", event: { type: "message", message: makeMessage(id, { peerId, text }), peer: makePeer() },
+  });
+  const edit = (id: number, text: string): UiEventEnvelope => ({
+    account: "42", event: { type: "edited", message: makeMessage(id, { peerId: 7, text, edited: true }) },
+  });
+  const remove = (ids: number[], peerId: number | null = null): UiEventEnvelope => ({
+    account: "42", event: { type: "deleted", peerId, ids },
+  });
+  const preview = () => document.querySelector("button.dialog .preview")?.textContent?.trim();
+  const unread = () => document.querySelector("button.dialog .unread")?.textContent?.trim();
+
+  it("holds a masked chat editor without losing its draft or keyboard focus", async () => {
+    const old = settings.streamerMode;
+    try {
+      mountMain();
+      await settle();
+      document.querySelector<HTMLElement>("button.dialog")!.click();
+      await settle(20);
+      const input = document.querySelector<HTMLTextAreaElement>("footer textarea")!;
+      await fireEvent.input(input, { target: { value: "secret" } });
+      input.focus();
+      await fireEvent.keyDown(input, { ctrlKey: true, key: "k", code: "KeyK" });
+      await settle(20);
+      const link = document.querySelector<HTMLInputElement>(".chat-overlays-portal .link-modal input")!;
+      expect(link).toBeTruthy();
+      await fireEvent.input(link, { target: { value: "private caption" } });
+      link.focus();
+      const historyKey = () => window.dispatchEvent(new MouseEvent("mouseup", { button: 3, cancelable: true }));
+      expect.soft(historyKey()).toBe(false);
+      settings.streamerMode = true;
+      await settle(20);
+      const cover = document.querySelector<HTMLElement>(".masked-modal")!;
+      expect.soft(cover).toBeTruthy();
+      expect.soft(!!cover && document.activeElement === cover).toBe(true);
+      expect.soft(document.querySelector(".layout")?.hasAttribute("inert")).toBe(true);
+      await fireEvent.keyDown(window, { key: "Tab" });
+      expect.soft(cover?.contains(document.activeElement)).toBe(true);
+      await fireEvent.keyDown(window, { key: "Escape" });
+      await settle();
+      expect.soft(historyKey()).toBe(false);
+      expect.soft(link.isConnected).toBe(true);
+      expect.soft(settings.streamerMode).toBe(true);
+      settings.streamerMode = false;
+      await settle(20);
+      expect.soft(document.querySelector(".masked-modal")).toBeNull();
+      expect.soft(document.activeElement === link).toBe(true);
+      expect.soft(document.querySelector(".layout")?.hasAttribute("inert")).toBe(false);
+      expect.soft(document.querySelector<HTMLInputElement>(".link-modal input")?.value).toBe("private caption");
+      expect(input.value).toBe("secret");
+    } finally {
+      settings.streamerMode = old;
+    }
+  });
+
+  it("offers navigation without destructive actions in a masked list", async () => {
+    const { closeMenu, contextMenu } = await import("../../lib/menu.svelte");
+    const old = settings.streamerMode;
+    try {
+      mountMain();
+      await settle();
+      const dialog = document.querySelector<HTMLElement>("button.dialog")!;
+      await fireEvent.contextMenu(dialog);
+      expect(contextMenu.items.some(item => item.danger)).toBe(true);
+      settings.streamerMode = true;
+      await settle();
+      expect(contextMenu.items).toHaveLength(0);
+      await fireEvent.contextMenu(dialog);
+      expect(contextMenu.items[0]?.label).toBe("Открыть");
+      expect(contextMenu.items.some(item => item.danger || item.label.startsWith("Очистить"))).toBe(false);
+    } finally {
+      closeMenu();
+      settings.streamerMode = old;
+    }
+  });
+
+  it.each(["mask", "ime", "repeat"])("ignores invalid composer key events (%s)", async (kind) => {
+    const old = settings.streamerMode;
+    try {
+      mountMain();
+      await settle();
+      document.querySelector<HTMLElement>("button.dialog")!.click();
+      await settle(20);
+      const input = document.querySelector<HTMLTextAreaElement>("footer textarea")!;
+      await fireEvent.input(input, { target: { value: "secret" } });
+      input.setSelectionRange(0, 6);
+      settings.streamerMode = kind === "mask";
+      await settle();
+      const flags = { repeat: kind === "repeat", keyCode: kind === "ime" ? 229 : 0 };
+      await fireEvent.keyDown(input, { ...flags, key: "b", code: "KeyB", ctrlKey: true });
+      await settle();
+      expect.soft(input.value).toBe("secret");
+      const enter = new KeyboardEvent("keydown", { ...flags, key: "Enter", bubbles: true, cancelable: true });
+      input.dispatchEvent(enter);
+      await settle(20);
+      if (kind === "ime") expect.soft(enter.defaultPrevented).toBe(false);
+      expect.soft(callsOf("submit_outgoing")).toHaveLength(0);
+      expect.soft(callsOf("send_message")).toHaveLength(0);
+      expect(input.value).toBe("secret");
+    } finally {
+      settings.streamerMode = old;
+    }
+  });
+
+  it("keeps a masked delivery unread, hides identities and restores the same draft", async () => {
+    const old = settings.streamerMode;
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      settings.streamerMode = false;
+      stubCommand("cached_history", [makeMessage(20)]);
+      stubCommand("history", [makeMessage(20)]);
+      stubCommand("mark_read", () => undefined);
+      mountMain();
+      await settle();
+      document.querySelector<HTMLElement>("button.dialog")!.click();
+      await settle(20);
+      const composer = document.querySelector<HTMLTextAreaElement>("footer textarea")!;
+      await fireEvent.input(composer, { target: { value: "private draft" } });
+      expect(document.querySelector(".peer .title")?.textContent).toContain("Alice");
+      const reads = callsOf("mark_read").length;
+      settings.streamerMode = true;
+      emit(eventChannel(), [message(21, 7, "private words")]);
+      await settle(20);
+      expect.soft(callsOf("mark_read")).toHaveLength(reads);
+      expect.soft(unread()).toBe("1");
+      expect.soft(document.querySelector(".dialog .body")?.textContent).not.toMatch(/Alice|private words/);
+      expect.soft(document.querySelector(".peer .names")?.outerHTML).not.toContain("Alice");
+      expect.soft(document.querySelector(".peer .title")?.textContent).toBe(document.querySelector(".dialog .title")?.textContent);
+      expect.soft(document.querySelector(".messages")?.closest("[inert]")).toBeTruthy();
+      expect.soft(composer.closest("[inert]")).toBeTruthy();
+      expect.soft(document.querySelector(".avatar img, .avatar>span")).toBeNull();
+      settings.streamerMode = false;
+      await settle(20);
+      expect(callsOf("mark_read")).toHaveLength(reads + 1);
+      expect(preview()).toContain("private words");
+      expect(document.querySelector(".peer .title")?.textContent).toContain("Alice");
+      expect(composer.closest("[inert]")).toBeNull();
+      expect(composer.value).toBe("private draft");
+    } finally {
+      settings.streamerMode = old;
+      focus.mockRestore();
+    }
+  });
+
+  it("merges legacy and later spoiler flags before dispatching keyword notifications", async () => {
+    const { pluginEngine } = await import("../../lib/plugins/engine.svelte");
+    const { keywordRadarEnabled, keywordRadarWords, streamerMode } = settings;
+    const hooks = vi.spyOn(pluginEngine, "hasNotificationHooks", "get").mockReturnValue(true);
+    const run = vi.spyOn(pluginEngine, "runNotification").mockResolvedValue({});
+    const snapshot = makeSettings({
+      accountPrivacy: { "42": { ...makeSettings(), spoilerChatIds: [9] } },
+      spoilerChatsBySlot: { "42": [7, 9], "99": [11] },
+    });
+    try {
+      stubCommand("get_settings", snapshot);
+      mountMain();
+      await settle();
+      settings.keywordRadarEnabled = true;
+      settings.keywordRadarWords = "private";
+      settings.streamerMode = false;
+      const incoming = (peerId: number): UiEventEnvelope => ({ account: "42", event: {
+        type: "message", peer: makePeer(),
+        message: makeMessage(peerId + 9, { text: "private notice", peerId, date: Math.floor(Date.now() / 1000) }),
+      } });
+      emit(eventChannel(), [incoming(7), incoming(9), incoming(11)]);
+      await settle();
+      expect(run.mock.calls.map(([n]) => [n.peerId, n.body])).toEqual([
+        [7, "Новое сообщение"], [9, "Новое сообщение"], [11, "private notice"],
+      ]);
+      expect(snapshot.accountPrivacy?.["42"].spoilerChatIds).toEqual([9]);
+    } finally {
+      Object.assign(settings, { keywordRadarEnabled, keywordRadarWords, streamerMode });
+      run.mockRestore();
+      hooks.mockRestore();
+    }
+  });
+
+  it.each(["active", "pending", "failed"])("suppresses private keyword notifications when streamer mode is %s", async (phase) => {
+    const { pluginEngine } = await import("../../lib/plugins/engine.svelte");
+    const { toastState } = await import("../../lib/notify.svelte");
+    const { customNotifySound, streamerMode, keywordRadarEnabled, keywordRadarWords } = settings;
+    const play = vi.spyOn(sound, "playCustomNotifySound").mockImplementation(() => {});
+    const hooks = vi.spyOn(pluginEngine, "hasNotificationHooks", "get").mockReturnValue(phase !== "active");
+    let respond!: () => void;
+    const run = vi.spyOn(pluginEngine, "runNotification").mockImplementation(() => new Promise((resolve, reject) => {
+      respond = () => phase === "failed" ? reject(new Error("offline")) : resolve({ title: "private reply" });
+    }));
+    try {
+      mountMain();
+      await settle();
+      settings.customNotifySound = "chime";
+      settings.keywordRadarEnabled = true;
+      settings.keywordRadarWords = "private";
+      settings.streamerMode = phase === "active";
+      const initialToast = toastState.seq;
+      const urgent: UiEventEnvelope = { account: "42", event: { type: "message", peer: makePeer(),
+        message: makeMessage(751, { text: "private notice", peerId: 7, date: Math.floor(Date.now() / 1000) }) } };
+      emit(eventChannel(), [urgent]);
+      if (phase !== "active") {
+        expect(run).toHaveBeenCalledTimes(1);
+        settings.streamerMode = true;
+        respond();
+      }
+      await settle(20);
+      expect.soft(play).toHaveBeenCalledTimes(phase === "active" ? 0 : 1);
+      expect.soft(toastState.seq).toBe(initialToast);
+      expect(callsOf("show_local_notification")).toHaveLength(0);
+      expect(unread()).toBe("1");
+    } finally {
+      Object.assign(settings, { customNotifySound, streamerMode, keywordRadarEnabled, keywordRadarWords });
+      play.mockRestore();
+      hooks.mockRestore();
+      run.mockRestore();
+    }
+  });
+
+  it("reserves Ctrl+Shift+P for the screen mask and applies the spoiler shortcut in the composer", async () => {
+    mountMain();
+    await settle();
+    document.querySelector<HTMLElement>("button.dialog")!.click();
+    await settle(20);
+    const input = document.querySelector<HTMLTextAreaElement>("footer textarea")!;
+    await fireEvent.input(input, { target: { value: "word" } });
+    input.setSelectionRange(0, 4);
+    await fireEvent.keyDown(input, { key: "Р", code: "KeyH", ctrlKey: true, shiftKey: true });
+    await settle();
+    expect(input.value).toBe("||word||");
+    expect(document.documentElement.dataset.streamerMode).toBeUndefined();
+  });
+
+  it("plays a single sound per delivery across overlapping batches", async () => {
+    const old = settings.customNotifySound;
+    const play = vi.spyOn(sound, "playCustomNotifySound").mockImplementation(() => {});
+    try {
+      mountMain();
+      await settle();
+      settings.customNotifySound = "chime";
+      const current = (id: number): UiEventEnvelope => ({
+        account: "42", event: { type: "message", peer: makePeer(),
+          message: makeMessage(id, { peerId: 7, date: Math.floor(Date.now() / 1000) }) },
+      });
+      emit(eventChannel(), [current(541), current(541), current(542)]);
+      emit(eventChannel(), [current(541), current(542)]);
+      expect(unread()).toBe("2");
+      expect(play).toHaveBeenCalledTimes(2);
+    } finally {
+      settings.customNotifySound = old;
+      play.mockRestore();
+    }
+  });
+
+  it.each([false, true])("deduplicates a short update before its peer details arrive (muted %s)", async (muted) => {
+    const previous = settings.customNotifySound;
+    const play = vi.spyOn(sound, "playCustomNotifySound").mockImplementation(() => {});
+    try {
+      mountMain();
+      await settle();
+      const initialPages = callsOf("load_dialogs").length;
+      settings.customNotifySound = "chime";
+      const arrival = (title: string): UiEventEnvelope => ({
+        account: "42", event: { type: "message", peer: makePeer({ title }), muted,
+          message: makeMessage(543, { peerId: 17, date: Math.floor(Date.now() / 1000) }) },
+      });
+      emit(eventChannel(), [arrival(""), arrival("")]);
+      emit(eventChannel(), [arrival("")]);
+      await settle();
+      emit(eventChannel(), [arrival("New chat"), arrival("New chat")]);
+      expect(document.querySelector("button.dialog")?.textContent).toContain("New chat");
+      expect(unread()).toBe("1");
+      expect.soft(play).toHaveBeenCalledTimes(muted ? 0 : 1);
+      expect(callsOf("load_dialogs")).toHaveLength(initialPages + 1);
+    } finally {
+      settings.customNotifySound = previous;
+      play.mockRestore();
+    }
+  });
+
+  it("keeps the next dialog's delivery when events arrive before the keyed pane switches", async () => {
+    stubCommand("cached_history", []);
+    stubCommand("history", []);
+    stubCommand("mark_read", () => undefined);
+    mountMain();
+    await settle();
+    const [first, second] = [...document.querySelectorAll<HTMLButtonElement>("button.dialog")];
+    first.click();
+    await settle(20);
+    const reads = callsOf("mark_read").length;
+    second.click();
+    emit(eventChannel(), [message(36, 7, "old pane"), message(37, 9, "new pane"), message(37, 9, "new pane")]);
+    await settle(20);
+    const rendered = document.querySelectorAll(".message[data-key='37']");
+    expect(rendered).toHaveLength(1);
+    expect(rendered[0].textContent).toContain("new pane");
+    expect(document.querySelector(".message[data-key='36']")).toBeNull();
+    const readPeers = callsOf("mark_read").slice(reads).map((c) => (c.args[0] as { peerId: number }).peerId);
+    expect(readPeers).not.toContain(7);
+  });
+
+  it("defers reads when the drawer opens before its DOM is attached", async () => {
+    stubCommand("cached_history", [makeMessage(20)]);
+    stubCommand("history", [makeMessage(20)]);
+    stubCommand("mark_read", () => undefined);
+    mountMain();
+    await settle();
+    document.querySelector<HTMLElement>("button.dialog")!.click();
+    await settle(20);
+    const reads = callsOf("mark_read").length;
+    const menu = screen.getByRole("button", { name: "Меню" });
+    menu.click();
+    emit(eventChannel(), [message(21)]);
+    await settle();
+    expect(document.querySelector('.drawer[role="dialog"]')).toBeTruthy();
+    expect(callsOf("mark_read").length).toBe(reads);
+    expect(unread()).toBe("1");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await vi.advanceTimersByTimeAsync(500);
+    await settle();
+    expect(callsOf("mark_read").length).toBe(reads + 1);
+  });
+
+  it("counts arrivals while the focused chat is still covered by the drawer", async () => {
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      stubCommand("cached_history", () => [makeMessage(20)]);
+      stubCommand("history", () => [makeMessage(20)]);
+      stubCommand("mark_read", () => undefined);
+      mountMain();
+      await settle();
+      document.querySelector<HTMLElement>("button.dialog")!.click();
+      await settle(20);
+      expect(document.querySelector(".message[data-key]")).toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
+      await settle();
+      expect(document.querySelector('.drawer[role="dialog"]')).toBeTruthy();
+      const reads = callsOf("mark_read").length;
+      emit(eventChannel(), [message(21), message(22), message(22)]);
+      await settle();
+      expect(unread()).toBe("2");
+      expect(callsOf("mark_read").length).toBe(reads);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it("keeps the unread badge for arrivals above the bottom of a focused history", async () => {
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      const history = Array.from({ length: 60 }, (_, index) => makeMessage(index + 1));
+      stubCommand("cached_history", () => history);
+      stubCommand("history", () => history);
+      stubCommand("mark_read", () => undefined);
+      mountMain();
+      await settle();
+      document.querySelector<HTMLElement>("button.dialog")!.click();
+      await settle(20);
+      const pane = document.querySelector<HTMLElement>(".messages")!;
+      await vi.advanceTimersByTimeAsync(64);
+      Object.defineProperties(pane, {
+        scrollHeight: { configurable: true, value: 2200 },
+        clientHeight: { configurable: true, value: 500 },
+        scrollTop: { configurable: true, writable: true, value: 650 },
+      });
+      await fireEvent.scroll(pane);
+      await vi.advanceTimersByTimeAsync(40);
+      await settle();
+      expect(pane.scrollTop).toBe(650);
+      emit(eventChannel(), [message(61), message(62)]);
+      await settle();
+      expect(unread()).toBe("2");
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it("refreshes only the edited head and keeps its unread counter and position", async () => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    emit(channel, [message(100), message(101), edit(101, "accurate"), edit(100, "older")]);
+    expect(preview()).toBe("accurate");
+    expect(unread()).toBe("2");
+    emit(channel, [message(102, 9, "latest"), edit(101, "updated again")]);
+    expect(preview()).toBe("latest");
+    expect(document.querySelectorAll("button.dialog .preview")[1].textContent).toContain("updated again");
+  });
+
+  it("removes a deleted preview immediately and restores just its live predecessor from SQLite", async () => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    const previous = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(channel, [message(122, 7, "sensitive"), remove([121]), remove([122, 122]), edit(122, "late")]);
+    expect(preview()).not.toContain("sensitive");
+    expect(preview()).not.toContain("late");
+    expect(callsOf("cached_dialogs").slice(1).map((x) => x.args[0])).toEqual([{ slot: "42", peerIds: [7] }]);
+    previous.resolve([makeDialog({ id: 7, lastText: "previous", lastId: 119, lastDate: 1600000000 })]);
+    await settle();
+    expect(preview()).toBe("previous");
+    expect(unread()).toBeUndefined();
+    expect(callsOf("load_dialogs")).toHaveLength(1);
+  });
+
+  it("moves a restored preview below more recent dialogs", async () => {
+    mountMain();
+    await settle();
+    const previous = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(eventChannel(), [message(120, 9, "newer"), message(122), remove([122], 7)]);
+    previous.resolve([makeDialog({ id: 7, lastId: 119, lastText: "older", lastDate: 1700000119 })]);
+    await settle();
+    expect(Array.from(document.querySelectorAll("button.dialog .preview"), e => e.textContent?.trim()))
+      .toEqual(["newer", "older"]);
+  });
+
+  it.each(["cache", "network"])("keeps a read receipt before the first %s row arrives", async (source) => {
+    const cache = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    const page = deferredInvoke("load_dialogs");
+    mountMain();
+    if (source === "network") cache.resolve([]);
+    await settle();
+    emit(eventChannel(), [remove([122], 7),
+      { account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 0 } }]);
+    const dialogs = [makeDialog({ id: 7, title: "Alice", lastId: 122, lastText: "removed", unread: 1, unreadMark: true })];
+    if (source === "cache") cache.resolve(dialogs);
+    else page.resolve({ dialogs, done: true, start: 0, resync_id: 1 });
+    await settle();
+    expect(document.querySelector("button.dialog")?.textContent).toContain("Alice");
+    expect(preview()).not.toContain("removed");
+    expect(unread()).toBeUndefined();
+    if (source === "cache") {
+      page.resolve({ dialogs, done: true, start: 0, resync_id: 1 });
+      await settle();
+      expect(preview()).not.toContain("removed");
+      expect(unread()).toBeUndefined();
+    }
+  });
+
+  it("applies the latest pending read only once, before counting a new arrival", async () => {
+    const cache = deferredInvoke("cached_dialogs");
+    const page = deferredInvoke("load_dialogs");
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    emit(channel, [
+      { account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 0 } },
+      { account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 2 } },
+      { account: "99", event: { type: "readInbox", peerId: 7, stillUnread: 8 } },
+      message(123, 7, "latest"),
+    ]);
+    cache.resolve([]);
+    await settle();
+    expect(unread()).toBe("3");
+    emit(channel, [{ account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 1 } }]);
+    page.resolve({ dialogs: [makeDialog({ id: 7, unread: 9, lastId: 122 })], done: true, start: 0, resync_id: 1 });
+    await settle();
+    expect(preview()).toBe("latest");
+    expect(unread()).toBe("1");
+  });
+
+  it("restarts a resync when the page can no longer retain every deletion", async () => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    const page = deferredInvoke("load_dialogs");
+    emit(channel, [{ account: "42", event: { type: "resyncRequired" } }]);
+    const retry = deferredInvoke("load_dialogs");
+    emit(channel, [remove([122], 7), remove(Array.from({ length: 5000 }, (_, i) => i + 200), 9)]);
+    page.resolve({ dialogs: [makeDialog({ lastId: 122, lastText: "removed" })], done: true, start: 0, resync_id: 2 });
+    await settle();
+    expect(preview()).not.toContain("removed");
+    expect(callsOf("load_dialogs")).toHaveLength(3);
+    retry.resolve({ dialogs: [makeDialog({ lastId: 124, lastText: "fresh" })], done: true, start: 0, resync_id: 3 });
+    await settle();
+    expect(preview()).toBe("fresh");
+  });
+
+  it.each(["before", "during"])("does not resurrect a head received %s a delayed page after tombstone eviction", async (arrival) => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    emit(channel, arrival === "before" ? [message(122)] : [message(119, 7, "previous"),
+      { account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 0 } }]);
+    const page = deferredInvoke("load_dialogs");
+    emit(channel, [{ account: "42", event: { type: "resyncRequired" } }]);
+    if (arrival === "during") emit(channel, [message(122)]);
+    const previous = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(channel, [remove([122], 7), remove(Array.from({ length: 501 }, (_, i) => i + 200), 9)]);
+    previous.resolve([makeDialog({ id: 7, lastId: 119, lastText: "previous", lastDate: 1700000119 })]);
+    await settle();
+    expect(preview()).toBe("previous");
+    page.resolve({ dialogs: [makeDialog({ id: 7, lastId: 122, lastText: "removed", lastDate: 1700000122, unread: 1 })],
+      done: true, start: 0, resync_id: 2 });
+    await settle();
+    expect(preview()).toBe("previous");
+    expect(unread()).toBeUndefined();
+  });
+
+  it.each([null, 7])("refreshes a predecessor deleted during the cache lookup (peer %s)", async (peerId) => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    const first = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(channel, [message(122), remove([122], 7)]);
+    const second = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(channel, [remove([121], peerId)]);
+    first.resolve([makeDialog({ id: 7, lastId: 121, lastText: "also deleted" })]);
+    await settle();
+    expect(preview()).not.toContain("also deleted");
+    expect(callsOf("cached_dialogs")).toHaveLength(3);
+    second.resolve([makeDialog({ id: 7, lastId: 119, lastText: "new predecessor", lastDate: 1700000119 })]);
+    await settle();
+    expect(preview()).toBe("new predecessor");
+  });
+
+  it("reconciles the unread count even after deleting the only message", async () => {
+    mountMain();
+    await settle();
+    const previous = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(eventChannel(), [message(122), remove([122], 7)]);
+    previous.resolve([makeDialog({ id: 7, unread: 0 })]);
+    await settle();
+    expect(unread()).toBeUndefined();
+  });
+
+  it("keeps a read receipt delivered after deleting the head", async () => {
+    mountMain();
+    await settle();
+    const previous = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(eventChannel(), [message(121), message(122), remove([122], 7),
+      { account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 0 } }]);
+    previous.resolve([makeDialog({ id: 7, lastId: 121, lastText: "older", unread: 1 })]);
+    await settle();
+    expect(unread()).toBeUndefined();
+    expect(preview()).toBe("older");
+  });
+
+  it("never restores a deleted preview over a new arrival or a channel using the same id", async () => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    const group = -1000000000050;
+    const previous = deferredInvoke<ReturnType<typeof makeDialog>[]>("cached_dialogs");
+    emit(channel, [message(122, group, "channel"), message(122, 7, "deleted"), remove([122])]);
+    expect(callsOf("cached_dialogs").at(-1)?.args[0]).toEqual({ slot: "42", peerIds: [7] });
+    emit(channel, [message(124, 7, "newest")]);
+    previous.resolve([makeDialog({ id: 7, lastText: "previous", lastId: 120 })]);
+    await settle();
+    expect(preview()).toBe("newest");
+    expect(document.body.textContent).toContain("channel");
+  });
+
+  it("keeps an edit and a read receipt while a stale resync page is in flight", async () => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    emit(channel, [message(90)]);
+    const response = deferredInvoke("load_dialogs");
+    emit(channel, [{ account: "42", event: { type: "resyncRequired" } }]);
+    emit(channel, [edit(90, "live edit"), { account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 0 } }]);
+    response.resolve({ dialogs: [makeDialog({ id: 7, lastId: 90, lastText: "stale", unread: 1, lastDate: 1700000090 })],
+      done: true, start: 0, resync_id: 2 });
+    await settle();
+    expect(preview()).toBe("live edit");
+    expect(unread()).toBeUndefined();
+  });
+
+  it.each([true, false])("archives a new dialog once with mute event first = %s", async (first) => {
+    const { settings } = await import("../../lib/settings.svelte");
+    const old = { autoArchiveEnabled: settings.autoArchiveEnabled, autoArchiveMuted: settings.autoArchiveMuted,
+      autoArchiveInactive: settings.autoArchiveInactive, autoArchiveSkipUnread: settings.autoArchiveSkipUnread };
+    try {
+      Object.assign(settings, { autoArchiveEnabled: true, autoArchiveMuted: true,
+        autoArchiveInactive: false, autoArchiveSkipUnread: false });
+      stubCommand("archive_dialog", undefined);
+      mountMain();
+      await settle();
+      const mute: UiEventEnvelope = { account: "42", event: { type: "dialogMuted", peerId: 17, muted: true } };
+      const messages = [message(130, 17), message(131, 17), message(132, 17)];
+      emit(eventChannel(), first ? [mute, ...messages] : [...messages, mute]);
+      await settle();
+      expect(callsOf("archive_dialog").map((x) => x.args[0])).toEqual([{ slot: "42", peerId: 17, archived: true }]);
+    } finally { Object.assign(settings, old); }
+  });
+});
+
 describe("Main presence events", () => {
+  it("keeps the tray and archive current across presence-only and mixed batches", async () => {
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    const online = { type: "presence", peerId: 7, presence: { kind: "online", at: 500 } } as const;
+    const offline = { ...online, presence: { kind: "offline", at: 510 } } as const;
+    const send = (...events: UiEventEnvelope["event"][]) => emit(channel, events.map(event => ({ account: "42", event })));
+    const unread = () => callsOf("set_unread").at(-1)?.args[0];
+    send(online, { type: "readInbox", peerId: 7, stillUnread: 3 });
+    await settle();
+    expect(unread()).toEqual({ unread: 3, expectedSlot: "42" });
+    send(offline);
+    send({ type: "dialogArchived", peerId: 7, archived: true }, online);
+    await settle();
+    expect(unread()).toEqual({ unread: 0, expectedSlot: "42" });
+    expect(document.querySelector('[aria-label="Архив (1)"]')).not.toBeNull();
+    send(offline);
+    send({ type: "dialogArchived", peerId: 7, archived: false });
+    await settle();
+    expect(unread()).toEqual({ unread: 3, expectedSlot: "42" });
+    expect(document.querySelector('[aria-label="Архив (1)"]')).toBeNull();
+  });
+
   it("applies presence to a listed chat and ignores an unknown peer", async () => {
     const view = mountMain();
     await settle();
@@ -240,7 +876,7 @@ describe("Main after unmount", () => {
 
     const patchSpy = vi.spyOn(dialogBatch, "patchIn");
     const liftSpy = vi.spyOn(dialogBatch, "liftIn");
-    const reduceSpy = vi.spyOn(Array.prototype, "reduce");
+    const summarySpy = vi.spyOn(dialogUpdates, "summarizeDialogs");
     try {
       // No-op batch: identical presence, identical unread, stale readOutbox, unknown peer, typing, foreign account.
       emit(channel, [
@@ -253,16 +889,21 @@ describe("Main after unmount", () => {
       ]);
       expect(patchSpy).not.toHaveBeenCalled();
       expect(liftSpy).not.toHaveBeenCalled();
-      expect(reduceSpy).not.toHaveBeenCalled();
+      expect(summarySpy).not.toHaveBeenCalled();
+
+      emit(channel, [{ account: "42", event: { type: "presence", peerId: 7, presence: { kind: "offline", at } } }]);
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+      expect(summarySpy).not.toHaveBeenCalled();
+      patchSpy.mockClear();
 
       // Mutating event: changing unread triggers a single copy + dialogs reference update.
       emit(channel, [{ account: "42", event: { type: "readInbox", peerId: 7, stillUnread: 0 } }]);
       expect(patchSpy).toHaveBeenCalledTimes(1);
-      expect(reduceSpy).toHaveBeenCalled();
+      expect(summarySpy).toHaveBeenCalledTimes(1);
     } finally {
       patchSpy.mockRestore();
       liftSpy.mockRestore();
-      reduceSpy.mockRestore();
+      summarySpy.mockRestore();
       view.unmount();
     }
   });
@@ -383,7 +1024,7 @@ describe("Main drawer & cleaner", () => {
       makeDialog({ id: 1000 + i, title: `Chat ${i + 1}` }),
     );
     const next50 = Array.from({ length: 50 }, (_, i) =>
-      makeDialog({ id: 2000 + i, title: `Chat ${251 + i}` }),
+      makeDialog({ id: 2000 + i, title: `Chat ${251 + i}`, unread: i === 0 ? 1 : i === 1 ? 3 : 0, lastId: 122 }),
     );
     stubCommand("cached_dialogs", (args: unknown) => {
       const payload = (args as [{ offset?: number }] | undefined)?.[0];
@@ -421,13 +1062,26 @@ describe("Main drawer & cleaner", () => {
     try {
       await settle();
 
+      emit(eventChannel(), [
+        { account: "42", event: { type: "deleted", peerId: 2000, ids: [122] } },
+        { account: "42", event: { type: "readInbox", peerId: 2000, stillUnread: 0 } },
+      ]);
       const viewport = document.querySelector<HTMLElement>(".list .viewport") ?? document.querySelector<HTMLElement>(".viewport");
       expect(viewport).not.toBeNull();
+      // A resize should fill the viewport even before the next animation frame.
+      Object.defineProperty(viewport!, "clientHeight", { value: 0, configurable: true });
+      for (const cb of roCallbacks) {
+        cb([{ target: viewport! } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+      }
+      flushSync();
+      expect(viewport!.querySelectorAll("button.dialog")).toHaveLength(4);
       Object.defineProperty(viewport!, "clientHeight", { value: 600, configurable: true });
       Object.defineProperty(viewport!, "scrollTop", { value: 15000, configurable: true });
       for (const cb of roCallbacks) {
         cb([{ target: viewport! } as unknown as ResizeObserverEntry], {} as ResizeObserver);
       }
+      flushSync();
+      expect(viewport!.querySelectorAll("button.dialog").length).toBeGreaterThan(4);
       viewport!.dispatchEvent(new Event("scroll"));
       await vi.advanceTimersByTimeAsync(150);
       await settle();
@@ -437,9 +1091,77 @@ describe("Main drawer & cleaner", () => {
       );
       expect(cachedCalls[0]).toMatchObject({ offset: 0, limit: 250 });
       expect(cachedCalls.some((c) => c.offset === 250 && c.limit === 250)).toBe(true);
+      expect(callsOf("set_unread").at(-1)?.args[0]).toEqual({ unread: 3, expectedSlot: "42" });
     } finally {
       view.unmount();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the first message while an unrelated chat floods the pre-mount queue", async () => {
+    stubCommand("cached_history", () => []);
+    stubCommand("history", () => []);
+    mountMain();
+    await settle();
+    const channel = eventChannel();
+    document.querySelector<HTMLElement>(".dialog")!.click();
+    flushSync();
+    emit(channel, [{
+      account: "42",
+      event: {
+        type: "message",
+        message: makeMessage(123, { peerId: 7, text: "early-before-burst" }),
+        peer: makePeer({ title: "Alice" }),
+      },
+    }]);
+    emit(channel, Array.from({ length: 501 }, (_, id): UiEventEnvelope => ({
+      account: "42", event: { type: "reactions", peerId: 9, id, reactions: [] },
+    })));
+    await settle(16);
+    expect(document.querySelector(".message[data-key]")?.textContent).toContain("early-before-burst");
+  });
+
+  it("buffers UiEvents arriving before lazy Chat mounts and replays them in order", async () => {
+    stubCommand("cached_history", () => []);
+    stubCommand("history", () => []);
+    const view = mountMain();
+    try {
+      await settle();
+      const channel = eventChannel();
+      const aliceRow = document.querySelector<HTMLElement>(".dialog")!;
+      aliceRow.click();
+      flushSync();
+
+      // Emit two live messages immediately on the same tick before lazy Chat resolves/mounts.
+      emit(channel, [
+        {
+          account: "42",
+          event: {
+            type: "message",
+            message: makeMessage(101, { peerId: 7, text: "early-first" }),
+            peer: makePeer({ title: "Alice" }),
+          },
+        },
+        {
+          account: "42",
+          event: {
+            type: "message",
+            message: makeMessage(102, { peerId: 7, text: "early-second" }),
+            peer: makePeer({ title: "Alice" }),
+          },
+        },
+      ]);
+
+      await settle(16);
+      const rendered = Array.from(document.querySelectorAll<HTMLElement>(".message[data-key]")).map(
+        (el) => el.textContent ?? "",
+      );
+      const i1 = rendered.findIndex((t) => t.includes("early-first"));
+      const i2 = rendered.findIndex((t) => t.includes("early-second"));
+      expect(i1).toBeGreaterThanOrEqual(0);
+      expect(i2).toBeGreaterThan(i1);
+    } finally {
+      view.unmount();
     }
   });
 });

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearLookerSlot,
   formatLookerStatus,
+  getLookerActiveExpiryCount,
   getLookerEntry,
   getLookerHistory,
   recordLookerEvent,
@@ -264,6 +265,48 @@ describe("theLooker store", () => {
       expect(formatLookerStatus(getLookerEntry("slot1", 7)!, Date.now())).toBe(
         "был(а) активен в «Chat» · только что",
       );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tracks only active actions in the expiry index, preserves round-video captions, and batches burst recomputes", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = 1_700_000_000_000;
+      vi.setSystemTime(start);
+
+      for (let i = 1; i <= 50; i += 1) {
+        recordLookerEvent("slot1", i, { peerId: 100, chatTitle: "Archive", action: "message", at: start - i });
+      }
+      expect(getLookerActiveExpiryCount()).toBe(0);
+
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      recordLookerEvent("slot1", 1, { peerId: 201, chatTitle: "RoundRoom", action: "round", at: start });
+      for (let u = 2; u <= 20; u += 1) {
+        recordLookerEvent("slot1", u, { peerId: 202, chatTitle: "TypingRoom", action: "typing", at: start + u });
+      }
+
+      // Burst updates in the same turn coalesce into one batched timer recompute.
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+      expect(getLookerActiveExpiryCount()).toBe(20);
+
+      await Promise.resolve();
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+      expect(formatLookerStatus(getLookerEntry("slot1", 1)!, Date.now())).toBe(
+        "записывает кружок в «RoundRoom»",
+      );
+
+      // Retracting and replacing with passive "message" removes entries from the expiry index.
+      retractLookerEvent("slot1", 2, 202);
+      recordLookerEvent("slot1", 3, { peerId: 202, chatTitle: "TypingRoom", action: "message", at: start + 50 });
+      expect(getLookerActiveExpiryCount()).toBe(18);
+
+      vi.advanceTimersByTime(8_100);
+      expect(formatLookerStatus(getLookerEntry("slot1", 1)!, Date.now())).toBe(
+        "был(а) активен в «RoundRoom» · только что",
+      );
+      expect(getLookerActiveExpiryCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

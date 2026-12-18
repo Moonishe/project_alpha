@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { normalizeWallpaperCustom } from "./wallpaperUpload";
+import { wallpaperIndexedDbMock } from "./test-setup/wallpaper";
 
 const KEY = "project_alpha.settings";
 
@@ -21,10 +23,195 @@ afterEach(() => {
   document.documentElement.style.removeProperty("--list-row-pad-x");
   document.documentElement.style.removeProperty("--list-row-gap");
   document.documentElement.style.removeProperty("--list-row-radius");
+  vi.unstubAllGlobals();
   vi.resetModules();
 });
 
 describe("settings storage sanitization", () => {
+  it("keeps custom wallpaper bytes in IndexedDB instead of the settings localStorage entry", async () => {
+    vi.stubGlobal("indexedDB", wallpaperIndexedDbMock().indexedDB);
+    const mod = await import("./settings.svelte");
+    const asset = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='4'/></svg>")}`);
+    expect(await mod.storeCustomWallpaperAsset(asset)).toBe(asset);
+    mod.settings.chatWallpaperCustom = asset;
+    mod.saveSettingsOnly();
+    expect(JSON.parse(localStorage.getItem(KEY) ?? "{}")).not.toHaveProperty("chatWallpaperCustom");
+  });
+
+  it("migrates a legacy inline wallpaper, then hydrates it again after a module reload", async () => {
+    vi.stubGlobal("indexedDB", wallpaperIndexedDbMock().indexedDB);
+    const legacy = `data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='4'/></svg>")}`;
+    const asset = normalizeWallpaperCustom(legacy);
+    localStorage.setItem(KEY, JSON.stringify({ chatWallpaperPattern: "custom", chatWallpaperCustom: legacy }));
+    let mod = await import("./settings.svelte");
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(asset));
+    await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(KEY) ?? "{}")).not.toHaveProperty("chatWallpaperCustom"));
+
+    vi.resetModules();
+    mod = await import("./settings.svelte");
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(asset));
+    expect(mod.settings.chatWallpaperPattern).toBe("custom");
+  });
+
+  it("keeps an IndexedDB wallpaper when an older backup is imported during startup hydration", async () => {
+    const storage = wallpaperIndexedDbMock();
+    const asset = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='6'/></svg>")}`);
+    storage.values.set("custom", asset);
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    storage.beforeRead = () => readGate;
+    vi.stubGlobal("indexedDB", storage.indexedDB);
+    localStorage.setItem(KEY, JSON.stringify({ chatWallpaperPattern: "custom" }));
+    vi.resetModules();
+
+    const mod = await import("./settings.svelte");
+    await vi.waitFor(() => expect(storage.reads).toEqual(["custom"]));
+    expect(mod.settings.chatWallpaperPattern).toBe("custom");
+    expect(mod.settings.chatWallpaperCustom).toBe("");
+
+    mod.importSettingsJson(JSON.stringify({ schemaVersion: 1, settings: { renderLatex: false } }));
+    expect(mod.settings.renderLatex).toBe(false);
+    expect(mod.settings.chatWallpaperPattern).toBe("custom");
+    expect(storage.values.get("custom")).toBe(asset);
+
+    releaseRead();
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(asset));
+    expect(mod.settings.chatWallpaperPattern).toBe("custom");
+    expect(JSON.parse(localStorage.getItem(KEY) ?? "{}")).not.toHaveProperty("chatWallpaperCustom");
+  });
+
+  it("keeps imported wallpaper data out of localStorage and ignores a stale same-pattern import", async () => {
+    vi.stubGlobal("indexedDB", wallpaperIndexedDbMock().indexedDB);
+    const mod = await import("./settings.svelte");
+    const first = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='3'/></svg>")}`);
+    const second = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='5'/></svg>")}`);
+    const settingsJson = (asset: string) => JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: asset } });
+
+    mod.importSettingsJson(settingsJson(first));
+    mod.importSettingsJson(settingsJson(second));
+    expect(JSON.parse(localStorage.getItem(KEY) ?? "{}")).not.toHaveProperty("chatWallpaperCustom");
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(second));
+    expect(JSON.parse(localStorage.getItem(KEY) ?? "{}")).not.toHaveProperty("chatWallpaperCustom");
+  });
+
+  it("rolls back a wallpaper import when IndexedDB fails without persisting its base64 payload", async () => {
+    vi.stubGlobal("indexedDB", {
+      open() {
+        const request: Record<string, unknown> = { error: new Error("database unavailable") };
+        queueMicrotask(() => (request.onerror as (() => void) | undefined)?.());
+        return request;
+      },
+    });
+    const mod = await import("./settings.svelte");
+    mod.settings.chatWallpaperPattern = "waves";
+    const asset = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle cx='10' cy='10' r='4'/></svg>")}`);
+    mod.importSettingsJson(JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: asset } }));
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperPattern).toBe("waves"));
+    expect(mod.settings.chatWallpaperCustom).toBe("");
+    expect(JSON.parse(localStorage.getItem(KEY) ?? "{}").chatWallpaperCustom).not.toBe(asset);
+  });
+
+  it("keeps the legacy wallpaper visible and durable when its IndexedDB migration fails", async () => {
+    const storage = wallpaperIndexedDbMock();
+    storage.beforeWrite = async () => { throw new Error("quota"); };
+    vi.stubGlobal("indexedDB", storage.indexedDB);
+    const legacy = `data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='3'/></svg>")}`;
+    const asset = normalizeWallpaperCustom(legacy);
+    localStorage.setItem(KEY, JSON.stringify({ chatWallpaperPattern: "custom", chatWallpaperCustom: legacy }));
+    vi.resetModules();
+    const mod = await import("./settings.svelte");
+    await vi.waitFor(() => expect(storage.writes).toHaveLength(1));
+    expect(mod.settings.chatWallpaperCustom).toBe(asset);
+    mod.settings.stickerSizePx = 160;
+    mod.saveSettingsOnly();
+    expect(JSON.parse(localStorage.getItem(KEY)!).chatWallpaperCustom).toBe(legacy);
+  });
+
+  it("restores the durable wallpaper when a manual pattern selection cancels an in-flight import", async () => {
+    const storage = wallpaperIndexedDbMock();
+    vi.stubGlobal("indexedDB", storage.indexedDB);
+    const mod = await import("./settings.svelte");
+    const previous = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='2'/></svg>")}`);
+    mod.settings.chatWallpaperCustom = await mod.storeCustomWallpaperAsset(previous);
+    mod.settings.chatWallpaperPattern = "custom";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    storage.beforeWrite = () => gate;
+    const imported = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='5'/></svg>")}`);
+    mod.importSettingsJson(JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: imported } }));
+    await vi.waitFor(() => expect(storage.writes).toHaveLength(2));
+    mod.cancelPendingWallpaperPersistence();
+    mod.settings.chatWallpaperPattern = "stars";
+    mod.saveSettingsOnly();
+    release();
+    await vi.waitFor(() => expect(storage.writes).toHaveLength(3));
+    await vi.waitFor(() => expect(storage.values.get("custom")).toBe(previous));
+    expect(mod.settings.chatWallpaperCustom).toBe(previous);
+    expect(mod.settings.chatWallpaperPattern).toBe("stars");
+    expect(JSON.parse(localStorage.getItem(KEY)!)).not.toHaveProperty("chatWallpaperCustom");
+  });
+
+  it("serializes overlapping wallpaper imports and hydrates only the latest durable tile", async () => {
+    const storage = wallpaperIndexedDbMock();
+    vi.stubGlobal("indexedDB", storage.indexedDB);
+    let mod = await import("./settings.svelte");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    storage.beforeWrite = () => gate;
+    const first = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='3'/></svg>")}`);
+    const second = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='5'/></svg>")}`);
+    const backup = (asset: string) => JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: asset } });
+    mod.importSettingsJson(backup(first));
+    await vi.waitFor(() => expect(storage.writes).toHaveLength(1));
+    mod.importSettingsJson(backup(second));
+    release();
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(second));
+    expect(storage.values.get("custom")).toBe(second);
+    vi.resetModules();
+    mod = await import("./settings.svelte");
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(second));
+    expect(mod.settings.chatWallpaperPattern).toBe("custom");
+  });
+
+  it("preserves custom wallpaper for old backups and honors an explicit removal", async () => {
+    const storage = wallpaperIndexedDbMock();
+    vi.stubGlobal("indexedDB", storage.indexedDB);
+    const mod = await import("./settings.svelte");
+    const previous = normalizeWallpaperCustom(`data:image/svg+xml,${encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='2'/></svg>")}`);
+    mod.settings.chatWallpaperCustom = await mod.storeCustomWallpaperAsset(previous);
+    mod.settings.chatWallpaperPattern = "custom";
+    mod.settings.chatWallpaperOpacity = 0.21;
+    mod.importSettingsJson(JSON.stringify({ schemaVersion: 1, settings: { renderLatex: false } }));
+    expect(mod.settings.chatWallpaperCustom).toBe(previous);
+    expect(mod.settings.chatWallpaperPattern).toBe("custom");
+    expect(mod.settings.chatWallpaperOpacity).toBe(0.21);
+    expect(storage.values.get("custom")).toBe(previous);
+    mod.importSettingsJson(JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperCustom: "" } }));
+    await vi.waitFor(() => expect(mod.settings.chatWallpaperCustom).toBe(""));
+    expect(mod.settings.chatWallpaperPattern).toBe("doodles");
+    expect(storage.values.has("custom")).toBe(false);
+  });
+
+  it("retries the latest slider value after a failed flush of a debounced write", async () => {
+    const { settings, saveSettingsDebounced, flushSettings } = await import("./settings.svelte");
+    const write = vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new Error("quota"); });
+    try {
+      settings.stickerSizePx = 140;
+      saveSettingsDebounced();
+      settings.stickerSizePx = 165;
+      saveSettingsDebounced();
+      flushSettings();
+      expect(write).toHaveBeenCalledTimes(1);
+      flushSettings();
+      flushSettings();
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(localStorage.getItem(KEY)!).stickerSizePx).toBe(165);
+    } finally {
+      write.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("falls back to defaults for a foreign textSize and a non-boolean switch", async () => {
     // A build with a fourth size or a legacy string boolean must not leak
     // into CSS: an unknown textSize used to produce `--scale: undefined`.
@@ -416,6 +603,44 @@ describe("settings storage sanitization", () => {
     expect(mod.settings.pluginProtectionLevel).toBe("maximum");
     expect(mod.settings.linkGuardMode).toBe("strict");
     expect(mod.settings.zalgoFilter).toBe(true);
+  });
+
+  it("isolates size updates from glass, palette and tray work, including in-place gradient changes", async () => {
+    const { settings, applyVisualSettings } = await import("./settings.svelte");
+    const optics = await import("./liquidGlass/optics");
+    const desktop = await import("./desktopAppearance");
+    const root = document.documentElement;
+    const previousTheme = root.dataset.iconTheme;
+    try {
+      root.dataset.iconTheme = "dark";
+      settings.stickerSizePx = 140;
+      settings.iconTint = "adaptive";
+      settings.iconGradients.dark = ["#eeeeee", "#ccccee"];
+      applyVisualSettings("dark");
+      const refresh = vi.spyOn(optics, "refreshAllGlass");
+      const sync = vi.spyOn(desktop, "syncDesktopAppearance");
+      const writes = vi.spyOn(root.style, "setProperty");
+      const reads = vi.spyOn(globalThis, "getComputedStyle");
+      settings.stickerSizePx = 150;
+      applyVisualSettings("dark");
+      expect(writes.mock.calls).toEqual([["--sticker-size", "150px"]]);
+      expect(reads).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+      expect(sync).not.toHaveBeenCalled();
+      settings.iconGradients.dark[0] = "#4488cc";
+      applyVisualSettings("dark");
+      expect(sync).toHaveBeenCalledTimes(1);
+      root.dataset.iconTheme = "light";
+      applyVisualSettings("dark");
+      expect(sync).toHaveBeenLastCalledWith(root, expect.any(String), null);
+      settings.highQuality = !settings.highQuality;
+      applyVisualSettings("dark");
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+      if (previousTheme === undefined) delete root.dataset.iconTheme;
+      else root.dataset.iconTheme = previousTheme;
+    }
   });
 
   it("gates custom icon gradients and Fluid Liquid Glass tint layers under mono mode and preserves round-trip backup", async () => {

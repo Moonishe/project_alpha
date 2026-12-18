@@ -22,18 +22,15 @@ import {
   sanitizeLocaleTag,
   systemLocales,
 } from "../welcomeGreeting";
+import { WELCOME_REVEAL_TOTAL_MS, WELCOME_SEEN_KEY, hasSeenWelcome, resolveWelcomeMode } from "../welcome";
 import {
   ALPHA_ARC_SAMPLES,
-  WELCOME_REVEAL_TOTAL_MS,
-  WELCOME_SEEN_KEY,
   buildWelcomeTimeline,
   centeredHeroBox,
   computeLensTransform,
   computeVelocityDeform,
   createWelcomePhysics,
   evalFlightArc,
-  hasSeenWelcome,
-  resolveWelcomeMode,
   sampleAlphaArc,
   stepWelcomePhysics,
 } from "../welcomeMotion";

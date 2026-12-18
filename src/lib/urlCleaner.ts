@@ -3,25 +3,17 @@
 // URLs are split by hand — the WHATWG URL API re-encodes and would mangle
 // raw percent-encoding, userinfo and ports.
 
-import { fetch as httpFetch } from "@tauri-apps/plugin-http";
-// Build-time stripped (vite-plugin-adguard-filter.js): `!` comments and blank
-// lines are removed from this ?raw import, keeping only the rules and the
-// `! TimeUpdated:` header, so the full ~184 KB raw text never reaches runtime.
-// The binding stays alive for resetTrackingFilter()'s re-parse (take-once
-// null-out is forbidden); parseFilter() keeps no extra copy after it returns.
-import bundledText from "./assets/adguard_url_tracking.txt?raw";
+import bundled from "./assets/adguard_url_tracking.txt?rules";
 import { compileLinearRegex, type LinearRegex } from "./linearRegex";
+import { fetchTrackingFilterText } from "./publicAssets";
+import { shouldCleanOnOpen } from "./trackingSettings";
+export { setTrackingSettings } from "./trackingSettings";
 
-const FILTER_URL = "https://filters.adtidy.org/extension/ublock/filters/17.txt";
 const OVERRIDE_KEY = "adguard_url_tracking_override";
 const MAX_FILTER_LENGTH = 2_000_000;
 const MAX_FILTER_RULES = 20_000;
 /** The filter download must not hang the settings pane on a dead CDN. */
 const FILTER_FETCH_TIMEOUT_MS = 15_000;
-/** adtidy redirects the filter URL to a CDN, so a 3xx is legitimate. A small
- * positive cap follows it while reqwest's limited policy still rejects a
- * redirect loop once the cap is exceeded. */
-const FILTER_MAX_REDIRECTIONS = 3;
 // JavaScript RegExp cannot be interrupted once test() starts. Keep every
 // synchronous match bounded; longer links are left byte-for-byte unchanged.
 const MAX_CLEAN_URL_LENGTH = 4096;
@@ -734,7 +726,7 @@ class UrlCleaner implements UrlCleanerImpl {
   clean = (url: string): string => {
     // Only http/https, as LinkCleaner.cleanUrl gates before cleaning. The
     // length gate also bounds every param/host/full-URL RegExp.test below.
-    if (url.length > MAX_CLEAN_URL_LENGTH) return url;
+    if (url.length > MAX_CLEAN_URL_LENGTH || !url.includes("?")) return url;
     const colon = url.indexOf(":");
     const scheme = (colon < 0 ? "" : url.slice(0, colon)).toLowerCase();
     if (scheme !== "http" && scheme !== "https") return url;
@@ -824,53 +816,15 @@ export function parseTimeUpdatedFull(text: string): string | null {
 }
 
 function activeFilterSourceText(): string {
-  return readOverride() ?? bundledText;
-}
-
-async function readBoundedResponseText(
-  response: Response,
-  maxBytes: number,
-  controller: AbortController,
-): Promise<string> {
-  const reader = response.body?.getReader?.();
-  if (!reader) {
-    const text = await response.text();
-    if (text.length > maxBytes) throw new Error("filter too large");
-    return text;
-  }
-  const decoder = new TextDecoder("utf-8");
-  let totalBytes = 0;
-  let out = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > maxBytes) {
-          controller.abort();
-          await reader.cancel().catch(() => {});
-          throw new Error("filter too large");
-        }
-        out += decoder.decode(value, { stream: true });
-      }
-    }
-    out += decoder.decode();
-    return out;
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Already released/cancelled.
-    }
-  }
+  return readOverride() ?? bundled.text();
 }
 
 /** Replace every URL substring, keep all other bytes identical. Trailing
  * sentence punctuation is not part of the URL: a comma glued to the link
  * by the regex must survive the clean (and a closing paren only counts as
  * punctuation when the URL has no opening one — wiki-style links). */
-export function cleanTextUrls(text: string, clean: (url: string) => string): string {
+export function cleanTextUrls(text: string, clean: (url: string) => string = cleanTrackingUrl): string {
+  if (clean === cleanTrackingUrl && !text.includes("?")) return text;
   return text.replace(/https?:\/\/[^\s<>"']+/g, (match) => {
     // O(N) single-pass parenthesis balance so pathological trailing `)))...` cannot stall the UI.
     let balance = 0;
@@ -897,12 +851,6 @@ export function cleanTextUrls(text: string, clean: (url: string) => string): str
 // ---------------------------------------------------------------------------
 // Filter source + gates (LinkCleaner.kt)
 // ---------------------------------------------------------------------------
-
-let settings = { onOpen: true, onPaste: true };
-
-export function setTrackingSettings(prefs: { onOpen: boolean; onPaste: boolean }): void {
-  settings = { onOpen: prefs.onOpen, onPaste: prefs.onPaste };
-}
 
 let cleaner: UrlCleanerImpl | null = null;
 let loaded = false;
@@ -938,8 +886,8 @@ export function getTrackingCleaner(): UrlCleanerImpl | null {
     }
   }
   try {
-    activeDate = parseTimeUpdated(bundledText);
-    cleaner = validatedFilter(bundledText);
+    activeDate = parseTimeUpdated(bundled.header);
+    cleaner = validatedFilter(bundled.text());
   } catch {
     cleaner = null;
     activeDate = null;
@@ -955,39 +903,57 @@ export function trackingFilterDate(): string | null {
     const overrideDate = parseTimeUpdated(override);
     if (overrideDate !== null) return overrideDate;
   }
-  return parseTimeUpdated(bundledText);
+  return parseTimeUpdated(bundled.header);
 }
 
-export function cleanUrlForOpen(url: string): string {
-  if (!settings.onOpen) return url;
+// All rules operate on query parameters. Plain messages and parameter-free
+// links must not load the override or compile the full filter on first send.
+export function cleanTrackingUrl(url: string): string {
+  if (!url.includes("?") || url.length > MAX_CLEAN_URL_LENGTH) return url;
   return getTrackingCleaner()?.clean(url) ?? url;
 }
 
-export async function updateTrackingFilter(): Promise<{ updated: boolean; date: string | null }> {
+export function cleanUrlForOpen(url: string): string {
+  return shouldCleanOnOpen() ? cleanTrackingUrl(url) : url;
+}
+
+type FilterUpdate = { updated: boolean; date: string | null };
+let inFlight: { controller: AbortController; promise: Promise<FilterUpdate> } | null = null;
+
+// The automatic check and the settings button may run at the same time.
+export function updateTrackingFilter(): Promise<FilterUpdate> {
+  if (inFlight) return inFlight.promise;
+  const controller = new AbortController();
+  const promise = downloadFilter(controller).finally(() => {
+    if (inFlight?.controller === controller) inFlight = null;
+  });
+  inFlight = { controller, promise };
+  return promise;
+}
+
+async function downloadFilter(controller: AbortController): Promise<FilterUpdate> {
   const currentSource = activeFilterSourceText();
   const currentFull = parseTimeUpdatedFull(currentSource);
   // A dead CDN used to leave the request open forever; abort it instead.
-  const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FILTER_FETCH_TIMEOUT_MS);
   let downloaded: string;
   try {
-    const response = await httpFetch(FILTER_URL, {
-      method: "GET",
-      maxRedirections: FILTER_MAX_REDIRECTIONS,
-      signal: controller.signal,
+    const aborted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => reject(new DOMException("The operation was aborted", "AbortError")),
+        { once: true },
+      );
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const declaredLength = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_FILTER_LENGTH) {
-      throw new Error("filter too large");
-    }
-    // Stream with a hard running byte cap so chunked responses without
-    // Content-Length abort before buffering unbounded payloads into RAM.
-    downloaded = await readBoundedResponseText(response, MAX_FILTER_LENGTH, controller);
+    downloaded = await Promise.race([fetchTrackingFilterText(), aborted]);
   } finally {
     clearTimeout(timer);
   }
-  if (downloaded.length > MAX_FILTER_LENGTH) throw new Error("filter too large");
+  // Some transports can still resolve a read after an abort or reset.
+  controller.signal.throwIfAborted();
+  if (new TextEncoder().encode(downloaded).byteLength > MAX_FILTER_LENGTH) {
+    throw new Error("filter too large");
+  }
   const next = validatedFilter(downloaded);
   const downloadedDate = parseTimeUpdated(downloaded);
   const downloadedFull = parseTimeUpdatedFull(downloaded);
@@ -1015,9 +981,11 @@ export async function updateTrackingFilter(): Promise<{ updated: boolean; date: 
 export function resetTrackingFilter(): void {
   try {
     localStorage.removeItem(OVERRIDE_KEY);
-  } catch {
-    // No storage (tests): nothing to reset.
+  } catch (err) {
+    throw new Error("Не удалось сбросить фильтр. Продолжает работать прежний фильтр.", { cause: err });
   }
+  inFlight?.controller.abort();
+  inFlight = null;
   invalidate();
   getTrackingCleaner();
 }

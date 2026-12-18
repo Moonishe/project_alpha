@@ -1,5 +1,5 @@
-import { fetch as httpFetch } from "@tauri-apps/plugin-http";
 import projectAlphaRoles from "./assets/project-alpha-roles.json";
+import { fetchExteraProfilesText } from "./publicAssets";
 import { readMigratedStorage } from "./storageMigration";
 
 type ProjectAlphaBadge = "project_alpha-user" | "project_alpha-supporter" | "project_alpha-admin";
@@ -7,12 +7,10 @@ type ExteraBadge = "extera-supporter" | "extera-developer";
 export type ClientBadge = ProjectAlphaBadge | ExteraBadge;
 export const LOCAL_PROJECT_ALPHA_ACCOUNTS = Symbol("local project_alpha accounts");
 
-const EXTERA_PROFILES_URL = "https://api.exteragram.app/api/v1/profiles";
 const CACHE_KEY = "project_alpha.extera-badges.v1";
 const LEGACY_CACHE_KEY = "kyus.extera-badges.v1";
 const REFRESH_MS = 24 * 60 * 60 * 1000;
 const RETRY_MS = 5 * 60 * 1000;
-const MAX_PROFILES_BYTES = 4 * 1024 * 1024;
 
 function validPeerId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -128,28 +126,6 @@ function restoreCache(now: number) {
   }
 }
 
-async function readProfiles(response: Response): Promise<unknown> {
-  const reader = response.body?.getReader();
-  if (!reader) return null;
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = "";
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return JSON.parse(text + decoder.decode());
-      bytes += value.byteLength;
-      if (bytes > MAX_PROFILES_BYTES) {
-        await reader.cancel();
-        return null;
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 /** Uses exteraGram's bulk public directory. No account or chat IDs are sent. */
 export async function refreshExteraBadges(): Promise<void> {
   const now = Date.now();
@@ -161,16 +137,7 @@ export async function refreshExteraBadges(): Promise<void> {
   refreshAfter = now + RETRY_MS;
 
   try {
-    const response = await httpFetch(EXTERA_PROFILES_URL, {
-      credentials: "omit",
-      maxRedirections: 0,
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok || Number(response.headers.get("content-length")) > MAX_PROFILES_BYTES) {
-      await response.body?.cancel();
-      return;
-    }
-    const profiles = await readProfiles(response);
+    const profiles = JSON.parse(await fetchExteraProfilesText()) as unknown;
     if (!Array.isArray(profiles)) return;
 
     const devSet = new Set<number>();

@@ -48,11 +48,15 @@ describe("Wave 3 & 4 UI controls", () => {
     });
 
     const providerSelect = container.querySelector('select[aria-label="LLM Провайдер"]') as HTMLSelectElement;
-    const keyArea = container.querySelector("textarea.tr-area") as HTMLTextAreaElement;
+    // Keys are masked by default (R40-1); reveal before inspecting.
+    await fireEvent.click(getByText("Показать / Изменить"));
+    const keyArea = container.querySelector("#tr-llm-keys") as HTMLTextAreaElement;
     expect(keyArea.value).toBe("sk-openai-dummy-key");
 
     await fireEvent.change(providerSelect, { target: { value: "groq" } });
-    expect(keyArea.value).toBe("");
+    // Switching provider auto-remasks; reveal to confirm Groq starts empty.
+    await fireEvent.click(getByText("Показать / Изменить"));
+    expect((container.querySelector("#tr-llm-keys") as HTMLTextAreaElement).value).toBe("");
 
     await fireEvent.click(getByText("Сохранить переводчик"));
     const sent = callsOf("set_translation_settings");
@@ -124,18 +128,21 @@ describe("Wave 3 & 4 UI controls", () => {
       llmBaseUrl: "https://api.openai.com/v1/chat/completions",
       llmApiKeys: "sk-openai-saved",
     });
-    const { container } = render(TranslationSettingsSection, {
+    const { container, getByText } = render(TranslationSettingsSection, {
       props: { privacy: base },
     });
 
     const providerSelect = container.querySelector('select[aria-label="LLM Провайдер"]') as HTMLSelectElement;
-    const keyArea = container.querySelector("textarea.tr-area") as HTMLTextAreaElement;
+    await fireEvent.click(getByText("Показать / Изменить"));
+    const keyArea = container.querySelector("#tr-llm-keys") as HTMLTextAreaElement;
     await fireEvent.input(keyArea, { target: { value: "sk-openai-unsaved-draft" } });
     await fireEvent.change(providerSelect, { target: { value: "groq" } });
-    expect(keyArea.value).toBe("");
+    await fireEvent.click(getByText("Показать / Изменить"));
+    expect((container.querySelector("#tr-llm-keys") as HTMLTextAreaElement).value).toBe("");
 
     await fireEvent.change(providerSelect, { target: { value: "openai" } });
-    expect(keyArea.value).toBe("sk-openai-unsaved-draft");
+    await fireEvent.click(getByText("Показать / Изменить"));
+    expect((container.querySelector("#tr-llm-keys") as HTMLTextAreaElement).value).toBe("sk-openai-unsaved-draft");
 
     const opusSelect = container.querySelector('select[aria-label="Битрейт голосовых"]') as HTMLSelectElement;
     await fireEvent.change(opusSelect, { target: { value: "64" } });
@@ -157,7 +164,7 @@ describe("Wave 3 & 4 UI controls", () => {
   });
 
   it("shows loading state in PrivacySecuritySection instead of false 'Rust PIN не задан' while status loads", async () => {
-    const statusReq = deferredInvoke("get_security_status");
+    const statusReq = deferredInvoke("security_status");
 
     const { container } = render(PrivacySecuritySection, {
       props: {
@@ -185,5 +192,6 @@ describe("Wave 3 & 4 UI controls", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Rust PIN не задан");
     });
+    expect(callsOf("security_status")).toHaveLength(1);
   });
 });

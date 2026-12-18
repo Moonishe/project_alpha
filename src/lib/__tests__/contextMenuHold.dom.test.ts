@@ -40,6 +40,241 @@ afterEach(() => {
 });
 
 describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
+  it("promotes configured actions once and keeps press alternatives reachable", async () => {
+    render(ContextMenu);
+    mountChat({ slot: "111", cached: [makeMessage(10, { text: "Текст" })] });
+    await settle();
+    openContextMenu(document.querySelector<HTMLElement>('.row[data-row-key="10"] .message')!);
+    await settleMenu();
+    const labels = Array.from(document.querySelectorAll(".menu button"), b => b.getAttribute("aria-label"));
+    for (const label of ["Ответить", "Копировать текст", "Переслать", "Закрепить", "Удалить", "Переслать без автора", "Закрепить у себя"]) {
+      expect(labels.filter(v => v === label), label).toHaveLength(1);
+    }
+    const quick = document.querySelector<HTMLButtonElement>('.quick-btn[aria-label="Закрепить"]')!;
+    await fireEvent.pointerDown(quick, { button: 0 });
+    vi.advanceTimersByTime(550);
+    await settleMenu();
+    expect(quick.getAttribute("aria-label")).toBe("Закрепить у себя");
+    await fireEvent.pointerCancel(quick);
+    expect(quick.getAttribute("aria-label")).toBe("Закрепить");
+    expect(document.querySelector(".menu-items-scroll > .menu-hover-pill + .sep")).toBeNull();
+  });
+
+  it.each([true, false])("commits the displayed touch hold action through pointerleave (quick=%s)", async (quick) => {
+    render(ContextMenu);
+    const shared = vi.fn();
+    const personal = vi.fn();
+    const pin = { id: "pin", icon: "pin-shared", label: "Закрепить", action: shared,
+      holdVariant: { label: "Закрепить у себя", action: personal, pressOnly: true } };
+    openMenu(new MouseEvent("contextmenu"), quick ? [] : [pin], null, undefined, quick ? [pin] : []);
+    await settleMenu();
+    const button = document.querySelector<HTMLButtonElement>(".menu button")!;
+    const touch = { pointerId: 7, pointerType: "touch", button: 0 };
+    await fireEvent.pointerDown(button, touch);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(button.getAttribute("aria-label")).toBe("Закрепить у себя");
+    await fireEvent.pointerUp(button, touch);
+    // WebView2 releases implicit touch capture before delivering click.
+    await fireEvent.pointerLeave(button, touch);
+    if (!quick) await fireEvent.pointerLeave(button.parentElement!, touch);
+    await fireEvent.click(button, { ...touch, detail: 1 });
+    await settleMenu();
+    expect(personal).toHaveBeenCalledOnce();
+    expect(shared).not.toHaveBeenCalled();
+  });
+
+  it.each(["next touch", "keyboard", "cancel"])("doesn't reuse an abandoned hold on %s", async (method) => {
+    render(ContextMenu);
+    const shared = vi.fn();
+    const personal = vi.fn();
+    openMenu(new MouseEvent("contextmenu"), [{ label: "Закрепить", action: shared,
+      holdVariant: { label: "Закрепить у себя", action: personal, pressOnly: true } }]);
+    await settleMenu();
+    const button = document.querySelector<HTMLButtonElement>(".menu button")!;
+    const touch = { pointerId: 7, pointerType: "touch", button: 0 };
+    await fireEvent.pointerDown(button, touch);
+    await vi.advanceTimersByTimeAsync(500);
+    if (method === "cancel") await fireEvent.pointerCancel(button, touch);
+    else await fireEvent.pointerUp(button, touch);
+    await fireEvent.pointerLeave(button, touch);
+    if (method === "next touch") {
+      await fireEvent.pointerDown(button, touch);
+      await fireEvent.pointerUp(button, touch);
+    }
+    await fireEvent.click(button, { ...touch, detail: method === "keyboard" ? 0 : 1 });
+    await settleMenu();
+    expect(shared).toHaveBeenCalledOnce();
+    expect(personal).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates reaction and action keys without changing the first command", async () => {
+    const first = vi.fn();
+    const duplicate = vi.fn();
+    const pick = vi.fn();
+    const reactions = ["😃", "👌", "🤔", "👌"];
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu"), [], { emojis: reactions, active: "👌", pick }, undefined, [
+      { id: "copy", label: "Копировать", icon: "copy", action: first },
+      { id: "copy", label: "Дубль", icon: "copy", action: duplicate },
+    ]);
+    expect(contextMenu.strip?.emojis).toEqual(["😃", "👌", "🤔"]);
+    expect(reactions).toHaveLength(4);
+    expect(contextMenu.quickActions).toHaveLength(1);
+    await settleMenu();
+    expect(document.querySelectorAll(".emoji")).toHaveLength(3);
+    expect(document.querySelectorAll(".emoji.on")).toHaveLength(1);
+    await fireEvent.click(document.querySelector(".quick-btn")!);
+    await settleMenu();
+    expect(first).toHaveBeenCalledOnce();
+    expect(duplicate).not.toHaveBeenCalled();
+  });
+
+  it("does not open a focus trap for an empty reaction strip", async () => {
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu"), [], { emojis: [], active: null, pick: vi.fn() });
+    await settleMenu();
+    expect(document.querySelector(".menu")).toBeNull();
+  });
+
+  it("scrolls overflowing reactions with the wheel and preserves native trackpad and zoom gestures", async () => {
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu"), [], { emojis: Array.from("😀😃😄😁😆😅🤣😂"), active: "😅", pick: vi.fn() });
+    await settleMenu();
+    const strip = document.querySelector<HTMLElement>(".menu .strip")!;
+    Object.defineProperties(strip, { scrollWidth: { value: 440 }, clientWidth: { value: 200 } });
+    await fireEvent.wheel(strip, { deltaY: 64 });
+    expect(strip.scrollLeft).toBe(64);
+    await fireEvent.wheel(strip, { deltaY: 40, deltaX: 90 });
+    // happy-dom's WheelEvent omits modifier keys from its constructor.
+    await fireEvent(strip, Object.assign(new WheelEvent("wheel", { deltaY: 80 }), { ctrlKey: true }));
+    expect(strip.scrollLeft).toBe(64);
+    await fireEvent.wheel(strip, { deltaY: -32 });
+    expect(strip.scrollLeft).toBe(32);
+    expect(strip.querySelector(".emoji.on")?.getAttribute("aria-checked")).toBe("true");
+    expect(strip.querySelector(".emoji")?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("opens replacement menus at the start of each scrollable area", async () => {
+    render(ContextMenu);
+    const open = () => openMenu(new MouseEvent("contextmenu"), [{ label: "Новая строка", action: vi.fn() }],
+      { emojis: Array.from("😀😃😄😁😆😅🤣😂"), active: null, pick: vi.fn() });
+    open();
+    await settleMenu();
+    const rows = () => document.querySelector<HTMLElement>(".menu-items-scroll")!;
+    const strip = () => document.querySelector<HTMLElement>(".menu .strip")!;
+    rows().scrollTop = 349;
+    strip().scrollLeft = 93;
+    open();
+    await settleMenu();
+    expect(rows().scrollTop).toBe(0);
+    expect(strip().scrollLeft).toBe(0);
+  });
+
+  it("returns keyboard focus to the original row after escaping a replacement menu", async () => {
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    try {
+      render(ContextMenu);
+      opener.focus();
+      openMenu(new MouseEvent("contextmenu"), [{ label: "Первый", action: vi.fn() }]);
+      await settleMenu();
+      await fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      openMenu(new MouseEvent("contextmenu"), [{ label: "Второй", action: vi.fn() }]);
+      await settleMenu();
+      await fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("Второй");
+      await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      await settleMenu();
+      expect(document.activeElement === opener).toBe(true);
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it("restores focus before the action opens another surface and never steals it back", async () => {
+    const opener = document.createElement("button");
+    const next = document.createElement("input");
+    document.body.append(opener, next);
+    try {
+      render(ContextMenu);
+      opener.focus();
+      const action = vi.fn(() => {
+        const focused = document.activeElement;
+        next.focus();
+        return focused;
+      });
+      openMenu(new MouseEvent("contextmenu"), [{ label: "Проверка", action }]);
+      await settleMenu();
+      await fireEvent.click(document.querySelector(".menu button")!);
+      await settleMenu();
+      expect(action).toHaveReturnedWith(opener);
+      expect(document.activeElement === next).toBe(true);
+    } finally {
+      opener.remove();
+      next.remove();
+    }
+  });
+
+  it("leaves the destination in focus when dismissed by an outside click", async () => {
+    const opener = document.createElement("button");
+    const next = document.createElement("input");
+    document.body.append(opener, next);
+    try {
+      render(ContextMenu);
+      opener.focus();
+      openMenu(new MouseEvent("contextmenu"), [{ label: "Проверка", action: vi.fn() }]);
+      await settleMenu();
+      next.focus();
+      await fireEvent.pointerDown(next);
+      await settleMenu();
+      expect(document.activeElement === next).toBe(true);
+    } finally {
+      opener.remove();
+      next.remove();
+    }
+  });
+
+  it("moves vertically across bands and horizontally within them", async () => {
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu"), [{ label: "Действие", action: vi.fn() }],
+      { emojis: ["👍", "🔥", "😢"], active: null, pick: vi.fn() }, undefined,
+      [{ id: "reply", label: "Ответить", icon: "reply", action: vi.fn() },
+       { id: "edit", label: "Изменить", icon: "edit", action: vi.fn() }]);
+    await settleMenu();
+    const key = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+    await key("ArrowDown");
+    await key("ArrowRight");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Изменить");
+    await key("ArrowDown");
+    expect(document.activeElement?.classList.contains("emoji")).toBe(true);
+    await key("ArrowDown");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Действие");
+    await key("ArrowUp");
+    expect(document.activeElement?.classList.contains("emoji")).toBe(true);
+  });
+
+  it("enters the first enabled submenu action and releases one layer at a time", async () => {
+    render(ContextMenu);
+    openMenu(new MouseEvent("contextmenu"), [{ label: "Ещё", action: vi.fn(), submenu: [
+      { label: "Недоступно", action: vi.fn(), disabled: true }, { label: "Можно", action: vi.fn() },
+    ] }]);
+    await settleMenu();
+    const parent = document.querySelector<HTMLButtonElement>(".menu button")!;
+    parent.focus();
+    await fireEvent.keyDown(parent, { key: "ArrowRight" });
+    await settleMenu();
+    expect(parent.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement?.textContent?.trim()).toBe("Можно");
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape", isComposing: true });
+    expect(parent.getAttribute("aria-expanded")).toBe("true");
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await settleMenu();
+    expect(document.activeElement === parent).toBe(true);
+    expect(parent.getAttribute("aria-expanded")).toBe("false");
+    await fireEvent.keyDown(parent, { key: "Escape" });
+    expect(parent.isConnected).toBe(false);
+  });
+
   it("only switches a press-only item after a long press", async () => {
     const shared = vi.fn();
     const personal = vi.fn();
@@ -157,19 +392,20 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
         "Повторить как копию",
         "Копировать текст",
         "Перевести",
+        "Пересказать кратко",
         "Закрепить",
         "Закрепить у себя",
         "Выделить",
         "Информация о сообщении",
-        "Удалить",
         "Команды (Wiki / GitHub)",
+        "Удалить",
       ]);
       expect(labels).not.toContain("Детали сообщения");
       expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);
       expect(contextMenu.items.find((i) => i.label === "Удалить")?.separator).toBe(true);
 
       const copyBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')).find((b) =>
-        b.textContent?.includes("Копировать текст"),
+        b.getAttribute("aria-label") === "Копировать текст",
       )!;
       await fireEvent.click(copyBtn);
       await settle();

@@ -32,11 +32,11 @@ describe("Voice message seekable player", () => {
     const seek = row.querySelector<HTMLInputElement>('input[aria-label="Перемотка"]');
     expect(seek).not.toBeNull();
     expect(seek?.max).toBe("5");
-    expect(row.querySelector("audio")).toBeNull();
+    expect(document.querySelector<HTMLAudioElement>('audio[data-audio-id="1"]')).toBeNull();
 
     row.querySelector<HTMLButtonElement>('button[aria-label="Воспроизвести"]')!.click();
     await settle();
-    expect(row.querySelector("audio")).not.toBeNull();
+    expect(document.querySelector<HTMLAudioElement>('audio[data-audio-id="1"]')).not.toBeNull();
     expect(callsOf("message_file")).toHaveLength(1);
   });
 
@@ -55,7 +55,7 @@ describe("Voice message seekable player", () => {
     seek.value = "4";
     seek.dispatchEvent(new Event("input", { bubbles: true }));
     await settle();
-    const audio = row.querySelector("audio")!;
+    const audio = document.querySelector<HTMLAudioElement>('audio[data-audio-id="1"]')!;
     expect(audio.currentTime).toBe(4);
   });
 });

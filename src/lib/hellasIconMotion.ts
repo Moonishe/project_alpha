@@ -142,6 +142,7 @@ const motions = {
   user: ["seat", 0, -1.35, 3, 246],
   users: ["seat", -.7, -1.3, -3, 273],
   settings: ["turn", 0, 0, -20, 265],
+  "qr-code": ["slide", 0, -1.25, 0, 185],
   command: ["turn", 0, 0, -15, 230],
   puzzle: ["seat", 1.2, -1.4, -6, 260],
   sparkle: ["bloom", -.1, .45, -10, 282],
@@ -186,6 +187,10 @@ const motions = {
   filter: ["shutter", 0, -.65, 0, 233],
   "filter-active": ["stamp", 0, -.9, 2, 235],
   "filter-lines": ["scroll", -.65, .2, 1, 218],
+  camera: ["shutter", 0, .2, 0, 175],
+  poll: ["stamp", 0, -.8, 0, 225],
+  sticker: ["bloom", 0, -.45, 2, 230],
+  topic: ["scroll", -.65, .25, -2, 246],
 } as const satisfies Record<IconName, Motion>;
 
 type Response = {
@@ -261,6 +266,24 @@ const partResponses = {
     hover: "translateY(-.35px) scale(1.025)",
     press: "translateY(.2px) scale(.98)",
     selected: "scale(1.01)",
+  },
+  meander: {
+    enter: "scaleX(.74)",
+    hover: "translateX(.7px) scaleX(.95)",
+    press: "scaleX(.88)",
+    selected: "scaleX(1.02)",
+  },
+  mask: {
+    enter: "scaleY(.72)",
+    hover: "translateY(-.45px) scale(1.07, 1.18)",
+    press: "scaleY(.65)",
+    selected: "scaleX(1.04)",
+  },
+  fillet: {
+    enter: "translateX(-1.25px) rotate(-4deg)",
+    hover: "translateX(.65px) rotate(2deg)",
+    press: "translateX(-.3px)",
+    selected: "translateX(.15px)",
   },
   nib: {
     enter: "translate(.5px, -.5px) rotate(6deg)",
@@ -350,6 +373,45 @@ function motionStyle(name: IconName, [profile, x, y, angle, duration]: Motion) {
   ].join(";");
 }
 
-export const HELLAS_ICON_MOTION = Object.fromEntries(
-  Object.entries(motions).map(([name, motion]) => [name, motionStyle(name as IconName, motion)]),
-) as Record<IconName, string>;
+export function hellasMotionStyle(name: IconName) {
+  return motionStyle(name, motions[name]);
+}
+
+// Reuse one CSS rule per glyph in each window. In long chats hundreds of SVGs
+// can share the same poses. The map is bounded by the built-in icon catalog.
+const sheets = new WeakMap<Document, {
+  style: HTMLStyleElement;
+  names: Set<IconName>;
+  reducedMotion?: MediaQueryList;
+}>();
+
+export function attachHellasMotion(node: SVGSVGElement, name: IconName) {
+  const doc = node.ownerDocument;
+  let entry = sheets.get(doc);
+  if (!entry?.style.isConnected) {
+    const style = doc.createElement("style");
+    style.dataset.hellasMotion = "";
+    doc.head.append(style);
+    entry = {
+      style,
+      names: new Set(),
+      reducedMotion: doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)"),
+    };
+    sheets.set(doc, entry);
+  }
+  if (!entry.names.has(name) && Object.hasOwn(motions, name)) {
+    const sheet = entry.style.sheet;
+    if (sheet) {
+      sheet.insertRule(`.ox-icon-svg[data-hellas-motion="${name}"]{${hellasMotionStyle(name)}}`, sheet.cssRules.length);
+      entry.names.add(name);
+    }
+  }
+
+  // A zero-duration CSS animation still queues events and can restart when
+  // normal speed returns. Skip just this entrance, keeping hover/press live.
+  const { eco, bgIdle, reducedMotion, hq } = doc.documentElement.dataset;
+  if (eco === "true" || bgIdle === "true" || reducedMotion === "true" || hq === "false" || entry.reducedMotion?.matches) {
+    node.setAttribute("data-hellas-skip-entry", "");
+    return () => node.removeAttribute("data-hellas-skip-entry");
+  }
+}

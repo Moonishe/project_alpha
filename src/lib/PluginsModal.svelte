@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { rangeFill } from "./rangeFill";
   import { onMount } from "svelte";
-  import Icon from "./Icon.svelte";
+  import examplePlugin from "../../docs/plugins/context-actions.js?raw";
+  import { settingVisible } from "./plugins/settingsSchema";
+  import Icon, { type IconName } from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { liquidGlass, squish } from "./liquidGlass";
   import { showToast } from "./notify.svelte";
@@ -24,16 +27,22 @@
   let { onclose }: { onclose: () => void } = $props();
 
   type Tab = "installed" | "install" | "logs" | "backup";
+  const tabIcons: Record<Tab, IconName> = { installed: "puzzle", install: "plus", logs: "activity", backup: "database" };
   let activeTab = $state<Tab>("installed");
   let search = $state("");
   let box = $state<HTMLDivElement>();
+  let body = $state<HTMLDivElement>();
   let invoker: HTMLElement | null = null;
-  let busyId = $state<string | null>(null);
+  let busyIds = $state<string[]>([]);
+  let alive = true;
+  let settingButtonBusy = $state(false);
+  let safeModeBusy = $state(false);
 
   // Subviews for per-plugin declarative settings, permissions, source viewer, or activity log
   let settingsPluginId = $state<string | null>(null);
   let settingsSchema = $state<PluginSettingItem[]>([]);
   let settingsLoading = $state(false);
+  let settingsError = $state("");
   let permsPluginId = $state<string | null>(null);
   let sourcePluginId = $state<string | null>(null);
   let activityPluginId = $state<string | null>(null);
@@ -138,6 +147,38 @@
     activityPluginId ? pluginEngine.plugins.find((p) => p.id === activityPluginId) ?? null : null,
   );
 
+  // Capture scroll before the list is unmounted. The browser can clamp scrollTop
+  // as soon as a shorter detail page replaces it.
+  let listScroll = 0;
+  let returnAction: { id: string; selector: string } | null = null;
+  function openDetail(id: string, page: "settings" | "permissions" | "source" | "activity") {
+    listScroll = body?.scrollTop ?? 0;
+    const selector = page === "settings" ? ".pm-settings-btn" : page === "permissions" ? ".pm-perm-summary" : ".pm-more-btn";
+    returnAction = { id, selector };
+    if (page === "settings") void openSettings(id);
+    else if (page === "permissions") permsPluginId = id;
+    else if (page === "source") sourcePluginId = id;
+    else activityPluginId = id;
+  }
+
+  $effect(() => {
+    const detail = settingsPluginId || permsPluginId || sourcePluginId || activityPluginId;
+    const target = body;
+    if (!target) return;
+    const list = activeTab === "installed" && !detail;
+    target.scrollTop = list ? listScroll : 0;
+    if (!returnAction || document.querySelector(PRIORITY_OVERLAY_SELECTOR) || box?.closest("[inert]")) return;
+    if (detail) {
+      target.querySelector<HTMLButtonElement>(".pm-back")?.focus({ preventScroll: true });
+    } else if (list) {
+      const { id, selector } = returnAction;
+      returnAction = null;
+      const card = Array.from(target.querySelectorAll<HTMLElement>(".pm-card")).find((row) => row.dataset.pluginId === id);
+      const control = card?.querySelector<HTMLButtonElement>(selector) ?? target.querySelector<HTMLInputElement>(".pm-search");
+      control?.focus({ preventScroll: true });
+    }
+  });
+
   let showAllSourceLines = $state(false);
   let settingsSeq = 0;
 
@@ -198,25 +239,33 @@
     void pluginEngine.enforceBlockedHashes();
   }
 
+  const PRIORITY_OVERLAY_SELECTOR =
+    ".lock-overlay, .security-curtain, .hidden-pin-backdrop, [role='alertdialog']";
+
   onMount(() => {
-    const blockedBySecurity = () =>
-      Boolean(document.querySelector(".lock-overlay, .security-curtain, .hidden-pin-backdrop"));
+    const blockedBySecurity = () => Boolean(document.querySelector(PRIORITY_OVERLAY_SELECTOR));
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!blockedBySecurity()) box?.focus();
     void pluginEngine.init();
     return () => {
+      alive = false;
+      settingsSeq += 1;
+      filePickSeq += 1;
       if (invoker?.isConnected && !blockedBySecurity()) invoker.focus();
     };
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (contextMenu.items.length || contextMenu.strip || contextMenu.quickActions.length) return;
+    if (box?.closest("[inert]")) return;
     // Yield keyboard handling when a higher-priority alertdialog or lock curtain is active.
-    if (document.querySelector('.lock-overlay, .security-curtain, [role="alertdialog"]')) return;
+    if (document.querySelector(PRIORITY_OVERLAY_SELECTOR)) return;
     if (event.key === "Escape") {
-      if (event.defaultPrevented || contextMenu.items.length > 0) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      if (event.repeat) return;
       if (pendingDepToggle) {
         pendingDepToggle = null;
         return;
@@ -260,29 +309,33 @@
         }
       }
     }
-    busyId = id;
+    if (busyIds.includes(id)) return;
+    busyIds = [...busyIds, id];
     try {
-      await pluginEngine.toggle(id, next, { enableDependencies });
+      const updated = await pluginEngine.toggle(id, next, { enableDependencies });
+      if (alive && next && !updated.enabled) showToast("Не удалось запустить плагин", "error");
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
     } finally {
-      busyId = null;
+      busyIds = busyIds.filter((busy) => busy !== id);
     }
   }
 
   async function togglePin(id: string, next: boolean) {
-    busyId = id;
+    if (busyIds.includes(id)) return;
+    busyIds = [...busyIds, id];
     try {
       await pluginEngine.setPinned(id, next);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
     } finally {
-      busyId = null;
+      busyIds = busyIds.filter((busy) => busy !== id);
     }
   }
 
   async function removePlugin(id: string) {
-    busyId = id;
+    if (busyIds.includes(id)) return;
+    busyIds = [...busyIds, id];
     try {
       await pluginEngine.remove(id);
       if (settingsPluginId === id) settingsPluginId = null;
@@ -296,32 +349,64 @@
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
     } finally {
-      busyId = null;
+      busyIds = busyIds.filter((busy) => busy !== id);
     }
   }
 
   async function openSettings(id: string) {
     const seq = ++settingsSeq;
     settingsPluginId = id;
+    savingSettings.clear();
+    settingButtonBusy = false;
     settingsLoading = true;
+    settingsError = "";
     settingsSchema = [];
     try {
-      const schema = await pluginEngine.getPluginSettingsSchema(id);
-      if (seq !== settingsSeq || settingsPluginId !== id) return;
-      settingsSchema = schema;
-      void pluginEngine.validateAyuFilter(id);
+      const result = await pluginEngine.loadPluginSettingsSchema(id);
+      if (!alive || seq !== settingsSeq || settingsPluginId !== id) return;
+      if (!result.ok) {
+        settingsError = result.error || "Не удалось загрузить настройки плагина.";
+      } else if (!result.stale) {
+        settingsSchema = result.items;
+        void pluginEngine.validateAyuFilter(id);
+      }
+    } catch (err) {
+      if (alive && seq === settingsSeq && settingsPluginId === id) {
+        settingsError = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      if (seq === settingsSeq && settingsPluginId === id) {
+      if (alive && seq === settingsSeq && settingsPluginId === id) {
         settingsLoading = false;
       }
     }
   }
 
-  async function updatePluginSetting(id: string, key: string, value: unknown) {
+  // Blur saves a field just before the following button click. Its action must
+  // run on the refreshed worker and must not copy the old value on a failed save.
+  const savingSettings = new Set<Promise<boolean>>();
+  function updatePluginSetting(id: string, key: string, value: unknown) {
+    const seq = settingsSeq;
+    const save = pluginEngine.setSetting(id, key, value).then(() => true, (err) => {
+      if (alive && seq === settingsSeq && settingsPluginId === id) {
+        showToast(err instanceof Error ? err.message : String(err), "error");
+      }
+      return false;
+    });
+    savingSettings.add(save);
+    void save.finally(() => savingSettings.delete(save));
+  }
+
+  async function resetPluginSettings(id: string) {
+    const seq = settingsSeq;
+    const current = () => alive && seq === settingsSeq && settingsPluginId === id;
     try {
-      await pluginEngine.setSetting(id, key, value);
+      await pluginEngine.resetSettings(id);
+      if (!current()) return;
+      showToast("Настройки сброшены");
+      // A schema may compute defaults and options using the stored values.
+      await openSettings(id);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
+      if (current()) showToast(err instanceof Error ? err.message : String(err), "error");
     }
   }
 
@@ -332,17 +417,42 @@
     return "Превышено время сопоставления. Правило пропущено.";
   }
 
-  async function toggleGrant(id: string, perm: PluginPermission) {
-    const plugin = pluginEngine.plugins.find((p) => p.id === id);
-    if (!plugin) return;
-    const set = new Set(plugin.grantedPermissions as PluginPermission[]);
-    if (perm === "ui") return;
-    if (set.has(perm)) set.delete(perm);
-    else set.add(perm);
+  async function invokeSettingButton(id: string, buttonId: string) {
+    if (settingButtonBusy || pluginEngine.safeMode) return;
+    const seq = settingsSeq;
+    const current = () => alive && settingsSeq === seq && settingsPluginId === id && !pluginEngine.safeMode;
+    settingButtonBusy = true;
     try {
-      await pluginEngine.setGrants(id, Array.from(set));
+      if (savingSettings.size > 0) {
+        const saved = await Promise.all(savingSettings);
+        if (!current() || !saved.every(Boolean) || savingSettings.size > 0) return;
+      }
+      const result = await pluginEngine.invokeSettingButton(id, buttonId);
+      if (!current() || !result) return;
+      if (result.copyText) {
+        try {
+          await navigator.clipboard.writeText(result.copyText);
+        } catch {
+          if (current()) showToast("Не удалось скопировать текст", "error");
+          return;
+        }
+      }
+      if (current() && (result.toast || result.copyText)) showToast(result.toast || "Текст скопирован");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
+      if (current()) showToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      if (seq === settingsSeq) settingButtonBusy = false;
+    }
+  }
+
+  async function toggleGrant(id: string, perm: PluginPermission, input: HTMLInputElement) {
+    if (perm === "ui") return;
+    try {
+      await pluginEngine.setPermission(id, perm, input.checked);
+    } catch (err) {
+      if (!alive || permsPluginId !== id) return;
+      input.checked = activePermsPlugin?.grantedPermissions.includes(perm) ?? false;
+      showToast(err instanceof Error ? err.message : String(err), "error");
     }
   }
 
@@ -361,7 +471,8 @@
       let sha = src === draftSource ? draftSha256 : "";
       if (settings.pluginBlockedHashes.length > 0 && src.trim()) {
         sha = await computePluginSha256(src);
-        if (src === draftSource) draftSha256 = sha;
+        if (!alive || src !== draftSource) return;
+        draftSha256 = sha;
       }
       const report = scanPluginSource(src, {
         level: settings.pluginProtectionLevel,
@@ -374,11 +485,12 @@
       }
       const existing = pluginEngine.plugins.find((p) => p.id === report.manifest.id);
       const prevGranted = existing ? (existing.grantedPermissions ?? existing.permissions) : [];
-      const addedPerms = existing
-        ? report.manifest.permissions.filter((perm) => !prevGranted.includes(perm))
+      const effectiveGrants = report.manifest.permissions.filter((perm) => grants.includes(perm));
+      const newlyGrantedPerms = existing
+        ? effectiveGrants.filter((perm) => !prevGranted.includes(perm))
         : [];
-      if (existing && addedPerms.length > 0 && !expandedPermsConfirmed) {
-        installError = `Обновление расширяет права (${addedPerms.join(", ")}). Подтвердите изменения перед установкой.`;
+      if (existing && newlyGrantedPerms.length > 0 && !expandedPermsConfirmed) {
+        installError = `Обновление расширяет права (${newlyGrantedPerms.map(permTitle).join(", ")}). Подтвердите изменения перед установкой.`;
         return;
       }
       const deps =
@@ -394,9 +506,10 @@
         return;
       }
       filePickSeq += 1;
-      await pluginEngine.installFromSource(src, grants, enableAfterInstall, {
+      const installed = await pluginEngine.installFromSource(src, grants, enableAfterInstall, {
         enableDependencies: enableAfterInstall && depConfirm,
       });
+      if (!alive) return;
       if (draftSource === src) {
         draftSource = "";
         lastScannedId = "";
@@ -404,15 +517,16 @@
         confirmExpandedPerms = false;
       }
       activeTab = "installed";
-      showToast(
-        existing
-          ? enableAfterInstall
-            ? "Плагин обновлён и включён"
-            : "Плагин обновлён (выключен)"
-          : enableAfterInstall
-            ? "Плагин установлен и включён"
-            : "Плагин установлен (выключен)",
-      );
+      const status = existing ? "Плагин обновлён" : "Плагин установлен";
+      if (!installed.enabled && enableAfterInstall) {
+        showToast(`${status}, но его не удалось запустить`, "error");
+      } else if (!installed.enabled) {
+        showToast(`${status} (выключен)`);
+      } else if (pluginEngine.safeMode) {
+        showToast(`${status}. Запуск приостановлен в безопасном режиме`);
+      } else {
+        showToast(`${status} и включён`);
+      }
     } catch (err) {
       installError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -424,16 +538,20 @@
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = "";
-    if (!file) return;
+    if (!file || installBusy) return;
+    const seq = ++filePickSeq;
     if (file.size > 256 * 1024) {
       installError = "Файл превышает лимит 256 КБ";
       return;
     }
-    const seq = ++filePickSeq;
-    const text = await file.text();
-    if (seq !== filePickSeq || installBusy) return;
-    draftSource = text;
-    installError = "";
+    try {
+      const text = await file.text();
+      if (seq !== filePickSeq || installBusy) return;
+      draftSource = text;
+      installError = "";
+    } catch {
+      if (seq === filePickSeq && !installBusy) installError = "Не удалось прочитать файл плагина";
+    }
   }
 
   async function handleExportBackup() {
@@ -441,9 +559,14 @@
     backupError = "";
     try {
       const raw = await pluginEngine.exportBackup();
+      if (!alive) return;
       backupJson = raw;
-      await navigator.clipboard?.writeText?.(raw).catch(() => {});
-      showToast("Бэкап экспортирован");
+      try {
+        await navigator.clipboard.writeText(raw);
+        if (alive) showToast("Копия настроек плагинов в буфере обмена");
+      } catch {
+        if (alive) showToast("Выделите и скопируйте JSON в поле ниже");
+      }
     } catch (err) {
       backupError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -460,6 +583,7 @@
     backupError = "";
     try {
       await pluginEngine.importBackup(backupJson);
+      if (!alive) return;
       activeTab = "installed";
       showToast("Бэкап плагинов восстановлен");
     } catch (err) {
@@ -499,7 +623,7 @@
       {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
         <span class="pm-pill">{pluginEngine.activeCount} актив.</span>
       {:else}
-        <span class="pm-pill muted">0 МБ в простое</span>
+        <span class="pm-pill muted">{pluginEngine.safeMode ? "Приостановлены" : "Нет активных"}</span>
       {/if}
     </div>
     <div class="pm-head-actions">
@@ -508,11 +632,18 @@
           type="checkbox"
           class="sr-only-input"
           checked={pluginEngine.safeMode}
+          disabled={safeModeBusy}
           onchange={async (e) => {
+            const next = e.currentTarget.checked;
+            e.currentTarget.checked = pluginEngine.safeMode;
+            safeModeBusy = true;
             try {
-              await pluginEngine.setSafeMode(e.currentTarget.checked);
+              await pluginEngine.setSafeMode(next);
+              if (alive && !next && settingsPluginId) await openSettings(settingsPluginId);
             } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err));
+              if (alive) showToast(err instanceof Error ? err.message : String(err), "error");
+            } finally {
+              safeModeBusy = false;
             }
           }}
         />
@@ -527,18 +658,22 @@
 
   <nav class="pm-tabs" aria-label="Разделы плагинов">
     {#each [
-      ["installed", "Установленные"],
-      ["install", "Установить"],
-      ["logs", `Логи (${pluginEngine.logs.length})`],
-      ["backup", "Бэкап"],
-    ] as [id, label] (id)}
+      ["installed", "Установленные", "Список"],
+      ["install", "Установить", "Добавить"],
+      ["logs", `Логи (${pluginEngine.logs.length})`, "Логи"],
+      ["backup", "Бэкап", "Бэкап"],
+    ] as [id, label, shortLabel] (id)}
       <button
         type="button"
         aria-current={activeTab === id ? "page" : undefined}
+        aria-label={label}
+        title={label}
         class="pm-tab"
         class:active={activeTab === id}
         use:squish={{ scale: 0.96 }}
         onclick={() => {
+          if (activeTab !== id) listScroll = 0;
+          returnAction = null;
           activeTab = id as Tab;
           settingsPluginId = null;
           permsPluginId = null;
@@ -546,12 +681,14 @@
           activityPluginId = null;
         }}
       >
-        {label}
+        <Icon name={tabIcons[id as Tab]} size={16} tone="solid" />
+        <span class="pm-tab-label">{label}</span>
+        <span class="pm-tab-short">{shortLabel}</span>
       </button>
     {/each}
   </nav>
 
-  <div class="pm-body">
+  <div class="pm-body" bind:this={body}>
     {#if activeSourcePlugin}
       <div class="pm-subview">
         <div class="pm-sub-head">
@@ -683,7 +820,7 @@
                 class="sr-only-input"
                 checked={granted}
                 disabled={perm === "ui"}
-                onchange={() => void toggleGrant(activePermsPlugin.id, perm as PluginPermission)}
+                onchange={(event) => void toggleGrant(activePermsPlugin.id, perm as PluginPermission, event.currentTarget)}
               />
               <span class="os-switch" class:on={granted} aria-hidden="true"></span>
             </label>
@@ -698,25 +835,27 @@
           <button
             type="button"
             class="ghost"
-            onclick={async () => {
-              try {
-                await pluginEngine.resetSettings(activeSettingsPlugin.id);
-                showToast("Настройки сброшены");
-              } catch (err) {
-                showToast(err instanceof Error ? err.message : String(err));
-              }
-            }}
+            onclick={() => void resetPluginSettings(activeSettingsPlugin.id)}
           >
             Сбросить
           </button>
         </div>
-        {#if settingsLoading}
+        {#if pluginEngine.safeMode}
+          <p class="dim">Настройки доступны после выключения безопасного режима.</p>
+        {:else if settingsLoading}
           <p class="dim">Загрузка настроек…</p>
+        {:else if settingsError}
+          <div class="pm-settings-error" role="alert">
+            <p class="pm-err-note">Не удалось загрузить настройки: {settingsError}</p>
+            <button type="button" class="ghost" onclick={() => void openSettings(activeSettingsPlugin.id)}>
+              Повторить
+            </button>
+          </div>
         {:else if settingsSchema.length === 0}
           <p class="dim">У этого плагина нет настраиваемых параметров.</p>
         {:else}
           <div class="pm-settings-list">
-            {#each settingsSchema as item, idx (idx)}
+            {#each settingsSchema.filter((row) => settingVisible(row.when, settingsSchema, activeSettingsPlugin.settings)) as item (item)}
               {#if item.type === "header"}
                 <h4 class="pm-set-header">{item.text}</h4>
               {:else if item.type === "divider"}
@@ -737,7 +876,11 @@
                     type="checkbox"
                     class="sr-only-input"
                     checked={val}
-                    onchange={(e) => void updatePluginSetting(activeSettingsPlugin.id, item.key, e.currentTarget.checked)}
+                    onchange={(e) => {
+                      const requested = e.currentTarget.checked;
+                      e.currentTarget.checked = val;
+                      updatePluginSetting(activeSettingsPlugin.id, item.key, requested);
+                    }}
                   />
                   <span class="os-switch" class:on={val} aria-hidden="true"></span>
                 </label>
@@ -803,6 +946,7 @@
                   </span>
                   <input
                     class="os-range"
+                    use:rangeFill={[val, item.min, item.max, item.step ?? 1]}
                     type="range"
                     min={item.min}
                     max={item.max}
@@ -816,14 +960,9 @@
                   type="button"
                   class="ghost"
                   class:danger={item.danger}
-                  onclick={async () => {
-                    try {
-                      const res = await pluginEngine.invokeSettingButton(activeSettingsPlugin.id, item.id);
-                      if (res?.toast) showToast(res.toast);
-                    } catch (err) {
-                      showToast(err instanceof Error ? err.message : String(err), "error");
-                    }
-                  }}
+                  disabled={!activeSettingsPlugin.enabled || settingButtonBusy}
+                  title={activeSettingsPlugin.enabled ? undefined : "Сначала включите плагин"}
+                  onclick={() => void invokeSettingButton(activeSettingsPlugin.id, item.id)}
                 >
                   {item.text}
                 </button>
@@ -858,7 +997,7 @@
 
       {#if pluginEngine.safeMode}
         <div class="pm-banner warn">
-          Безопасный режим активен: все хуки остановлены, Worker выгружен.
+          Безопасный режим приостановил выполнение всех плагинов.
         </div>
       {/if}
 
@@ -867,7 +1006,7 @@
           {@const stat = pluginEngine.stats[plugin.id]}
           {@const activityCount = pluginEngine.getActivity(plugin.id).length}
           {@const grantedPerms = plugin.permissions.filter((perm) => plugin.grantedPermissions.includes(perm)).length}
-          <div class="pm-card" class:enabled={plugin.enabled && !pluginEngine.safeMode}>
+          <div class="pm-card" data-plugin-id={plugin.id} class:enabled={plugin.enabled && !pluginEngine.safeMode}>
             <div class="pm-card-top">
               <div class="pm-card-info">
                 <div class="pm-card-title-row">
@@ -897,20 +1036,24 @@
                   type="checkbox"
                   class="sr-only-input"
                   checked={plugin.enabled}
-                  disabled={busyId === plugin.id}
+                  disabled={busyIds.includes(plugin.id)}
                   aria-label={`Включить ${plugin.name}`}
-                  onchange={(e) => void togglePlugin(plugin.id, e.currentTarget.checked)}
+                  onchange={(e) => {
+                    const requested = e.currentTarget.checked;
+                    e.currentTarget.checked = plugin.enabled;
+                    void togglePlugin(plugin.id, requested);
+                  }}
                 />
                 <span class="os-switch" class:on={plugin.enabled} aria-hidden="true"></span>
               </label>
             </div>
             <div class="pm-card-actions">
-              <button type="button" class="mini-btn" onclick={() => void openSettings(plugin.id)}>Настройки</button>
+              <button type="button" class="mini-btn pm-settings-btn" onclick={() => openDetail(plugin.id, "settings")}>Настройки</button>
               <button
                 type="button"
                 class="mini-btn pm-perm-summary"
                 class:partial={grantedPerms < plugin.permissions.length}
-                onclick={() => (permsPluginId = plugin.id)}
+                onclick={() => openDetail(plugin.id, "permissions")}
                 title={plugin.permissions.length
                   ? plugin.permissions
                       .map((perm) => `${permTitle(perm)}${plugin.grantedPermissions.includes(perm) ? "" : " (нет)"}`)
@@ -933,15 +1076,16 @@
                       {
                         label: "Код",
                         icon: "code",
-                        action: () => (sourcePluginId = plugin.id),
+                        action: () => openDetail(plugin.id, "source"),
                       },
                       {
                         label: activityCount > 0 ? `Журнал (${activityCount})` : "Журнал",
                         icon: "info",
-                        action: () => (activityPluginId = plugin.id),
+                        action: () => openDetail(plugin.id, "activity"),
                       },
                       {
                         label: plugin.pinned ? "Открепить" : "Закрепить",
+                        disabled: busyIds.includes(plugin.id),
                         icon: plugin.pinned ? "unpin" : "pin",
                         action: () => void togglePin(plugin.id, !plugin.pinned),
                       },
@@ -951,7 +1095,7 @@
                               label: "Удалить",
                               icon: "delete",
                               danger: true,
-                              disabled: busyId === plugin.id,
+                              disabled: busyIds.includes(plugin.id),
                               action: () => void removePlugin(plugin.id),
                             },
                           ]
@@ -963,6 +1107,12 @@
                 <Icon name="more" size={18} strokeWidth={2.8} tone="solid" />
               </button>
             </div>
+          </div>
+        {:else}
+          <div class="pm-empty" role="status">
+            <Icon name="search" size={22} />
+            <span>Плагины не найдены</span>
+            <button type="button" class="mini-btn" onclick={() => (search = "")}>Сбросить поиск</button>
           </div>
         {/each}
       </div>
@@ -978,10 +1128,17 @@
             bind:this={fileInput}
             onchange={handleFilePick}
           />
-          <button type="button" class="ghost" onclick={() => fileInput?.click()}>
-            Выбрать .js файл…
+          <button type="button" class="ghost" disabled={installBusy} onclick={() => fileInput?.click()}>
+            Выбрать файл…
           </button>
-          <span class="dim">Песочница Worker без доступа к сети, DOM и IPC</span>
+          {#if !draftSource.trim()}
+            <button type="button" class="ghost" disabled={installBusy} onclick={() => {
+              filePickSeq += 1;
+              installError = "";
+              draftSource = examplePlugin;
+            }}>Загрузить пример</button>
+          {/if}
+          <span class="dim">Плагин работает отдельно от окна клиента</span>
         </div>
 
         <textarea
@@ -989,15 +1146,24 @@
           rows={9}
           placeholder={`// @id my-plugin\n// @name Мой плагин\n// @version 1.0.0\n// @author User\n// @description Заменяет .hi на приветствие\n// @permissions ui, messages.send\nreturn {\n  onSendMessage(ctx) {\n    if (ctx.text === ".hi") return { action: "modify", text: "Привет!" };\n    return { action: "default" };\n  }\n};`}
           bind:value={draftSource}
-          oninput={() => { filePickSeq += 1; }}
+          aria-label="Код плагина"
+          readonly={installBusy}
+          oninput={() => { filePickSeq += 1; installError = ""; }}
         ></textarea>
 
         {#if draftSource.trim()}
           {@const existingMatch = pluginEngine.plugins.find((p) => p.id === scanReport.manifest.id)}
+          {@const existingRequested = existingMatch ? existingMatch.permissions : []}
           {@const existingGranted = existingMatch ? (existingMatch.grantedPermissions ?? existingMatch.permissions) : []}
-          {@const addedPerms = existingMatch
-            ? scanReport.manifest.permissions.filter((perm) => !existingGranted.includes(perm))
+          {@const newlyRequestedPerms = existingMatch
+            ? scanReport.manifest.permissions.filter((perm) => !existingRequested.includes(perm))
             : []}
+          {@const newlyGrantedPerms = existingMatch
+            ? scanReport.manifest.permissions.filter(
+                (perm) => (perm === "ui" || selectedGrants.has(perm)) && !existingGranted.includes(perm),
+              )
+            : []}
+          {@const ungrantedNewRequests = newlyRequestedPerms.filter((perm) => !newlyGrantedPerms.includes(perm))}
           <div class="pm-scan-box">
             <div class="pm-scan-head">
               <strong>{scanReport.manifest.name}</strong>
@@ -1029,6 +1195,7 @@
                         if (e.currentTarget.checked) next.add(perm);
                         else next.delete(perm);
                         selectedGrants = next;
+                        confirmExpandedPerms = false;
                       }}
                     />
                     <span>{permTitle(perm)}</span>
@@ -1061,23 +1228,33 @@
               </div>
             {/if}
             {#if existingMatch}
-              <div class="pm-update-diff" class:expanded={addedPerms.length > 0}>
+              <div class="pm-update-diff" class:expanded={newlyGrantedPerms.length > 0}>
                 <span class="pm-deps-label">
                   Обновление @{existingMatch.id}: v{existingMatch.version} → v{scanReport.manifest.version}
                 </span>
-                {#if addedPerms.length > 0}
+                {#if ungrantedNewRequests.length > 0}
+                  <span class="dim">Новые запрошенные права в манифесте (не выданы):</span>
                   <div class="pm-chips">
-                    {#each addedPerms as np (np)}
+                    {#each ungrantedNewRequests as np (np)}
+                      <span class="pm-chip">+ {permTitle(np)}</span>
+                    {/each}
+                  </div>
+                {/if}
+                {#if newlyGrantedPerms.length > 0}
+                  <div class="pm-chips">
+                    {#each newlyGrantedPerms as np (np)}
                       <span class="pm-chip warn-chip">+ {permTitle(np)}</span>
                     {/each}
                   </div>
                   <label class="pm-grant-check">
                     <input type="checkbox" class="sr-only-input" bind:checked={confirmExpandedPerms} />
                     <span class="os-switch compact" class:on={confirmExpandedPerms} aria-hidden="true"></span>
-                    <span>Подтвердить расширение прав ({addedPerms.length})</span>
+                    <span>Подтвердить расширение прав ({newlyGrantedPerms.length})</span>
                   </label>
-                {:else}
+                {:else if newlyRequestedPerms.length === 0}
                   <span class="dim">Новых разрешений не запрошено.</span>
+                {:else}
+                  <span class="dim">Выдаваемые права не расширяются.</span>
                 {/if}
               </div>
             {/if}
@@ -1095,7 +1272,7 @@
             disabled={!scanReport.valid || installBusy || scanDepStatus.missing.length > 0}
             onclick={() => void handleInstall(false)}
           >
-            Установить выкл.
+            Установить без включения
           </button>
           <button
             type="button"
@@ -1109,7 +1286,7 @@
       </div>
     {:else if activeTab === "logs"}
       <div class="pm-logs-head">
-        <span class="dim">Последние события песочницы и watchdog</span>
+        <span class="dim">Запуск плагинов, изменения настроек и сбои</span>
         <button type="button" class="ghost" onclick={() => pluginEngine.clearLogs()} disabled={pluginEngine.logs.length === 0}>
           Очистить
         </button>
@@ -1144,6 +1321,8 @@
           class="os-textarea pm-code-input"
           rows={10}
           placeholder="Вставьте JSON резервной копии плагинов или нажмите «Экспортировать JSON»…"
+          aria-label="Резервная копия плагинов"
+          readonly={backupBusy}
           bind:value={backupJson}
         ></textarea>
       </div>
@@ -1157,9 +1336,11 @@
     title={`Включить зависимости для «${pending.name}»?`}
     text={`Плагин требует включить отключённые зависимости: ${pending.disabled.join(", ")}.`}
     confirmLabel="Включить всё"
+    tone="primary"
     onconfirm={async () => {
+      const id = pending.id;
       pendingDepToggle = null;
-      await togglePlugin(pending.id, true, true);
+      await togglePlugin(id, true, true);
     }}
     oncancel={() => (pendingDepToggle = null)}
   />
@@ -1170,6 +1351,13 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+  }
+
+  .pm-settings-error {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
   }
 
   .backdrop {
@@ -1185,6 +1373,7 @@
     transform: translate(-50%, -50%);
     z-index: calc(var(--z-modal, 50) + 1);
     isolation: isolate;
+    container-type: inline-size;
     width: min(720px, calc(100vw - 32px));
     height: min(640px, calc(100vh - 40px));
     border-radius: var(--radius-sheet, 20px);
@@ -1243,6 +1432,12 @@
     border-bottom: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
   }
   .pm-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-width: 0;
+    overflow-wrap: anywhere;
     border: 0;
     background: transparent;
     color: var(--text-dim);
@@ -1258,6 +1453,7 @@
   }
   .pm-body {
     flex: 1;
+    min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
     padding: 16px var(--space-5, 20px) var(--space-5, 20px);
@@ -1314,6 +1510,9 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
+  }
+  .pm-card, .pm-scan-box, .pm-err-note, .pm-logs-head {
+    overflow-wrap: anywhere;
   }
   .pm-card-name {
     font-weight: 600;
@@ -1392,6 +1591,7 @@
     color: #8a5a00;
   }
   .pm-more-btn {
+    margin-inline-start: auto;
     display: inline-grid;
     place-items: center;
     min-width: 32px;
@@ -1778,6 +1978,82 @@
   .pm-guard-seg {
     max-width: 100%;
     flex-wrap: wrap;
+  }
+  .pm-empty {
+    display: grid;
+    justify-items: center;
+    padding: 24px 0;
+    gap: 10px;
+    color: var(--text-dim);
+  }
+  .pm-tab:focus-visible,
+  .pm-guard-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .pm-tab:not(.active):hover,
+  .pm-guard-btn:not(.active):hover,
+  .mini-btn:hover {
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
+    color: var(--text);
+  }
+  .pm-guard-btn,
+  .pm-set-row .os-select,
+  .pm-settings-list button {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-reduced-motion="true"])) .pm-tab,
+    :global(:root:not([data-reduced-motion="true"])) .mini-btn,
+    :global(:root:not([data-reduced-motion="true"])) .pm-guard-btn {
+      transition: color 120ms ease, background-color 145ms ease;
+    }
+  }
+  @container (max-width: 570px) {
+    .pm-head, .pm-body, .pm-tabs { padding-inline: 12px; }
+    .pm-head { position: relative; gap: 7px; padding-block: 9px; }
+    .pm-head-actions { justify-content: space-between; }
+    .pm-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding-block: 6px; }
+    .pm-tab { padding-inline: 4px; min-height: 32px; }
+    .pm-body { padding-top: 10px; gap: 10px; }
+    .pm-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .pm-guard-seg { justify-content: stretch; }
+    .pm-guard-btn { flex: auto; padding-inline: 4px; }
+    .pm-card { padding: 10px; gap: 8px; }
+    .pm-card-top { gap: 8px; }
+  }
+  @container (max-width: 480px) {
+    .pm-head { padding-inline-end: 52px; }
+    .pm-head-actions .sheet-close-btn { position: absolute; top: 7px; right: 10px; }
+    .pm-head-actions, .pm-title-wrap { width: 100%; }
+    .pm-safe-toggle { flex-wrap: wrap; }
+  }
+  @container (max-width: 345px) {
+    .pm-tab { font-size: calc(12px * var(--text-scale, var(--scale, 1))); gap: 4px; }
+    .pm-tab :global(svg) { display: none; }
+    .mini-btn { padding-inline: 7px; }
+    .pm-guard-btn { font-size: calc(11px * var(--text-scale, var(--scale, 1))); }
+  }
+  .pm-tab-short { display: none; }
+  /* At large text sizes, keep a full-width title and the active section label.
+     The other sections retain their icons, accessible names and tooltips. */
+  @container (max-width: 22em) {
+    .pm-sub-head h3 { order: -1; flex: 1 0 100%; }
+    .pm-sub-head .ghost { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+    .pm-tabs { display: flex; flex-wrap: nowrap; gap: 4px; }
+    .pm-tab { min-height: 40px; min-width: 40px; padding: 4px; }
+    .pm-tab.active { flex: 1; }
+    .pm-tab :global(svg) { display: inline-block; width: 19px; height: 19px; flex-shrink: 0; }
+    .pm-tab-label { display: none; }
+    .pm-tab.active .pm-tab-short { display: inline; }
+  }
+  @container (max-width: 17em) {
+    .pm-pill.muted { display: none; }
+    .pm-head { gap: 4px; }
+    .pm-title-wrap { line-height: 1.2; }
+    .pm-safe-toggle { width: 100%; justify-content: space-between; }
+    .pm-safe-label { min-width: 0; overflow-wrap: anywhere; }
   }
   :global(:root[data-reduced-motion="true"]) .os-switch,
   :global(:root[data-reduced-motion="true"]) .os-switch::after {

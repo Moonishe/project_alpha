@@ -11,7 +11,7 @@ import { flushSync } from "svelte";
 import Main from "../Main.svelte";
 import ContextMenu from "../../lib/ContextMenu.svelte";
 import { settle } from "../../lib/test-setup/chat";
-import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
+import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 import type { AccountInfo } from "../../lib/ipc";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
@@ -57,9 +57,53 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe("drawer logout confirmation (N-09)", () => {
+  it("keeps the current account list when an older request resolves last", async () => {
+    const initial = deferredInvoke<AccountInfo[]>("accounts_list");
+    mountMain();
+    await settle();
+    await openDrawer();
+    expect(callsOf("accounts_list").length).toBeGreaterThan(1);
+    expect(bobLeaveButton()).toBeDefined();
+    initial.resolve([accounts[0]]);
+    await settle();
+    expect(bobLeaveButton()).toBeDefined();
+  });
+
+  it("accepts an older valid account list when the newer request fails", async () => {
+    const initial = deferredInvoke<AccountInfo[]>("accounts_list");
+    mountMain();
+    await settle();
+    stubCommand("accounts_list", () => { throw new Error("offline"); });
+    await openDrawer();
+    expect(callsOf("accounts_list").length).toBeGreaterThan(1);
+    initial.resolve(accounts);
+    await settle();
+    expect(bobLeaveButton()).toBeDefined();
+  });
+
+  it("does not overwrite newer drafts after a delayed logout cleanup finishes", async () => {
+    const key = "project_alpha.drafts";
+    localStorage.setItem(key, JSON.stringify({ "42:7": "original", "777:7": "removed" }));
+    const wipe = deferredInvoke("secret_wipe_slot");
+    const view = mountMain();
+    await settle();
+    await openDrawer();
+    await fireEvent.click(bobLeaveButton());
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    await fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Выйти" }));
+    await vi.waitFor(() => expect(callsOf("secret_wipe_slot")).toHaveLength(1));
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ "42:7": "original" });
+    view.unmount();
+    localStorage.setItem(key, JSON.stringify({ "42:7": "newer" }));
+    wipe.resolve(0);
+    await settle();
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ "42:7": "newer" });
+  });
+
   it("confirms before logging out from the cross button, cancel changes nothing", async () => {
     mountMain();
     await settle();

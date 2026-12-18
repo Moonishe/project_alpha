@@ -46,6 +46,8 @@ const RETRY_DELAY_MS = [220, 550];
 let pending: Update | undefined;
 let applied: string | undefined;
 let sending = false;
+// Let the next settings application retry after the bounded automatic retries.
+export let desktopAppearanceNeedsRetry = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 
 /** Normalizes `#rrggbb`, `#rgb`, or `rgb(r, g, b)` (integer or fractional) into `#rrggbb`. */
@@ -86,6 +88,7 @@ export function syncDesktopAppearance(root: HTMLElement, icon: NativeIconStyle, 
   }
   if (!isWindowsDesktop()) return;
   if (pending?.key === key || (!pending && !sending && key === applied)) return;
+  desktopAppearanceNeedsRetry = false;
   pending = { appearance, key, retries: 0 };
   schedule(120);
 }
@@ -114,6 +117,8 @@ async function flush(): Promise<void> {
     if (!pending && delay !== undefined) {
       pending = { ...update, retries: update.retries + 1 };
       schedule(delay);
+    } else if (!pending) {
+      desktopAppearanceNeedsRetry = true;
     }
   } finally {
     sending = false;

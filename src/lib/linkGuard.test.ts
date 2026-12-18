@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Entity } from "./ipc";
 import {
+  assessLinkForOpen,
   assessWebLink,
   cleanTextWithEntities,
   describeLinkReasons,
@@ -11,6 +12,28 @@ import {
   registrableDomain,
 } from "./linkGuard";
 import { cleanUrlForOpen, parseFilter } from "./urlCleaner";
+
+describe("assessLinkForOpen", () => {
+  const request = { href: "https://example.com/docs?utm_source=tg", label: "other.com" };
+
+  it("keeps the original decision when the address is unchanged or cleanup changes its target", () => {
+    const original = assessWebLink(request);
+    for (const href of [request.href, "https://other.example/docs", "https://example.com/", "invalid"]) {
+      expect(assessLinkForOpen(request, {}, () => href)).toEqual(original);
+    }
+    const clean = vi.fn();
+    expect(assessLinkForOpen({ href: "" }, {}, clean)).toEqual({ kind: "reject" });
+    expect(clean).not.toHaveBeenCalled();
+  });
+
+  it("checks the cleaned URL with the original label and options", () => {
+    const href = "https://example.com/docs";
+    const opts = { mode: "strict" } as const;
+    const decision = assessLinkForOpen(request, opts, () => href);
+    expect(decision).toEqual(assessWebLink({ ...request, href }, opts));
+    expect(decision.kind).toBe("confirm");
+  });
+});
 
 describe("linkGuard assessWebLink", () => {
   it("allows normal URLs with no false positives", () => {

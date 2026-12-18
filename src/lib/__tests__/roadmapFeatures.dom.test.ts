@@ -84,6 +84,7 @@ describe("roadmap modals & security invariants", () => {
             date: 1_700_000_000,
             expireDate: 1_700_086_400,
             caption: "Hello story",
+          mediaKey: "31.jpg",
             kind: "photo" as const,
             duration: 0,
             pinned: false,
@@ -101,7 +102,7 @@ describe("roadmap modals & security invariants", () => {
       props: { groups, initialPeerId: 42, slot: "1", ghostStories: true, warnWithoutGhost: true, onclose: vi.fn() },
     });
     expect(ghostRender.getByText(/Ghost/i)).toBeTruthy();
-    await waitFor(() => expect(api.storyMedia).toHaveBeenCalledWith(42, 7, "1"));
+    await waitFor(() => expect(api.storyMedia).toHaveBeenCalledWith(42, 7, "1", "31.jpg"));
     expect(readSpy).not.toHaveBeenCalled();
     ghostRender.unmount();
 
@@ -119,7 +120,18 @@ describe("roadmap modals & security invariants", () => {
     });
     // Must not mark publicly read before the story media actually loads.
     expect(readSpy).not.toHaveBeenCalled();
+    readSpy.mockResolvedValueOnce(false);
     await fireEvent.load(pubImg);
+    await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(1));
+    await pubRender.rerender({ groups: [{ ...groups[0], items: [{ ...groups[0].items[0], mediaKey: "32.jpg" }] }] });
+    await waitFor(() => expect(api.storyMedia).toHaveBeenCalledWith(42, 7, "1", "32.jpg"));
+    const replaced = await waitFor(() => {
+      const node = pubRender.container.querySelector("img.stories-media");
+      expect(node).not.toBeNull();
+      return node as HTMLImageElement;
+    });
+    await fireEvent.load(replaced);
+    await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(readSpy).toHaveBeenCalledWith(42, 7, "1"));
     pubRender.unmount();
   });

@@ -24,6 +24,7 @@
     pillActive = false,
     open = false,
     embedded = false,
+    hidden = false,
     ontoggle,
     actions,
     children,
@@ -39,6 +40,7 @@
     pillActive?: boolean;
     open: boolean;
     embedded?: boolean;
+    hidden?: boolean;
     ontoggle: () => void;
     actions?: Snippet;
     children: Snippet;
@@ -72,7 +74,7 @@
   }
 </script>
 
-<div class="stage-section">
+<div class="stage-section" {hidden}>
   <div
     class="card-group acc-card"
     class:acc-open={open}
@@ -83,7 +85,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="acc-head" data-skip-hold-desc="true" onclick={handleHeadClick}>
       <span class="acc-ico cat-badge md tone-{tone}" aria-hidden="true">
-        <Icon name={icon} size={15} />
+        <Icon name={icon} size={18} />
       </span>
       <div class="acc-copy">
         <h3 class="group-title acc-heading">
@@ -134,6 +136,8 @@
 </div>
 
 <style>
+  .stage-section[hidden] { display: none; }
+
   .stage-section {
     display: flex;
     flex-direction: column;
@@ -248,6 +252,8 @@
   }
 
   .acc-trigger {
+    min-width: 0;
+    overflow-wrap: anywhere;
     appearance: none;
     padding: 0;
     margin: 0;
@@ -296,24 +302,21 @@
   .acc-sub {
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
-    line-height: 1.25;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
     pointer-events: none;
   }
 
   .acc-pill {
     flex: 0 1 auto;
     min-width: 0;
-    max-width: 240px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    max-width: min(44%, 24em);
+    overflow-wrap: anywhere;
+    line-height: 1.25;
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
+    padding: 3px 8px;
+    border-radius: 12px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
@@ -384,6 +387,24 @@
     gap: 8px;
   }
 
+  @container settings-stage (max-width: 36em) {
+    .acc-head {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr) 26px;
+      row-gap: 6px;
+    }
+    .acc-ico { grid-area: 1 / 1; }
+    .acc-copy { grid-area: 1 / 2; }
+    .acc-chevron { grid-area: 1 / 3; }
+    .acc-pill,
+    .acc-actions {
+      grid-column: 2 / -1;
+      justify-self: start;
+      max-width: 100%;
+      flex-wrap: wrap;
+    }
+  }
+
   .acc-collapse {
     display: grid;
     grid-template-rows: 0fr;
@@ -421,6 +442,7 @@
   }
 
   .acc-inner {
+    min-width: 0;
     min-height: 0;
     display: flex;
     flex-direction: column;

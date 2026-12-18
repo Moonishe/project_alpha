@@ -19,6 +19,7 @@
 
   let overlayEl = $state<HTMLDivElement | null>(null);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let retryBtnEl = $state<HTMLButtonElement | null>(null);
   let pin = $state("");
   let error = $state("");
   let checking = $state(false);
@@ -26,6 +27,7 @@
   let lockedUntil = $state(0);
   let cooldownLeft = $state(0);
   let backendUnavailable = $state(false);
+  let passcodeCorrupt = $state(false);
   let retryingSync = $state(false);
   let ticker: ReturnType<typeof setInterval> | null = null;
 
@@ -61,14 +63,16 @@
       const st = await syncPasscodeWithBackend();
       if (!alive) return;
       backendUnavailable = Boolean(st.unavailable);
+      passcodeCorrupt = Boolean(st.corrupt && !st.unavailable);
       if (st.failedAttempts > 0) failures = st.failedAttempts;
       if (st.cooldownRemainingSec > 0) {
         startCooldown(st.cooldownRemainingSec);
         error = `Слишком много попыток (${st.cooldownRemainingSec} с)`;
       } else if (st.unavailable) {
-        error = "Не удалось проверить код-пароль (fail-closed). Повторите попытку.";
+        error = "Не удалось проверить код-пароль. Повторите попытку.";
       } else if (st.corrupt) {
-        error = "Хранилище код-пароля повреждено (fail-closed)";
+        error = "Файл защиты код-паролем повреждён или был изменён вне приложения. Вход по PIN сейчас невозможен.";
+        void tick().then(() => retryBtnEl?.focus());
       } else {
         error = "";
         if (unlockIfDisabled && !st.enabled) {
@@ -126,7 +130,7 @@
 
   async function submit(event?: Event) {
     event?.preventDefault();
-    if (checking || cooldownLeft > 0) return;
+    if (checking || cooldownLeft > 0 || passcodeCorrupt) return;
     if (!pin.trim()) {
       error = "Введите код-пароль";
       return;
@@ -207,44 +211,70 @@
       <Icon name="shield" size={28} strokeWidth={1.8} />
     </div>
     <h1>project_alpha заблокирован</h1>
-    <p class="dim">Введите код-пароль для доступа к чатам</p>
-    <input
-      bind:this={inputEl}
-      bind:value={pin}
-      class="os-input lock-input"
-      type="password"
-      autocomplete="off"
-      placeholder="Код-пароль"
-      disabled={checking || cooldownLeft > 0}
-    />
-    {#if error}
-      <p class="lock-error" role="alert">{error}</p>
-    {/if}
-    {#if backendUnavailable}
+    {#if passcodeCorrupt}
+      <p class="dim">Доступ закрыт для защиты локальных данных</p>
+      {#if error}
+        <p class="lock-error" role="alert">{error}</p>
+      {/if}
+      <div class="lock-recovery" role="region" aria-label="Восстановление доступа">
+        <p class="lock-recovery-title">Как восстановить доступ</p>
+        <ol class="lock-recovery-steps">
+          <li>Перезапустите приложение и нажмите «Повторить проверку» — это поможет, если файл временно занят антивирусом или диском.</li>
+          <li>Если у вас есть резервная копия <span class="mono">app-passcode.json</span>, восстановите её при закрытом приложении.</li>
+          <li>Для полного сброса блокировки закройте приложение и очистите локальную папку данных <span class="mono">project_alpha</span>. Локальные настройки, кэш и сохранённые сессии будут удалены — после запуска потребуется повторный вход в аккаунты Telegram.</li>
+        </ol>
+      </div>
       <button
+        bind:this={retryBtnEl}
         type="button"
         class="lock-submit secondary"
         use:squish={{ scale: 0.96 }}
         disabled={retryingSync}
         onclick={() => void refreshBackendStatus(true)}
       >
-        {retryingSync ? "Повтор…" : "Повторить проверку"}
+        {retryingSync ? "Проверка…" : "Повторить проверку"}
+      </button>
+    {:else}
+      <p class="dim">Введите код-пароль для доступа к чатам</p>
+      <input
+        bind:this={inputEl}
+        bind:value={pin}
+        class="os-input lock-input"
+        type="password"
+        autocomplete="off"
+        placeholder="Код-пароль"
+        disabled={checking || cooldownLeft > 0}
+      />
+      {#if error}
+        <p class="lock-error" role="alert">{error}</p>
+      {/if}
+      {#if backendUnavailable}
+        <button
+          bind:this={retryBtnEl}
+          type="button"
+          class="lock-submit secondary"
+          use:squish={{ scale: 0.96 }}
+          disabled={retryingSync}
+          onclick={() => void refreshBackendStatus(true)}
+        >
+          {retryingSync ? "Повтор…" : "Повторить проверку"}
+        </button>
+      {/if}
+      <button
+        type="submit"
+        class="lock-submit"
+        use:squish={{ scale: 0.96 }}
+        disabled={checking || cooldownLeft > 0}
+      >
+        {#if checking}
+          Проверка…
+        {:else if cooldownLeft > 0}
+          Подождите {cooldownLeft} с
+        {:else}
+          Разблокировать
+        {/if}
       </button>
     {/if}
-    <button
-      type="submit"
-      class="lock-submit"
-      use:squish={{ scale: 0.96 }}
-      disabled={checking || cooldownLeft > 0}
-    >
-      {#if checking}
-        Проверка…
-      {:else if cooldownLeft > 0}
-        Подождите {cooldownLeft} с
-      {:else}
-        Разблокировать
-      {/if}
-    </button>
   </form>
 </div>
 
@@ -258,8 +288,8 @@
     place-items: center;
     padding: 20px;
     background: color-mix(in srgb, var(--bg, #0d1016) 78%, transparent);
-    backdrop-filter: blur(12px) saturate(125%);
     -webkit-backdrop-filter: blur(12px) saturate(125%);
+    backdrop-filter: blur(12px) saturate(125%);
   }
 
   .lock-card {
@@ -284,8 +314,8 @@
   :global(:root[data-bg-idle="true"]) .lock-overlay,
   :global(:root[data-hq="false"]) .lock-overlay {
     background: var(--bg, #0d1016);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .lock-icon {
@@ -323,6 +353,38 @@
     margin: 0;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--danger, #f87171);
+  }
+
+  .lock-recovery {
+    width: 100%;
+    box-sizing: border-box;
+    text-align: left;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--contour-edge);
+    background: var(--field-bg);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.45;
+  }
+
+  .lock-recovery-title {
+    margin: 0 0 6px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .lock-recovery-steps {
+    margin: 0;
+    padding-inline-start: 1.25em;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .lock-recovery .mono {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    color: var(--text);
   }
 
   .lock-submit {

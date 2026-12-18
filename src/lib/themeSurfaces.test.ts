@@ -5,10 +5,14 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import chatSource from "../views/Chat.svelte?raw";
+import reactionsSource from "../views/chat/ReactionBar.svelte?raw";
+import chromeSource from "../views/chat/MessageBubbleChrome.svelte?raw";
+import replyQuoteSource from "../views/chat/MessageReplyQuote.svelte?raw";
 import dialogListSource from "../views/DialogList.svelte?raw";
 import mainSource from "../views/Main.svelte?raw";
 import confirmSource from "./Confirm.svelte?raw";
 import forumSidebarSource from "./ForumSidebar.svelte?raw";
+import iconSource from "./Icon.svelte?raw";
 import menuSource from "./ContextMenu.svelte?raw";
 import settingsModalSource from "./SettingsModal.svelte?raw";
 import toastSource from "./Toast.svelte?raw";
@@ -18,6 +22,7 @@ import {
   componentCss,
   contrastRatio,
   declaration,
+  mediaBlock,
   resolveColor,
   ruleBodies,
   ruleBody,
@@ -30,11 +35,22 @@ const menuCss = componentCss(menuSource);
 const toastCss = componentCss(toastSource);
 const voiceCss = componentCss(voiceSource);
 const confirmCss = componentCss(confirmSource);
-const chatCss = componentCss(chatSource);
+// Follow CSS ownership after splitting Chat; plain class :global wrappers preserve
+// the same DOM selectors and contrast guarantees across component boundaries.
+const chatCss = [chatSource, reactionsSource, chromeSource].map(componentCss).join("\n")
+  .replace(/:global\((\.[^()]+)\)/g, "$1");
+const replyQuoteCss = componentCss(replyQuoteSource);
 const dialogListCss = componentCss(dialogListSource);
 const forumSidebarCss = componentCss(forumSidebarSource);
 const mainCss = componentCss(mainSource);
 const settingsModalCss = componentCss(settingsModalSource);
+
+it("keeps SVG and masked icons in the system button color on focus and hover", () => {
+  const forced = mediaBlock(componentCss(iconSource), "(forced-colors: active)");
+  expect(declaration(ruleBody(forced, ".ox-icon"), "color")).toBe("inherit !important");
+  expect(declaration(ruleBody(forced, ".ox-icon-svg"), "--ox-paint")).toBe("currentColor !important");
+  expect(declaration(ruleBody(forced, ".ox-icon-pack"), "background")).toBe("currentColor");
+});
 
 /**
  * N-05: the context menu and the toast used a hardcoded dark background with
@@ -229,18 +245,18 @@ describe("outgoing bubble reaction and ticks", () => {
  * overrides paint deep-navy ink; this guards those four rules directly.
  */
 describe("outgoing bubble meta, size and quote (light)", () => {
-  const cases: [string, string][] = [
-    [':global(:root[data-theme="light"]) .message.out:not(.media-only) .meta', ".meta"],
-    [':global(:root[data-theme="light"]) .message.out .file-size', ".file-size"],
-    [':global(:root[data-theme="light"]) .message.out .q-name', ".q-name"],
-    [':global(:root[data-theme="light"]) .message.out .q-text', ".q-text"],
+  const cases: [string, string, string][] = [
+    [chatCss, ':global(:root[data-theme="light"]) .message.out:not(.media-only) .meta', ".meta"],
+    [chatCss, ':global(:root[data-theme="light"]) .message.out .file-size', ".file-size"],
+    [replyQuoteCss, ':global(:root[data-theme="light"]) .quote.outgoing .q-name', ".q-name"],
+    [replyQuoteCss, ':global(:root[data-theme="light"]) .quote.outgoing .q-text', ".q-text"],
   ];
   for (const accent of ACCENTS) {
     const tokens = themeTokens(appCss, "light", accent);
     const bubble = resolveColor("var(--bubble-out)", tokens);
-    for (const [selector, name] of cases) {
+    for (const [css, selector, name] of cases) {
       it(`keeps ${name} readable on the light out bubble (${accent})`, () => {
-        const bodies = ruleBodies(chatCss, selector);
+        const bodies = ruleBodies(css, selector);
         expect(bodies.length).toBe(1);
         const color = resolveColor(declaration(bodies[0], "color")!, tokens);
         expect(contrastRatio(bubble, color)).toBeGreaterThanOrEqual(4.5);

@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import bundledText from "./assets/adguard_url_tracking.txt?raw";
 
-const http = vi.hoisted(() => ({ fetch: vi.fn() }));
-vi.mock("@tauri-apps/plugin-http", () => ({ fetch: http.fetch }));
+const http = vi.hoisted(() => ({ fetch: vi.fn(), profiles: vi.fn() }));
+vi.mock("./publicAssets", () => ({
+  fetchTrackingFilterText: http.fetch,
+  fetchExteraProfilesText: http.profiles,
+}));
 
 import { cleanTextUrls, parseFilter, parseTimeUpdated } from "./urlCleaner";
 
@@ -38,12 +41,7 @@ describe("tracking filter validation and fallback", () => {
   });
 
   it("rejects a downloaded filter with no usable rules", async () => {
-    http.fetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      text: async () => "! TimeUpdated: 2999-01-01T00:00:00Z\nnot a rule\n",
-    });
+    http.fetch.mockResolvedValue("! TimeUpdated: 2999-01-01T00:00:00Z\nnot a rule\n");
     const cleanerModule = await import("./urlCleaner");
 
     await expect(cleanerModule.updateTrackingFilter()).rejects.toThrow("no usable rules");
@@ -56,12 +54,7 @@ describe("tracking filter validation and fallback", () => {
       setItem: () => { throw new DOMException("quota", "QuotaExceededError"); },
       removeItem: (key: string) => store.delete(key),
     });
-    http.fetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      text: async () => "! TimeUpdated: 2999-01-01T00:00:00Z\n||example.com^$removeparam=utm_source\n",
-    });
+    http.fetch.mockResolvedValue("! TimeUpdated: 2999-01-01T00:00:00Z\n||example.com^$removeparam=utm_source\n");
     const cleanerModule = await import("./urlCleaner");
 
     // A quota failure is an explicit error (the UI shows a toast), not a silent

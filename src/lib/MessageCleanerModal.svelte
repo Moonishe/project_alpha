@@ -9,19 +9,28 @@
     dialogTitle,
     startAccountJob,
     accountJobIsCurrent,
+    getCurrentAccountSlot,
+    type AccountJob,
     type CleanerProgress,
     type Dialog,
   } from "./ipc";
   import Avatar from "./Avatar.svelte";
   import Confirm from "./Confirm.svelte";
+  import VirtualList from "./VirtualList.svelte";
+  import { focusVirtualRow } from "./focusVirtualRow";
+  import { settings } from "./settings.svelte";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
 
   let {
     dialogs,
     initialPeerId = null,
-    slot = undefined,
+    slot = getCurrentAccountSlot(),
     onclose,
     ondeleted,
   }: {
@@ -36,6 +45,10 @@
   let invoker: HTMLElement | null = null;
 
   let query = $state("");
+  let dialogSearch = $state<HTMLInputElement>();
+  let dialogList = $state<HTMLDivElement>();
+  let feedback = $state<HTMLDivElement>();
+  const rowHeight = $derived(Math.max(48, Math.ceil(22 * settings.textScalePct / 100) + 16));
   // svelte-ignore state_referenced_locally
   let selectedIds = $state<Set<number>>(
     initialPeerId != null && dialogs.some((d) => d.id === initialPeerId)
@@ -51,8 +64,16 @@
   let destroyed = false;
   let runningSlot: string | undefined = undefined;
   let purgeGen = 0;
-  let confirmPurge = $state(false);
-  let pendingDeleteDialog = $state<Dialog | null>(null);
+  // Capture the identity before opening a destructive confirmation. Returning
+  // to the same slot after a failed switch still invalidates the old prompt.
+  let confirmPurge = $state.raw<{
+    job: AccountJob;
+    peers: Map<number, Dialog["kind"]>;
+    text: string;
+    revoke: boolean;
+  } | null>(null);
+  let pendingDelete = $state.raw<{ job: AccountJob; dialog: Dialog } | null>(null);
+  let stopRequested = false;
   let progress = $state<CleanerProgress | null>(null);
   let currentIndex = $state(0);
   let totalBatch = $state(0);
@@ -67,7 +88,7 @@
     const oldSlot = prevSlot;
     prevSlot = slot;
     if (running) {
-      void cleanerCancel(runningSlot ?? oldSlot);
+      void cleanerCancel(runningSlot ?? oldSlot).catch(() => {});
     }
     purgeGen += 1;
     running = false;
@@ -75,13 +96,20 @@
     runningSlot = undefined;
     scanning = false;
     deleting = false;
+    query = "";
     selectedIds = new Set();
     counts = {};
     statusText = "";
     errorText = "";
-    confirmPurge = false;
-    pendingDeleteDialog = null;
+    confirmPurge = null;
+    pendingDelete = null;
     progress = null;
+  });
+
+  $effect(() => {
+    if (!masked) return;
+    confirmPurge = null;
+    pendingDelete = null;
   });
 
   const filteredDialogs = $derived.by(() => {
@@ -90,14 +118,38 @@
     return dialogs.filter((d) => dialogTitle(d).toLocaleLowerCase().includes(needle));
   });
 
+  const peers = $derived(new Map(dialogs.map(d => [d.id, d.kind])));
   const selectedDialogs = $derived(dialogs.filter((d) => selectedIds.has(d.id)));
+  $effect(() => {
+    if (busy || selectedIds.size === selectedDialogs.length) return;
+    if (statusText.startsWith("Найдено")) statusText = "";
+    // A removed chat must not regain its checkmark or an old count on reappearance.
+    for (const id of selectedIds) if (!peers.has(id)) delete counts[id];
+    selectedIds = new Set(selectedDialogs.map(d => d.id));
+  });
+  $effect(() => {
+    if (feedback && (errorText || statusText || running)) feedback.scrollIntoView?.({ block: "nearest" });
+  });
   const singleSelected = $derived(selectedDialogs.length === 1 ? selectedDialogs[0] : null);
   const canDeleteSingle = $derived(
     singleSelected ? canDeleteOrLeaveDialog(singleSelected, counts[singleSelected.id]) : false,
   );
+  function requiresRevokeForAll(dialog: Dialog): boolean {
+    return dialog.kind === "channel" || (dialog.kind === "group" && dialog.id <= -1_000_000_000_001);
+  }
   const hasChannelOrGroupSelected = $derived(
     selectedDialogs.some((d) => d.kind === "channel" || d.kind === "group"),
   );
+  const unsupportedLocalDialogs = $derived(selectedDialogs.filter(requiresRevokeForAll));
+  const localOnlyBlocked = $derived(!revoke && unsupportedLocalDialogs.length > 0);
+
+  function removeIncompatibleLocalPeers() {
+    if (busy || masked || unsupportedLocalDialogs.length === 0) return;
+    purgeGen++;
+    clearFeedback();
+    const blockedIds = new Set(unsupportedLocalDialogs.map((d) => d.id));
+    selectedIds = new Set([...selectedIds].filter((id) => !blockedIds.has(id)));
+  }
 
   function canDeleteOrLeaveDialog(dialog: Dialog, ownCount: number | undefined): boolean {
     if (dialog.kind === "group" || dialog.kind === "channel") return true;
@@ -106,110 +158,189 @@
   }
 
   const progressRatio = $derived.by(() => {
-    if (!progress) return 0;
-    if (progress.total > 0) {
-      return Math.max(0, Math.min(1, progress.scanned / progress.total));
-    }
-    if (totalBatch > 0 && currentIndex > 0) {
-      return Math.max(0, Math.min(1, currentIndex / totalBatch));
-    }
-    return progress.done ? 1 : 0;
+    if (!totalBatch || !currentIndex) return 0;
+    const fraction = progress?.done ? 1 : progress && progress.total > 0
+      ? Math.max(0, Math.min(1, progress.scanned / progress.total)) : 0;
+    return (currentIndex - 1 + fraction) / totalBatch;
   });
 
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    box?.focus();
+    if (!overlayAboveDrawerOpen(box)) box?.focus({ preventScroll: true });
     return () => {
       destroyed = true;
-      if (running) void cleanerCancel(runningSlot ?? slot);
-      if (invoker?.isConnected) invoker.focus();
+      if (running) void cleanerCancel(runningSlot ?? slot).catch(() => {});
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) {
+        if (!invoker.closest("[inert], [hidden]") && !overlayAboveDrawerOpen(box)) {
+          invoker.focus({ preventScroll: true });
+        }
+      }
     };
   });
 
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const items = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
-      event.preventDefault();
-      box.focus();
-      return;
+  function navigateRows(event: KeyboardEvent) {
+    if (busy || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    const row = target.closest<HTMLElement>(".dialog-row");
+    const fromSearch = target === dialogSearch && event.key === "ArrowDown";
+    const viewport = dialogList?.querySelector<HTMLElement>(".viewport");
+    if (!viewport || (!fromSearch && !viewport.contains(row))) return;
+    const current = fromSearch ? -1 : filteredDialogs.findIndex(d => d.id === Number(row?.dataset.dialogId));
+    if (!fromSearch && current < 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const page = Math.max(1, Math.floor(viewport.clientHeight / rowHeight));
+    const last = filteredDialogs.length - 1;
+    let next: number;
+    switch (event.key) {
+      case "Home": next = 0; break;
+      case "End": next = last; break;
+      case "PageUp": next = Math.max(0, current - page); break;
+      case "PageDown": next = Math.min(last, current + page); break;
+      default: next = current + (event.key === "ArrowDown" ? 1 : -1);
     }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = active === box || !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
+    if (next < 0) { dialogSearch?.focus(); return; }
+    const dialog = filteredDialogs[next];
+    if (!dialog) return;
+    focusVirtualRow(viewport, `.dialog-row[data-dialog-id="${dialog.id}"] input`,
+      next, rowHeight, next > current && !fromSearch ? "end" : "start");
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
-    if (confirmPurge || pendingDeleteDialog) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (!/^(Escape|Tab|ArrowDown|ArrowUp|Home|End|PageUp|PageDown)$/.test(event.key)) return;
+    if (confirmPurge || pendingDelete || box?.closest("[inert]") || overlayAboveDrawerOpen(box)) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      event.stopPropagation();
+      if (event.repeat) return;
       event.stopImmediatePropagation();
-      if (!busy) onclose();
+      if (scanning) stopScan();
+      else if (!busy) onclose();
     } else if (event.key === "Tab") {
-      trapTab(event);
+      trapFocusInContainer(event, box);
+    } else {
+      navigateRows(event);
     }
   }
 
+  function clearFeedback() {
+    progress = null;
+    statusText = "";
+    errorText = "";
+  }
+
   function togglePeer(peerId: number) {
-    if (busy) return;
+    if (busy || masked) return;
+    purgeGen++;
+    clearFeedback();
     const next = new Set(selectedIds);
     if (next.has(peerId)) next.delete(peerId);
     else next.add(peerId);
     selectedIds = next;
   }
 
+  function stopScan() {
+    // cleaner_cancel only applies to deletions. Ignore this count and skip the queue.
+    if (!scanning) return;
+    purgeGen++;
+    scanning = false;
+    statusText = "Подсчёт остановлен.";
+  }
+
   async function scanSelected() {
-    if (busy || selectedDialogs.length === 0) return;
-    const job = startAccountJob(slot ?? "");
+    if (busy || masked || selectedDialogs.length === 0) return;
+    const scanSlot = slot;
+    const scanGen = ++purgeGen;
+    const job = startAccountJob(scanSlot);
+    const live = () =>
+      !destroyed && scanGen === purgeGen && slot === scanSlot && accountJobIsCurrent(job);
+    if (!live()) {
+      errorText = "Дождитесь загрузки аккаунта и повторите подсчёт.";
+      return;
+    }
     scanning = true;
-    errorText = "";
-    statusText = "";
+    clearFeedback();
+    const targets = selectedDialogs.map(({ id, kind }) => ({ id, kind }));
+    for (const { id } of targets) delete counts[id];
     try {
       const updated = { ...counts };
       let sum = 0;
-      for (const dialog of selectedDialogs) {
-        const count = await cleanerCountOwn(dialog.id, slot);
-        if (destroyed || !accountJobIsCurrent(job)) return;
+      for (const dialog of targets) {
+        if (peers.get(dialog.id) !== dialog.kind) {
+          errorText = "Выбор чатов изменился. Повторите подсчёт.";
+          return;
+        }
+        const count = await cleanerCountOwn(dialog.id, scanSlot);
+        if (!live()) return;
         updated[dialog.id] = count;
         sum += count;
+      }
+      if (targets.some(d => peers.get(d.id) !== d.kind)) {
+        errorText = "Выбор чатов изменился. Повторите подсчёт.";
+        return;
       }
       counts = updated;
       statusText = `Найдено своих сообщений: ${sum}.`;
     } catch (err) {
-      if (destroyed || !accountJobIsCurrent(job)) return;
+      if (!live()) return;
       errorText = describeError(err);
     } finally {
-      if (destroyed || !accountJobIsCurrent(job)) return;
-      scanning = false;
+      if (!destroyed && scanGen === purgeGen && slot === scanSlot) scanning = false;
     }
   }
 
+  function requestPurge() {
+    if (busy || masked || !selectedDialogs.length) return;
+    if (localOnlyBlocked) {
+      errorText = "В каналах и супергруппах сообщения нельзя удалить только у себя. Включите удаление для всех или уберите их из выбора.";
+      return;
+    }
+    const titles = selectedDialogs.slice(0, 3).map(d => "«" + dialogTitle(d) + "»").join(", ");
+    const extra = selectedDialogs.length > 3 ? " и ещё " + (selectedDialogs.length - 3) : "";
+    const scope = revoke
+      ? unsupportedLocalDialogs.length > 0 && unsupportedLocalDialogs.length < selectedDialogs.length
+        ? "у вас и у собеседников (в каналах и супергруппах — для всех)"
+        : unsupportedLocalDialogs.length === selectedDialogs.length
+          ? "для всех участников"
+          : "у вас и, где возможно, у собеседников"
+      : "только у вас";
+    confirmPurge = {
+      job: startAccountJob(slot),
+      peers: new Map(selectedDialogs.map(d => [d.id, d.kind])),
+      text: `Ваши сообщения будут удалены ${scope}. Отменить удаление нельзя. Выбрано чатов — ${selectedDialogs.length}. ${titles}${extra}.`,
+      revoke,
+    };
+  }
+
   async function startPurge() {
-    confirmPurge = false;
-    if (busy || selectedDialogs.length === 0) return;
-    const runSlot = slot;
+    const confirmation = confirmPurge;
+    confirmPurge = null;
+    if (masked || !confirmation || busy) return;
+    const { job, peers: confirmed } = confirmation;
+    const runSlot = job.slot;
+    if (slot !== runSlot || !accountJobIsCurrent(job)) {
+      errorText = "Аккаунт изменился. Подтвердите удаление заново.";
+      return;
+    }
+    if (!confirmed.size || confirmed.size !== selectedDialogs.length ||
+        selectedDialogs.some(d => confirmed.get(d.id) !== d.kind) ||
+        confirmation.revoke !== revoke) {
+      errorText = "Выбор изменился. Проверьте чаты и подтвердите удаление заново.";
+      return;
+    }
+    if (!confirmation.revoke && selectedDialogs.some(requiresRevokeForAll)) {
+      errorText = "В каналах и супергруппах сообщения нельзя удалить только у себя. Включите удаление для всех или уберите их из выбора.";
+      return;
+    }
     const runGen = ++purgeGen;
-    const job = startAccountJob(runSlot ?? "");
     running = true;
     runningSlot = runSlot;
+    stopRequested = false;
     cancelling = false;
-    errorText = "";
-    statusText = "";
-    const targets = [...selectedDialogs];
+    clearFeedback();
+    const targets = selectedDialogs.map(({ id, kind }) => ({ id, kind }));
     totalBatch = targets.length;
     const deletedByChat = new Map<number, number>();
     const sumDeleted = () => [...deletedByChat.values()].reduce((a, b) => a + b, 0);
@@ -228,26 +359,42 @@
     try {
       for (let i = 0; i < targets.length; i++) {
         if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
+        const dialog = targets[i];
+        if (peers.get(dialog.id) !== dialog.kind) {
+          outcome = "partial";
+          updateOutcomeStatus();
+          errorText = "Выбор чатов изменился. Проверьте список перед продолжением.";
+          return;
+        }
         currentIndex = i + 1;
         progress = null;
-        const dialog = targets[i];
+        let peerError = false;
         let wasCancelled = false;
         await cleanerPurgeOwn(
           dialog.id,
-          revoke,
+          confirmation.revoke,
           (p) => {
             if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
-            progress = p;
+            if (p.peerId !== dialog.id) return;
+            if (i + 1 === currentIndex) progress = p;
             deletedByChat.set(p.peerId, Math.max(deletedByChat.get(p.peerId) ?? 0, p.deleted));
             if (p.deleted > 0) delete counts[p.peerId];
             if (p.cancelled) wasCancelled = true;
-            if (p.error) errorText = p.error;
+            if (p.error) {
+              peerError = true;
+              if (outcome === "running") errorText = p.error;
+            }
             if (outcome !== "running") updateOutcomeStatus();
           },
           runSlot,
         );
         if (destroyed || runGen !== purgeGen || !accountJobIsCurrent(job)) return;
-        if (wasCancelled || (cancelling && i < targets.length - 1)) {
+        if (peerError) {
+          outcome = "partial";
+          updateOutcomeStatus();
+          return;
+        }
+        if (wasCancelled || (stopRequested && i < targets.length - 1)) {
           outcome = "cancelled";
           updateOutcomeStatus();
           return;
@@ -271,13 +418,15 @@
 
   async function stopPurge() {
     if (!running || cancelling) return;
+    // A rejected cancel may let the current peer finish. Never start another.
+    stopRequested = true;
     cancelling = true;
     const cancelSlot = runningSlot ?? slot;
     const runGen = purgeGen;
     try {
       await cleanerCancel(cancelSlot);
     } catch (err) {
-      if (!destroyed && runGen === purgeGen) {
+      if (!destroyed && running && runGen === purgeGen) {
         cancelling = false;
         errorText = describeError(err);
       }
@@ -285,18 +434,24 @@
   }
 
   async function confirmDeleteChat() {
-    const target = pendingDeleteDialog;
-    pendingDeleteDialog = null;
-    if (!target || busy || !canDeleteOrLeaveDialog(target, counts[target.id])) return;
-    const delSlot = slot;
-    if (!delSlot) {
-      errorText = "Аккаунт не выбран.";
+    const confirmation = pendingDelete;
+    pendingDelete = null;
+    if (masked || !confirmation || busy) return;
+    const { job, dialog } = confirmation;
+    const delSlot = job.slot;
+    if (slot !== delSlot || !accountJobIsCurrent(job)) {
+      errorText = "Аккаунт изменился. Подтвердите действие заново.";
       return;
     }
-    const job = startAccountJob(delSlot);
-    const runGen = purgeGen;
+    // A live message can replace the empty row while the prompt is open.
+    const target = singleSelected;
+    if (!target || target.id !== dialog.id || target.kind !== dialog.kind || !canDeleteSingle) {
+      errorText = "Чат изменился. Проверьте его перед удалением.";
+      return;
+    }
+    const runGen = ++purgeGen;
     deleting = true;
-    errorText = "";
+    clearFeedback();
     try {
       await api.deleteChat(target.id, delSlot);
       if (destroyed || runGen !== purgeGen || slot !== delSlot || !accountJobIsCurrent(job)) return;
@@ -348,43 +503,46 @@
     </header>
 
   <div class="cleaner-body">
+  {#if masked}
+    <p class="dim">Список чатов скрыт в режиме стримера</p>
+  {:else}
   <input
     class="search"
     type="search"
+    bind:this={dialogSearch}
     bind:value={query}
+    oninput={() => {
+      const viewport = dialogList?.querySelector<HTMLElement>(".viewport");
+      if (viewport) viewport.scrollTop = 0;
+    }}
     placeholder="Поиск чата…"
     aria-label="Поиск чата"
     spellcheck="false"
     disabled={busy}
   />
 
-  <div class="dialog-list" role="group" aria-label="Выбор чатов">
-    {#each filteredDialogs as dialog (dialog.id)}
-      {@const checked = selectedIds.has(dialog.id)}
-      <label class="dialog-row" class:checked>
-        <input
-          type="checkbox"
-          {checked}
-          disabled={busy}
-          onchange={() => togglePeer(dialog.id)}
-        />
-        <Avatar
-          peerId={dialog.id}
-          photoId={dialog.photoId}
-          title={dialogTitle(dialog)}
-          saved={dialog.kind === "saved"}
-          size={32}
-        />
-        <span class="row-title">{dialogTitle(dialog)}</span>
-        {#if counts[dialog.id] !== undefined}
-          <span class="dim row-count">{counts[dialog.id]}</span>
-        {/if}
-      </label>
+  <div class="dialog-list" role="group" aria-label="Выбор чатов" bind:this={dialogList}
+    style:height="{Math.min(260, Math.max(64, filteredDialogs.length * rowHeight + 10))}px">
+    {#if filteredDialogs.length}
+      <VirtualList items={filteredDialogs} {rowHeight} key={(dialog) => dialog.id}>
+        {#snippet row(dialog)}
+          {@const checked = selectedIds.has(dialog.id)}
+          {@const title = dialogTitle(dialog)}
+          <label class="dialog-row" data-dialog-id={dialog.id} class:checked {title}>
+            <input type="checkbox" {checked} disabled={busy} onchange={() => togglePeer(dialog.id)} />
+            <Avatar peerId={dialog.id} photoId={dialog.photoId} {title} {slot}
+              saved={dialog.kind === "saved"} size={32} />
+            <span class="row-title">{title}</span>
+            {#if counts[dialog.id] !== undefined}
+              <span class="dim row-count">{counts[dialog.id]}</span>
+            {/if}
+          </label>
+        {/snippet}
+      </VirtualList>
     {:else}
       <p class="dim empty-note">Чаты не найдены</p>
-    {/each}
+    {/if}
   </div>
-
   <div class="summary-bar">
     <span class="dim">Выбрано чатов: {selectedDialogs.length}</span>
     <button
@@ -400,42 +558,64 @@
 
   <label class="revoke-row">
     <span class="revoke-copy">Удалить также у собеседника (если возможно)</span>
-    <input type="checkbox" class="sr-only-input" bind:checked={revoke} disabled={running} />
+    <input type="checkbox" class="sr-only-input" bind:checked={revoke} disabled={busy} />
     <span class="os-switch" class:on={revoke} aria-hidden="true"></span>
   </label>
-  {#if !revoke && hasChannelOrGroupSelected}
+  {#if localOnlyBlocked}
+    <div class="revoke-blocked" role="alert">
+      <p class="revoke-hint error">
+        В каналах и супергруппах сообщения можно удалить только для всех. Включите удаление у собеседника или уберите несовместимые чаты из выбора ({unsupportedLocalDialogs.length}).
+      </p>
+      <div class="revoke-blocked-actions">
+        <button type="button" class="ghost small-btn" disabled={busy} onclick={() => { revoke = true; clearFeedback(); }}>
+          Включить для всех
+        </button>
+        {#if unsupportedLocalDialogs.length < selectedDialogs.length}
+          <button type="button" class="ghost small-btn" disabled={busy} onclick={removeIncompatibleLocalPeers}>
+            Убрать каналы ({unsupportedLocalDialogs.length})
+          </button>
+        {/if}
+      </div>
+    </div>
+  {:else if !revoke && hasChannelOrGroupSelected}
     <p class="dim revoke-hint">В каналах и супергруппах сообщения можно удалить только для всех.</p>
   {/if}
 
-  {#if progress || running}
-    <div class="progress-wrap">
-      <div class="progress-track" aria-hidden="true">
-        <div class="progress-fill" style:transform="scaleX({progressRatio})"></div>
-      </div>
-      {#if progress}
-        <span class="dim progress-text">
-          Чат {currentIndex}/{totalBatch} · просмотрено {progress.scanned}
-          {progress.total > 0 ? ` из ${progress.total}` : ""}, удалено {progress.deleted}
-        </span>
+  {/if}
+  {#if !masked && (statusText || errorText || running || progress)}
+    <div class="feedback" bind:this={feedback}>
+      {#if progress || running}
+        <div class="progress-wrap">
+          <div class="progress-track" aria-hidden="true">
+            <div class="progress-fill" style:transform="scaleX({progressRatio})"></div>
+          </div>
+          {#if progress}
+            <span class="dim progress-text">
+              Чат {currentIndex}/{totalBatch} · просмотрено {progress.scanned}
+              {progress.total > 0 ? ` из ${progress.total}` : ""}, удалено {progress.deleted}
+            </span>
+          {/if}
+        </div>
+      {/if}
+      {#if statusText}
+        <p class="status-note" aria-live="polite">{statusText}</p>
+      {/if}
+      {#if errorText}
+        <p class="error" role="alert">{errorText}</p>
       {/if}
     </div>
   {/if}
 
-  {#if statusText}
-    <p class="status-note" aria-live="polite">{statusText}</p>
-  {/if}
-  {#if errorText}
-    <p class="error" role="alert">{errorText}</p>
-  {/if}
-
-  {#if singleSelected && canDeleteSingle}
+  {#if !masked && singleSelected && canDeleteSingle}
     <div class="leave-bar">
       <button
         type="button"
         class="ghost small-btn danger-btn"
         disabled={busy}
         use:squish={{ dragPull: true, scale: 0.94 }}
-        onclick={() => (pendingDeleteDialog = singleSelected)}
+        onclick={() => {
+          if (singleSelected) pendingDelete = { job: startAccountJob(slot), dialog: singleSelected };
+        }}
       >
         {singleSelected.kind === "group"
           ? "Покинуть группу"
@@ -448,21 +628,25 @@
   </div>
 
   <footer class="actions">
-    {#if running}
+    {#if scanning}
+      <button type="button" class="ghost" onclick={stopScan}>Остановить подсчёт</button>
+    {:else if running}
       <button type="button" class="danger" disabled={cancelling} use:squish={{ dragPull: true, scale: 0.94 }} onclick={stopPurge}>
         {cancelling ? "Остановка…" : "Остановить"}
       </button>
     {:else}
       <button type="button" class="ghost" disabled={busy} use:squish={{ dragPull: true, scale: 0.94 }} onclick={onclose}>Закрыть</button>
+      {#if !masked}
       <button
         type="button"
         class="danger"
-        disabled={busy || selectedDialogs.length === 0}
+        disabled={busy || selectedDialogs.length === 0 || localOnlyBlocked}
         use:squish={{ dragPull: true, scale: 0.94 }}
-        onclick={() => (confirmPurge = true)}
+        onclick={requestPurge}
       >
         Удалить мои сообщения
       </button>
+      {/if}
     {/if}
   </footer>
   </div>
@@ -471,14 +655,15 @@
 {#if confirmPurge}
   <Confirm
     title="Удалить свои сообщения?"
-    text={`Будут удалены ваши сообщения в выбранных чатах (${selectedDialogs.length}). Это действие нельзя отменить.`}
+    text={confirmPurge.text}
     confirmLabel="Удалить"
     onconfirm={startPurge}
-    oncancel={() => (confirmPurge = false)}
+    oncancel={() => (confirmPurge = null)}
   />
 {/if}
 
-{#if pendingDeleteDialog}
+{#if pendingDelete}
+  {@const pendingDeleteDialog = pendingDelete.dialog}
   <Confirm
     title={pendingDeleteDialog.kind === "group"
       ? "Покинуть группу?"
@@ -492,7 +677,7 @@
       ? "Покинуть"
       : "Удалить"}
     onconfirm={confirmDeleteChat}
-    oncancel={() => (pendingDeleteDialog = null)}
+    oncancel={() => (pendingDelete = null)}
   />
 {/if}
 
@@ -515,6 +700,7 @@
 
   .cleaner-modal {
     position: relative;
+    container: cleaner / inline-size;
     z-index: 1;
     width: min(460px, 100%);
     max-height: calc(100dvh - 32px);
@@ -563,7 +749,8 @@
   }
 
   .search {
-    height: 36px;
+    height: max(36px, 1.8em);
+    min-width: 0;
     padding: 0 12px;
     border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
@@ -586,10 +773,9 @@
     gap: 2px;
     padding: 4px;
     flex: 1 1 auto;
-    min-height: 64px;
+    min-height: max(64px, 3.4em);
     max-height: 260px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    overflow: hidden;
     border: 1px solid rgb(255 255 255 / 11%);
     border-radius: 14px;
     background:
@@ -598,8 +784,12 @@
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
   }
 
+  .dialog-list :global(.viewport) {
+    overscroll-behavior-y: auto;
+  }
   .dialog-row {
     display: flex;
+    height: 100%;
     align-items: center;
     gap: 10px;
     padding: 6px 10px;
@@ -608,8 +798,7 @@
     cursor: pointer;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     transition: background 140ms ease, border-color 140ms ease;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 42px;
+    min-width: 0;
   }
 
   .dialog-row:hover {
@@ -636,7 +825,7 @@
 
   .empty-note {
     margin: 0;
-    padding: 16px;
+    padding: 6px 8px;
     text-align: center;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
@@ -645,7 +834,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
@@ -690,6 +880,35 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
+  .revoke-blocked {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid color-mix(in srgb, var(--danger) 44%, var(--contour-edge));
+    background: color-mix(in srgb, var(--danger) 10%, var(--bg-input));
+  }
+
+  .revoke-blocked .revoke-hint {
+    margin: 0;
+    color: var(--danger);
+  }
+
+  .revoke-blocked-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .feedback {
+    display: grid;
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
+  .feedback .error {
+    margin: 0;
+  }
   .progress-wrap {
     display: flex;
     flex-direction: column;
@@ -715,6 +934,10 @@
     transition: transform 140ms ease-out;
   }
 
+  .revoke-row:has(:focus-visible) {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
+  }
   .progress-text,
   .status-note {
     margin: 0;
@@ -783,6 +1006,22 @@
     border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
   }
 
+  .actions button {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.2;
+  }
+  @container cleaner (max-width: 26em) {
+    .modal-head, .cleaner-body, .actions { padding: 10px 12px; }
+    h2 { font-size: var(--fs-md); line-height: 1.2; }
+    .actions button { flex: 1; font-size: var(--fs-xs); padding: 10px 8px; }
+    .actions button.ghost:has(+ button) { display: none; }
+    .dialog-row { gap: 7px; padding: 4px 6px; }
+    .summary-bar :is(button, span) { font-size: var(--fs-xs); }
+    .revoke-row { padding: 7px 9px; }
+    .cleaner-body { gap: 9px; }
+  }
   :global(:root[data-reduced-motion="true"]) .dialog-row,
   :global(:root[data-reduced-motion="true"]) .progress-fill {
     transition: none;

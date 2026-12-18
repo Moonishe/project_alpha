@@ -1,19 +1,43 @@
 <script module lang="ts">
   export { ICON_PATHS, type IconName } from "./iconPaths";
   export type IconTone = "auto" | "accent" | "muted" | "danger" | "solid";
+
+  type HellasAssets = {
+    paths: typeof import("./hellasIconPaths");
+    attachMotion: typeof import("./hellasIconMotion").attachHellasMotion;
+  };
+  let cachedHellasAssets: HellasAssets | undefined;
+  let pendingHellasAssets: Promise<HellasAssets | undefined> | undefined;
+
+  function loadHellasAssets(): Promise<HellasAssets | undefined> {
+    if (cachedHellasAssets) return Promise.resolve(cachedHellasAssets);
+    return pendingHellasAssets ??= Promise.all([
+      import("./hellasIconPaths"),
+      import("./hellasIconMotion"),
+    ]).then(([paths, motion]) => {
+      cachedHellasAssets = { paths, attachMotion: motion.attachHellasMotion };
+      return cachedHellasAssets;
+    }).catch((error) => {
+      pendingHellasAssets = undefined;
+      console.error("[icons] Could not load Hellas", error);
+      return undefined;
+    });
+  }
 </script>
 
 <script lang="ts">
-  import { ICON_FILLED_PATHS, ICON_PATHS, type IconName } from "./iconPaths";
-  import { HELLAS_FILLED_PATHS, HELLAS_ICON_PATHS, HELLAS_MOTION_PARTS, HELLAS_SMALL_ICONS } from "./hellasIconPaths";
-  import { HELLAS_ICON_MOTION } from "./hellasIconMotion";
+  import { ALPHA_MOTION_PARTS, ICON_FILLED_PATHS, ICON_PATHS, type IconName } from "./iconPaths";
+  import { ALPHA_SMALL_ICONS } from "./alphaSmallIconPaths";
+  import { iconMetrics } from "./iconMetrics";
+  import { attachAlphaMotion } from "./alphaIconMotion";
+  import "./alphaIconMotion.css";
   import { settings } from "./settings.svelte";
   import { packIconUrl, type IconPack } from "./iconPacks";
 
   let {
     name,
     size = 18,
-    strokeWidth = 1.8,
+    strokeWidth,
     filled = false,
     animate = true,
     tone = "auto",
@@ -31,12 +55,35 @@
   } = $props();
 
   const activePack = $derived(pack ?? settings.iconPack);
+  const metrics = $derived(iconMetrics(size, strokeWidth));
+  const displaySize = $derived(metrics.size);
+  const opticalStroke = $derived(metrics.strokeWidth);
   const paintId = $props.id();
   const isHellas = $derived(activePack === "hellas");
-  const small = $derived(isHellas && size <= 14 ? HELLAS_SMALL_ICONS[name] : undefined);
-  const articulated = $derived(isHellas && animate && !small && !filled ? HELLAS_MOTION_PARTS[name] : undefined);
-  const d = $derived(small?.path ?? (isHellas ? HELLAS_ICON_PATHS[name] : ICON_PATHS[name]));
-  const detail = $derived(small ? small.detail : isHellas ? HELLAS_FILLED_PATHS[name] : ICON_FILLED_PATHS[name]);
+  let hellas = $state.raw<HellasAssets | undefined>(cachedHellasAssets);
+
+  $effect(() => {
+    if (!isHellas || hellas) return;
+    if (cachedHellasAssets) {
+      hellas = cachedHellasAssets;
+      return;
+    }
+    let current = true;
+    void loadHellasAssets().then((assets) => {
+      if (current) hellas = assets;
+    });
+    return () => { current = false; };
+  });
+
+  const motionGlyph = $derived(isHellas && hellas && animate ? name : undefined);
+  const alphaMotionGlyph = $derived(!isHellas && animate ? name : undefined);
+  const small = $derived(isHellas
+    ? displaySize <= 14 ? hellas?.paths.HELLAS_SMALL_ICONS[name] : undefined
+    : activePack === "default" && displaySize <= 16 ? ALPHA_SMALL_ICONS[name] : undefined);
+  const articulated = $derived(isHellas && animate && !small && !filled ? hellas?.paths.HELLAS_MOTION_PARTS[name] : undefined);
+  const alphaPart = $derived(activePack === "default" && animate && !small && !filled ? ALPHA_MOTION_PARTS[name] : undefined);
+  const d = $derived(small?.path ?? (isHellas ? hellas?.paths.HELLAS_ICON_PATHS[name] : ICON_PATHS[name]));
+  const detail = $derived(small ? small.detail : isHellas ? hellas?.paths.HELLAS_FILLED_PATHS[name] : ICON_FILLED_PATHS[name]);
   const customUrl = $derived(packIconUrl(activePack, name));
   const useSvgGradient = $derived(
     tone !== "solid" && tone !== "muted" && tone !== "danger" && settings.iconTint !== "mono",
@@ -46,26 +93,33 @@
 {#if customUrl}
   <span
     class="ox-icon ox-icon-pack ox-tone-{tone} {className}"
-    class:loading={name === "loading-ring"}
+    class:loading={animate && name === "loading-ring"}
+    class:pixel-grid={activePack === "upixel" && displaySize >= 18}
     data-icon-pack={activePack}
+    data-alpha-motion={alphaMotionGlyph}
+    {@attach alphaMotionGlyph ? (node: HTMLSpanElement) => attachAlphaMotion(node, name) : undefined}
     style:--ox-icon-url="url('{customUrl}')"
-    style:width="{size}px"
-    style:height="{size}px"
+    style:width="{displaySize}px"
+    style:height="{displaySize}px"
     aria-hidden="true"
   ></span>
 {:else}
   <svg
     class="ox-icon ox-icon-svg ox-tone-{tone} {className}"
-    class:loading={name === "loading-ring"}
-    data-icon-pack={isHellas ? "hellas" : undefined}
-    style={isHellas ? HELLAS_ICON_MOTION[name] : undefined}
-    style:--ox-gradient-ref={useSvgGradient ? 'url("#' + paintId + '")' : undefined}
+    class:loading={animate && name === "loading-ring"}
+    data-icon-pack={activePack}
+    data-icon-master={small ? "small" : "regular"}
+    data-alpha-motion={alphaMotionGlyph}
+    data-hellas-motion={motionGlyph}
+    {@attach motionGlyph ? (node: SVGSVGElement) => hellas?.attachMotion(node, name) : undefined}
+    {@attach alphaMotionGlyph ? (node: SVGSVGElement) => attachAlphaMotion(node, name) : undefined}
+    style:--ox-gradient-ref={useSvgGradient ? 'url("#' + paintId + '") currentColor' : undefined}
     viewBox="0 0 24 24"
-    width={size}
-    height={size}
+    width={displaySize}
+    height={displaySize}
     fill={filled ? "color-mix(in srgb, currentColor 20%, transparent)" : "none"}
     stroke="currentColor"
-    stroke-width={strokeWidth}
+    stroke-width={opticalStroke}
     stroke-linecap={isHellas ? "square" : "round"}
     stroke-linejoin="round"
     shape-rendering="geometricPrecision"
@@ -99,7 +153,10 @@
       {#if articulated}
         {@render contour(articulated.body, articulated.moving === "body")}
         {@render contour(articulated.partD ?? articulated.part, articulated.moving !== "body")}
-      {:else}
+      {:else if alphaPart}
+        <path d={alphaPart.body} />
+        <g class="alpha-part" style:transform-origin={alphaPart.origin ?? "12px 12px"}><path d={alphaPart.part} /></g>
+      {:else if d}
         <path d={d} />
       {/if}
       {#if detail}
@@ -113,12 +170,14 @@
       {/if}
     {/snippet}
 
-    {#if isHellas && animate}
+    {#if motionGlyph}
       <g class="hellas-interactive">
         {#key name}
           <g class="hellas-motion" data-glyph={name}>{@render artwork()}</g>
         {/key}
       </g>
+    {:else if alphaMotionGlyph}
+      <g class="alpha-motion">{@render artwork()}</g>
     {:else}
       {@render artwork()}
     {/if}
@@ -211,6 +270,10 @@
     animation: hellas-detail-reveal var(--glyph-time) ease-out var(--glyph-delay, 0ms) backwards;
   }
 
+  .ox-icon-svg:global([data-hellas-skip-entry]) :is(.hellas-motion, .hellas-part, .hellas-detail) {
+    animation: none;
+  }
+
   @keyframes hellas-reveal {
     from { opacity: var(--glyph-opacity, .76); transform: var(--glyph-enter, scale(.94)); }
     43% { opacity: 1; transform: var(--glyph-accent, none); }
@@ -248,6 +311,8 @@
       [aria-pressed="true"],
       [aria-selected="true"],
       [aria-checked="true"],
+      [aria-expanded="true"],
+      [aria-current="page"],
       .on,
       .active
     ):not(:disabled, [aria-disabled="true"])
@@ -312,7 +377,7 @@
       .crystal-orb,
       label.pref-row,
       .drawer-nav-item
-    ):active:not(:disabled, [aria-disabled="true"])
+    ):active:not(:disabled, [aria-disabled="true"], :root[data-press-style="off"] *)
   ) .hellas-interactive {
     --whole-state: var(--glyph-press, none);
     --part-state: var(--part-press, none);
@@ -333,7 +398,7 @@
       .crystal-orb,
       label.pref-row,
       .drawer-nav-item
-    ):active:not(:disabled, [aria-disabled="true"])
+    ):active:not(:disabled, [aria-disabled="true"], :root[data-press-style="off"] *)
   ) :is(.hellas-part-interactive, .hellas-detail-interactive) {
     transition-delay: 0ms;
   }
@@ -342,9 +407,15 @@
     :root:is(
       [data-eco="true"],
       [data-bg-idle="true"],
+      [data-hq="false"],
       [data-reduced-motion="true"]
     )
-  ) .ox-icon.loading,
+  ) .ox-icon.loading {
+    animation: none !important;
+  }
+
+  /* Keep one-shot animation names mounted so waking the window does not
+     restart every visible glyph. The spinner has its own infinite timeline. */
   :global(
     :root:is(
       [data-eco="true"],
@@ -360,7 +431,8 @@
     .hellas-detail-interactive,
     .hellas-detail
   ) {
-    animation: none !important;
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
     transition: none !important;
     transform: none !important;
     opacity: 1;
@@ -383,8 +455,15 @@
     mask-position: center;
   }
 
+  /* Below the native 18px grid nearest-neighbour sampling drops entire strokes. */
+  .ox-icon-pack.pixel-grid { image-rendering: pixelated; }
+
+  /* At 2× even the smallest 11px buttons have room for all 18 source pixels. */
+  @media (min-resolution: 2dppx) {
+    .ox-icon-pack:where([data-icon-pack="upixel"]) { image-rendering: pixelated; }
+  }
+
   .ox-icon-pack:where([data-icon-pack="upixel"]) {
-    image-rendering: pixelated;
     filter: var(--icon-pixel-shadow, none);
   }
 
@@ -443,6 +522,22 @@
     transition: none;
   }
 
+  @media (forced-colors: active) {
+    /* Focus and hover accents can disappear against the system button face. */
+    .ox-icon {
+      color: inherit !important;
+    }
+    .ox-icon-svg {
+      --ox-paint: currentColor !important;
+    }
+    .ox-icon-pack {
+      /* Windows otherwise paints the masked background the same as its panel. */
+      forced-color-adjust: preserve-parent-color;
+      background: currentColor;
+      filter: none;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     :is(.glass-light, .glass-center, .glass-shade) { transition: none; }
 
@@ -451,8 +546,9 @@
       transition: none;
     }
 
+    .ox-icon.loading { animation: none !important; }
+
     :is(
-      .ox-icon.loading,
       .hellas-interactive,
       .hellas-motion,
       .hellas-part-interactive,
@@ -460,7 +556,8 @@
       .hellas-detail-interactive,
       .hellas-detail
     ) {
-      animation: none !important;
+      animation-duration: 0s !important;
+      animation-delay: 0s !important;
       transition: none !important;
       transform: none !important;
       opacity: 1;

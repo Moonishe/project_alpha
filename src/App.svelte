@@ -6,13 +6,14 @@
   import ContextMenu from "./lib/ContextMenu.svelte";
   import HoldDescriptionPopover from "./lib/HoldDescriptionPopover.svelte";
   import Logo from "./lib/Logo.svelte";
-  import WelcomeIntro, { type WelcomeFinishReason } from "./lib/WelcomeIntro.svelte";
+  import type { WelcomeFinishReason } from "./lib/WelcomeIntro.svelte";
   import {
     WELCOME_REVEAL_TOTAL_MS,
     hasSeenWelcome,
+    markWelcomeSeen,
     readAnimDurationScale,
     resolveWelcomeMode,
-  } from "./lib/welcomeMotion";
+  } from "./lib/welcome";
   import { settings } from "./lib/settings.svelte";
   import { closeMenu } from "./lib/menu.svelte";
   import { squish } from "./lib/liquidGlass";
@@ -20,14 +21,20 @@
   import { touchRippleFx } from "./lib/touchRipple";
 
   const FloatingRoundWindowLazy = lazyComponent(() => import("./lib/FloatingRoundWindow.svelte"));
+  const CustomNotificationPopupLazy = lazyComponent(() => import("./lib/CustomNotificationPopup.svelte"));
   const KeysLazy = lazyComponent(() => import("./views/Keys.svelte"));
   const LoginLazy = lazyComponent(() => import("./views/Login.svelte"));
   const MainLazy = lazyComponent(() => import("./views/Main.svelte"));
+  const WelcomeLazy = lazyComponent(() => import("./lib/WelcomeIntro.svelte"));
   const NetworkSetupModalLazy = lazyComponent(() => import("./lib/NetworkSetupModal.svelte"));
 
-  const isRoundPipWindow =
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("window") === "round-pip";
+  const windowParam =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("window")
+      : null;
+  const isRoundPipWindow = windowParam === "round-pip";
+  const isNotifyPopupWindow = windowParam === "notify-popup";
+  const isSecondaryWindow = isRoundPipWindow || isNotifyPopupWindow;
 
   let ui = $state<UiState | null>(null);
   let startupError = $state<string | null>(null);
@@ -70,7 +77,7 @@
   }
 
   let passcodeUnlockedSession = $state(false);
-  let addBannerHeight = $state(0);
+  let loginVisit = $state(0);
 
   function acceptLoginState(next: UiState) {
     if (cancelBusy) return;
@@ -110,20 +117,45 @@
     }
   }
 
-  function replayWelcome() {
-    if (isRoundPipWindow || welcomeActive) return;
-    if (resolveWelcomeMode() === "skip") return;
-    welcomeInvoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  function startWelcome(replay: boolean) {
+    if (isSecondaryWindow || welcomeActive || resolveWelcomeMode() === "skip") return;
+    welcomeInvoker = replay && document.activeElement instanceof HTMLElement ? document.activeElement : null;
     clearWelcomeRevealTimer();
     welcomeReveal = false;
-    welcomeReplay = true;
+    welcomeReplay = replay;
     welcomeActive = true;
+    void WelcomeLazy.load();
   }
 
-  function openNetworkSetup() {
+  // A delayed optional chunk must never trap focus behind an empty overlay.
+  $effect(() => {
+    if (!welcomeActive || WelcomeLazy.current) return;
+    if (WelcomeLazy.error) return finishWelcome("skip");
+    const skip = () => finishWelcome("skip");
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!welcomeReplay) markWelcomeSeen();
+      skip();
+    }
+    const timeout = setTimeout(skip, 350);
+    window.addEventListener("keydown", onKey, true);
+    document.addEventListener("visibilitychange", skip);
+    return () => {
+      clearTimeout(timeout);
+      window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("visibilitychange", skip);
+    };
+  });
+
+  async function openNetworkSetup() {
+    if (netModalOpen) return;
     if (welcomeActive && !welcomeReplay) finishWelcome("network");
-    void NetworkSetupModalLazy.load();
     netModalOpen = true;
+    // Lazy imports report a failed load by returning null. Don't leave a
+    // nonexistent modal blocking first launch or another attempt to open it.
+    if (!(await NetworkSetupModalLazy.load())) netModalOpen = false;
   }
 
   function closeNetworkSetup() {
@@ -211,12 +243,8 @@
       () => {
         if (gen !== accountsGen) return;
         // Preserve last known value on transient error and retry independently of UI stage changes.
-        if (attempt >= 4) {
-          accountsStage = null;
-          return;
-        }
         clearAccountsRetry();
-        const delayMs = 500 * 2 ** attempt;
+        const delayMs = 500 * 2 ** Math.min(attempt, 4);
         accountsRetryTimer = setTimeout(() => {
           accountsRetryTimer = null;
           if (gen === accountsGen) queryAccountsAdding(gen, attempt + 1);
@@ -226,6 +254,8 @@
   }
 
   $effect(() => () => {
+    ++cancelGen;
+    ++startupGen;
     ++accountsGen;
     clearAccountsRetry();
     clearWelcomeRevealTimer();
@@ -233,7 +263,7 @@
 
   // Trigger the one-time first-launch welcome intro when unauthenticated Login mounts.
   $effect(() => {
-    if (isRoundPipWindow) return;
+    if (isSecondaryWindow) return;
     const stage = ui?.stage ?? null;
     const loginLoaded = Boolean(LoginLazy.current);
     const adding = canCancelAdd;
@@ -263,11 +293,7 @@
     }
     if ((stage === "needQr" || stage === "needPhone") && loginLoaded && addingKnown && !adding && !err && !netOpen) {
       welcomeBootChecked = true;
-      if (!hasSeenWelcome() && resolveWelcomeMode() !== "skip") {
-        welcomeReplay = false;
-        welcomeReveal = false;
-        welcomeActive = true;
-      }
+      if (!hasSeenWelcome()) startWelcome(false);
     }
   });
 
@@ -300,6 +326,9 @@
       if (op !== cancelGen) return;
       const next = await api.accountsCancelAdd();
       if (op !== cancelGen) return;
+      // A different account may require the very same login step. Its form
+      // must start clean even if Svelte could otherwise reuse the old inputs.
+      loginVisit += 1;
       clearAccountsRetry();
       canCancelAdd = false;
       addingStatusKnown = true;
@@ -374,33 +403,49 @@
     );
   }
 
+  const screenLoader = $derived(
+    isRoundPipWindow ? FloatingRoundWindowLazy
+      : isNotifyPopupWindow ? CustomNotificationPopupLazy
+      : !ui ? null
+      : ui.stage === "needKeys" ? KeysLazy
+      : ui.stage === "ready" ? MainLazy
+      : LoginLazy,
+  );
   $effect(() => {
-    if (isRoundPipWindow) {
-      void FloatingRoundWindowLazy.load();
-      return;
-    }
-    if (ui === null) return;
-    if (ui.stage === "needKeys") void KeysLazy.load();
-    else if (ui.stage === "ready") void MainLazy.load();
-    else void LoginLazy.load();
+    void screenLoader?.load();
   });
 
   $effect(() => {
-    if (isRoundPipWindow) return;
+    if (isSecondaryWindow) return;
     return initPerfEco();
   });
 
-  if (!isRoundPipWindow) {
+  if (!isSecondaryWindow) {
     load();
   }
 </script>
 
 <svelte:document {oncontextmenu} onkeydown={onmenukey} />
 
+{#snippet networkLoadNotice()}
+  {#if NetworkSetupModalLazy.error}
+    <p class="error" role="alert">Не удалось открыть настройки сети</p>
+  {/if}
+{/snippet}
+
 {#if isRoundPipWindow}
   {#if FloatingRoundWindowLazy.current}
     {@const FloatingRoundWindow = FloatingRoundWindowLazy.current}
     <FloatingRoundWindow />
+  {:else if FloatingRoundWindowLazy.error}
+    <button type="button" onclick={() => void FloatingRoundWindowLazy.load()}>Повторить загрузку</button>
+  {/if}
+{:else if isNotifyPopupWindow}
+  {#if CustomNotificationPopupLazy.current}
+    {@const CustomNotificationPopup = CustomNotificationPopupLazy.current}
+    <CustomNotificationPopup />
+  {:else if CustomNotificationPopupLazy.error}
+    <button type="button" onclick={() => void CustomNotificationPopupLazy.load()}>Повторить загрузку</button>
   {/if}
 {:else}
   <svg
@@ -414,7 +459,12 @@
   <main use:touchRippleFx={settings.touchRippleFx}>
     {#if ui === null || (ui.stage === "needKeys" && !KeysLazy.current) || (ui.stage === "ready" && !MainLazy.current) || (ui.stage !== "needKeys" && ui.stage !== "ready" && !LoginLazy.current)}
       <section class="center">
-        {#if startupError}
+        {#if screenLoader?.error}
+          <div class="startup-card glass-panel-static">
+            <p class="error" role="alert">Не удалось загрузить экран приложения.</p>
+            <button type="button" class="retry-btn" onclick={() => void screenLoader?.load()}>Повторить</button>
+          </div>
+        {:else if startupError}
           <div class="startup-card glass-panel-static">
             <div class="startup-logo">
               <Logo size={56} animated={false} pack={settings.iconPack} />
@@ -433,6 +483,7 @@
                 {proxyBusy ? "…" : "Сохранить прокси"}
               </button>
             </div>
+            {@render networkLoadNotice()}
             <div class="startup-actions">
               <button type="button" class="retry-btn" onclick={load}>Повторить</button>
               <button type="button" class="link" onclick={openNetworkSetup}>
@@ -447,6 +498,7 @@
           <div class="connecting">
             <Logo size={84} pack={settings.iconPack} animated={settings.iconPack === "default"} />
             <p class="dim">Подключение…</p>
+            {@render networkLoadNotice()}
             <button type="button" class="connect-net-btn" onclick={openNetworkSetup} use:squish={{ scale: 0.97 }}>
               Прокси и WS-обход
             </button>
@@ -465,7 +517,7 @@
           <Main
             me={ui.me}
             onstate={commitState}
-            onreplayWelcome={replayWelcome}
+            onreplayWelcome={() => startWelcome(true)}
             initialUnlocked={passcodeUnlockedSession}
             onpasscodeLockChange={(locked) => {
               passcodeUnlockedSession = !locked;
@@ -476,37 +528,52 @@
     {:else}
       <div
         class="login-shell"
-        style:--login-top-offset={canCancelAdd ? `${Math.max(68, addBannerHeight + 24)}px` : "0px"}
         data-welcome-phase={welcomeActive && !welcomeReplay && !welcomeReveal ? "intro" : undefined}
         data-welcome-reveal={welcomeReveal ? "active" : undefined}
       >
-        {#if canCancelAdd}
-          <section class="add-account glass-panel-static" bind:clientHeight={addBannerHeight}>
-            <div class="add-account-row">
-              <h2>Добавление аккаунта</h2>
-              <button
-                type="button"
-                class="cancel-add-btn ghost"
-                disabled={cancelBusy}
-                aria-busy={cancelBusy}
-                use:squish={{ scale: 0.97 }}
-                onclick={cancelAdd}
-              >
-                {cancelBusy ? "Отмена…" : "Отменить"}
-              </button>
+        {#snippet loginStatus()}
+          {#if startupError || NetworkSetupModalLazy.error}
+            <div class="startup-card glass-panel-static">
+              {@render networkLoadNotice()}
+              {#if NetworkSetupModalLazy.error}
+                <button type="button" class="retry-btn" onclick={openNetworkSetup}>Повторить загрузку настроек</button>
+              {/if}
+              {#if startupError}
+                <p class="error" role="alert">{startupError}</p>
+                <button type="button" class="retry-btn" onclick={load}>Повторить подключение</button>
+              {/if}
             </div>
-            {#if cancelError}
-              <p class="error" role="alert">{cancelError}</p>
-            {/if}
-          </section>
-        {/if}
+          {/if}
+          {#if canCancelAdd}
+            <section class="add-account glass-panel-static">
+              <div class="add-account-row">
+                <h2>Добавление аккаунта</h2>
+                <button
+                  type="button"
+                  class="cancel-add-btn ghost"
+                  disabled={cancelBusy}
+                  aria-busy={cancelBusy}
+                  use:squish={{ scale: 0.97 }}
+                  onclick={cancelAdd}
+                >
+                  {cancelBusy ? "Отмена…" : "Отменить"}
+                </button>
+              </div>
+              {#if cancelError}
+                <p class="error" role="alert">{cancelError}</p>
+              {/if}
+            </section>
+          {/if}
+        {/snippet}
         <div
           class="login-body"
           inert={welcomeActive && !welcomeReplay && !welcomeReveal ? true : undefined}
         >
           {#if LoginLazy.current}
             {@const Login = LoginLazy.current}
-            <Login state={ui} suspended={cancelBusy} onstate={acceptLoginState} />
+            {#key loginVisit}
+              <Login state={ui} suspended={cancelBusy} onstate={acceptLoginState} top={loginStatus} />
+            {/key}
           {/if}
         </div>
       </div>
@@ -536,7 +603,8 @@
     />
   {/if}
 
-  {#if welcomeActive}
+  {#if welcomeActive && WelcomeLazy.current}
+    {@const WelcomeIntro = WelcomeLazy.current}
     <WelcomeIntro
       pack={settings.iconPack}
       replay={welcomeReplay}
@@ -596,11 +664,13 @@
     container-type: inline-size;
     width: min(440px, 100%);
     margin: auto 0;
+    flex: none;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 16px;
     padding: 24px;
+    overflow-wrap: anywhere;
     border-radius: var(--radius-sheet, 20px);
   }
 
@@ -634,15 +704,14 @@
     flex-direction: column;
   }
 
+  .login-shell .startup-card {
+    margin: 0;
+  }
+
   .add-account {
-    position: absolute;
-    top: 16px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: var(--z-chrome, 10);
-    pointer-events: auto;
-    width: max-content;
-    max-width: min(420px, calc(100% - 32px));
+    flex: none;
+    overflow-wrap: anywhere;
+    width: min(420px, 100%);
     display: flex;
     flex-direction: column;
     align-items: center;

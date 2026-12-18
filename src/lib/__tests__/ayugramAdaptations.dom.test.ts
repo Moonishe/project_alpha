@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   inspectImageHeaderMetadata,
   stripImageMetadataBytes,
@@ -242,6 +242,16 @@ describe("phoneRegion offline E.164 lookup", () => {
 });
 
 describe("owedTracker reply-reminder rings", () => {
+  it("counts partial days and crosses month boundaries without walking every hour", () => {
+    const hour = 3600000;
+    const start = new Date(2026, 0, 30, 22, 30).getTime();
+    const end = new Date(2026, 1, 2, 8, 15).getTime();
+    expect(activeWaitMsExcludingQuietHours(start, end)).toBe(30.75 * hour);
+    expect(activeWaitMsExcludingQuietHours(start, end, 24 * hour)).toBe(24 * hour);
+    expect(activeWaitMsExcludingQuietHours(end, start)).toBe(0);
+    expect(activeWaitMsExcludingQuietHours(start, Infinity)).toBe(0);
+  });
+
   it("tracks only read unanswered 1-on-1 messages and honors dismiss, snooze, ignore, and quiet hours", () => {
     // Anchor at 16:00 local time so 10:00 -> 16:00 is 6 active daytime hours.
     const now = new Date(2026, 5, 10, 16, 0, 0).getTime();
@@ -348,6 +358,23 @@ describe("quickLookup explicit command parser & formatters", () => {
 });
 
 describe("audioCrossfade and touchRippleFx safety guards", () => {
+  it.each(["frame", "pause", "cancel"])("keeps a volume change during fade on %s", (end) => {
+    const audio = document.createElement("audio");
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(12);
+    try {
+      const cancel = startAudioFadeIn(audio, 800, 0.8);
+      expect(audio.volume).toBe(0);
+      audio.volume = 0.2;
+      if (end === "frame") raf.mock.calls[0][0](performance.now() + 400);
+      if (end === "pause") audio.dispatchEvent(new Event("pause"));
+      cancel();
+      expect(audio.volume).toBe(0.2);
+      expect(raf).toHaveBeenCalledOnce();
+    } finally {
+      raf.mockRestore();
+    }
+  });
+
   it("sets target volume immediately when crossfade is disabled or reduced motion is active", () => {
     const fakeAudio = {
       volume: 0.2,

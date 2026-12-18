@@ -83,6 +83,54 @@ describe("QR rendering, default dark theme, and cancel-add isolation", () => {
     expect(savedTheme()).toBe("dark");
   });
 
+  it("clears a cancelled account's draft when the previous login has the same stage", async () => {
+    let adding = true;
+    stubCommand("get_state", { stage: "needPhone" });
+    stubCommand("accounts_adding", () => adding);
+    stubCommand("accounts_cancel_add", () => {
+      adding = false;
+      return { stage: "needPhone" };
+    });
+    localStorage.setItem("project_alpha.welcome.seen.v1", "1");
+    render(App);
+    await settle();
+    const phone = () => document.querySelector<HTMLInputElement>("input[type=tel]")!;
+    await fireEvent.input(phone(), { target: { value: "+1 202 555 0100" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Отменить" }));
+    await settle();
+    expect(screen.queryByText("Добавление аккаунта")).toBeNull();
+    expect(phone().value).toBe("");
+  });
+
+  it("keeps add status and cancel errors in the same scroll region as the login form", async () => {
+    stubCommand("get_state", { stage: "needPhone" });
+    stubCommand("accounts_adding", true);
+    render(App);
+    await settle();
+    const region = document.querySelector(".login-shell .wrap");
+    expect(region?.contains(screen.getByRole("button", { name: "Отменить" }))).toBe(true);
+    expect(region?.querySelector("input[type=tel]")).toBeTruthy();
+  });
+
+  it("ignores composing or held Escape inside the PIN prompt and returns focus on deliberate dismissal", async () => {
+    stubCommand("security_status", { hasPin: true, revealed: false });
+    render(Login, { props: { state: { stage: "needPhone" }, onstate: vi.fn() } });
+    await settle();
+    const trigger = screen.getByRole("button", { name: "Разблокировать скрытые" });
+    trigger.focus();
+    await fireEvent.click(trigger);
+    await settle();
+    const pin = screen.getByRole("dialog").querySelector("input")!;
+    expect(document.activeElement).toBe(pin);
+    await fireEvent.keyDown(pin, { key: "Escape", isComposing: true });
+    await fireEvent.keyDown(pin, { key: "Escape", repeat: true });
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    await fireEvent.keyDown(pin, { key: "Escape" });
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("hides the add-account cancel banner when accounts_adding is false even if accounts exist", async () => {
     stubCommand("get_state", () => qrState());
     stubCommand("accounts_adding", () => false);
@@ -170,6 +218,21 @@ describe("QR rendering, default dark theme, and cancel-add isolation", () => {
     await settle();
 
     expect(screen.queryByText("Добавление аккаунта")).toBeNull();
+  });
+
+  it("resumes account discovery after five consecutive failures", async () => {
+    stubCommand("get_state", () => ({ stage: "needPhone" }));
+    let attempts = 0;
+    stubCommand("accounts_adding", () => {
+      if (++attempts <= 5) throw new Error("offline");
+      return true;
+    });
+    render(App);
+    await settle();
+    await vi.advanceTimersByTimeAsync(15500);
+    await settle();
+    expect(attempts).toBe(6);
+    expect(screen.getByRole("button", { name: "Отменить" })).toBeTruthy();
   });
 
   it("retries accounts_adding after a transient failure on the phone screen without any UI state change", async () => {

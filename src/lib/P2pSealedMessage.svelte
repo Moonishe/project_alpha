@@ -7,8 +7,12 @@
     decryptTimeCapsule,
     hasPeerKey,
     hasPendingKeyReply,
+    hasQueuedKeyReply,
     isOwnKeyOffer,
+    markKeyOfferQueued,
     markKeyOfferReplySent,
+    parseP2pEnvelope,
+    subscribeP2pState,
     type P2pEnvelope,
   } from "./p2pCrypto";
   import { describeError } from "./ipc";
@@ -24,7 +28,7 @@
     peerId: number;
     envelope: P2pEnvelope;
     outgoing?: boolean;
-    onreplykey?: (offerText: string) => void | Promise<void>;
+    onreplykey?: (offerText: string) => "sent" | "queued" | void | Promise<"sent" | "queued" | void>;
   } = $props();
 
   let revealedText = $state<string | null>(null);
@@ -32,17 +36,23 @@
   let busy = $state(false);
   let errMsg = $state("");
   let nowMs = $state(Date.now());
-  let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let p2pTick = $state(0);
 
   const isOwnKey = $derived(
-    envelope.kind === "key" && (outgoing || isOwnKeyOffer(slot, peerId, envelope.pubKey)),
+    envelope.kind === "key" && (outgoing || (void p2pTick, isOwnKeyOffer(slot, peerId, envelope.pubKey))),
   );
-  const alreadyPaired = $derived(hasPeerKey(slot, peerId));
+  const alreadyPaired = $derived((void p2pTick, hasPeerKey(slot, peerId)));
   let pendingReplyRetry = $state(false);
+  const replyQueued = $derived(
+    envelope.kind === "key" &&
+      !isOwnKey &&
+      (void p2pTick, hasQueuedKeyReply(slot, peerId, envelope.pubKey)),
+  );
   const needsReplySend = $derived(
     envelope.kind === "key" &&
       !isOwnKey &&
-      (pendingReplyRetry || hasPendingKeyReply(slot, peerId, envelope.pubKey)),
+      !replyQueued &&
+      (pendingReplyRetry || (void p2pTick, hasPendingKeyReply(slot, peerId, envelope.pubKey))),
   );
   const remainingSec = $derived(
     envelope.kind === "capsule"
@@ -50,6 +60,7 @@
       : 0,
   );
 
+  const countingDown = $derived(remainingSec > 0);
   let envGen = 0;
   let alive = true;
 
@@ -67,36 +78,39 @@
   });
 
   $effect(() => {
-    const kind = envelope.kind;
-    if (tickTimer !== null) {
-      clearInterval(tickTimer);
-      tickTimer = null;
+    if (envelope.kind !== "capsule" || !countingDown) return;
+    const unlockAt = envelope.unlockAt;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function refresh() {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      const now = Date.now();
+      nowMs = now;
+      const left = unlockAt - Math.floor(now / 1000);
+      if (left <= 0) return;
+      // Above one hour the label omits seconds. Update when its minute changes.
+      const skip = left >= 3600 ? left % 60 : 0;
+      timer = setTimeout(refresh, (skip + 1) * 1000 - now % 1000);
     }
-    if (kind === "capsule" && remainingSec > 0) {
-      tickTimer = setInterval(() => {
-        const now = Date.now();
-        nowMs = now;
-        if (envelope.unlockAt * 1000 <= now && tickTimer !== null) {
-          clearInterval(tickTimer);
-          tickTimer = null;
-        }
-      }, 1000);
-    }
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
     return () => {
-      if (tickTimer !== null) {
-        clearInterval(tickTimer);
-        tickTimer = null;
-      }
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
+  });
+
+  const unsubscribeP2p = subscribeP2pState((changedSlot, changedPeerId) => {
+    if (!alive) return;
+    if (changedSlot !== slot) return;
+    if (changedPeerId !== null && changedPeerId !== peerId) return;
+    p2pTick += 1;
   });
 
   onDestroy(() => {
     alive = false;
     envGen += 1;
-    if (tickTimer !== null) {
-      clearInterval(tickTimer);
-      tickTimer = null;
-    }
+    unsubscribeP2p();
   });
 
   function formatRemaining(sec: number): string {
@@ -121,11 +135,19 @@
       const { replyOffer } = await acceptKeyOffer(reqSlot, reqPeerId, reqPubKey);
       if (!alive || gen !== envGen) return;
       if (replyOffer && onreplykey) {
+        const ownEnv = parseP2pEnvelope(replyOffer);
+        const ownPubSpki = ownEnv?.kind === "key" ? ownEnv.pubKey : undefined;
         pendingReplyRetry = true;
-        await onreplykey(replyOffer);
-        markKeyOfferReplySent(reqSlot, reqPeerId, reqPubKey);
-        if (!alive || gen !== envGen) return;
-        pendingReplyRetry = false;
+        const delivery = await onreplykey(replyOffer);
+        if (delivery === "queued") {
+          if (ownPubSpki) markKeyOfferQueued(reqSlot, reqPeerId, ownPubSpki, reqPubKey);
+          if (!alive || gen !== envGen) return;
+          pendingReplyRetry = false;
+        } else {
+          markKeyOfferReplySent(reqSlot, reqPeerId, reqPubKey, ownPubSpki);
+          if (!alive || gen !== envGen) return;
+          pendingReplyRetry = false;
+        }
       } else if (!replyOffer) {
         pendingReplyRetry = false;
       }
@@ -191,6 +213,8 @@
       <p class="p2p-note">
         {alreadyPaired ? "Ключ отправлен · пара активна" : "Ожидание ответного ключа собеседника"}
       </p>
+    {:else if replyQueued}
+      <p class="p2p-note">Ключ собеседника принят · ответный ключ в очереди на отправку</p>
     {:else if needsReplySend}
       <p class="p2p-note">Ключ собеседника принят, но ответный ключ ещё не отправлен</p>
       <button type="button" class="p2p-btn primary" onclick={handleAcceptKey} disabled={busy}>
@@ -229,7 +253,7 @@
     {#if revealedText !== null}
       <p class="p2p-plain">{revealedText}</p>
       <button type="button" class="p2p-btn" onclick={handleOpenCapsule}>Скрыть</button>
-    {:else if remainingSec > 0}
+    {:else if countingDown}
       <p class="p2p-note">Откроется через: {formatRemaining(remainingSec)}</p>
     {:else}
       <p class="p2p-note">Время вышло · можно открыть капсулу</p>

@@ -1,0 +1,68 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke, Channel: class {} }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  invoke.mockReset();
+  vi.resetModules();
+});
+
+describe("restored updater operations", () => {
+  it("keeps cancellation retry available through polling until the backend accepts it", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    const release = { update_id: "abc", version: "1.2.3", active_channel: updater.channel };
+    let attempts = 0;
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "updater_status") {
+        return { ...release, phase: attempts === 2 ? "available" : "downloading", downloaded_bytes: attempts * 10 };
+      }
+      if (name !== "updater_cancel_download") throw new Error(name);
+      if (++attempts === 1) throw new Error("IPC offline");
+    });
+    const check = updater.check();
+    await vi.advanceTimersByTimeAsync(0);
+    await updater.cancelDownload();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(updater.state).toMatchObject({ cancelPending: false, cancelError: "IPC offline", receivedBytes: 10 });
+    await updater.cancelDownload();
+    expect(updater.state).toMatchObject({ cancelPending: true, cancelError: null });
+    await vi.advanceTimersByTimeAsync(400);
+    await check;
+    expect(attempts).toBe(2);
+    expect(updater.state.kind).toBe("available");
+    expect(updater.cancelError).toBeNull();
+  });
+
+  it.each(["available", "ready"] as const)("waits for the backend after cancellation before switching to %s", async (phase) => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    const release = { update_id: "abc", version: "1.2.3", active_channel: updater.channel };
+    let current = "downloading";
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "updater_status") return { ...release, phase: current };
+      if (name !== "updater_cancel_download") throw new Error(name);
+    });
+    const check = updater.check();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.state.kind).toBe("downloading");
+    await updater.cancelDownload();
+    expect(invoke).toHaveBeenCalledWith("updater_cancel_download");
+    expect(updater.state.kind).toBe("downloading");
+    expect(updater.isBusy).toBe(true);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(updater.state).toMatchObject({ kind: "downloading", cancelPending: true });
+    await updater.cancelDownload();
+    expect(invoke.mock.calls.filter(([name]) => name === "updater_cancel_download")).toHaveLength(1);
+    current = phase;
+    await vi.advanceTimersByTimeAsync(400);
+    await check;
+    expect(updater.state.kind).toBe(phase === "ready" ? "ready_to_install" : "available");
+    expect(updater.isBusy).toBe(false);
+  });
+});

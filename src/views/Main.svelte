@@ -1,9 +1,16 @@
 <script lang="ts">
   import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
+  import { createChatPreferences } from "../lib/chatPreferences";
+  import { jumpForPane, messageJump, type MessageJump } from "../lib/messageJump";
+  import { chatHistoryChanged } from "../lib/chatActivityUpdates";
+  import { OutboxConfirmations } from "../lib/outbox";
   import { holdDescriptionScope } from "../lib/holdDescription";
   import {
     api,
+    syncTrayMenu,
+    drainPendingShellActions,
+    subscribeShellActionQueue,
     accountJobIsCurrent,
     activateAccount,
     cleanerCancel,
@@ -12,11 +19,13 @@
     effectivePrivacy,
     dialogTitle,
     kindLabel,
+    hasOwnMessageIds,
     setDeviceFingerprint,
     type AccountInfo,
     type AppSettings,
     type Dialog,
     type FeedPost,
+    type LocalChannelRow,
     type Me,
     type Message,
     type PeerStoryGroup,
@@ -25,14 +34,18 @@
     type UiEventEnvelope,
     type TypingAction,
     type TypingState,
+    type DraftUpdate,
     type SecurityStatus,
     type UiState,
   } from "../lib/ipc";
   import Avatar from "../lib/Avatar.svelte";
   import Logo from "../lib/Logo.svelte";
   import DialogList from "./DialogList.svelte";
-  import Chat from "./Chat.svelte";
-  import { forumApi, forumDraftKey, GENERAL_TOPIC_ID, isPossibleForum, mergeForumTopics, type ForumCursor, type ForumTopic } from "../lib/forum";
+  import { markLocallyViewedPeer } from "../lib/owedTracker";
+  import type ChatComponent from "./Chat.svelte";
+  import type InfoPanelComponent from "./InfoPanel.svelte";
+  import { accountMenuTransition, profileBackdropTransition, startSheetIntro, startSheetOutro, watchSheetMotion } from "./profileMotion";
+  import { forumApi, forumDraftKey, GENERAL_TOPIC_ID, isPossibleForum, mergeForumPage, mergeForumTopics, type ForumCursor, type ForumTopic } from "../lib/forum";
   import PillStack from "../lib/PillStack.svelte";
   import LockScreen from "../lib/LockScreen.svelte";
   import { trapFocusInContainer } from "../lib/overlay";
@@ -42,6 +55,7 @@
   import Icon from "../lib/Icon.svelte";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
   import {
+    isDlpPromptExpired,
     registerPluginDlpHandler,
     type PluginDlpDecision,
     type PluginDlpPrompt,
@@ -54,12 +68,14 @@
   import { hiddenByBlockList } from "../lib/moderation";
   import { acceptBlockedPeers, blockedPeersFor, refreshBlockedPeers } from "../lib/moderation.svelte";
   import { acceptEphemeralEvent } from "../lib/welcomeMessages.svelte";
-  import { evaluateAutoArchive, runAutoArchiveSweep } from "../lib/autoArchiver";
+  import { evaluateAutoArchive, runAutoArchiveSweep, type AutoArchiveResult } from "../lib/autoArchiver";
   import { recordLookerEvent, retractLookerEvent } from "../lib/theLooker.svelte";
   import { DEVICE_PRESETS, type SettingsTab } from "../lib/devicePresets";
   import { lazyComponent } from "../lib/lazy.svelte";
   import SidebarUpdateCard from "../lib/SidebarUpdateCard.svelte";
+  import { whatsNewDialog } from "../lib/whatsNewDialog";
   import QuickChatsDock from "../lib/QuickChatsDock.svelte";
+  import { COMPACT_W, MAX_W, MIN_CHAT_W, MIN_SPLIT_WINDOW, SPLIT_GRIP_W, INFO_MIN_W, INFO_MAX_W, paneLayout } from "../lib/paneLayout";
   import { pageVisible } from "../lib/viewport.svelte";
   const WhatsNewModalLazy = lazyComponent(() => import("../lib/WhatsNewModal.svelte"));
   import {
@@ -74,9 +90,12 @@
   import { updater } from "../lib/updater.svelte";
   import { isProgressMotionAllowed } from "../lib/progressMotion";
   import { saveSettings, settings as prefs, visualTransition } from "../lib/settings.svelte";
-  import { patchIn, liftIn } from "../lib/dialogBatch";
+  import { patchIn } from "../lib/dialogBatch";
+  import { prepareStories, visibleStoryGroups } from "../lib/dialogStories";
+  import { applyInboxRead, DialogPageChanges, DialogUpdates, emptyPreview, findDialog, summarizeDialogs } from "../lib/dialogUpdates";
+  import { clearHistoryFlights, runHistoryPrefetchFlight } from "../lib/historyFlight";
   import { forgetMediaUrls } from "../lib/ipc";
-  import { createPillSpring, liquidGlass, squish } from "../lib/liquidGlass";
+  import { liquidGlass, squish } from "../lib/liquidGlass";
   import { chooseTheme, currentTheme, THEME_LABEL } from "../lib/theme";
   import ThemeGlyph from "../lib/ThemeGlyph.svelte";
   import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
@@ -84,6 +103,7 @@
   import type { MentionAvatarInfo } from "../lib/RichText.svelte";
 
   const InfoPanelLazy = lazyComponent(() => import("./InfoPanel.svelte"));
+  const ChatLazy = lazyComponent(() => import("./Chat.svelte"));
   const ForumSidebarLazy = lazyComponent(() => import("../lib/ForumSidebar.svelte"));
   const ContactsLazy = lazyComponent(() => import("./Contacts.svelte"));
   const GroupMentionsModalLazy = lazyComponent(() => import("../lib/GroupMentionsModal.svelte"));
@@ -102,19 +122,18 @@
   import { normalizeHexAccent } from "../lib/desktopAppearance";
   import Toast from "../lib/Toast.svelte";
   import CurrencyPopover from "../lib/CurrencyPopover.svelte";
-  import { showToast } from "../lib/notify.svelte";
-  import {
-    resetTrackingFilter,
-    setTrackingSettings,
-    trackingFilterDate,
-    updateTrackingFilter,
-  } from "../lib/urlCleaner";
+  import { clearToast, showToast } from "../lib/notify.svelte";
+  import { createStreamerLabels, provideScreenMask } from "../lib/streamer";
+  import { setTrackingSettings } from "../lib/trackingSettings";
+  const loadTrackingFilter = () => import("../lib/urlCleaner");
   import { setShowSeconds } from "../lib/ipc";
   import { closeMenu, openMenu } from "../lib/menu.svelte";
-  import { layerOpen, modalOpen, overlayAboveDrawerOpen } from "../lib/overlay";
-  import { roundPlayback } from "../lib/roundPlayback.svelte";
+  import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
+  import { layerOpen, modalOpen, observeNotificationPanes, overlayAboveDrawerOpen } from "../lib/overlay";
+  import { roundPlayback, roundSessionId } from "../lib/roundPlayback.svelte";
+  import { floatingRound } from "../lib/floatingRoundController.svelte";
   import { LOCAL_PROJECT_ALPHA_ACCOUNTS, refreshExteraBadges } from "../lib/badgeDirectory.svelte";
-  import { hydrateP2pKeysFromVault } from "../lib/p2pCrypto";
+  import { hydrateP2pKeysFromVault, reconcileDeliveredP2pMessages } from "../lib/p2pCrypto";
   import { syncPasscodeWithBackend } from "../lib/passcode";
   import { hydrateSettingsSecretsFromVault } from "../lib/settings.svelte";
 
@@ -138,7 +157,8 @@
   let activeStoryScope = $state<"main" | "archive">("main");
   let ownQrOpen = $state(false);
   const cloudDraftTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; flush: () => void }>();
-  const localTouchedDraftKeys = new Set<string>();
+  // Only retain changes while the initial cloud snapshot can still race them.
+  let draftsChangedDuringLoad: Set<string> | null = null;
 
   function cancelCloudDraftTimer(key: string) {
     const prev = cloudDraftTimers.get(key);
@@ -156,9 +176,7 @@
         cloudDraftTimers.delete(key);
       }
     }
-    for (const key of localTouchedDraftKeys) {
-      if (key.startsWith(prefix)) localTouchedDraftKeys.delete(key);
-    }
+    if (slot === activeSlot) draftsChangedDuringLoad = null;
   }
 
   async function syncSystemAccentIfEnabled() {
@@ -177,42 +195,38 @@
     }
   }
 
-  const slotDraftWipeGen = new Map<string, number>();
-
   async function hydrateCloudDrafts(slot: string) {
     if (!isTauriRuntime()) return;
-    const wipeGen = slotDraftWipeGen.get(slot) ?? 0;
+    const changedKeys = new Set<string>();
+    draftsChangedDuringLoad = changedKeys;
     try {
       const remote = await api.getCloudDrafts(slot);
-      if (destroyed || (slotDraftWipeGen.get(slot) ?? 0) !== wipeGen || !Array.isArray(remote) || remote.length === 0) return;
-      let changed = false;
-      const next = { ...drafts };
+      if (destroyed || draftsChangedDuringLoad !== changedKeys || !Array.isArray(remote) || remote.length === 0) return;
+      let next: Record<string, string> | undefined;
       for (const d of remote) {
         if (!d.text.trim()) continue;
         const key = forumDraftKey(slot, d.peerId, d.topicId ?? null);
-        if (!next[key] && !localTouchedDraftKeys.has(key)) {
-          next[key] = d.text;
-          changed = true;
+        if (!(next ?? drafts)[key] && !changedKeys.has(key)) {
+          (next ??= { ...drafts })[key] = d.text;
         }
       }
-      if (changed) {
+      if (next) {
         drafts = next;
-        try {
-          localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
-        } catch {
-          /* ignore quota */
-        }
+        persistDrafts();
       }
     } catch {
       /* offline or unavailable */
+    } finally {
+      if (draftsChangedDuringLoad === changedKeys) draftsChangedDuringLoad = null;
     }
   }
 
   async function refreshStories(slot: string) {
     if (!isTauriRuntime()) return;
+    const job = startAccountJob(slot);
     try {
       const list = await api.storiesList(slot);
-      if (!destroyed && slot === activeSlot && Array.isArray(list)) {
+      if (!destroyed && accountJobIsCurrent(job) && Array.isArray(list)) {
         storiesGroups = list;
       }
     } catch {
@@ -223,8 +237,18 @@
   let passcodeReady = $state(false);
   let shellQueueTick = $state(0);
 
+  async function reloadShellAccounts(): Promise<boolean> {
+    // Keep ownership of the FIFO while retrying a transient IPC failure.
+    for (const delay of [0, 250, 750]) {
+      if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+      if (await loadAccounts()) return true;
+    }
+    return false;
+  }
+
   async function executeShellActionAsync(action: import("../lib/ipc").ShellActionEvent): Promise<boolean> {
-    if (destroyed || !passcodeReady || appLocked) return false;
+    if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
     if (action.kind === "open_saved") {
       openSaved();
       return true;
@@ -234,18 +258,53 @@
       return true;
     }
     if (action.kind === "toggle_streamer") {
-      toggleStreamerMode();
+      await toggleStreamerMode();
       return true;
     }
     if (action.kind === "switch_account" && action.slot) {
       let found = accounts.find((a) => a.slot === action.slot);
       if (!found) {
-        await loadAccounts();
-        if (destroyed || !passcodeReady || appLocked) return false;
+        const loaded = await reloadShellAccounts();
+        if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+        if (!loaded) {
+          showToast("Не удалось загрузить список аккаунтов. Повторите действие.", "error");
+          return true;
+        }
         found = accounts.find((a) => a.slot === action.slot);
       }
       if (found) {
         await switchAccount(found);
+      }
+      return true;
+    }
+    if (action.kind === "open_peer" && Number.isFinite(action.peerId)) {
+      if (action.slot && action.slot !== activeSlot) {
+        let found = accounts.find((a) => a.slot === action.slot);
+        if (!found) {
+          const loaded = await reloadShellAccounts();
+          if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+          if (!loaded) {
+            showToast("Не удалось загрузить список аккаунтов. Повторите действие.", "error");
+            return true;
+          }
+          found = accounts.find((a) => a.slot === action.slot);
+        }
+        if (found) {
+          await switchAccount(found);
+          if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+        }
+      }
+      // A removed account or a failed switch cannot be fixed by retrying the head
+      // of the queue synchronously. Never open its peer under another slot.
+      if (action.slot && action.slot !== activeSlot) {
+        showToast("Не удалось открыть уведомление — аккаунт недоступен", "error");
+        return true;
+      }
+      const topicId = action.topicId;
+      if (topicId != null && Number.isSafeInteger(topicId) && topicId >= GENERAL_TOPIC_ID) {
+        await openChat({ id: action.peerId, kind: "group", topicId });
+      } else {
+        await openChat({ id: action.peerId });
       }
       return true;
     }
@@ -259,10 +318,10 @@
       tryAcquireShellActionDrain,
       releaseShellActionDrain,
     } = await import("../lib/ipc");
-    if (destroyed || !passcodeReady || appLocked || pendingShellActionsQueue.length === 0) return;
+    if (destroyed || !passcodeReady || appLocked || switchingAccount || pendingShellActionsQueue.length === 0) return;
     if (!tryAcquireShellActionDrain()) return;
     try {
-      while (!destroyed && passcodeReady && !appLocked && pendingShellActionsQueue.length > 0) {
+      while (!destroyed && passcodeReady && !appLocked && !switchingAccount && pendingShellActionsQueue.length > 0) {
         const next = pendingShellActionsQueue.shift()!;
         const ran = await executeShellActionAsync(next);
         if (!ran) {
@@ -279,7 +338,7 @@
 
   $effect(() => {
     void shellQueueTick;
-    if (passcodeReady && !appLocked) {
+    if (passcodeReady && !appLocked && !switchingAccount) {
       void runSerializedShellActions();
     }
   });
@@ -293,22 +352,21 @@
       void refreshExteraBadges();
       void syncSystemAccentIfEnabled();
     };
-    refresh();
     void pluginEngine.init();
     void hydrateP2pKeysFromVault(activeSlot);
     void hydrateSettingsSecretsFromVault();
     void hydrateCloudDrafts(activeSlot);
     void refreshStories(activeSlot);
+    let firstPaintTimer: ReturnType<typeof setTimeout> | null = null;
+    const firstPaintRaf = requestAnimationFrame(() => {
+      firstPaintTimer = setTimeout(() => {
+        firstPaintTimer = null;
+        if (destroyed) return;
+        refresh();
+      }, 0);
+    });
     const drainShellActionQueue = () => {
-      if (!isTauriRuntime()) return;
-      void import("../lib/ipc")
-        .then(async (m) => {
-          const items = await m.takePendingShellAction();
-          // Always append to the shared module queue regardless of component lifetime
-          // because Rust has already popped these items.
-          m.enqueueShellActions(items);
-        })
-        .catch(() => {});
+      if (isTauriRuntime()) void drainPendingShellActions();
     };
 
     void syncPasscodeWithBackend().then((st) => {
@@ -327,11 +385,8 @@
     let unlistenShellAction: (() => void) | null = null;
     let unsubscribeShellQueue: (() => void) | null = null;
     if (isTauriRuntime()) {
-      void import("../lib/ipc").then((m) => {
-        if (destroyed) return;
-        unsubscribeShellQueue = m.subscribeShellActionQueue(() => {
-          if (!destroyed) shellQueueTick += 1;
-        });
+      unsubscribeShellQueue = subscribeShellActionQueue(() => {
+        if (!destroyed) shellQueueTick += 1;
       });
       // Subscribe BEFORE the initial drain so actions dispatched during mount are never missed.
       void import("@tauri-apps/api/event")
@@ -351,6 +406,8 @@
         });
     }
     return () => {
+      cancelAnimationFrame(firstPaintRaf);
+      if (firstPaintTimer !== null) clearTimeout(firstPaintTimer);
       window.removeEventListener("focus", refresh);
       unlistenShellAction?.();
       unsubscribeShellQueue?.();
@@ -378,14 +435,22 @@
   const localProjectAlphaAccounts = $derived(new Set([me.id, ...accounts.map((account) => account.userId)]));
   setContext(LOCAL_PROJECT_ALPHA_ACCOUNTS, () => localProjectAlphaAccounts);
 
+  let accountsRequested = 0;
+  let accountsApplied = 0;
   async function loadAccounts() {
     const job = startAccountJob(activeSlot);
+    const request = ++accountsRequested;
     try {
       const list = await api.accountsList();
-      if (destroyed || !accountJobIsCurrent(job)) return;
-      accounts = list;
+      if (destroyed || !accountJobIsCurrent(job)) return false;
+      // A newer success wins. A failed refresh must not discard an earlier valid list.
+      if (request > accountsApplied) {
+        accountsApplied = request;
+        accounts = list;
+      }
+      return true;
     } catch {
-      // The section simply stays as it was; switching still works.
+      return false;
     }
   }
 
@@ -420,40 +485,38 @@
   /** unlimitedPins mode: the pinned block sorts by the device-only order. */
   let unlimitedPins = $state(false);
 
-  function effectivePinned(d: Dialog): boolean {
-    const isServer = d.serverPinned !== undefined ? Boolean(d.serverPinned) : (d.pinned && (d.localPinOrder ?? 0) === 0);
-    return isServer || (unlimitedPins && (d.localPinOrder ?? 0) > 0);
-  }
-
-  function pinOrder(list: Dialog[]): Dialog[] {
-    const projected = list.map((d) => {
-      const nextPinned = effectivePinned(d);
-      return nextPinned === d.pinned ? d : { ...d, pinned: nextPinned };
-    });
-    const isServer = (d: Dialog) =>
-      d.serverPinned !== undefined ? Boolean(d.serverPinned) : (d.pinned && (d.localPinOrder ?? 0) === 0);
-    // #011: In unlimited mode show server pins FIRST in Telegram order, then
-    // local-only pins newest-first, without duplicates.
-    const serverPinned = projected
-      .filter((d) => isServer(d))
-      .sort((a, b) => (a.serverPinOrder ?? 0) - (b.serverPinOrder ?? 0));
-    const localOnly = unlimitedPins
-      ? projected
-          .filter((d) => !isServer(d) && d.pinned)
-          .sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0))
-      : [];
-    const unpinned = projected.filter((d) => !d.pinned);
-    return [...serverPinned, ...localOnly, ...unpinned];
+  function pinOrder(list: Iterable<Dialog>): Dialog[] {
+    const server: Dialog[] = [], local: Dialog[] = [], unpinned: Dialog[] = [];
+    const allowLocal = unlimitedPins;
+    for (const row of list) {
+      const localOrder = row.localPinOrder ?? 0;
+      const onServer = row.serverPinned ?? (row.pinned && localOrder === 0);
+      const pinned = onServer || (allowLocal && localOrder > 0);
+      const group = onServer ? server : pinned ? local : unpinned;
+      group.push(pinned === row.pinned ? row : { ...row, pinned });
+    }
+    // Server pins retain Telegram order, then local pins newest first.
+    server.sort((a, b) => (a.serverPinOrder ?? 0) - (b.serverPinOrder ?? 0));
+    local.sort((a, b) => (b.localPinOrder ?? 0) - (a.localPinOrder ?? 0));
+    return server.length || local.length ? server.concat(local, unpinned) : unpinned;
   }
 
   function insertUnpinnedByDate(list: Dialog[], updated: Dialog): Dialog[] {
-    const rest = list.filter((d) => d.id !== updated.id);
-    const pinned = rest.filter((d) => d.pinned);
-    const unpinned = rest.filter((d) => !d.pinned);
-    const idx = unpinned.findIndex((d) => d.lastDate <= updated.lastDate);
-    if (idx < 0) unpinned.push(updated);
-    else unpinned.splice(idx, 0, updated);
-    return [...pinned, ...unpinned];
+    const pinned: Dialog[] = [], rest: Dialog[] = [];
+    let inserted = false;
+    for (const row of list) {
+      if (row.id === updated.id) continue;
+      if (row.pinned) pinned.push(row);
+      else {
+        if (!inserted && row.lastDate <= updated.lastDate) {
+          rest.push(updated);
+          inserted = true;
+        }
+        rest.push(row);
+      }
+    }
+    if (!inserted) rest.push(updated);
+    return pinned.length ? pinned.concat(rest) : rest;
   }
   let done = $state(false);
   let loading = $state(false);
@@ -463,14 +526,44 @@
   let splitWidth = $state(420);
   let splitDragging = $state(false);
   let online = $state(true);
-  let chat = $state<ReturnType<typeof Chat>>();
-  let splitChat = $state<ReturnType<typeof Chat>>();
+  let dialogList = $state<ReturnType<typeof DialogList>>();
+  let chat = $state<ReturnType<typeof ChatComponent>>();
+  let splitChat = $state<ReturnType<typeof ChatComponent>>();
+  let chatEpoch = $state(0);
+  const MAX_PENDING_CHAT_EVENTS = 500;
+  type PendingChatEvents = { key: string; events: UiEvent[] };
+  let pendingChatEvents: PendingChatEvents | null = null;
+  let pendingSplitChatEvents: PendingChatEvents | null = null;
+
+  function queueChatEvents(
+    pending: PendingChatEvents | null,
+    key: string,
+    peerId: number,
+    topicId: number | null,
+    batch: UiEvent[],
+  ): PendingChatEvents | null {
+    if (pending?.key !== key) pending = null;
+    // Other conversations must not evict this pane's early messages. Keep
+    // account-wide events, including deletions without a peer, for Chat.
+    for (const event of batch) {
+      const peer = event.type === "message" || event.type === "edited"
+        ? event.message.peerId : "peerId" in event ? event.peerId : null;
+      if (peer != null && peer !== peerId) continue;
+      if (topicId !== null && (event.type === "message" || event.type === "outgoingQueue") &&
+          (event.topicId ?? GENERAL_TOPIC_ID) !== topicId) continue;
+      pending ??= { key, events: [] };
+      pending.events.push(event);
+    }
+    if (pending && pending.events.length > MAX_PENDING_CHAT_EVENTS) {
+      pending.events.splice(0, pending.events.length - MAX_PENDING_CHAT_EVENTS);
+    }
+    return pending;
+  }
 
   const quickChatIds = $derived(prefs.quickChatsBarPeersBySlot[activeSlot] ?? []);
   const quickChatDialogs = $derived.by(() => {
-    if (quickChatIds.length === 0) return [] as Dialog[];
-    const byId = new Map<number, Dialog>();
-    for (const d of dialogs) byId.set(d.id, d);
+    if (!prefs.quickChatsBarEnabled || quickChatIds.length === 0) return [] as Dialog[];
+    const byId = new DialogUpdates(dialogs);
     const out: Dialog[] = [];
     for (const id of quickChatIds) {
       const d = byId.get(id);
@@ -479,18 +572,23 @@
     return out;
   });
 
+  const splitJoined = $derived(splitPeerId === null ? undefined : findDialog(dialogs, splitPeerId));
   const splitDialog = $derived(
     splitPeerId !== null && splitPeerId !== activeId
-      ? dialogs.find((d) => d.id === splitPeerId) ?? null
+      ? splitJoined ?? localDialogFor(splitPeerId)
       : null,
   );
 
   function toggleQuickChat(dialog: Dialog) {
     const slotKey = activeSlot;
     const prev = prefs.quickChatsBarPeersBySlot[slotKey] ?? [];
+    if (!prev.includes(dialog.id) && prev.length >= 24) {
+      showToast("В быстрой панели уже 24 чата. Уберите один, чтобы добавить другой", "info");
+      return;
+    }
     const next = prev.includes(dialog.id)
       ? prev.filter((id) => id !== dialog.id)
-      : [...prev, dialog.id].slice(0, 24);
+      : [...prev, dialog.id];
     prefs.quickChatsBarPeersBySlot = { ...prefs.quickChatsBarPeersBySlot, [slotKey]: next };
     saveSettings();
   }
@@ -529,8 +627,8 @@
   }
 
   function openSplitChat(dialog: Dialog) {
-    if (winW < 920) {
-      showToast("Расширьте окно (от 920 px), чтобы открыть второй чат рядом", "info");
+    if (winW < MIN_SPLIT_WINDOW) {
+      showToast(`Чтобы открыть два чата рядом, расширьте окно до ${MIN_SPLIT_WINDOW} пикселей`, "info");
       open(dialog);
       return;
     }
@@ -546,6 +644,10 @@
     if (!splitDialog || activeId === null) return;
     const prevPrimary = activeId;
     const nextPrimary = splitDialog;
+    // Both new keyed composers can mount before the old split pane unmounts.
+    // Publish both edits before either side reads its initial draft.
+    chat?.flushDraft();
+    splitChat?.flushDraft();
     splitPeerId = prevPrimary;
     open(nextPrimary);
   }
@@ -563,7 +665,8 @@
   function splitDragMove(event: PointerEvent) {
     if (!splitDragging) return;
     const delta = splitDragStartX - event.clientX;
-    splitWidth = Math.max(320, Math.min(720, Math.round(splitDragStartW + delta)));
+    const next = Math.max(MIN_CHAT_W, Math.min(maxSplitW, Math.round(splitDragStartW + delta)));
+    if (next !== effectiveSplitW) splitWidth = next;
   }
   function splitDragEnd(event: PointerEvent) {
     if (!splitDragging) return;
@@ -594,13 +697,19 @@
   const menuOwner = Symbol("Main");
   onDestroy(() => {
     destroyed = true;
+    stopAccountPlugins();
+    pageGen++;
+    outboxMutations.clear();
+    previewRequests.clear();
+    dialogPages.clear();
+    pendingInboxReads.clear();
+    pendingChatEvents = null;
+    pendingSplitChatEvents = null;
     cancelDrawerHold();
     clearForumRefresh();
     cancelPrefetchWait();
-    if (morphTimer !== null) {
-      clearTimeout(morphTimer);
-      morphTimer = null;
-    }
+    cancelSidebarMorph();
+    if (filterTimer !== null) clearTimeout(filterTimer);
     if (updaterCheckTimer !== null) {
       clearTimeout(updaterCheckTimer);
       updaterCheckTimer = null;
@@ -648,23 +757,52 @@
   }
   // svelte-ignore state_referenced_locally
   let drafts = $state.raw<Record<string, string>>(loadDrafts(activeSlot));
-  /** The account/peer of the currently open chat, captured at open() so the
-   * unmount draft save uses the chat's own slot, not the active one. */
-  let chatSlot = "";
-  let chatPeer = 0;
 
-  function saveDraft(slot: string, peerId: number, text: string, topicId: number | null = null) {
-    const key = forumDraftKey(slot, peerId, topicId);
-    const trimmed = text.trim() ? text : "";
-    if ((drafts[key] ?? "") === trimmed) return;
-    localTouchedDraftKeys.add(key);
-    const { [key]: _, ...rest } = drafts;
-    drafts = trimmed ? { ...rest, [key]: trimmed } : rest;
+  let draftsNeedSave = false;
+  function persistDrafts() {
     try {
       localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+      draftsNeedSave = false;
     } catch {
-      // Not remembered after a restart; still kept for this session.
+      // Keep the session copy and retry on the next edit or before restart.
+      draftsNeedSave = true;
     }
+  }
+
+  // Check the shared store after both panes have published. The last failed
+  // write may also belong to a chat that has already closed.
+  $effect(() => updater.registerDraftFlusher(() => {
+    chat?.flushDraft();
+    splitChat?.flushDraft();
+    if (draftsNeedSave) persistDrafts();
+    if (draftsNeedSave) {
+      throw new Error("Не удалось сохранить черновики. Освободите место и повторите установку.");
+    }
+  }));
+
+  // One in-memory identity per edited, nonempty draft. New edits, live cloud
+  // events and account changes detach a pending receipt from the stored text.
+  const draftOwners = new Map<string, DraftUpdate>();
+  function acceptClosedDraft(update: DraftUpdate) {
+    if (destroyed || activeSlot !== update.slot) return;
+    const key = forumDraftKey(update.slot, update.peerId, update.topicId ?? null);
+    if (draftOwners.get(key) !== update || drafts[key] !== update.text) return;
+    if (chat?.clearRestoredDraft(update) === false || splitChat?.clearRestoredDraft(update) === false) return;
+    saveDraft(update.slot, update.peerId, "", update.topicId ?? null);
+  }
+
+  function saveDraft(slot: string, peerId: number, text: string, topicId: number | null = null, update?: DraftUpdate) {
+    const key = forumDraftKey(slot, peerId, topicId);
+    const trimmed = text.trim() ? text : "";
+    draftsChangedDuringLoad?.add(key);
+    if (!trimmed || !update) draftOwners.delete(key);
+    else if (!update.untouched) draftOwners.set(key, update);
+    if ((drafts[key] ?? "") === trimmed) return;
+    const next = { ...drafts };
+    if (trimmed) next[key] = trimmed;
+    else delete next[key];
+    drafts = next;
+    persistDrafts();
     if (isTauriRuntime() && Number.isFinite(peerId) && peerId !== 0) {
       cancelCloudDraftTimer(key);
       const delay = trimmed ? 1200 : 150;
@@ -683,10 +821,10 @@
   const listDrafts = $derived.by(() => {
     const prefix = `${activeSlot}:`;
     const byPeer: Record<number, string> = {};
-    for (const [key, text] of Object.entries(drafts)) {
+    for (const key of Object.keys(drafts)) {
       if (!key.startsWith(prefix)) continue;
       const peerKey = key.slice(prefix.length);
-      if (!peerKey.includes(":")) byPeer[Number(peerKey)] = text;
+      if (!peerKey.includes(":")) byPeer[Number(peerKey)] = drafts[key];
     }
     return byPeer;
   });
@@ -718,9 +856,11 @@
       return;
     }
     clearTimeout(typingTimers.get(key));
-    typingTimers.delete(key);
-    publish({ ...get(), [key]: { userId, action } });
-    // Telegram repeats the status every few seconds while it lasts.
+    const current = get() as TopicTyping;
+    // Repeated status events only renew the timeout. Keep the row's identity.
+    if (current[key]?.userId !== userId || current[key].action !== action) {
+      publish({ ...current, [key]: { userId, action } });
+    }
     typingTimers.set(
       key,
       setTimeout(() => {
@@ -734,25 +874,33 @@
   let drawer = $state(false);
   let drawerMoreOpen = $state(false);
   let drawerPhoneRevealed = $state(false);
+  let drawerEl = $state<HTMLElement>();
   let drawerNavEl = $state<HTMLDivElement>();
   let pillDockH = $state(0);
+
+  // A single session already has its identity in the header. Keep the list
+  // accessible for signing out, and surface other sessions on first open.
+  let drawerAccountsExpanded = $state<boolean | undefined>();
+  const drawerAccountsOpen = $derived(drawerAccountsExpanded ?? accounts.length > 1);
+  const drawerAccountsUnread = $derived(drawer && !drawerAccountsOpen
+    ? accounts.reduce((sum, account) => account.slot === activeSlot ? sum : sum + account.unread, 0)
+    : 0);
 
   $effect(() => {
     if (!drawer) {
       drawerMoreOpen = false;
-      hoveredNavEl = null;
-      drawerNavSpring?.sync(null);
+      drawerAccountsExpanded = undefined;
+      drawerPhoneRevealed = false;
     }
   });
-  let drawerNavPillEl = $state<HTMLSpanElement>();
-  let drawerNavSpring: ReturnType<typeof createPillSpring> | null = null;
-  let hoveredNavEl = $state<HTMLElement | null>(null);
+
   let showArchive = $state(false);
   let contactsOpen = $state(false);
   let groupMentionsOpen = $state(false);
 
   async function copyDrawerPhone(e: MouseEvent) {
-    if (!me.phone) return;
+    const { id, phone } = me;
+    if (!phone) return;
     if (needsPhoneReveal(prefs.hidePhoneMode, drawerPhoneRevealed)) {
       drawerPhoneRevealed = true;
       return;
@@ -763,9 +911,11 @@
       return;
     }
     try {
-      await navigator.clipboard.writeText(`+${me.phone}`);
+      await navigator.clipboard.writeText(`+${phone}`);
+      if (destroyed || me.id !== id || me.phone !== phone) return;
       showToast("Номер скопирован", "ok", 1450, anchor);
     } catch {
+      if (destroyed || me.id !== id || me.phone !== phone) return;
       showToast("Не удалось скопировать номер", "error", 2400, anchor);
     }
   }
@@ -790,39 +940,220 @@
 
   $effect(() => {
     void me.id;
+    if (streamerActive) {
+      ownQrOpen = false;
+      activeStoryPeerId = null;
+      // A hidden destination cannot be verified. Leave the original selection
+      // intact, but cancel transient prompts that name people or conversations.
+      forwarding = null;
+      pendingDelete = null;
+    }
     drawerPhoneRevealed = false;
   });
 
   $effect(() => {
-    const nav = drawerNavEl;
-    const pill = drawerNavPillEl;
-    if (!drawer || !nav || !pill) {
-      drawerPhoneRevealed = false;
-      drawerNavSpring = null;
-      hoveredNavEl = null;
-      return;
-    }
-    const spring = createPillSpring(nav, pill, "y");
-    drawerNavSpring = spring;
-    return () => {
-      spring.destroy();
-      if (drawerNavSpring === spring) drawerNavSpring = null;
-    };
+    if (drawer && drawerEl && !overlayAboveDrawerOpen()) drawerEl.focus({ preventScroll: true });
   });
 
-  function hoverNavItem(target: HTMLElement) {
-    const wasVisible = hoveredNavEl !== null;
-    hoveredNavEl = target;
-    drawerNavSpring?.sync(target, !wasVisible);
+  function setDrawerAccounts(open: boolean, focusFirst = false) {
+    drawerAccountsExpanded = open;
+    if (!open || !focusFirst) return;
+    void tick().then(() => {
+      if (!drawerAccountsOpen || overlayAboveDrawerOpen()) return;
+      drawerEl?.querySelector<HTMLButtonElement>(".account-switch:not(:disabled)")?.focus();
+    });
   }
+
+  function setDrawerMore(open: boolean, focusFirst = false) {
+    drawerMoreOpen = open;
+    if (!open) return;
+    void tick().then(() => {
+      const group = drawerNavEl?.querySelector<HTMLElement>(".drawer-more-group");
+      if (!group || !drawerMoreOpen || overlayAboveDrawerOpen()) return;
+      const first = group.querySelector<HTMLButtonElement>("button:not(:disabled)");
+      if (focusFirst) first?.focus({ preventScroll: true });
+      // A long plugin list may exceed the height of the drawer.
+      const body = group.closest(".drawer-body");
+      const target = body && group.offsetHeight > body.clientHeight ? first : group;
+      target?.scrollIntoView?.({ block: "nearest" });
+    });
+  }
+
+  function navigateDrawer(event: KeyboardEvent): boolean {
+    if (!drawerEl || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return false;
+    const key = event.key;
+    if (key !== "Tab" && (event.shiftKey || !["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(key))) return false;
+    if (confirmLogout || overlayAboveDrawerOpen()) return false;
+    if (key === "Tab") return trapFocusInContainer(event, drawerEl);
+    const current = document.activeElement;
+    if (!(current instanceof HTMLElement) || !drawerEl.contains(current)) return false;
+    const horizontal = key === "ArrowLeft" || key === "ArrowRight";
+    const inAccounts = !!current.closest(".accounts-list");
+    const inShortcuts = horizontal && !!current.closest(".drawer-shortcuts");
+    if (horizontal && current.matches(".accounts-toggle")) {
+      if (key === "ArrowRight") setDrawerAccounts(true, true);
+      else if (drawerAccountsOpen) setDrawerAccounts(false);
+      else return false;
+    } else if (horizontal && !inAccounts && !inShortcuts) {
+      const more = drawerNavEl?.querySelector<HTMLButtonElement>(".drawer-more-toggle");
+      if (!more || !(current === more || current.closest(".drawer-more-group"))) return false;
+      if (key === "ArrowRight" && current === more) setDrawerMore(true, true);
+      else if (key === "ArrowLeft" && drawerMoreOpen) {
+        more.focus();
+        setDrawerMore(false);
+      } else return false;
+    } else {
+      const selector = inAccounts ? ".account-switch:not(:disabled)"
+        : inShortcuts ? ".drawer-shortcuts button:not(:disabled)"
+        : ".drawer-nav-item:not(:disabled), .drawer-footer-actions button:not(:disabled)";
+      const choices = Array.from(drawerEl.querySelectorAll<HTMLButtonElement>(selector));
+      if (!choices.length) return false;
+      const from = choices.findIndex((node) => node === current || (inAccounts && node.closest(".account")?.contains(current)));
+      const back = key === "ArrowUp" || key === "ArrowLeft";
+      const to = key === "Home" ? 0 : key === "End" ? choices.length - 1
+        : from < 0 ? (back ? choices.length - 1 : 0)
+        : (from + (back ? -1 : 1) + choices.length) % choices.length;
+      choices[to]?.focus();
+    }
+    event.preventDefault();
+    return true;
+  }
+
+  function openOwnProfileFromDrawer() {
+    closeOverlays();
+    infoId = me.id;
+    infoProfile = true;
+  }
+
   let cleanerOpen = $state(false);
   let cleanerPeerId = $state<number | null>(null);
   let localChannelsOpen = $state(false);
-  let localChannelsUnread = $state(0);
+  let localChannelRows = $state.raw<LocalChannelRow[]>([]);
+  let localPreviews = $state.raw<Dialog[]>([]);
+  const publicChannelStubs = new WeakSet<Dialog>();
+  let localListRevision = 0;
+  let localListLoaded = $state(false);
+
+  function savedLocally(dialog: Dialog) {
+    if (dialog.kind !== "channel" || !localListLoaded) return undefined;
+    return localChannelRows.some((row) => row.peerId === dialog.id);
+  }
+
+  // A local preview is not a subscription. Only a real dialog takes its place.
+  const localChannelsUnread = $derived.by(() => {
+    const unread = new Map<number, number>();
+    for (const row of localChannelRows) {
+      if (row.unreadCount > 0) unread.set(row.peerId, row.unreadCount);
+    }
+    if (!unread.size) return 0;
+    for (const dialog of dialogs) {
+      if (dialog.kind === "channel") unread.delete(dialog.id);
+      if (!unread.size) return 0;
+    }
+    let total = 0;
+    for (const count of unread.values()) total += count;
+    return total;
+  });
+
+  function localChannelDialog(row: LocalChannelRow): Dialog {
+    return {
+      id: row.peerId, kind: "channel", title: row.title || `@${row.username}`,
+      photoId: row.photoId === null ? null : String(row.photoId),
+      lastText: row.lastText, lastId: row.lastMsgId, lastDate: row.lastDate, lastOutgoing: false,
+      unread: Math.max(0, row.unreadCount), pinned: false, localPinOrder: 0, archived: false,
+      readOutbox: 0, unreadReactions: 0, muted: false, contact: false, bot: false, presence: null,
+    };
+  }
+
+  function localDialogFor(id: number | null): Dialog | null {
+    if (id === null) return null;
+    const row = localChannelRows.find((ch) => ch.peerId === id);
+    if (row) return localChannelDialog(row);
+    return localPreviews.find((preview) => preview.id === id) ?? null;
+  }
+
+  function rememberLocalPreview(dialog: Dialog) {
+    // Keep both panes usable after removal, without retaining the full history.
+    localPreviews = [
+      { ...dialog, unread: 0 },
+      ...localPreviews.filter((p) => p.id !== dialog.id && (p.id === activeId || p.id === splitPeerId)),
+    ];
+  }
+
+  function updateLocalChannels(rows: LocalChannelRow[]) {
+    ++localListRevision;
+    localListLoaded = true;
+    localChannelRows = rows;
+  }
+
+  function localChannelChanged(
+    dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "read", added?: LocalChannelRow,
+  ) {
+    if (destroyed || slot !== activeSlot) return;
+    // A mention can have created a temporary row before the channel was added.
+    // Only remove that exact stub, never a subscription loaded in the meantime.
+    if (action === "added" && publicChannelStubs.has(dialog) && dialogs.includes(dialog)) {
+      rememberLocalPreview(dialog);
+      dialogs = dialogs.filter((row) => row !== dialog);
+    }
+    if (action === "joined") {
+      publicChannelStubs.delete(dialog);
+      if (!findDialog(dialogs, dialog.id)) {
+        dialogs = insertUnpinnedByDate(dialogs, { ...dialog, unread: 0 });
+      }
+    }
+    if (action === "added" && added?.peerId === dialog.id) {
+      updateLocalChannels([added, ...localChannelRows.filter((row) => row.peerId !== dialog.id)]);
+    } else if (action === "joined" || action === "removed") {
+      updateLocalChannels(localChannelRows.filter((row) => row.peerId !== dialog.id));
+    } else if (action === "read") {
+      updateLocalChannels(localChannelRows.map((row) =>
+        row.peerId === dialog.id && row.lastMsgId <= dialog.lastId ? { ...row, unreadCount: 0 } : row));
+    }
+    void syncLocalChannels(false, true);
+  }
+
   let mirrorOpen = $state(false);
   let pluginsOpen = $state(false);
   let channelFeedOpen = $state(false);
   let quickSwitcherOpen = $state(false);
+  let quickSwitcherFallbackEl = $state<HTMLDivElement>();
+  let quickSwitcherInvoker: HTMLElement | null = null;
+
+  function openQuickSwitcher() {
+    if (!quickSwitcherOpen && document.activeElement instanceof HTMLElement) {
+      quickSwitcherInvoker = document.activeElement;
+    }
+    quickSwitcherOpen = true;
+    void QuickSwitcherModalLazy.load();
+  }
+
+  function closeQuickSwitcherFallback() {
+    quickSwitcherOpen = false;
+    const ret = quickSwitcherInvoker;
+    quickSwitcherInvoker = null;
+    if (ret?.isConnected) {
+      void tick().then(() => {
+        if (!destroyed && ret.isConnected && !quickSwitcherOpen && !modalOpen() && !ret.closest("[inert]")) {
+          ret.focus({ preventScroll: true });
+        }
+      });
+    }
+  }
+
+  $effect(() => {
+    if (
+      quickSwitcherOpen &&
+      !QuickSwitcherModalLazy.current &&
+      quickSwitcherFallbackEl &&
+      !overlayAboveDrawerOpen(quickSwitcherFallbackEl)
+    ) {
+      const target =
+        quickSwitcherFallbackEl.querySelector<HTMLButtonElement>("button:not(:disabled)") ??
+        quickSwitcherFallbackEl;
+      target.focus({ preventScroll: true });
+    }
+  });
   const initialPasscode = getPasscodeState();
   let passcodeState = $state<PasscodeState>(initialPasscode);
   // svelte-ignore state_referenced_locally
@@ -890,30 +1221,26 @@
     whatsNewRelease = getBundledChangelog(version);
   }
 
-  function accountDisplayLabel(account: AccountInfo): string {
-    const label = sanitizeDisplayLabel(account.name).trim();
-    if (!label || /^[?\uFFFD\u25A1\u25A0\s]+$/u.test(label)) {
-      return account.userId ? `Аккаунт ${account.userId}` : `Аккаунт ${account.slot}`;
-    }
-    return label;
+  function drawerDisplayName(person: { name: string; username?: string | null }, fallback: string): string {
+    // The Unicode shield can replace an entire display name with squares.
+    // Prefer a public handle to a row of placeholders or a session identifier.
+    const label = sanitizeDisplayLabel(person.name).trim();
+    if (/[^?\uFFFD\u25A1\u25A0\s]/u.test(label)) return label;
+    const handle = sanitizeDisplayLabel(person.username ?? "").trim().replace(/^@+/, "");
+    return /^[a-zA-Z0-9_]+$/.test(handle) ? "@" + handle : fallback;
   }
 
   async function clearSlotWebViewData(slot: string): Promise<boolean> {
     if (!slot) return true;
-    slotDraftWipeGen.set(slot, (slotDraftWipeGen.get(slot) ?? 0) + 1);
     cancelCloudDraftTimersForSlot(slot);
     const prefix = `${slot}:`;
+    for (const key of draftOwners.keys()) if (key.startsWith(prefix)) draftOwners.delete(key);
     drafts = Object.fromEntries(
       Object.entries(drafts).filter(([key]) => !key.startsWith(prefix)),
     );
-    const wipedOk = await clearSlotWebDataAsync(slot);
-    let draftsOk = true;
-    try {
-      localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
-    } catch {
-      draftsOk = false;
-    }
-    return wipedOk && draftsOk;
+    // The shared drafts key is filtered synchronously by clearSlotWebData.
+    // Never write this component's snapshot after the async part completes.
+    return clearSlotWebDataAsync(slot);
   }
 
   let securityCurtain = $state(false);
@@ -925,6 +1252,7 @@
     securityMaskGen += 1;
     securityCurtain = true;
     securityCurtainError = "";
+    stopAccountPlugins();
     activateAccount("");
     resetForAccountChange();
   }
@@ -965,8 +1293,10 @@
         onstate(nextState);
         await tick();
         if (destroyed || maskGen !== securityMaskGen) return { ok: false, failedStorage };
+        resumeAccountPlugins();
         loadPage(true);
         void loadFolders(nextState.me.id, nextSlot);
+        void refreshStories(nextSlot);
         securityCurtain = false;
       } else {
         await loadAccounts();
@@ -1044,61 +1374,28 @@
   }
 
   async function quickToggleGhostForActive() {
-    if (!privacy) return;
     const targetSlot = activeSlot;
     if (!targetSlot) {
-      await toggleSetting("ghostRead", !privacy.ghostRead);
+      if (privacy) await toggleSetting("ghostRead", !privacy.ghostRead);
       return;
     }
     const job = startAccountJob(targetSlot);
-    const latestPrivacy = await api.getSettings().catch(() => privacy);
-    if (destroyed || !accountJobIsCurrent(job) || !latestPrivacy) return;
-    const existing = latestPrivacy.accountPrivacy?.[targetSlot];
-    const base = existing ?? {
-      ghostRead: latestPrivacy.ghostRead,
-      ghostTyping: latestPrivacy.ghostTyping,
-      ghostOnline: latestPrivacy.ghostOnline,
-      markReadAfterSend: latestPrivacy.markReadAfterSend,
-      saveDeleted: latestPrivacy.saveDeleted,
-      saveTtl: latestPrivacy.saveTtl,
-      cacheRemovedChats: latestPrivacy.cacheRemovedChats,
-      spoilerChatIds: latestPrivacy.spoilerChatsBySlot?.[targetSlot] ?? [],
-    };
-    const nextOn = !(base.ghostRead || base.ghostTyping || base.ghostOnline);
     try {
-      const updated = await api.setAccountPrivacy(targetSlot, {
-        ...base,
-        ghostRead: nextOn,
-        ghostTyping: nextOn,
-        ghostOnline: nextOn,
-      });
-      if (destroyed || !accountJobIsCurrent(job)) return;
-      privacy = updated;
-      showToast(nextOn ? "Ghost Мод включён для аккаунта" : "Ghost Мод выключен");
+      const updated = await api.toggleAccountGhost(targetSlot);
+      if (destroyed || !accountJobIsCurrent(job) || !acceptSettings(updated)) return;
+      const profile = updated.accountPrivacy?.[targetSlot];
+      const enabled = profile?.ghostRead || profile?.ghostTyping || profile?.ghostOnline;
+      showToast(enabled ? "Ghost Мод включён для аккаунта" : "Ghost Мод выключен");
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
   }
 
-  let spoilerToggleSeq = 0;
-
-  async function handleToggleSpoilerChat(peerId: number, enabled: boolean) {
-    const slot = activeSlot;
-    if (!slot) return;
-    const job = startAccountJob();
-    const seq = ++spoilerToggleSeq;
-    try {
-      const updated = await api.toggleSpoilerChat(slot, peerId, enabled);
-      if (destroyed || activeSlot !== slot || !accountJobIsCurrent(job) || seq !== spoilerToggleSeq) {
-        return;
-      }
-      privacy = updated;
-    } catch (err) {
-      if (!destroyed && activeSlot === slot && accountJobIsCurrent(job) && seq === spoilerToggleSeq) {
-        showToast(describeError(err), "error");
-      }
-    }
-  }
+  const chatPreferences = createChatPreferences(
+    (slot) => !destroyed && activeSlot === slot,
+    acceptSettings,
+    (peer) => !isStreamerActive() && (activeId === peer || (splitVisible && splitPeerId === peer)),
+  );
 
   $effect(() => {
     const status = securityStatus;
@@ -1131,10 +1428,10 @@
   });
 
   function triggerPanicUnlock() {
-    activeId = null;
+    leavePrimaryChat();
+    splitPeerId = null;
     closeOverlays();
-    roundPlayback.clearSession("close");
-    void api.roundWindowClose().catch(() => {});
+    void floatingRound.closeFloatingSession("close");
     void pluginEngine.setSafeMode(true).catch(() => {});
     const targetSlot = activeSlot;
     const job = startAccountJob(targetSlot);
@@ -1165,35 +1462,71 @@
     appLocked = false;
   }
 
+  let privacy = $state<AppSettings | null>(null);
+  const coveredPeers = $derived(chatPreferences.covered(
+    activeSlot, effectivePrivacy(privacy, activeSlot)?.spoilerChatIds ?? [],
+  ));
+
   function isStreamerActive(): boolean {
     return Boolean(prefs.streamerMode || privacy?.streamerMode);
   }
 
-  function toggleStreamerMode(force?: boolean) {
-    const prevPref = prefs.streamerMode;
-    const prevPriv = privacy?.streamerMode;
-    const next = typeof force === "boolean" ? force : !isStreamerActive();
-    prefs.streamerMode = next;
-    if (privacy) privacy = { ...privacy, streamerMode: next };
-    saveSettings();
-    if (next) {
-      roundPlayback.clearSession("close");
-      void api.roundWindowClose().catch(() => {});
+  // Main can briefly survive a slot switch. Reset numbers on every switch
+  // without assigning correlations between accounts or saving them to disk.
+  const screenLabel = $derived.by(() => {
+    void activeSlot;
+    return createStreamerLabels();
+  });
+  const streamerActive = $derived(isStreamerActive());
+  let coveredPortal = $state(false);
+  let maskedPanel = $state<HTMLDivElement>();
+  let maskedInvoker: HTMLElement | null = null;
+  const editorCovered = $derived(streamerActive && coveredPortal);
+  provideScreenMask(() => streamerActive, (peer) => screenLabel(peer), open => (coveredPortal = open));
+
+  $effect.pre(() => {
+    if (typeof document === "undefined") return;
+    if (streamerActive) {
+      const active = document.activeElement;
+      maskedInvoker = active instanceof HTMLElement && active.closest(".chat-overlays-portal, .info-overlays-portal")
+        ? active : null;
+      return;
     }
-    void toggleSetting("streamerMode", next).then((ok) => {
-      if (ok === false) {
-        prefs.streamerMode = prevPref;
-        if (privacy && prevPriv !== undefined) privacy = { ...privacy, streamerMode: prevPriv };
-        saveSettings();
+    const target = maskedInvoker;
+    maskedInvoker = null;
+    if (!target) return;
+    void tick().then(() => {
+      if (destroyed || streamerActive || appLocked || securityCurtain || hiddenUnlockOpen || activeDlpPrompt) return;
+      if (!target.isConnected || target.closest("[inert], [hidden]")) return;
+      const active = document.activeElement;
+      if (!active || active === document.body || active.closest(".masked-modal")) target.focus({ preventScroll: true });
+    });
+  });
+
+  $effect(() => {
+    if (editorCovered && maskedPanel && !appLocked && !securityCurtain && !hiddenUnlockOpen && !activeDlpPrompt) {
+      maskedPanel.focus({ preventScroll: true });
+    }
+  });
+
+  function toggleStreamerMode(force?: boolean) {
+    const next = force ?? !(pendingStreamerMode ?? isStreamerActive());
+    return toggleSetting("streamerMode", next).then((ok) => {
+      if (ok && !editorCovered) {
+        showToast(next ? "Режим стримера включён (Ctrl+Shift+P)" : "Режим стримера выключен");
       }
     });
-    showToast(next ? "Режим стримера включён (Ctrl+Shift+P)" : "Режим стримера выключен");
   }
 
   $effect(() => {
     if (typeof document === "undefined") return;
-    if (isStreamerActive()) {
+    if (streamerActive) {
       document.documentElement.dataset.streamerMode = "true";
+      untrack(() => {
+        closeMenu();
+        clearToast();
+        void floatingRound.closeFloatingSession("close");
+      });
     } else {
       delete document.documentElement.dataset.streamerMode;
     }
@@ -1204,8 +1537,34 @@
 
   $effect(() => {
     if (!appLocked) return;
-    roundPlayback.clearSession("close");
-    void api.roundWindowClose().catch(() => {});
+    void floatingRound.closeFloatingSession("close");
+  });
+
+  // Global floating round controller: keeps PiP alive across chat switches and handles
+  // cross-chat "Вернуться в чат" navigation + global rate/pause synchronization.
+  $effect(() => {
+    return floatingRound.mountGlobal({
+      onNavigateToMessage: async (targetSlot, targetPeerId, targetMessageId) => {
+        if (destroyed || appLocked || switchingAccount) return;
+        if (targetSlot && targetSlot !== activeSlot) return;
+        await openChat({ id: targetPeerId, messageId: targetMessageId });
+      },
+    });
+  });
+
+  $effect(() => {
+    floatingRound.syncSessionSideEffects(roundPlayback.session);
+  });
+
+  const activeFloatingRoundSid = $derived(
+    roundPlayback.session?.owner === "floating" ? roundSessionId(roundPlayback.session) : null,
+  );
+  $effect(() => {
+    const rate = prefs.voicePlaybackRate;
+    const _sid = activeFloatingRoundSid;
+    if (!_sid) return;
+    const sess = untrack(() => roundPlayback.session);
+    floatingRound.syncPlaybackRate(rate, sess);
   });
 
   $effect(() => {
@@ -1235,74 +1594,61 @@
     chooseTheme(theme === "dark" ? "light" : "dark");
   }
 
+  function dialogStub(id: number, kind: Dialog["kind"], title: string, photoId: Dialog["photoId"]): Dialog {
+    return {
+      id, kind, title, photoId,
+      lastText: "", lastDate: 0, lastOutgoing: false, lastId: 0,
+      unread: 0, pinned: false, localPinOrder: 0, archived: false,
+      readOutbox: 0, unreadReactions: 0, muted: false,
+      contact: false, bot: false, presence: null,
+    };
+  }
+
   /** Opens the private chat with a contact, even one with no messages yet. */
   function openContact(contact: Contact) {
     contactsOpen = false;
     showArchive = false;
-    const known = dialogs.find((dialog) => dialog.id === contact.id);
-    if (known) {
-      open(known);
-      return;
+    const known = findDialog(dialogs, contact.id);
+    if (known) open(known);
+    else {
+      const stub = dialogStub(contact.id, "user", contact.title, contact.photoId);
+      stub.contact = true;
+      stub.presence = contact.presence;
+      dialogs = insertUnpinnedByDate(dialogs, stub);
+      open(stub);
     }
-    const stub: Dialog = {
-      id: contact.id,
-      kind: "user",
-      title: contact.title,
-      photoId: contact.photoId,
-      lastText: "",
-      lastDate: 0,
-      lastOutgoing: false,
-      lastId: 0,
-      unread: 0,
-      pinned: false,
-      localPinOrder: 0,
-      archived: false,
-      readOutbox: 0,
-      unreadReactions: 0,
-      muted: false,
-      contact: true,
-      bot: false,
-      presence: contact.presence,
-    };
-    dialogs = insertUnpinnedByDate(dialogs, stub);
-    open(stub);
+    const generation = navGen;
+    void tick().then(() => {
+      if (!destroyed && navGen === generation && activeId === contact.id) chat?.focusComposer();
+    });
   }
   /** A message to scroll to once its chat opens (from the global search). */
-  let jumpTo = $state<number | null>(null);
+  let jumpTo = $state.raw<MessageJump | null>(null);
+
+  function cancelPrimaryJump() {
+    pendingTopicTarget = null;
+    pendingForumJump = null;
+    forumSearchJumpGeneration++;
+    jumpTo = null;
+  }
+
+  function leavePrimaryChat() {
+    navGen++;
+    cancelPrimaryJump();
+    activeId = null;
+  }
 
   function openFound(hit: FoundMessage) {
-    forumSearchJumpGeneration++;
-    const known = dialogs.find((dialog) => dialog.id === hit.message.peerId);
-    const target: Dialog = known ?? {
-      id: hit.message.peerId,
-      kind: hit.peer.kind,
-      title: hit.peer.title,
-      photoId: hit.peer.photoId,
-      lastText: "",
-      lastDate: 0,
-      lastOutgoing: false,
-      lastId: 0,
-      unread: 0,
-      pinned: false,
-      localPinOrder: 0,
-      archived: false,
-      readOutbox: 0,
-      unreadReactions: 0,
-      muted: false,
-      contact: false,
-      bot: false,
-      presence: null,
-    };
-    if (!known) dialogs = insertUnpinnedByDate(dialogs, target);
-    jumpTo = hit.message.id;
-    forumTopicId = null;
-    open(target);
+    const known = findDialog(dialogs, hit.message.peerId) ?? localDialogFor(hit.message.peerId);
+    const target = known ?? dialogStub(hit.message.peerId, hit.peer.kind, hit.peer.title, hit.peer.photoId);
+    if (!known && target.kind === "channel") publicChannelStubs.add(target);
+    open(target, hit.message.id);
   }
 
   let navGen = 0;
 
   /** Opens a chat from a mention or a t.me link, adding it to the list if needed. */
-  async function openChat(target: { username?: string; id?: number; title?: string; kind?: Dialog["kind"]; photoId?: string | null }) {
+  async function openChat(target: { username?: string; id?: number; messageId?: number; topicId?: number; title?: string; kind?: Dialog["kind"]; photoId?: string | null }) {
     const job = startAccountJob(activeSlot);
     const nav = ++navGen;
     try {
@@ -1323,33 +1669,23 @@
         showToast("Чат или ссылка не найдены", "error");
         return;
       }
-      const known = dialogs.find((dialog) => dialog.id === id);
-      if (known) {
-        open(known);
+      if (target.topicId != null && target.id !== id) {
+        showToast("Тема недоступна");
         return;
       }
-      const stub: Dialog = {
+      const known = findDialog(dialogs, id) ?? localDialogFor(id);
+      if (known) {
+        open(known, target.messageId, target.topicId);
+        return;
+      }
+      const stub = dialogStub(
         id,
-        kind: found?.kind ?? target.kind ?? "user",
-        title: found?.title ?? target.title ?? "",
-        photoId: found?.photoId ?? target.photoId ?? null,
-        lastText: "",
-        lastDate: 0,
-        lastOutgoing: false,
-        lastId: 0,
-        unread: 0,
-        pinned: false,
-        localPinOrder: 0,
-        archived: false,
-        readOutbox: 0,
-        unreadReactions: 0,
-        muted: false,
-        contact: false,
-        bot: false,
-        presence: null,
-      };
-      dialogs = insertUnpinnedByDate(dialogs, stub);
-      open(stub);
+        found?.kind ?? target.kind ?? "user",
+        found?.title ?? target.title ?? "",
+        found?.photoId ?? target.photoId ?? null,
+      );
+      if (stub.kind === "channel") publicChannelStubs.add(stub);
+      open(stub, target.messageId, target.topicId);
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
@@ -1359,16 +1695,18 @@
   let settingsInitialTab = $state<SettingsTab>("privacy");
   let cacheBytes = $state<number | null>(null);
   let autostart = $state(false);
-  let privacy = $state<AppSettings | null>(null);
+  let autostartLoading = $state(false);
+  let autostartSaving = $state(false);
   let hiddenPreviewIds = $state.raw(new Map<number, number>());
   const displayDialogs = $derived.by(() => {
     if (!privacy?.hideBlockedMessages) return dialogs;
     const peers = blockedPeersFor(activeSlot);
     if (!peers.size) return dialogs;
+    const hiddenReplies = privacy.hideBlockedReplies ? hiddenPreviewIds : null;
     return dialogs.map((row) => {
       const sender = row.lastSenderId ?? (row.kind === "user" ? row.id : null);
       const hidden = !row.lastOutgoing && ((sender !== null && peers.has(sender)) || (
-        privacy?.hideBlockedReplies && (hiddenPreviewIds.get(row.id) === row.lastId ||
+        hiddenReplies && (hiddenReplies.get(row.id) === row.lastId ||
           (row.lastReplySenderId !== undefined && peers.has(row.lastReplySenderId)))
       ));
       return hidden ? { ...row, lastText: "Сообщение скрыто" } : row;
@@ -1386,7 +1724,7 @@
 
   $effect(() => {
     if (active && activeForum?.mode === "ready" && forumSidebarOpen) void ForumSidebarLazy.load();
-    if ((infoId !== null && !wide) || dockId !== null) void InfoPanelLazy.load();
+    if (panelPeerId !== null) void InfoPanelLazy.load();
     if (contactsOpen) void ContactsLazy.load();
     if (settings || saver) void SettingsModalLazy.load();
     if (groupMentionsOpen) void GroupMentionsModalLazy.load();
@@ -1406,8 +1744,6 @@
       overlayInvoker = document.activeElement;
     }
     if (kind === "drawer") {
-      hoveredNavEl = null;
-      drawerNavSpring?.sync(null, true);
       drawer = true;
     } else if (kind === "saver") {
       drawer = false;
@@ -1422,7 +1758,33 @@
     }
   }
 
-  let settingsSeq = 0;
+  // Async IPC calls can complete in a different order from both the clicks
+  // and the actual commits. All writers return a complete settings snapshot.
+  function acceptSettings(next: AppSettings): boolean {
+    if (destroyed || !next || (next.revision ?? 0) < (privacy?.revision ?? 0)) return false;
+    const before = privacy;
+    const pinsChanged = unlimitedPins !== next.unlimitedPins;
+    const blockedChanged = before && (before.hideBlockedMessages !== next.hideBlockedMessages ||
+      before.hideBlockedReplies !== next.hideBlockedReplies);
+    privacy = next;
+    if (next.streamerMode && !prefs.streamerMode) {
+      prefs.streamerMode = true;
+      saveSettings();
+    }
+    setTrackingSettings({ onOpen: next.stripTrackingOnOpen, onPaste: next.stripTrackingOnPaste });
+    setShowSeconds(next.showSeconds);
+    if (pinsChanged) {
+      unlimitedPins = next.unlimitedPins;
+      if (dialogs.length) dialogs = pinOrder(dialogs);
+    }
+    if (before && (pinsChanged || blockedChanged)) void loadPage(true);
+    return true;
+  }
+
+  // Independent toggles can save in parallel. Preserve click order for the
+  // same switch including its asynchronous Windows/tray side effects.
+  const settingWrites = new Map<string, Promise<AppSettings>>();
+  let pendingStreamerMode = $state<boolean | null>(null);
 
   // Figures for the settings window, fetched each time it opens. The memory
   // saver shares the same privacy snapshot, so it must refresh it too.
@@ -1430,7 +1792,6 @@
     if (!settings && !saver) return;
     let live = true;
     const job = startAccountJob(activeSlot);
-    const seq = ++settingsSeq;
     api.cacheSize().then(
       (bytes) => {
         if (live && !destroyed && accountJobIsCurrent(job)) cacheBytes = bytes;
@@ -1439,12 +1800,18 @@
         if (live && !destroyed && accountJobIsCurrent(job)) cacheBytes = null;
       },
     );
-    api.autostartEnabled().then(
-      (on) => {
-        if (live && !destroyed && accountJobIsCurrent(job)) autostart = on;
-      },
-      () => {},
-    );
+    // Windows autostart is global. Reopening during a write must not read a stale value.
+    if (!untrack(() => autostartSaving)) {
+      autostartLoading = true;
+      api.autostartEnabled().then(
+        (on) => {
+          if (live && !destroyed && accountJobIsCurrent(job)) autostart = on;
+        },
+        () => {},
+      ).finally(() => {
+        if (live && !destroyed) autostartLoading = false;
+      });
+    }
     api.scamRegistryStatus().then(
       (status) => {
         if (live && !destroyed && accountJobIsCurrent(job)) {
@@ -1453,13 +1820,14 @@
       },
       () => {},
     );
-    filterDate = trackingFilterDate();
+    if (settings) {
+      void loadTrackingFilter().then((filter) => {
+        if (live && !destroyed && accountJobIsCurrent(job)) filterDate = filter.trackingFilterDate();
+      }, () => {});
+    }
     api.getSettings().then(
       (s) => {
-        if (!live || destroyed || !accountJobIsCurrent(job) || seq !== settingsSeq) return;
-        privacy = s;
-        setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
-        setShowSeconds(s.showSeconds);
+        if (live && accountJobIsCurrent(job)) acceptSettings(s);
       },
       () => {
         // Keep last known privacy on transient settings fetch failure.
@@ -1504,7 +1872,7 @@
       | "streamerMode" | "ghostReadOnReply" | "ghostReadOnReact" | "ghostReadOnVoice" | "ghostStories"
       | "saveDeleted" | "saveTtl" | "cacheRemovedChats"
       | "stripTrackingOnOpen" | "stripTrackingOnPaste" | "dateOfForwardedMsg"
-      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts"
+      | "showResultsBeforeVoting" | "unlimitedPins" | "showSeconds" | "lazyAccounts" | "autoMuteNewChats"
       | "shredBeforeDelete" | "hideBlockedMessages" | "hideBlockedReplies"
       | "translationKeepMarkdown" | "disableLinkPreviews" | "askBeforeSendingSticker"
       | "askBeforeSendingGif" | "voiceNoiseSuppression" | "voiceEchoCancellation"
@@ -1514,40 +1882,56 @@
   ) {
     const input = event?.currentTarget instanceof HTMLInputElement ? event.currentTarget : null;
     const job = startAccountJob(activeSlot);
-    const seq = ++settingsSeq;
+    const previous = settingWrites.get(key);
+    const streamer = key === "streamerMode";
+    const priorMask = isStreamerActive();
+    if (streamer) {
+      pendingStreamerMode = value;
+      if (value) {
+        // Mask immediately. Keep the mask on until a disable is confirmed.
+        prefs.streamerMode = true;
+        saveSettings();
+      }
+    }
+    const write = () => api.setSetting(key, value);
+    const task = previous ? previous.then(write, write) : write();
+    settingWrites.set(key, task);
+    const latest = () => settingWrites.get(key) === task;
     try {
-      const nextPrivacy = await api.setSetting(key, value);
-      if (destroyed || !accountJobIsCurrent(job) || seq < settingsSeq) return;
-      privacy = nextPrivacy;
-      setTrackingSettings({
-        onOpen: privacy.stripTrackingOnOpen,
-        onPaste: privacy.stripTrackingOnPaste,
-      });
-      setShowSeconds(privacy.showSeconds);
-      unlimitedPins = privacy.unlimitedPins;
-      dialogs = pinOrder(dialogs);
-      if (key === "streamerMode") {
-        prefs.streamerMode = Boolean(privacy.streamerMode);
+      const result = await task;
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      acceptSettings(result);
+      if (streamer && latest()) {
+        prefs.streamerMode = privacy?.streamerMode ?? value;
         saveSettings();
       }
-      // #011: Switching unlimitedPins ON or OFF must re-hydrate authoritative server + local pins.
-      if (key === "unlimitedPins") loadPage(true);
-      if (key === "hideBlockedMessages" || key === "hideBlockedReplies") loadPage(true);
-      return true;
+      return latest() ? true : undefined;
     } catch (err) {
-      if (destroyed || !accountJobIsCurrent(job)) return false;
-      // The native checkbox already flipped; a rejected write must not leave
-      // the UI claiming a value the backend never accepted. When no event was
-      // passed (most toggles), reassign `privacy` so the bound `checked`
-      // re-evaluates and Svelte restores the previous value.
-      if (key === "streamerMode") {
-        prefs.streamerMode = privacy?.streamerMode ?? !value;
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      // Windows can fail to remove earlier notifications *after* the mask
+      // was persisted. Keep it and report the partial failure separately.
+      if (streamer && value && typeof err === "object" && err !== null &&
+          "code" in err && err.code === "NOTIFICATION_CLEAR_FAILED") {
+        const saved = await api.getSettings().catch(() => null);
+        if (destroyed || !accountJobIsCurrent(job)) return;
+        if (saved) acceptSettings(saved);
+        if (latest()) showToast("Режим стримера включён. Не удалось убрать прежние уведомления Windows.", "error");
+        return;
+      }
+      if (!latest()) return;
+      if (streamer) {
+        prefs.streamerMode = priorMask || Boolean(privacy?.streamerMode);
         saveSettings();
       }
-      if (input) input.checked = privacy?.[key] ?? !value;
+      if (input) input.checked = streamer ? isStreamerActive() : privacy?.[key] ?? !value;
       else if (privacy) privacy = { ...privacy };
       showToast(describeError(err), "error");
       return false;
+    } finally {
+      if (latest()) {
+        settingWrites.delete(key);
+        if (streamer) pendingStreamerMode = null;
+      }
     }
   }
 
@@ -1555,24 +1939,42 @@
   let filterDate = $state<string | null>(null);
   let filterBusy = $state(false);
 
-  async function refreshFilter() {
+  let filterTimer: ReturnType<typeof setTimeout> | null = null;
+  async function refreshFilter(automatic = false) {
+    if (filterBusy || destroyed) return;
+    if (filterTimer !== null) clearTimeout(filterTimer);
+    filterTimer = null;
     filterBusy = true;
     try {
-      const result = await updateTrackingFilter();
+      const filter = await loadTrackingFilter();
+      if (destroyed || (automatic && !prefs.autoUpdateTrackingFilter)) return;
+      const result = await filter.updateTrackingFilter();
+      if (destroyed) return;
       filterDate = result.date;
-      showToast(result.updated ? "Фильтр обновлён" : "Уже актуален");
+      if (!automatic) showToast(result.updated ? "Фильтр обновлён" : "Уже актуален");
     } catch (err) {
-      showToast(describeError(err), "error");
+      if (!automatic && !destroyed) showToast(describeError(err), "error");
     } finally {
       filterBusy = false;
     }
   }
 
-  function resetFilter() {
+  async function resetFilter() {
     if (filterBusy) return;
-    resetTrackingFilter();
-    filterDate = trackingFilterDate();
-    showToast("Фильтр сброшен на встроенный");
+    if (filterTimer !== null) clearTimeout(filterTimer);
+    filterTimer = null;
+    filterBusy = true;
+    try {
+      const filter = await loadTrackingFilter();
+      if (destroyed) return;
+      filter.resetTrackingFilter();
+      filterDate = filter.trackingFilterDate();
+      showToast("Фильтр сброшен на встроенный");
+    } catch (err) {
+      if (!destroyed) showToast(describeError(err), "error");
+    } finally {
+      filterBusy = false;
+    }
   }
 
   /** The proxy field, editable apart from the switches (it is a string). */
@@ -1628,9 +2030,14 @@
     appVersionDraft = preset.appVersion;
   }
 
+  function deviceDraftKey() {
+    return JSON.stringify([devicePreset, deviceModelDraft, systemVersionDraft, appVersionDraft]);
+  }
+
   async function applyDeviceFingerprint() {
     if (deviceBusy) return;
     deviceBusy = true;
+    const submitted = deviceDraftKey();
     const job = startAccountJob(activeSlot);
     try {
       const next = await setDeviceFingerprint(
@@ -1639,12 +2046,8 @@
         appVersionDraft.trim(),
       );
       if (destroyed || !accountJobIsCurrent(job)) return;
-      privacy = next;
-      deviceModelDraft = privacy.deviceModel;
-      systemVersionDraft = privacy.systemVersion;
-      appVersionDraft = privacy.appVersion;
-      devicePreset = matchDevicePreset(privacy.deviceModel, privacy.systemVersion, privacy.appVersion);
-      deviceDirty = false;
+      acceptSettings(next);
+      if (submitted === deviceDraftKey()) deviceDirty = false;
       showToast("Параметры устройства сохранены");
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
@@ -1656,16 +2059,13 @@
   async function resetDeviceFingerprint() {
     if (deviceBusy) return;
     deviceBusy = true;
+    const submitted = deviceDraftKey();
     const job = startAccountJob(activeSlot);
     try {
       const next = await setDeviceFingerprint("", "", "");
       if (destroyed || !accountJobIsCurrent(job)) return;
-      privacy = next;
-      deviceModelDraft = "";
-      systemVersionDraft = "";
-      appVersionDraft = "";
-      devicePreset = "default";
-      deviceDirty = false;
+      acceptSettings(next);
+      if (submitted === deviceDraftKey()) deviceDirty = false;
       showToast("Параметры устройства сброшены");
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
@@ -1679,10 +2079,12 @@
     proxyBusy = true;
     const job = startAccountJob(activeSlot);
     try {
-      const next = await api.setProxy(proxyDraft);
+      const submitted = proxyDraft;
+      const next = await api.setProxy(submitted);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      privacy = next;
-      proxyDraft = privacy.proxyUrl;
+      acceptSettings(next);
+      lastSyncedProxyUrl = privacy?.proxyUrl ?? next.proxyUrl;
+      if (proxyDraft === submitted) proxyDraft = lastSyncedProxyUrl;
       showToast("Прокси сохранён");
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
@@ -1696,7 +2098,7 @@
     try {
       const next = await api.setDownloadBoost(level);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      privacy = next;
+      acceptSettings(next);
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
@@ -1707,7 +2109,7 @@
     try {
       const next = await api.setCaptureProtection(mode);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      privacy = next;
+      acceptSettings(next);
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
@@ -1733,15 +2135,18 @@
     }
   }
 
-  async function toggleAutostart() {
-    const job = startAccountJob(activeSlot);
+  async function toggleAutostart(target: boolean) {
+    if (autostartSaving || autostartLoading || target === autostart) return;
+    const previous = autostart;
+    autostartSaving = true;
+    autostart = target;
     try {
-      const target = !autostart;
       await api.setAutostart(target);
-      if (destroyed || !accountJobIsCurrent(job)) return;
-      autostart = target;
     } catch (err) {
-      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      autostart = previous;
+      if (!destroyed) showToast(describeError(err), "error");
+    } finally {
+      autostartSaving = false;
     }
   }
 
@@ -1787,11 +2192,39 @@
   let activeDlpResolve: ((d: PluginDlpDecision) => void) | null = null;
   const dlpQueue: { prompt: PluginDlpPrompt; resolve: (d: PluginDlpDecision) => void }[] = [];
 
+  // Workers, pending decisions and render results belong to a single visit.
+  // Stop them before awaiting the backend, even on a failed switch back to A.
+  let accountPluginsStopped = false;
+  function stopAccountPlugins() {
+    if (accountPluginsStopped) return;
+    accountPluginsStopped = true;
+    pluginsOpen = false;
+    activeDlpResolve?.("deny");
+    activeDlpResolve = null;
+    activeDlpPrompt = null;
+    for (const pending of dlpQueue.splice(0)) pending.resolve("deny");
+    pluginEngine.reset();
+  }
+
+  function resumeAccountPlugins() {
+    if (destroyed || !accountPluginsStopped || !accountJobIsCurrent(startAccountJob(activeSlot))) return;
+    accountPluginsStopped = false;
+    void pluginEngine.init();
+  }
+
   function pumpDlpQueue() {
-    if (activeDlpPrompt || dlpQueue.length === 0) return;
-    const next = dlpQueue.shift()!;
-    activeDlpPrompt = next.prompt;
-    activeDlpResolve = next.resolve;
+    if (activeDlpPrompt) return;
+    while (dlpQueue.length > 0) {
+      const next = dlpQueue.shift()!;
+      if (isDlpPromptExpired(next.prompt)) {
+        next.resolve("deny");
+        continue;
+      }
+      closeMenu();
+      activeDlpPrompt = next.prompt;
+      activeDlpResolve = next.resolve;
+      return;
+    }
   }
 
   function resolveActiveDlp(decision: PluginDlpDecision) {
@@ -1799,7 +2232,9 @@
     const resolve = activeDlpResolve;
     activeDlpPrompt = null;
     activeDlpResolve = null;
-    if (decision === "disable" && prompt) {
+    const effectiveDecision: PluginDlpDecision =
+      prompt && isDlpPromptExpired(prompt) ? "deny" : decision;
+    if (effectiveDecision === "disable" && prompt) {
       for (let i = dlpQueue.length - 1; i >= 0; i--) {
         if (dlpQueue[i].prompt.pluginId === prompt.pluginId) {
           const [dropped] = dlpQueue.splice(i, 1);
@@ -1807,7 +2242,7 @@
         }
       }
     }
-    resolve?.(decision);
+    resolve?.(effectiveDecision);
     pumpDlpQueue();
   }
 
@@ -1815,11 +2250,35 @@
     registerPluginDlpHandler(
       (prompt) =>
         new Promise<PluginDlpDecision>((resolve) => {
-          if (dlpQueue.length >= MAX_DLP_QUEUE) {
+          if (destroyed || accountPluginsStopped || dlpQueue.length >= MAX_DLP_QUEUE || isDlpPromptExpired(prompt)) {
             resolve("deny");
             return;
           }
-          dlpQueue.push({ prompt, resolve });
+          let settled = false;
+          const finish = (decision: PluginDlpDecision) => {
+            if (settled) return;
+            settled = true;
+            prompt.signal?.removeEventListener("abort", onAbort);
+            resolve(decision);
+          };
+          const onAbort = () => {
+            const expiredReason = prompt.signal?.reason === "expired";
+            if (activeDlpPrompt?.id === prompt.id) {
+              activeDlpPrompt = null;
+              activeDlpResolve = null;
+              finish("deny");
+              if (expiredReason && !destroyed) {
+                showToast("Время подтверждения DLP истекло — действие отклонено", "error");
+              }
+              pumpDlpQueue();
+              return;
+            }
+            const idx = dlpQueue.findIndex((entry) => entry.prompt.id === prompt.id);
+            if (idx >= 0) dlpQueue.splice(idx, 1);
+            finish("deny");
+          };
+          prompt.signal?.addEventListener("abort", onAbort, { once: true });
+          dlpQueue.push({ prompt, resolve: finish });
           pumpDlpQueue();
         }),
     );
@@ -1877,7 +2336,8 @@
     ),
   );
 
-  const active = $derived(dialogs.find((dialog) => dialog.id === activeId) ?? null);
+  const activeDialog = $derived(activeId === null ? undefined : findDialog(dialogs, activeId));
+  const active = $derived(activeDialog ?? localDialogFor(activeId));
   const possibleForum = $derived(active && isPossibleForum(active) ? active.id : null);
   type ActiveForum = {
     slot: string;
@@ -1890,21 +2350,87 @@
   };
   let forum = $state.raw<ActiveForum | null>(null);
   let forumTopicId = $state<number | null>(null);
+  let pendingTopicTarget: { slot: string; peerId: number; topicId: number; messageId?: number } | null = null;
+
+  function applyPendingTopic(scope: ActiveForum, discovering = false): boolean {
+    const target = pendingTopicTarget;
+    if (!target || target.slot !== scope.slot || target.peerId !== scope.peerId) return false;
+    pendingTopicTarget = null;
+    // On discovery keep General unread. During a calendar jump keep the current
+    // topic mounted until the requested topic is known to be available.
+    if (target.messageId == null || discovering) forumTopicId = 0;
+    void openForumSearchHit(target.topicId, target.messageId ?? null);
+    return true;
+  }
   let forumSidebarOpen = $state(false);
   let forumRetry = $state(0);
   let forumGeneration = 0;
   let forumSearchJumpGeneration = 0;
+  let pendingForumJump = $state<number | null>(null);
   let forumRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let forumRefreshAll = false;
   const forumRefreshIds = new Set<number>();
   const activeForum = $derived(forum?.peerId === possibleForum && forum.slot === activeSlot ? forum : null);
   const forumTopic = $derived(activeForum?.topics.find((topic) => topic.id === forumTopicId) ?? null);
+  const mainChatKey = $derived(
+    active ? `${activeSlot}:${active.id}:${forumTopic?.id ?? "all"}:${chatEpoch}` : null,
+  );
+  const splitChatKey = $derived(
+    splitDialog ? `split:${activeSlot}:${splitDialog.id}:${chatEpoch}` : null,
+  );
+
+  $effect(() => {
+    if (active || splitDialog) {
+      void ChatLazy.load();
+    }
+  });
+
+  $effect(() => {
+    const key = mainChatKey;
+    const target = chat;
+    if (!key) {
+      pendingChatEvents = null;
+      return;
+    }
+    if (pendingChatEvents && pendingChatEvents.key !== key) {
+      pendingChatEvents = null;
+    }
+    if (target?.mountedPaneKey === key && pendingChatEvents && pendingChatEvents.key === key && pendingChatEvents.events.length > 0) {
+      const queued = pendingChatEvents.events;
+      pendingChatEvents = null;
+      target.receiveBatch(queued);
+    }
+  });
+
+  $effect(() => {
+    const key = splitChatKey;
+    const target = splitChat;
+    if (!key) {
+      pendingSplitChatEvents = null;
+      return;
+    }
+    if (pendingSplitChatEvents && pendingSplitChatEvents.key !== key) {
+      pendingSplitChatEvents = null;
+    }
+    if (
+      target?.mountedPaneKey === key &&
+      pendingSplitChatEvents &&
+      pendingSplitChatEvents.key === key &&
+      pendingSplitChatEvents.events.length > 0
+    ) {
+      const queued = pendingSplitChatEvents.events;
+      pendingSplitChatEvents = null;
+      target.receiveBatch(queued);
+    }
+  });
 
   function clearForumRefresh() {
     if (forumRefreshTimer !== null) clearTimeout(forumRefreshTimer);
     forumRefreshTimer = null;
     forumRefreshAll = false;
     forumRefreshIds.clear();
+    forumRefreshInFlight = false;
+    forumRefreshRetries = 0;
   }
 
   function currentForumRequest(scope: Pick<ActiveForum, "peerId" | "slot">) {
@@ -1923,7 +2449,9 @@
     const peerId = possibleForum;
     const slot = activeSlot;
     void forumRetry;
+    if (pendingTopicTarget?.slot !== slot || pendingTopicTarget.peerId !== peerId) pendingTopicTarget = null;
     ++forumGeneration;
+    pendingForumJump = null;
     clearForumRefresh();
     forumTopicId = null;
     forumSidebarOpen = false;
@@ -1937,17 +2465,55 @@
     void forumApi.topics(slot, peerId).then((page) => {
       if (!live()) return;
       if (page === null) {
+        if (pendingTopicTarget) {
+          // A topic target never grants permission to open the whole forum.
+          forum = { ...scope, mode: "error", error: "Тема недоступна" };
+          return;
+        }
         forum = { ...scope, mode: "ordinary" };
         return;
       }
       const topics = mergeForumTopics([], page.topics, page.deletedIds);
-      forumTopicId = jumpTo === null ? preferredForumTopic(topics) : null;
       forum = { ...scope, mode: "ready", topics, next: page.next };
+      scheduleForumRefresh();
       forumSidebarOpen = true;
+      if (!applyPendingTopic(forum, true)) forumTopicId = jumpForPane(jumpTo, slot, peerId, null) ? null : preferredForumTopic(topics);
     }, (err) => {
       if (live()) forum = { ...scope, mode: "error", error: describeError(err) };
     });
   });
+
+  // The native request may outlive the user's choice. Bound the wait for both
+  // discovery and off-page hits, invalidating late results before releasing reads.
+  $effect(() => {
+    const request = pendingForumJump;
+    const discovery = request === null && activeForum?.mode === "loading" ? activeForum : null;
+    if (request === null && !discovery) return;
+    const timer = setTimeout(() => {
+      if (destroyed) return;
+      const error = "Не удалось дождаться загрузки темы";
+      if (discovery && activeForum === discovery) {
+        ++forumGeneration;
+        forum = { ...discovery, mode: "error", error };
+      } else if (request !== null && pendingForumJump === request) {
+        ++forumSearchJumpGeneration;
+        pendingForumJump = null;
+        showToast(error, "error");
+      }
+    }, 15_000);
+    return () => clearTimeout(timer);
+  });
+
+  function openAllAfterForumError() {
+    const scope = activeForum;
+    if (scope?.mode !== "error") return;
+    if (pendingTopicTarget) {
+      cancelPrimaryJump();
+      showToast("Переход к теме отменён");
+    }
+    forumTopicId = null;
+    forum = { ...scope, mode: "ordinary" };
+  }
 
   async function loadMoreForumTopics() {
     const scope = activeForum;
@@ -1956,16 +2522,16 @@
     forum = { ...scope, paging: true, error: "" };
     try {
       const page = await forumApi.topics(scope.slot, scope.peerId, scope.next);
-      if (!live() || !activeForum) return;
+      if (!live() || activeForum?.mode !== "ready") return;
       if (!page) {
         forumTopicId = null;
         forumSidebarOpen = false;
         forum = { ...activeForum, mode: "ordinary", topics: [], next: null, paging: false };
         return;
       }
-      const topics = mergeForumTopics(activeForum.topics, page.topics, page.deletedIds);
+      const topics = mergeForumPage(scope.topics, activeForum.topics, page);
       forum = { ...activeForum, topics, next: page.next, paging: false };
-      if (forumTopicId === 0 || (forumTopicId !== null && page.deletedIds.includes(forumTopicId))) {
+      if ((forumTopicId === 0 && pendingForumJump === null) || (forumTopicId !== null && page.deletedIds.includes(forumTopicId))) {
         forumTopicId = preferredForumTopic(topics);
       }
     } catch (err) {
@@ -1973,60 +2539,90 @@
     }
   }
 
-  let forumRefreshSeq = 0;
+  let forumRefreshInFlight = false;
   let forumRefreshRetries = 0;
 
   function queueForumRefresh(topicIds: number[]) {
     const scope = activeForum;
-    if (scope?.mode !== "ready") return;
+    if (scope?.mode !== "ready" && scope?.mode !== "loading") return;
     forumRefreshRetries = 0;
     if (topicIds.length === 0) forumRefreshAll = true;
     for (const id of topicIds) if (id > 0) forumRefreshIds.add(id);
-    if (forumRefreshTimer !== null) return;
+    scheduleForumRefresh();
+  }
+
+  function scheduleForumRefresh(delay = 350) {
+    if (forumRefreshTimer !== null || forumRefreshInFlight || activeForum?.mode !== "ready" ||
+      (!forumRefreshAll && !forumRefreshIds.size)) return;
+    forumRefreshTimer = setTimeout(runForumRefresh, delay);
+  }
+
+  // Serialize batches for this forum. A request for one topic must never cancel
+  // the update of another. The native command accepts at most 100 IDs.
+  async function runForumRefresh() {
+    forumRefreshTimer = null;
+    const scope = activeForum;
+    if (scope?.mode !== "ready") return;
     const live = currentForumRequest(scope);
-    const runRefresh = () => {
-      const all = forumRefreshAll;
-      const ids = [...forumRefreshIds];
-      const seq = ++forumRefreshSeq;
-      clearForumRefresh();
-      if (!live() || (!all && !ids.length)) return;
-      void forumApi.topics(scope.slot, scope.peerId, null, all ? null : ids).then((page) => {
-        const latest = activeForum;
-        if (!live() || !latest || seq !== forumRefreshSeq) return;
-        forumRefreshRetries = 0;
-        if (!page) {
-          forumTopicId = null;
-          forumSidebarOpen = false;
-          forum = { ...latest, mode: "ordinary", topics: [], next: null };
-          return;
-        }
-        const topics = all
-          ? mergeForumTopics(page.topics, latest.topics.filter((topic) => !page.topics.some((fresh) => fresh.id === topic.id)), page.deletedIds)
-          : mergeForumTopics(latest.topics, page.topics, page.deletedIds);
-        forum = { ...latest, topics };
-        if (forumTopicId === 0 || (forumTopicId !== null && page.deletedIds.includes(forumTopicId))) {
-          forumTopicId = preferredForumTopic(topics);
-        }
-      }, () => {
-        if (!live()) return;
-        if (all) forumRefreshAll = true;
-        for (const id of ids) forumRefreshIds.add(id);
-        if (forumRefreshTimer === null && forumRefreshRetries < 2) {
-          forumRefreshRetries += 1;
-          forumRefreshTimer = setTimeout(runRefresh, 1500 * forumRefreshRetries);
-        }
-      });
-    };
-    forumRefreshTimer = setTimeout(runRefresh, 350);
+    const all = forumRefreshAll;
+    const ids: number[] = [];
+    for (const id of forumRefreshIds) {
+      ids.push(id);
+      forumRefreshIds.delete(id);
+      if (!all && ids.length === 100) break;
+    }
+    forumRefreshAll = false;
+    forumRefreshInFlight = true;
+    let delay = 350;
+    try {
+      const page = await forumApi.topics(scope.slot, scope.peerId, null, all ? null : ids);
+      const latest = activeForum;
+      if (!live() || latest?.mode !== "ready") return;
+      forumRefreshRetries = 0;
+      if (!page) {
+        forumTopicId = null;
+        forumSidebarOpen = false;
+        forum = { ...latest, mode: "ordinary", topics: [], next: null, paging: false };
+        return;
+      }
+      if (all && ids.length) {
+        // A reconnect refreshes the first page, not every loaded topic.
+        const seen = new Set([...page.topics.map((row) => row.id), ...page.deletedIds]);
+        for (const id of ids) if (!seen.has(id)) forumRefreshIds.add(id);
+      }
+      const topics = mergeForumPage(scope.topics, latest.topics, page, all);
+      forum = { ...latest, topics };
+      if ((forumTopicId === 0 && pendingForumJump === null) || (forumTopicId !== null && page.deletedIds.includes(forumTopicId))) {
+        forumTopicId = preferredForumTopic(topics);
+      }
+    } catch {
+      if (!live()) return;
+      if (all) forumRefreshAll = true;
+      for (const id of ids) forumRefreshIds.add(id);
+      delay = 1500 * ++forumRefreshRetries;
+    } finally {
+      if (live()) {
+        forumRefreshInFlight = false;
+        if (forumRefreshRetries <= 2) scheduleForumRefresh(delay);
+      }
+    }
   }
 
   function updateForumFromEvent(event: UiEvent, hidden: boolean) {
     const scope = activeForum;
-    if (scope?.mode !== "ready") return;
+    if (!scope || scope.mode === "ordinary" || scope.mode === "error") return;
     if (event.type === "forumTopicsChanged" && event.peerId === scope.peerId) {
       queueForumRefresh(event.topicIds);
     } else if (event.type === "connection" && event.online) {
       queueForumRefresh([]);
+    } else if (scope.mode === "loading") {
+      if ((event.type === "message" || event.type === "edited") && event.message.peerId === scope.peerId && !hidden) {
+        queueForumRefresh(event.type === "message" ? [event.topicId ?? GENERAL_TOPIC_ID] : []);
+      } else if (event.type === "outgoingQueue" && event.peerId === scope.peerId) {
+        queueForumRefresh([event.topicId ?? GENERAL_TOPIC_ID]);
+      } else if (event.type === "deleted" && event.peerId === scope.peerId) {
+        queueForumRefresh([]);
+      }
     } else if (event.type === "deleted" && event.peerId === scope.peerId) {
       const roots = scope.topics.filter((topic) => topic.id !== GENERAL_TOPIC_ID && event.ids.includes(topic.id));
       if (roots.length) {
@@ -2040,6 +2636,15 @@
     } else if (event.type === "edited" && event.message.peerId === scope.peerId && !hidden) {
       const topic = scope.topics.find((topic) => topic.topMessageId === event.message.id);
       if (topic) queueForumRefresh([topic.id]);
+    } else if (event.type === "outgoingQueue" && event.peerId === scope.peerId && event.messages.length) {
+      const topicId = event.topicId ?? GENERAL_TOPIC_ID;
+      const topic = scope.topics.find((t) => t.id === topicId);
+      const latest = event.messages.reduce((a, b) => a.id > b.id ? a : b);
+      if (!topic) queueForumRefresh([topicId]);
+      else if (latest.id > topic.topMessageId) {
+        const updated = { ...topic, topMessageId: latest.id, lastDate: latest.date, preview: latest.text };
+        forum = { ...scope, topics: mergeForumTopics(scope.topics, [updated], []) };
+      }
     } else if (event.type === "message" && event.message.peerId === scope.peerId && !hidden) {
       const topicId = event.topicId ?? GENERAL_TOPIC_ID;
       const topic = scope.topics.find((topic) => topic.id === topicId);
@@ -2063,16 +2668,16 @@
   }
 
   function selectForumTopic(topicId: number | null) {
-    forumSearchJumpGeneration++;
-    jumpTo = null;
+    cancelPrimaryJump();
     forumTopicId = topicId;
     if (compact) forumSidebarOpen = false;
   }
 
-  async function openForumSearchHit(topicId: number, messageId: number) {
+  async function openForumSearchHit(topicId: number, messageId: number | null) {
     const scope = activeForum;
-    if (scope?.mode !== "ready" || topicId < GENERAL_TOPIC_ID || messageId <= 0) return;
+    if (scope?.mode !== "ready" || topicId < GENERAL_TOPIC_ID || (messageId !== null && messageId <= 0)) return;
     const request = ++forumSearchJumpGeneration;
+    pendingForumJump = request;
     const origin = forumTopicId;
     const sameForum = currentForumRequest(scope);
     const live = () => sameForum() && request === forumSearchJumpGeneration && forumTopicId === origin;
@@ -2085,29 +2690,28 @@
           showToast("Тема недоступна");
           return;
         }
-        forum = { ...current, topics: mergeForumTopics(current.topics, page.topics, page.deletedIds) };
+        forum = { ...current, topics: mergeForumPage(scope.topics, current.topics, page) };
       }
       if (!live()) return;
       forumTopicId = topicId;
-      jumpTo = messageId;
+      jumpTo = messageJump(scope.slot, scope.peerId, messageId, topicId);
+      if (compact && jumpTo) forumSidebarOpen = false;
     } catch (err) {
       if (live()) showToast(describeError(err), "error");
+    } finally {
+      if (pendingForumJump === request) pendingForumJump = null;
     }
   }
 
   // Resizable chat list. `want` is what the user asked for; the shown width
   // is derived from it so a narrow window never loses the preference.
   const SIDEBAR_KEY = "project_alpha.sidebarWidth";
-  const COMPACT_W = 76;
   const MIN_W = 280;
   const SIDE_RAIL_MIN_W = 340;
-  const MAX_W = 1200;
   const DEFAULT_W = 360;
   const SNAP_W = 200;
   const SNAP_COLLAPSE_W = 190;
   const SNAP_EXPAND_W = 216;
-  const MIN_CHAT_W = 320;
-  const MAX_SIDEBAR_SHARE = 0.75;
   const KEY_STEP = 16;
 
   let folders = $state.raw<Folder[]>([]);
@@ -2122,35 +2726,54 @@
       if (destroyed || gen !== foldersGen || targetSlot !== activeSlot || !accountJobIsCurrent(job)) {
         return;
       }
-      folders = list;
+      folders = applyFolderOrder(list, loadFolderOrder(targetSlot));
     } catch {
       // Optional folders refresh: preserve existing tabs on failure.
     }
   }
 
-  let folderReorderSeq = 0;
+  // Writes share a queue so a slower request cannot undo a later drag on the server.
+  // Only the order is optimistic. A rollback must keep live folder edits and new tabs.
+  let folderWriteQueue: Promise<void> = Promise.resolve();
+  let folderWritePending = $state(false);
 
-  async function handleReorderFolders(order: number[]) {
+  function enqueueFolderWrite(write: () => Promise<void>) {
+    folderWritePending = true;
+    const queued = folderWriteQueue.catch(() => {}).then(write).finally(() => {
+      if (folderWriteQueue === queued) folderWritePending = false;
+    });
+    folderWriteQueue = queued;
+  }
+
+  let folderReorderSeq = 0;
+  let confirmedFolderOrder: number[] | null = null;
+
+  function handleReorderFolders(order: number[]) {
     const targetSlot = activeSlot;
     const job = startAccountJob(targetSlot);
+    const selfId = me.id;
     const seq = ++folderReorderSeq;
-    const prevFolders = folders;
-    const prevOrder = prevFolders.map((f) => f.id);
+    confirmedFolderOrder ??= folders.map((f) => f.id);
     folders = applyFolderOrder(folders, order);
     saveFolderOrder(targetSlot, order);
-    try {
-      const updated = await api.reorderFolders(me.id, order, targetSlot);
-      if (destroyed || targetSlot !== activeSlot || !accountJobIsCurrent(job) || seq !== folderReorderSeq) return;
-      if (Array.isArray(updated) && updated.length > 0) {
-        folders = applyFolderOrder(updated, order);
-      }
-    } catch (err) {
-      if (!destroyed && targetSlot === activeSlot && accountJobIsCurrent(job) && seq === folderReorderSeq) {
-        folders = prevFolders;
-        saveFolderOrder(targetSlot, prevOrder);
+    const live = () => !destroyed && activeSlot === targetSlot && accountJobIsCurrent(job);
+    enqueueFolderWrite(async () => {
+      if (!live()) return;
+      try {
+        await api.reorderFolders(selfId, order, targetSlot);
+        if (!live()) return;
+        // The endpoint returns a snapshot. Only the order was changed by this write.
+        confirmedFolderOrder = order;
+      } catch (err) {
+        if (!live() || seq !== folderReorderSeq) return;
+        const previous = confirmedFolderOrder ?? [];
+        saveFolderOrder(targetSlot, previous);
+        folders = applyFolderOrder(folders, previous);
         showToast(describeError(err), "error");
+      } finally {
+        if (live() && seq === folderReorderSeq) confirmedFolderOrder = null;
       }
-    }
+    });
   }
 
   const minSidebarW = $derived(
@@ -2171,39 +2794,27 @@
   let winW = $state(window.innerWidth);
   let resizing = $state(false);
   let morphing = $state(false);
+  let morphFrame: number | null = null;
   let morphTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function cancelSidebarMorph() {
+    if (morphFrame !== null) cancelAnimationFrame(morphFrame);
+    if (morphTimer !== null) clearTimeout(morphTimer);
+    morphFrame = null;
+    morphTimer = null;
+  }
+
   let lastCompact = loadWidth() < SNAP_W;
 
-  function sidebarBudget(room: number, dockOpen: boolean): number {
-    const floatingGeometry = room >= 680;
-    const padding = floatingGeometry ? 16 : 0;
-    const gaps = floatingGeometry ? (dockOpen ? 16 : 8) : 0;
-    return room - padding - gaps - (dockOpen ? DOCK_W : 0);
-  }
-
-  function expandedSidebarCap(room: number, dockOpen: boolean): number {
-    const pairRoom = sidebarBudget(room, dockOpen);
-    return Math.min(
-      MAX_W,
-      pairRoom - MIN_CHAT_W,
-      Math.max(460, Math.floor(pairRoom * MAX_SIDEBAR_SHARE)),
-    );
-  }
-
-  /** Maps a requested width to a legal one: compact below the snap point or on narrow windows. */
-  function fit(raw: number, room: number, dockOpen: boolean): number {
-    const minW = minSidebarW;
-    const cap = expandedSidebarCap(room, dockOpen);
-    const snap = resizing ? (lastCompact ? SNAP_EXPAND_W : SNAP_COLLAPSE_W) : SNAP_W;
-    if (raw < snap || cap < minW) return COMPACT_W;
-    return Math.max(COMPACT_W, Math.min(cap, Math.max(minW, raw)));
-  }
-
   // Wide windows keep the chat's profile as a third column, as Telegram
-  // Desktop does; closing it there is remembered.
+  // Desktop does; closing it there is remembered. Users can resize its width
+  // or toggle a wider horizontal layout directly from the Info header.
   const DOCK_KEY = "project_alpha.infoDocked";
+  const INFO_W_KEY = "project_alpha.infoWidth";
+  const INFO_HORIZ_KEY = "project_alpha.infoHorizontal";
   const DOCK_MIN_WINDOW = 1360;
   const DOCK_W = 340;
+  const INFO_HORIZ_W = 600;
 
   function loadDock(): boolean {
     try {
@@ -2213,15 +2824,124 @@
     }
   }
 
+  function loadInfoWidth(): number | null {
+    try {
+      const raw = Number(localStorage.getItem(INFO_W_KEY));
+      if (Number.isFinite(raw) && raw >= INFO_MIN_W && raw <= INFO_MAX_W) return Math.round(raw);
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function loadInfoHorizontal(): boolean {
+    try {
+      return localStorage.getItem(INFO_HORIZ_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
   let dockWanted = $state(loadDock());
+  const savedInfoWidth = loadInfoWidth();
+  let infoWidth = $state(savedInfoWidth ?? DOCK_W);
+  let customInfoWidth = $state(savedInfoWidth !== null);
+  let infoHorizontal = $state(loadInfoHorizontal());
+  let infoResizing = $state(false);
+  let infoDragStartX = 0;
+  let infoDragStartW = DOCK_W;
+
+  function persistInfoWidth(w: number) {
+    const clamped = Math.max(INFO_MIN_W, Math.min(INFO_MAX_W, Math.round(w)));
+    infoWidth = clamped;
+    customInfoWidth = true;
+    try {
+      localStorage.setItem(INFO_W_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }
+
+  function toggleInfoHorizontal() {
+    infoHorizontal = !(infoHorizontal || panelWidth >= 480);
+    try {
+      localStorage.setItem(INFO_HORIZ_KEY, infoHorizontal ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    if (infoHorizontal && infoWidth < INFO_HORIZ_W) {
+      persistInfoWidth(INFO_HORIZ_W);
+    } else if (!infoHorizontal && infoWidth >= 480) {
+      persistInfoWidth(DOCK_W);
+    }
+  }
+
   const wide = $derived(winW >= DOCK_MIN_WINDOW);
+  // The account profile is a separate task from the current conversation.
+  // Give it the same centered sheet on every window size.
+  const ownProfileOverlay = $derived(infoId !== null && infoProfile);
   /** What the docked column shows, or null when there is none. */
   const dockId = $derived(
-    !wide
+    !wide || ownProfileOverlay
       ? null
       : (infoId ??
           (dockWanted && active && active.kind !== "saved" ? active.id : null)),
   );
+  const panelPeerId = $derived(dockId ?? infoId);
+  let infoPanel = $state<ReturnType<typeof InfoPanelComponent>>();
+  let infoLayer = $state<HTMLDivElement>();
+  let previousOwnProfileOverlay = false;
+
+  $effect.pre(() => {
+    const own = ownProfileOverlay;
+    const leavingOwnProfile = previousOwnProfileOverlay && !own;
+    previousOwnProfileOverlay = own;
+    if (!leavingOwnProfile || !infoLayer) return;
+    // The automatic dock can return in this same update. Keep the retiring
+    // sheet in its old rectangle, independent of the new grid columns.
+    const layer = infoLayer;
+    const bounds = layer.getBoundingClientRect();
+    const parent = layer.parentElement?.getBoundingClientRect();
+    Object.assign(layer.style, {
+      gridArea: "auto",
+      inset: "auto",
+      left: `${bounds.left - (parent?.left ?? 0)}px`,
+      top: `${bounds.top - (parent?.top ?? 0)}px`,
+      width: `${bounds.width}px`,
+      height: `${bounds.height}px`,
+      margin: "0",
+      pointerEvents: "none",
+    });
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && layer.contains(focused)) focused.blur();
+    layer.inert = true;
+    layer.setAttribute("aria-hidden", "true");
+  });
+
+  function resizeWindow() {
+    const width = window.innerWidth;
+    if (wide && width < DOCK_MIN_WINDOW) {
+      // Carry an active profile task into the overlay. A passive dock must
+      // never cover the conversation just because the window became smaller.
+      if (infoId === null && dockId !== null && infoPanel?.hasOpenContent()) infoId = dockId;
+      infoResizing = false;
+    } else if (!wide && width >= DOCK_MIN_WINDOW && dockWanted && !infoProfile && active?.kind !== "saved" && infoId === active?.id) {
+      infoId = null;
+    }
+    winW = width;
+  }
+
+  function resizeInfoOverlay(width: number) {
+    persistInfoWidth(width);
+    const horizontal = width >= 480;
+    if (infoHorizontal === horizontal) return;
+    infoHorizontal = horizontal;
+    try {
+      localStorage.setItem(INFO_HORIZ_KEY, horizontal ? "1" : "0");
+    } catch {
+      // The new width still applies for this session.
+    }
+  }
 
   function setDock(on: boolean) {
     dockWanted = on;
@@ -2249,87 +2969,87 @@
     }
   }
 
-  function closeDock() {
-    if (infoId !== null) infoId = null;
-    else setDock(false);
+  function closeInfoPanel() {
+    const wasDocked = dockId !== null;
+    infoId = null;
+    infoProfile = false;
+    if (wasDocked) setDock(false);
   }
 
-  const sidebarCap = $derived(expandedSidebarCap(winW, dockId !== null));
+  const {
+    sidebarCap, sidebarW, compact, floating, renderedSidebarW,
+    maxDockW, effectiveDockW, splitVisible, maxSplitW,
+  } = $derived(paneLayout({
+    width: winW,
+    sidebar: want,
+    minimumSidebar: minSidebarW,
+    snap: resizing ? (lastCompact ? SNAP_EXPAND_W : SNAP_COLLAPSE_W) : SNAP_W,
+    forum: forumSidebarOpen && activeForum?.mode === "ready",
+    infoWidth: dockId === null ? null : infoWidth,
+    split: Boolean(active && splitDialog),
+  }));
   const effectiveMaxSidebarW = $derived(sidebarCap < minSidebarW ? COMPACT_W : sidebarCap);
-  const sidebarW = $derived(fit(want, winW, dockId !== null));
-  const forumSidebarW = $derived(
-    Math.min(
-      Math.max(sidebarW, Math.min(230, Math.round(winW * 0.34))),
-      Math.max(COMPACT_W, sidebarBudget(winW, dockId !== null) - MIN_CHAT_W),
-    ),
-  );
-  const SPLIT_GRIP_W = 6;
-  const compact = $derived(sidebarW <= COMPACT_W);
-  const floating = $derived(!compact && winW >= 680);
-  const renderedSidebarW = $derived(
-    forumSidebarOpen && activeForum?.mode === "ready" ? forumSidebarW : sidebarW,
-  );
-  const stageWidth = $derived(
-    Math.max(0, sidebarBudget(winW, dockId !== null) - renderedSidebarW),
-  );
-  const maxSplitW = $derived(Math.max(MIN_CHAT_W, stageWidth - MIN_CHAT_W - SPLIT_GRIP_W));
-  const splitVisible = $derived(
-    Boolean(splitDialog && winW >= 920 && stageWidth >= 2 * MIN_CHAT_W + SPLIT_GRIP_W),
-  );
-  const effectiveSplitW = $derived(
-    Math.max(MIN_CHAT_W, Math.min(splitWidth, maxSplitW)),
-  );
+  const effectiveSplitW = $derived(Math.max(MIN_CHAT_W, Math.min(splitWidth, maxSplitW)));
+  const panelWidth = $derived(dockId !== null ? effectiveDockW : customInfoWidth ? infoWidth : 560);
 
-  const normalizedStories = $derived.by(() => {
-    if (storiesGroups.length === 0) return storiesGroups;
-    const byId = new Map<number, Dialog>();
-    for (const d of dialogs) byId.set(d.id, d);
-    return storiesGroups.flatMap((grp) => {
-      const items = (grp.items ?? []).filter((s) => !s.expireDate || s.expireDate > now);
-      if (items.length === 0) return [];
-      const live = byId.get(grp.peerId);
-      const storiesHidden = Boolean(grp.storiesHidden);
-      const unreadCount = items.filter((s) => s.id > grp.maxReadId && !s.out).length;
-      const archived: boolean | null =
-        grp.archived === true || live?.archived === true
-          ? true
-          : grp.archived === false
-            ? false
-            : null;
-      const muted = Boolean(grp.muted) || storiesHidden;
-      if (!live) {
-        return [{ ...grp, items, unreadCount, archived, muted }];
-      }
-      return [
-        {
-          ...grp,
-          items,
-          unreadCount,
-          photoId: live.photoId,
-          archived,
-          muted,
-        },
-      ];
-    });
-  });
+  function openMessageProfile(id: number) {
+    if (!Number.isSafeInteger(id) || id === 0) return;
+    infoProfile = false;
+    infoId = id;
+  }
 
-  const viewerStoryGroups = $derived.by(() =>
-    normalizedStories.filter((grp) => {
-      if (activeStoryScope === "archive") return grp.archived === true;
-      return grp.archived === false && !grp.storiesHidden;
-    }),
-  );
+  function dockDragStart(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    infoResizing = true;
+    infoDragStartX = event.clientX;
+    infoDragStartW = effectiveDockW;
+  }
+
+  function dockDragMove(event: PointerEvent) {
+    if (!infoResizing) return;
+    const dx = infoDragStartX - event.clientX;
+    const next = Math.max(INFO_MIN_W, Math.min(maxDockW, Math.round(infoDragStartW + dx)));
+    if (next === effectiveDockW) return;
+    infoWidth = next;
+    infoHorizontal = next >= 480;
+  }
+
+  function dockDragEnd(event: PointerEvent) {
+    if (!infoResizing) return;
+    infoResizing = false;
+    try {
+      (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
+    } catch {
+      // ignore
+    }
+    persistInfoWidth(infoWidth);
+    try {
+      localStorage.setItem(INFO_HORIZ_KEY, infoHorizontal ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }
+
 
   $effect(() => {
     const currentCompact = compact;
     if (currentCompact !== lastCompact) {
       lastCompact = currentCompact;
-      morphing = true;
-      if (morphTimer !== null) clearTimeout(morphTimer);
-      morphTimer = setTimeout(() => {
-        morphTimer = null;
-        morphing = false;
-      }, 280);
+      cancelSidebarMorph();
+      const animate = isUiMotionAllowed();
+      morphing = animate;
+      if (!animate) return;
+      // Time --dur-layout from the first painted frame. Rendering a long list
+      // can otherwise eat the last frames of the staggered compact controls.
+      morphFrame = requestAnimationFrame(() => {
+        morphFrame = null;
+        morphTimer = setTimeout(() => {
+          morphTimer = null;
+          morphing = false;
+        }, uiMotionDuration(280));
+      });
     }
   });
 
@@ -2343,6 +3063,20 @@
 
   let dragMoved = false;
   let dragStartX = 0;
+  let sidebarPointerId: number | null = null;
+  let sidebarDragFrame = 0;
+  let pendingSidebarWidth: number | null = null;
+
+  function flushSidebarDrag() {
+    if (sidebarDragFrame) cancelAnimationFrame(sidebarDragFrame);
+    sidebarDragFrame = 0;
+    if (pendingSidebarWidth !== null) want = pendingSidebarWidth;
+    pendingSidebarWidth = null;
+  }
+
+  onDestroy(() => {
+    if (sidebarDragFrame) cancelAnimationFrame(sidebarDragFrame);
+  });
 
   function dragStart(event: PointerEvent) {
     if (event.button !== 0) return;
@@ -2352,24 +3086,28 @@
       // Synthetic PointerEvents in unit tests may not have an active pointerId.
     }
     dragMoved = false;
+    sidebarPointerId = event.pointerId;
     dragStartX = event.clientX;
     resizing = true;
   }
 
   function dragMove(event: PointerEvent) {
-    if (!resizing) return;
+    if (!resizing || event.pointerId !== sidebarPointerId) return;
     if (!dragMoved && Math.abs(event.clientX - dragStartX) < 1) return;
     dragMoved = true;
     const inset = floating ? 8 : 0;
-    want = event.clientX - inset;
+    pendingSidebarWidth = Math.round(event.clientX - inset);
+    if (!sidebarDragFrame) sidebarDragFrame = requestAnimationFrame(flushSidebarDrag);
   }
 
   function dragEnd(event?: PointerEvent) {
-    if (!resizing) return;
+    if (!resizing || (event && event.pointerId !== sidebarPointerId)) return;
+    flushSidebarDrag();
     const didMove = dragMoved;
     const width = sidebarW;
     resizing = false;
     dragMoved = false;
+    sidebarPointerId = null;
     // Preserve clamped user preference if the grip was clicked without moving.
     if (didMove) {
       want = width;
@@ -2407,9 +3145,39 @@
     saveWidth();
   }
 
-  async function loadPage(reset: boolean) {
-    // A page queued or resolved after unmount belongs to nobody.
-    if (destroyed) return;
+  // The startup cache can overlap a resync triggered by the event channel.
+  const dialogPages = new Set<DialogPageChanges>();
+  function beginDialogPage() {
+    const changes = new DialogPageChanges();
+    dialogPages.add(changes);
+    return changes;
+  }
+
+  // Keep the immutable list itself while a page is in flight. Only index a
+  // second list if live updates actually arrived before the response.
+  function mergePage(page: Dialog[], snapshot: Dialog[], changes: DialogPageChanges) {
+    const byId = new Map<number, Dialog>();
+    for (const row of dialogs) byId.set(row.id, row);
+    const initial = snapshot === dialogs ? byId : new DialogUpdates(snapshot);
+    const merged = new Map<number, Dialog>();
+    for (const raw of page) {
+      const row = applyPendingDialogFlags(raw);
+      merged.set(row.id, changes.merge(
+        row, merged.get(row.id) ?? byId.get(row.id), initial.get(row.id),
+        outboxMutations.isDeleted(row.id, row.lastId),
+      ));
+    }
+    return { byId, merged, initial };
+  }
+
+  function upsertPage(byId: Map<number, Dialog>, merged: Map<number, Dialog>) {
+    for (const row of merged.values()) byId.set(row.id, row);
+    return byId.values();
+  }
+
+  async function loadPage(reset: boolean, job = startAccountJob(activeSlot)) {
+    // Queued pages belong to the same visit, even after A → B → A.
+    if (destroyed || !accountJobIsCurrent(job)) return;
     if (loading) {
       // Reconnect must not be lost behind an in-flight page: queue one
       // trailing full resync instead of dropping it on the floor.
@@ -2438,6 +3206,8 @@
       }
       return;
     }
+    const changes = beginDialogPage();
+    const snapshot = dialogs;
     if (!reset && resyncId === 0 && pendingResyncId === 0 && !cachedExhausted) {
       loading = true;
       error = "";
@@ -2446,37 +3216,22 @@
       try {
         const more = await api.cachedDialogs(slot, cachedOffset, CACHED_DIALOGS_PAGE);
         if (gen !== pageGen || slot !== activeSlot) return;
-        const byId = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
-        for (const dialog of more) {
-          const current = byId.get(dialog.id);
-          if (
-            current &&
-            (current.lastDate > dialog.lastDate ||
-              (current.lastDate === dialog.lastDate && current.lastId > dialog.lastId))
-          ) {
-            byId.set(dialog.id, {
-              ...current,
-              readOutbox: Math.max(current.readOutbox, dialog.readOutbox),
-            });
-          } else {
-            byId.set(
-              dialog.id,
-              current && current.readOutbox > dialog.readOutbox
-                ? { ...dialog, readOutbox: current.readOutbox }
-                : dialog,
-            );
-          }
+        if (changes.overflow) {
+          queueMicrotask(() => loadPage(false, job));
+          return;
         }
-        dialogs = pinOrder([...byId.values()]);
+        const { byId, merged } = mergePage(more, snapshot, changes);
+        dialogs = pinOrder(upsertPage(byId, merged));
         cachedOffset += more.length;
         cachedExhausted = more.length < CACHED_DIALOGS_PAGE;
       } catch {
         if (gen === pageGen) cachedExhausted = true;
       } finally {
+        dialogPages.delete(changes);
         if (gen === pageGen) loading = false;
-        if (resetRequested) {
+        if (gen === pageGen && resetRequested) {
           resetRequested = false;
-          queueMicrotask(() => loadPage(true));
+          queueMicrotask(() => loadPage(true, job));
         }
       }
       return;
@@ -2491,92 +3246,73 @@
     try {
       const page = await api.loadDialogs(reset, slot);
       if (gen !== pageGen || slot !== activeSlot) return;
+      if (changes.overflow) {
+        resetRequested = true;
+        return;
+      }
       // Pages UPSERT into the current list: pins and the old tail survive
       // until the full generation is done. Only its canonical snapshot may
       // replace the whole list, never a lone page 1 or a retry's last page.
-      const byId = new Map(dialogs.map((dialog) => [dialog.id, dialog]));
-      const pageDialogs = page.dialogs.map((dialog) => {
-        // Live events may have advanced lastId/lastDate/unread/readOutbox while this page was in flight.
-        const current = byId.get(dialog.id);
-        let next =
-          current && current.readOutbox > dialog.readOutbox
-            ? { ...dialog, readOutbox: current.readOutbox }
-            : dialog;
-        if (
-          current &&
-          (current.lastDate > next.lastDate ||
-            (current.lastDate === next.lastDate && current.lastId > next.lastId))
-        ) {
-          next = {
-            ...next,
-            lastText: current.lastText,
-            lastDate: current.lastDate,
-            lastOutgoing: current.lastOutgoing,
-            lastId: current.lastId,
-            lastSenderId: current.lastSenderId,
-            lastReplySenderId: current.lastReplySenderId,
-            unread: current.unread,
-          };
-        }
-        byId.set(dialog.id, next);
-        return next;
-      });
+      const { byId, merged, initial } = mergePage(page.dialogs, snapshot, changes);
       const previousDepth = dialogs.length;
       if (pendingResyncId !== 0 && page.resync_id === pendingResyncId) {
-        for (const dialog of pageDialogs) pendingResyncIds.add(dialog.id);
+        for (const id of merged.keys()) pendingResyncIds.add(id);
+        const all = upsertPage(byId, merged);
         if (page.done) {
-          const kept = [...byId.values()].filter(
-            (dialog) =>
-              pendingResyncIds.has(dialog.id) ||
-              dialog.id === activeId ||
-              dialog.lastDate >= pendingResyncStartedAt,
-          );
+          const kept: Dialog[] = [];
+          for (const row of all) {
+            if (pendingResyncIds.has(row.id) || row.id === activeId || row.lastDate >= pendingResyncStartedAt) kept.push(row);
+          }
           resyncId = page.resync_id;
           pendingResyncId = 0;
           pendingResyncIds.clear();
           cachedExhausted = true;
           dialogs = pinOrder(kept);
         } else {
-          dialogs = pinOrder([...byId.values()]);
+          dialogs = pinOrder(all);
         }
       } else if (page.resync_id !== resyncId) {
         if (page.done) {
           // Single-page complete resync: safe to replace the list atomically.
-          const previous = dialogs;
           const cutoff = Math.floor(Date.now() / 1000) - 5;
           resyncId = page.resync_id;
           pendingResyncId = 0;
           pendingResyncIds.clear();
           cachedExhausted = true;
-          let nextDialogs = pinOrder(pageDialogs);
-          for (const prev of previous) {
-            if (
-              (prev.id === activeId || prev.lastDate >= cutoff) &&
-              !nextDialogs.some((dialog) => dialog.id === prev.id)
-            ) {
-              nextDialogs = pinOrder([...nextDialogs, prev]);
-            }
+          for (const prev of dialogs) {
+            if (!merged.has(prev.id) && (prev.id === activeId || prev.lastDate >= cutoff ||
+                initial.get(prev.id)?.lastId !== prev.lastId)) merged.set(prev.id, prev);
           }
-          dialogs = nextDialogs;
+          dialogs = pinOrder(merged.values());
         } else {
           // Incomplete new generation: keep cached/saved dialogs visible until
           // `page.done === true` so a mid-sync disconnect never wipes the cache.
           pendingResyncId = page.resync_id;
           pendingResyncStartedAt = Math.floor(Date.now() / 1000);
-          pendingResyncIds = new Set(pageDialogs.map((dialog) => dialog.id));
-          dialogs = pinOrder([...byId.values()]);
+          pendingResyncIds = new Set(merged.keys());
+          if (snapshot !== dialogs) {
+            for (const row of dialogs) {
+              if (initial.get(row.id)?.lastId !== row.lastId) pendingResyncIds.add(row.id);
+            }
+          }
+          dialogs = pinOrder(upsertPage(byId, merged));
           pendingDepth = Math.max(pendingDepth, previousDepth);
         }
       } else if (page.done && page.start === 0) {
-        dialogs = pinOrder(pageDialogs);
+        if (snapshot !== dialogs) {
+          for (const row of dialogs) {
+            if (!merged.has(row.id) && initial.get(row.id)?.lastId !== row.lastId) merged.set(row.id, row);
+          }
+        }
+        dialogs = pinOrder(merged.values());
       } else {
-        dialogs = pinOrder([...byId.values()]);
+        dialogs = pinOrder(upsertPage(byId, merged));
       }
       done = page.done;
       if (pendingDepth > 0) {
         const fetchedCount = pendingResyncId !== 0 ? pendingResyncIds.size : dialogs.length;
         if (page.done || fetchedCount >= pendingDepth) pendingDepth = 0;
-        else queueMicrotask(() => loadPage(false));
+        else queueMicrotask(() => loadPage(false, job));
       }
     } catch (err) {
       if (gen === pageGen) {
@@ -2591,10 +3327,11 @@
         done = false;
       }
     } finally {
+      dialogPages.delete(changes);
       if (gen === pageGen) loading = false;
-      if (resetRequested) {
+      if (gen === pageGen && resetRequested) {
         resetRequested = false;
-        queueMicrotask(() => loadPage(true));
+        queueMicrotask(() => loadPage(true, job));
       }
     }
   }
@@ -2615,11 +3352,31 @@
   let cachedOffset = 0;
   let cachedExhausted = false;
 
-  async function start() {
-    const startSlot = activeSlot;
-    cachedOffset = 0;
-    cachedExhausted = false;
+  function loadInitialCache(job: ReturnType<typeof startAccountJob>) {
+    const changes = beginDialogPage();
+    return api
+      .cachedDialogs(job.slot, 0, CACHED_DIALOGS_PAGE)
+      .then((cached) => {
+        if (destroyed || !accountJobIsCurrent(job) || changes.overflow) return;
+        if (resyncId === 0 && pendingResyncId === 0) {
+          const byId = new Map<number, Dialog>();
+          for (const row of cached) {
+            byId.set(row.id, changes.merge(applyPendingDialogFlags(row), undefined, undefined,
+              outboxMutations.isDeleted(row.id, row.lastId)));
+          }
+          for (const existing of dialogs) byId.set(existing.id, existing);
+          dialogs = pinOrder(byId.values());
+          cachedOffset = cached.length;
+          cachedExhausted = cached.length < CACHED_DIALOGS_PAGE;
+        }
+      })
+      .catch(() => {
+        if (!destroyed && accountJobIsCurrent(job)) cachedExhausted = true;
+      })
+      .finally(() => dialogPages.delete(changes));
+  }
 
+  function start() {
     getVersion().then(
       (value) => {
         version = value;
@@ -2650,47 +3407,20 @@
         if (!destroyed) void updater.check(true);
       }, 4 * 60 * 60 * 1000);
     }
+    // Keep the bundled list off the initial dialog-list path. Chat and
+    // InfoPanel still import it statically before handling a link.
     if (prefs.autoUpdateTrackingFilter) {
-      void updateTrackingFilter()
-        .then((result) => {
-          if (!destroyed) filterDate = result.date;
-        })
-        .catch(() => {});
+      filterTimer = setTimeout(() => {
+        filterTimer = null;
+        if (prefs.autoUpdateTrackingFilter) void refreshFilter(true);
+      }, 5000);
     }
 
-    // Paint cached dialogs immediately in parallel with settings & event subscription.
-    const cachedPromise = api
-      .cachedDialogs(startSlot, 0, CACHED_DIALOGS_PAGE)
-      .then((cached) => {
-        if (destroyed || activeSlot !== startSlot) return;
-        if (resyncId === 0 && pendingResyncId === 0) {
-          const byId = new Map(cached.map((dialog) => [dialog.id, dialog]));
-          for (const existing of dialogs) {
-            byId.set(existing.id, existing);
-          }
-          dialogs = pinOrder([...byId.values()]);
-          cachedOffset = cached.length;
-          cachedExhausted = cached.length < CACHED_DIALOGS_PAGE;
-        }
-      })
-      .catch(() => {
-        if (!destroyed && activeSlot === startSlot) {
-          cachedExhausted = true;
-        }
-      });
-
-    const initSettingsSeq = settingsSeq;
-    const settingsPromise = api
+    const initSettingsJob = startAccountJob(activeSlot);
+    void api
       .getSettings()
       .then((s) => {
-        if (destroyed || settingsSeq !== initSettingsSeq) return;
-        privacy = s;
-        unlimitedPins = s.unlimitedPins;
-        setShowSeconds(s.showSeconds);
-        setTrackingSettings({ onOpen: s.stripTrackingOnOpen, onPaste: s.stripTrackingOnPaste });
-        if (dialogs.length > 0) {
-          dialogs = pinOrder(dialogs);
-        }
+        if (accountJobIsCurrent(initSettingsJob)) acceptSettings(s);
       })
       .catch(() => {
         // The module defaults already match the shipping settings.
@@ -2711,25 +3441,48 @@
       });
     void loadAccounts();
 
-    let subscriptionError = "";
-    const subscribePromise = api
-      .subscribe(onevents)
-      .then((unsub) => {
-        if (destroyed) {
-          unsub();
-          return;
-        }
-        unsubscribeEvents = unsub;
-      })
-      .catch((err) => {
-        subscriptionError = describeError(err);
-      });
+    void startDialogs();
+  }
 
-    void settingsPromise;
-    await Promise.allSettled([subscribePromise, cachedPromise]);
-    if (destroyed || activeSlot !== startSlot) return;
+  // A subscription covers all slots for the lifetime of this view. Share a
+  // pending registration across retries, but let a failed one be replaced.
+  let subscribing: Promise<string> | null = null;
+  function ensureEventSubscription(): Promise<string> {
+    if (unsubscribeEvents) return Promise.resolve("");
+    if (!subscribing) {
+      let live = true;
+      subscribing = api.subscribe((events) => {
+        if (live) onevents(events);
+      }).then((unsub) => {
+        if (destroyed) unsub();
+        else unsubscribeEvents = unsub;
+        return "";
+      }, (err) => {
+        live = false;
+        return describeError(err);
+      }).finally(() => { subscribing = null; });
+    }
+    return subscribing;
+  }
+
+  // Rollback must work offline, including when logout interrupted startup.
+  // Preserve an already loaded account's rows, paging position and drafts.
+  async function startDialogs() {
+    const startSlot = activeSlot;
+    const job = startAccountJob(startSlot);
+    const cachedPromise = cachedOffset || resyncId || pendingResyncId
+      ? undefined : loadInitialCache(job);
+    const sharedRegistration = subscribing !== null;
+    let [subscriptionError] = await Promise.all([ensureEventSubscription(), cachedPromise]);
+    if (destroyed || !accountJobIsCurrent(job)) return;
+    // A registration started before rollback may have failed in the meantime.
+    // Give this visit one attempt of its own, without duplicating a live stream.
+    if (subscriptionError && sharedRegistration) {
+      subscriptionError = await ensureEventSubscription();
+      if (destroyed || !accountJobIsCurrent(job)) return;
+    }
     await loadPage(true);
-    if (destroyed || activeSlot !== startSlot) return;
+    if (destroyed || !accountJobIsCurrent(job)) return;
     if (subscriptionError) error = subscriptionError;
     void loadFolders(me.id, startSlot);
     prefetch();
@@ -2775,7 +3528,11 @@
   async function prefetch() {
     if (destroyed || !prefs.prefetchChats || !pageVisible()) return;
     const job = startAccountJob(activeSlot);
-    const top = dialogs.filter((dialog) => !dialog.archived).slice(0, PREFETCH_CHATS);
+    const top: Dialog[] = [];
+    for (const dialog of dialogs) {
+      if (!dialog.archived) top.push(dialog);
+      if (top.length === PREFETCH_CHATS) break;
+    }
     if (top.length === 0) return;
     if (top.length > 1 && !(await waitPrefetch(PREFETCH_INITIAL_DELAY_MS, job))) return;
     for (let i = 0; i < top.length; i += 1) {
@@ -2784,7 +3541,10 @@
       if (destroyed || !prefs.prefetchChats || !pageVisible() || !accountJobIsCurrent(job)) return;
       const dialog = top[i];
       try {
-        await api.prefetchHistory(dialog.id, PREFETCH_PAGE, activeSlot);
+        await runHistoryPrefetchFlight(
+          { slot: job.slot, generation: job.epoch, peerId: dialog.id, limit: PREFETCH_PAGE },
+          () => api.prefetchHistory(dialog.id, PREFETCH_PAGE, job.slot),
+        );
       } catch (err) {
         if (isFloodWaitError(err)) return;
         return; // Offline or rate-limited: opening a chat loads it anyway.
@@ -2816,7 +3576,7 @@
     while (nextIdx >= 0 && nextIdx < navHistory.length) {
       const entry = navHistory[nextIdx];
       if (entry.slot === activeSlot && entry.peerId !== activeId) {
-        const target = dialogs.find((d) => d.id === entry.peerId);
+        const target = findDialog(dialogs, entry.peerId) ?? localDialogFor(entry.peerId);
         if (target) {
           navCursor = nextIdx;
           navigatingHistory = true;
@@ -2834,25 +3594,40 @@
   }
 
   function onMouseHistoryNav(event: MouseEvent) {
-    if (event.button === 3) {
-      if (stepNavHistory(-1)) event.preventDefault();
-    } else if (event.button === 4) {
-      if (stepNavHistory(1)) event.preventDefault();
-    }
+    if (event.defaultPrevented || (event.button !== 3 && event.button !== 4)) return;
+    if (editorCovered || modalOpen() || stepNavHistory(event.button === 3 ? -1 : 1)) event.preventDefault();
   }
 
-  function open(dialog: Dialog) {
-    if (!dialogs.some((d) => d.id === dialog.id)) {
-      dialogs = insertUnpinnedByDate(dialogs, dialog);
+  function open(dialog: Dialog, messageId?: number, topicId?: number) {
+    if (topicId != null && (!isPossibleForum(dialog) || !Number.isSafeInteger(topicId) ||
+        topicId < GENERAL_TOPIC_ID || topicId > 0x7fffffff ||
+        (activeForum?.peerId === dialog.id && activeForum.mode === "ordinary"))) {
+      showToast("Тема недоступна");
+      return;
+    }
+    if (!findDialog(dialogs, dialog.id)) {
+      if (dialog.kind === "channel" && localDialogFor(dialog.id)) {
+        rememberLocalPreview(dialog);
+      } else {
+        dialogs = insertUnpinnedByDate(dialogs, dialog);
+      }
     }
     navGen++;
+    cancelPrimaryJump();
+    if (topicId != null) {
+      pendingTopicTarget = { slot: activeSlot, peerId: dialog.id, topicId, messageId };
+    } else {
+      jumpTo = messageJump(activeSlot, dialog.id, messageId);
+      if (jumpTo) forumTopicId = null;
+    }
+    if (dialog.id === splitPeerId) {
+      splitChat?.flushDraft();
+      splitPeerId = null;
+    }
     activeId = dialog.id;
+    if (pendingTopicTarget && activeForum?.mode === "ready") applyPendingTopic(activeForum);
     pushNavHistory(activeSlot, dialog.id);
     recordRecentChat(activeSlot, dialog.id);
-    // Capture the account this chat belongs to: its unmount draft save must
-    // land under THIS slot, not whatever account is active by then.
-    chatSlot = activeSlot;
-    chatPeer = dialog.id;
     infoId = null;
     infoProfile = false;
     // The list's status may be minutes old; ask for the current one.
@@ -2869,13 +3644,13 @@
     }
   }
 
-  /** Set by every in-place list mutation; onevents publishes only when a
-   * batch actually changed something (no event-type whitelist to forget). */
-  let listDirty = false;
-
   function patch(id: number, change: Partial<Dialog>) {
+    const at = dialogs.findIndex((row) => row.id === id);
+    if (at < 0) return;
+    const current = dialogs[at];
+    if ((Object.keys(change) as (keyof Dialog)[]).every((key) => Object.is(current[key], change[key]))) return;
     const next = [...dialogs];
-    patchIn(next, id, change);
+    patchIn(next, id, change, at);
     dialogs = next;
   }
 
@@ -2884,44 +3659,121 @@
   }
 
   /** Bumped to rebuild the open chat (e.g. after its history was cleared). */
-  let chatEpoch = $state(0);
+  /**
+   * Forces Chat to remount when a cached history refresh or gap change invalidates
+   * the currently mounted window.
+   */
   let pendingDelete = $state<{ kind: "clear" | "delete"; dialog: Dialog } | null>(null);
   let forwarding = $state<{ from: number; ids: number[]; dropAuthor?: boolean } | null>(null);
 
   /** Bounded dedup set so replayed older incoming events never double-bump unread. */
-  const recentUnreadMsgKeys = new Set<string>();
+  const recentDeliveries = new Map<string, "partial" | "complete">();
+  // A short send acknowledgement may follow the corresponding live mutation.
+  // Keep a bounded, account-local record for panes opened during that interval.
+  const outboxMutations = new OutboxConfirmations();
+  function currentOutboxEvent(event: UiEvent): UiEvent {
+    outboxMutations.remember(event);
+    if (event.type !== "outgoingQueue" || !event.messages.length) return event;
+    const account = activeSlot;
+    const { peerId, topicId } = event;
+    const recovered = (message: Message) => {
+      if (destroyed || activeSlot !== account) return;
+      applyAccountEvents([{ account, event: { type: "outgoingQueue", peerId, topicId, messages: [message] } }]);
+    };
+    const messages = event.messages.flatMap((row) => {
+      const current = outboxMutations.current(account, peerId, row, recovered);
+      return current ? [current] : [];
+    });
+    return { ...event, messages };
+  }
+
+  const pendingDialogFlags = new Map<number, { archived?: boolean; muted?: boolean }>();
+  // A read can precede the first row, including a peer on the next page.
+  // Keep only the latest count per missing peer, up to the paging budget.
+  const pendingInboxReads = new Map<number, number>();
+  let locallyViewedByPeer = $state<Record<number, number>>({});
+
+  function applyPendingDialogFlags(dialog: Dialog): Dialog {
+    const pending = pendingDialogFlags.get(dialog.id);
+    const unread = pendingInboxReads.get(dialog.id);
+    if (unread !== undefined) {
+      pendingInboxReads.delete(dialog.id);
+      dialog = applyInboxRead(dialog, unread);
+    }
+    if (!pending) return dialog;
+    pendingDialogFlags.delete(dialog.id);
+    return {
+      ...dialog,
+      archived: pending.archived ?? dialog.archived,
+      muted: pending.muted ?? dialog.muted,
+    };
+  }
+
+  function markLocallyViewed(peerId: number, maxId: number) {
+    if (maxId <= 0) return;
+    if ((locallyViewedByPeer[peerId] ?? 0) < maxId) {
+      locallyViewedByPeer = { ...locallyViewedByPeer, [peerId]: maxId };
+      markLocallyViewedPeer(activeSlot, peerId, maxId);
+    }
+  }
+
+  // Detach in-flight pages immediately. A failed logout keeps the rows but
+  // must not have to wait for a previous visit's network request to finish.
+  function invalidateDialogPages() {
+    pageGen++;
+    resetRequested = false;
+    loading = false;
+    dialogPages.clear();
+  }
 
   /** Drops every account-owned overlay/job target along with the list. */
   function resetForAccountChange() {
+    storiesGroups = [];
+    activeStoryPeerId = null;
+    activeStoryScope = "main";
+    resolvedMentionCache = {};
+    visibleDialogs = undefined;
     navHistory = [];
     navCursor = -1;
-    recentUnreadMsgKeys.clear();
-    localChannelsUnread = 0;
-    navGen++;
+    recentDeliveries.clear();
+    draftOwners.clear();
+    outboxMutations.clear();
+    previewRequests.clear();
+    invalidateDialogPages();
+    pendingInboxReads.clear();
+    pendingDialogFlags.clear();
+    locallyViewedByPeer = {};
+    localChannelRows = [];
+    localListLoaded = false;
+    localPreviews = [];
+    ++localListRevision;
     forumRefreshRetries = 0;
     cancelPrefetchWait();
-    pageGen++;
     resyncId = 0;
     pendingResyncId = 0;
     pendingResyncIds.clear();
     pendingDepth = 0;
     cachedOffset = 0;
     cachedExhausted = false;
-    loading = false;
     done = false;
     void cleanerCancel();
-    roundPlayback.clearSession("switch");
-    void api.roundWindowClose().catch(() => {});
+    void floatingRound.closeFloatingSession("switch");
     // Picture URLs and sizes belong to the previous account's files: drop the
     // media/avatar caches (and revoke their object URLs) before anything from
     // the new account is fetched under the same keys.
     forgetMediaUrls();
     closeMenu();
     closeOverlays();
-    activeId = null;
+    pendingChatEvents = null;
+    pendingSplitChatEvents = null;
+    leavePrimaryChat();
     splitPeerId = null;
     dialogs = [];
     foldersGen++;
+    folderReorderSeq++;
+    confirmedFolderOrder = null;
+    folderWriteQueue = Promise.resolve();
+    folderWritePending = false;
     folders = [];
     // The timers belong to the account being left: a callback must not fire
     // into the state the next account is about to build.
@@ -2931,8 +3783,6 @@
     topicTyping = {};
     pendingDelete = null;
     forwarding = null;
-    jumpTo = null;
-    forumSearchJumpGeneration++;
     infoId = null;
     infoProfile = false;
   }
@@ -2943,7 +3793,7 @@
     try {
       await api.pinDialog(dialog.id, nextPinned, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      const current = dialogs.find((d) => d.id === dialog.id) ?? dialog;
+      const current = findDialog(dialogs, dialog.id) ?? dialog;
       const updated: Dialog = { ...current, pinned: nextPinned };
       if (updated.pinned) {
         if (unlimitedPins) {
@@ -2973,62 +3823,50 @@
     }
   }
 
-  let folderPinQueue: Promise<void> = Promise.resolve();
+  function mergeFolderPin(folder: Folder, saved: Folder, peerId: number): Folder {
+    const membership = (field: "pinnedPeers" | "include" | "exclude") => {
+      const remaining = folder[field].filter((id) => id !== peerId);
+      if (!saved[field].includes(peerId)) return remaining;
+      // The read model includes pinned peers at the start of both lists.
+      if (field === "pinnedPeers" || saved.pinnedPeers.includes(peerId)) return [peerId, ...remaining];
+      return [...remaining, peerId];
+    };
+    return {
+      ...folder,
+      pinnedPeers: membership("pinnedPeers"),
+      include: membership("include"),
+      exclude: membership("exclude"),
+    };
+  }
 
   function toggleFolderPin(folderId: number, dialog: Dialog, nextPinned: boolean) {
-    // #015: Serialize read-modify-save per click against the LATEST folder state
-    // and preserve membership in `include` when unpinning from a folder.
-    const job = startAccountJob(activeSlot);
     const capturedSlot = activeSlot;
-    folderPinQueue = folderPinQueue
-      .catch(() => {})
-      .then(async () => {
+    const job = startAccountJob(capturedSlot);
+    enqueueFolderWrite(async () => {
+      if (destroyed || !accountJobIsCurrent(job)) return;
+      const before = folders;
+      const latest = before.find((f) => f.id === folderId);
+      if (!latest) return;
+      try {
+        const saved = await api.saveFolder(me.id, {
+          id: folderId,
+          pinChange: { peerId: dialog.id, pinned: nextPinned },
+        }, capturedSlot);
         if (destroyed || !accountJobIsCurrent(job)) return;
-        const latest = folders.find((f) => f.id === folderId);
-        if (!latest) return;
-        const currentPinned = latest.pinnedPeers ?? [];
-        const currentInclude = latest.include ?? [];
-        const currentExclude = latest.exclude ?? [];
-        let pinnedPeers: number[];
-        let include: number[];
-        const exclude = currentExclude.filter((id) => id !== dialog.id);
-        if (nextPinned) {
-          pinnedPeers = [dialog.id, ...currentPinned.filter((id) => id !== dialog.id)];
-          include = currentInclude.filter((id) => id !== dialog.id);
-        } else {
-          pinnedPeers = currentPinned.filter((id) => id !== dialog.id);
-          // Preserve membership: in Telegram DialogFilter a pinned peer might not be in `include`.
-          include = currentInclude.includes(dialog.id)
-            ? currentInclude
-            : [...currentInclude, dialog.id];
-        }
-        try {
-          const saved = await api.saveFolder(
-            me.id,
-            {
-              id: latest.id,
-              title: latest.title,
-              emoticon: latest.emoticon,
-              contacts: latest.contacts,
-              nonContacts: latest.nonContacts,
-              groups: latest.groups,
-              channels: latest.channels,
-              bots: latest.bots,
-              excludeMuted: latest.excludeMuted,
-              excludeRead: latest.excludeRead,
-              excludeArchived: latest.excludeArchived,
-              include,
-              pinnedPeers,
-              exclude,
-            },
-            capturedSlot,
-          );
-          if (destroyed || !accountJobIsCurrent(job)) return;
+        // Invalidate older pending reads. A newer list already on screen can
+        // include renames, other pins and deletions missing from this reply.
+        foldersGen++;
+        if (folders === before) {
           folders = applyFolderOrder(saved, loadFolderOrder(capturedSlot));
-        } catch (err) {
-          if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+        } else {
+          const confirmed = saved.find((f) => f.id === folderId);
+          if (!confirmed) return;
+          folders = folders.map((f) => f.id === folderId ? mergeFolderPin(f, confirmed, dialog.id) : f);
         }
-      });
+      } catch (err) {
+        if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      }
+    });
   }
 
   async function markUnread(dialog: Dialog) {
@@ -3036,7 +3874,7 @@
     try {
       await api.markUnread(dialog.id, true, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      const current = dialogs.find((d) => d.id === dialog.id) ?? dialog;
+      const current = findDialog(dialogs, dialog.id) ?? dialog;
       patch(dialog.id, { unread: Math.max(1, current.unread) });
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
@@ -3050,22 +3888,55 @@
       await api.setMuted(dialog.id, nextMuted, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
       patch(dialog.id, { muted: nextMuted });
+      pendingDialogFlags.delete(dialog.id);
       patchStoryMeta(dialog.id, { muted: nextMuted });
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
   }
 
-  // The backend rings for new messages; it needs to know which chat (+ forum topic)
-  // is open (#041) and how many unread messages wait (title bar and tray tooltip).
+  // Keep Rust's suppression filter aligned with the latest visible messages.
+  // A selection alone can be loading, scrolled up, hidden or covered by a modal.
+  let lastView: { slot: string; primary: number | null; topic: number | null; split: number | null } | undefined;
+  function publishView(slot: string, primary: number | null, topic: number | null, split: number | null) {
+    if (lastView?.slot === slot && lastView.primary === primary && lastView.topic === topic && lastView.split === split) return;
+    const view = lastView = { slot, primary, topic, split };
+    api.setActiveChat(primary, slot, topic, split).catch(() => {
+      if (lastView === view) lastView = undefined;
+    });
+  }
   $effect(() => {
-    api.setActiveChat(activeId, activeSlot, forumTopicId).catch(() => {});
+    const slot = activeSlot;
+    const primary = activeId;
+    const topic = forumTopicId;
+    const split = splitVisible ? splitDialog?.id ?? null : null;
+    const ready = possibleForum === null || activeForum?.mode === "ready" || activeForum?.mode === "ordinary";
+    const first = !chatObscured && ready && primary !== null ? chat?.notificationPane(primary, topic) : undefined;
+    const second = !chatObscured && split !== null ? splitChat?.notificationPane(split, null) : undefined;
+    return observeNotificationPanes(first, second, (showFirst, showSecond) => {
+      if (!destroyed) publishView(slot, showFirst ? primary : null, showFirst ? topic : null, showSecond ? split : null);
+    });
   });
-  const unreadTotal = $derived(
-    dialogs.reduce((sum, dialog) => (dialog.muted || dialog.archived ? sum : sum + dialog.unread), 0),
-  );
+  onDestroy(() => {
+    clearHistoryFlights(activeSlot);
+    if (lastView) publishView(lastView.slot, null, null, null);
+  });
+  // Presence changes never affect the archive, folder matches or tray count.
+  // A shared revision lets Svelte skip all three walks without retaining old lists.
+  const badgeRevisions = new WeakMap<Dialog[], object>();
+  const badgeRevision = $derived.by(() => {
+    let revision = badgeRevisions.get(dialogs);
+    if (!revision) badgeRevisions.set(dialogs, revision = {});
+    return revision;
+  });
+  const dialogSummary = $derived.by(() => {
+    void badgeRevision;
+    void prefs.zalgoFilter;
+    return summarizeDialogs(untrack(() => dialogs), folders.length ? prefs.countMutedInFolders : null);
+  });
+  const unreadTotal = $derived(dialogSummary.unreadTotal);
   const otherUnreadCount = $derived(
-    dialogs.reduce((sum, d) => (d.id === active?.id || d.muted || d.archived ? sum : sum + d.unread), 0),
+    unreadTotal - (activeDialog && !activeDialog.muted && !activeDialog.archived ? activeDialog.unread : 0),
   );
   function openNextUnread() {
     const next = dialogs.find((d) => !d.muted && !d.archived && d.id !== active?.id && d.unread > 0);
@@ -3073,6 +3944,13 @@
   }
   $effect(() => {
     api.setUnread(unreadTotal, activeSlot).catch(() => {});
+  });
+  $effect(() => {
+    const sound = prefs.customNotifySound;
+    api.syncNotificationSound(sound === "mute", sound !== "mute" && sound !== "default").catch(() => {});
+  });
+  $effect(() => {
+    api.syncCustomNotifications(prefs.customNotifications).catch(() => {});
   });
   $effect(() => {
     if (!isTauriRuntime()) return;
@@ -3086,9 +3964,7 @@
           unread: a.slot === activeSlot ? unreadTotal : (a.unread ?? 0),
         }))
       : [{ slot: activeSlot, name: sanitizeDisplayLabel(me.name || me.username || activeSlot), unread: unreadTotal }];
-    void import("../lib/ipc")
-      .then((m) => m.syncTrayMenu(list, activeSlot, ghostOn, streamerOn))
-      .catch(() => {});
+    void syncTrayMenu(list, activeSlot, ghostOn, streamerOn).catch(() => {});
   });
 
   function patchStoryMeta(peerId: number, fields: { archived?: boolean; muted?: boolean }) {
@@ -3103,6 +3979,7 @@
       await api.archiveDialog(dialog.id, nextArchived, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
       patch(dialog.id, { archived: nextArchived });
+      pendingDialogFlags.delete(dialog.id);
       patchStoryMeta(dialog.id, { archived: nextArchived });
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
@@ -3120,12 +3997,13 @@
     }
   });
 
-  async function runAutoArchiveNow(manual = false): Promise<number> {
-    if (!manual && !prefs.autoArchiveEnabled) return 0;
+  async function runAutoArchiveNow(manual = false): Promise<AutoArchiveResult> {
+    const empty: AutoArchiveResult = { archivedIds: [], floodWaitSec: null };
+    if (!manual && !prefs.autoArchiveEnabled) return empty;
     const targetSlot = activeSlot;
-    if (autoArchiveBusySlots.has(targetSlot)) return 0;
-    const floodUntil = autoArchiveFloodUntilBySlot.get(targetSlot) ?? 0;
-    if (!manual && Date.now() < floodUntil) return 0;
+    if (autoArchiveBusySlots.has(targetSlot)) return { ...empty, busy: true };
+    const waitMs = (autoArchiveFloodUntilBySlot.get(targetSlot) ?? 0) - Date.now();
+    if (waitMs > 0) return { ...empty, floodWaitSec: Math.ceil(waitMs / 1000) };
     const controller = new AbortController();
     autoArchiveBusySlots.add(targetSlot);
     autoArchiveControllersBySlot.set(targetSlot, controller);
@@ -3157,9 +4035,10 @@
       if (res.floodWaitSec !== null) {
         autoArchiveFloodUntilBySlot.set(targetSlot, Date.now() + res.floodWaitSec * 1000);
       }
-      return res.archivedIds.length;
-    } catch {
-      return 0;
+      return res;
+    } catch (err) {
+      if (manual) throw err;
+      return empty;
     } finally {
       autoArchiveBusySlots.delete(targetSlot);
       if (autoArchiveControllersBySlot.get(targetSlot) === controller) {
@@ -3177,10 +4056,12 @@
 
   const syncLocalChannelsInFlight = new Map<string, { refresh: boolean; job: ReturnType<typeof startAccountJob>; promise: Promise<void> }>();
 
-  function syncLocalChannels(refresh = false): Promise<void> {
+  function syncLocalChannels(refresh = false, changed = false): Promise<void> {
     const slot = activeSlot;
-    const existing = syncLocalChannelsInFlight.get(slot);
-    if (existing && accountJobIsCurrent(existing.job) && (!refresh || existing.refresh)) {
+    const pending = syncLocalChannelsInFlight.get(slot);
+    // Returning to this account starts a new visit, independent of any stalled request.
+    const existing = pending && accountJobIsCurrent(pending.job) ? pending : undefined;
+    if (!changed && existing && (!refresh || existing.refresh)) {
       return existing.promise;
     }
     let entry!: { refresh: boolean; job: ReturnType<typeof startAccountJob>; promise: Promise<void> };
@@ -3194,16 +4075,14 @@
         if (refresh) {
           const res = await api.refreshLocalChannels(slot);
           if (destroyed || !accountJobIsCurrent(job)) return;
-          if (res.newMessages > 0 && prefs.localChannelsNotify) {
+          if (res.newMessages > 0 && prefs.localChannelsNotify && !isStreamerActive()) {
             showToast(`Новые посты в локальных каналах: ${res.newMessages}`);
           }
         }
+        const revision = localListRevision;
         const list = await api.listLocalChannels(slot);
-        if (destroyed || !accountJobIsCurrent(job)) return;
-        const joinedChannels = new Set(dialogs.filter((d) => d.kind === "channel").map((d) => d.id));
-        localChannelsUnread = list
-          .filter((ch) => !joinedChannels.has(ch.peerId))
-          .reduce((sum, ch) => sum + Math.max(0, ch.unreadCount), 0);
+        if (destroyed || !accountJobIsCurrent(job) || revision !== localListRevision || !Array.isArray(list)) return;
+        updateLocalChannels(list);
       } catch {
         // Optional local channels store: ignore when offline or unstubbed.
       } finally {
@@ -3240,7 +4119,10 @@
       if (kind === "clear") {
         await api.clearHistory(dialog.id, activeSlot);
         if (destroyed || !accountJobIsCurrent(job)) return;
-        patch(dialog.id, { lastText: "", unread: 0, unreadReactions: 0 });
+        chatHistoryChanged(activeSlot, dialog.id, "cleared");
+        if (dialog.id === activeId) cancelPrimaryJump();
+        previewRequests.delete(dialog.id);
+        patch(dialog.id, { ...emptyPreview, unread: 0, unreadMark: false, unreadReactions: 0 });
         if (dialog.id === activeId) chatEpoch += 1;
       } else {
         await api.deleteChat(
@@ -3249,12 +4131,28 @@
           dialog.kind === "user" ? revokeForEveryone : undefined,
         );
         if (destroyed || !accountJobIsCurrent(job)) return;
-        dialogs = dialogs.filter((d) => d.id !== dialog.id);
-        if (activeId === dialog.id) activeId = null;
+        removeDeletedDialog(dialog.id);
       }
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
+  }
+
+  function removeDeletedDialog(peerId: number) {
+    chatHistoryChanged(activeSlot, peerId, "cleared");
+    if (activeId === peerId) {
+      const other = splitVisible ? splitDialog : null;
+      if (other) open(other);
+      else {
+        splitPeerId = null;
+        leavePrimaryChat();
+      }
+    } else if (splitPeerId === peerId) {
+      splitPeerId = null;
+    }
+    if (infoId === peerId) infoId = null;
+    dialogs = dialogs.filter((d) => d.id !== peerId);
+    removeQuickChat(peerId);
   }
 
   async function forwardTo(
@@ -3333,40 +4231,75 @@
   async function markRead(dialog: Dialog) {
     const job = startAccountJob(activeSlot);
     try {
+      const before = findDialog(dialogs, dialog.id);
       await api.markRead(dialog.id, activeSlot);
       if (destroyed || !accountJobIsCurrent(job)) return;
-      onread(dialog.id);
+      // Incoming deliveries or a newer device receipt supersede the old badge.
+      const current = findDialog(dialogs, dialog.id);
+      if (before && current && current.lastId === before.lastId && current.unread === before.unread &&
+          current.unreadMark === before.unreadMark) onread(dialog.id);
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
   }
 
-  function lift(updated: Dialog) {
-    const next = [...dialogs];
-    liftIn(next, updated);
-    dialogs = next;
+
+  function previewTextOf(message: Message): string {
+    return message.text || (message.kind === "text" ? "Сообщение" : (kindLabel(message.kind) ?? "Медиа"));
   }
 
-  /** Reflects a new message in the list, adding the chat if it is not there
-   * yet. In-place core shared by the batch path and single sends. */
+  /** Keep the list, alert sound and radar in sync with the actual reading position. */
+  type BatchVisibility = { primary?: boolean; split?: boolean };
+  function viewingLatest(peerId: number, topicId: number | null, cache?: BatchVisibility) {
+    if (chatObscured || destroyed) return false;
+    if (peerId === activeId && chat &&
+        (possibleForum === null || activeForum?.mode === "ready" || activeForum?.mode === "ordinary") &&
+        (activeForum?.mode !== "ready" || forumTopicId === null || (topicId ?? GENERAL_TOPIC_ID) === forumTopic?.id)) {
+      if (cache) return cache.primary ??= chat.isViewingLatest(peerId, topicId);
+      return chat.isViewingLatest(peerId, topicId);
+    }
+    if (!splitVisible || splitDialog?.id !== peerId || !splitChat) return false;
+    if (cache) return cache.split ??= splitChat.isViewingLatest(peerId, topicId);
+    return splitChat.isViewingLatest(peerId, topicId);
+  }
+
+  function mutedForDelivery(row: Dialog | undefined, event: UiEvent & { type: "message" }) {
+    const peerId = event.message.peerId;
+    return row?.muted ?? pendingDialogFlags.get(peerId)?.muted ?? event.muted ?? (peerId < 0);
+  }
+
+  /** Both single sends and live bursts use the same ordering and unread rules. */
   function showLatestIn(
-    readList: () => Dialog[],
-    ensureList: () => Dialog[],
+    batch: DialogUpdates,
     message: Message,
     peer?: UiEvent & { type: "message" },
+    seen = message.outgoing || viewingLatest(message.peerId, peer?.topicId ?? null),
   ) {
-    const current = readList().find((dialog) => dialog.id === message.peerId);
+    if (message.deleted || outboxMutations.isDeleted(message.peerId, message.id)) return;
+    const current = batch.get(message.peerId);
     if (!current && !peer) return;
-    // A chat that is not in the list and arrived without its details (short
-    // updates carry none, e.g. a message sent from the phone): reload the
-    // list instead of showing a nameless placeholder row.
-    if (!current && !peer!.peer.title && peer!.peer.kind !== "saved") {
-      loadPage(true);
-      return;
+    // A short update can precede the first dialog row. Alert and refresh
+    // once, then let a later full update supply the title and unread count.
+    const msgKey = `${activeSlot}:${message.peerId}:${message.id}`;
+    const previous = recentDeliveries.get(msgKey);
+    const partial = !current && !peer!.peer.title && peer!.peer.kind !== "saved";
+    if (partial && previous) return false;
+    recentDeliveries.set(msgKey, partial ? "partial" : "complete");
+    if (recentDeliveries.size > 500) {
+      const oldest = recentDeliveries.keys().next().value;
+      if (oldest !== undefined) recentDeliveries.delete(oldest);
     }
-    const seen = message.outgoing || (message.peerId === activeId && document.hasFocus() &&
-      (possibleForum === null || activeForum?.mode === "ready" || activeForum?.mode === "ordinary") &&
-      (activeForum?.mode !== "ready" || forumTopicId === null || (peer?.topicId ?? GENERAL_TOPIC_ID) === forumTopic?.id));
+    if (partial) {
+      void loadPage(true);
+      return true;
+    }
+    const alreadyCounted = previous === "complete";
+    const pendingUnread = pendingInboxReads.get(message.peerId);
+    pendingInboxReads.delete(message.peerId);
+    const pendingFlags = pendingDialogFlags.get(message.peerId);
+    if (pendingFlags) pendingDialogFlags.delete(message.peerId);
+    const resolvedArchived = pendingFlags?.archived ?? peer?.archived ?? false;
+    const resolvedMuted = pendingFlags?.muted ?? peer?.muted ?? false;
     const base: Dialog = current ?? {
       id: message.peerId,
       kind: peer!.peer.kind,
@@ -3376,70 +4309,51 @@
       lastDate: 0,
       lastOutgoing: false,
       lastId: 0,
-      unread: 0,
+      unread: pendingUnread ?? 0,
       pinned: false,
       localPinOrder: 0,
-      archived: false,
+      archived: resolvedArchived,
       readOutbox: 0,
       unreadReactions: 0,
-      muted: false,
+      muted: resolvedMuted,
       contact: false,
       bot: false,
       presence: null,
     };
-    // An older message arriving late must not replace a newer preview, and a
-    // duplicate of the current last message (same id/date) must not bump the
-    // unread badge a second time.
-    if (current && message.id === current.lastId) return;
-    const msgKey = `${activeSlot}:${message.peerId}:${message.id}`;
-    const alreadyCounted = recentUnreadMsgKeys.has(msgKey);
-    if (!alreadyCounted) {
-      recentUnreadMsgKeys.add(msgKey);
-      if (recentUnreadMsgKeys.size > 500) {
-        const oldest = recentUnreadMsgKeys.values().next().value;
-        if (oldest !== undefined) recentUnreadMsgKeys.delete(oldest);
-      }
-    }
+    if (current && message.id === current.lastId) return false;
     const isOlder =
       current !== undefined &&
       (message.date < current.lastDate ||
         (message.date === current.lastDate && message.id < current.lastId));
     if (isOlder) {
       if (!seen && !alreadyCounted && current && !message.outgoing) {
-        patchIn(ensureList(), message.peerId, { unread: current.unread + 1 });
-        listDirty = true;
+        batch.patch(message.peerId, { unread: current.unread + 1 });
       }
-      return;
+      return !previous;
     }
-    liftIn(ensureList(), {
+    batch.lift({
       ...base,
-      lastText: message.text || (message.kind === "text" ? "Сообщение" : (kindLabel(message.kind) ?? "Медиа")),
+      lastText: previewTextOf(message),
       lastDate: message.date,
       lastOutgoing: message.outgoing,
       lastId: message.id,
       lastSenderId: message.senderId ?? undefined,
       lastReplySenderId: undefined,
-      unread: seen ? base.unread : base.unread + 1,
+      unread: seen || alreadyCounted ? base.unread : base.unread + 1,
     });
-    listDirty = true;
+    return !previous;
   }
 
-  function showLatest(message: Message, peer?: UiEvent & { type: "message" }) {
-    let next: Dialog[] | null = null;
-    const prevDirty = listDirty;
-    listDirty = false;
-    showLatestIn(
-      () => next ?? dialogs,
-      () => (next ??= [...dialogs]),
-      message,
-      peer,
-    );
-    if (next && listDirty) dialogs = next;
-    listDirty = prevDirty;
+  function showLatest(message: Message) {
+    const batch = new DialogUpdates(dialogs);
+    showLatestIn(batch, message);
+    const next = batch.rows();
+    if (next !== dialogs) dialogs = next;
   }
 
   function onsent(message: Message) {
     showLatest(message);
+    if (message.id > 0) chatHistoryChanged(activeSlot, message.peerId);
   }
 
   /**
@@ -3454,15 +4368,65 @@
   function onevents(envelopes: UiEventEnvelope[]) {
     // The backend may still deliver a batch after this view was swapped out.
     if (destroyed) return;
-    const mine = envelopes.filter(({ account }) => account === activeSlot);
+    const slot = activeSlot;
+    let allActive = true;
+    for (const { account, event } of envelopes) {
+      if (account !== slot) allActive = false;
+      if (event.type === "outgoingQueue" && event.messages.length > 0) {
+        reconcileDeliveredP2pMessages(account, event.messages);
+      }
+    }
+    if (!accountJobIsCurrent(startAccountJob(activeSlot))) return;
+    applyAccountEvents(allActive && slot === activeSlot ? envelopes : envelopes.filter(({ account }) => account === activeSlot));
+  }
+
+  type RemovedPreview = Pick<Dialog, "lastId" | "unread"> & { invalidated?: boolean };
+
+  function applyAccountEvents(mine: UiEventEnvelope[]) {
     if (mine.length === 0) return;
-    let list: Dialog[] | null = null;
-    const ensureList = () => (list ??= [...dialogs]);
-    const readList = () => list ?? dialogs;
-    listDirty = false;
+    const batch = new DialogUpdates(dialogs);
+    const removed = new Map<number, RemovedPreview>();
+    let archiveCandidates: Set<number> | undefined;
     const chatEvents: UiEvent[] = [];
+    // The DOM does not change until the batch is published. At most one
+    // visibility check per mounted pane, even for a large history burst.
+    const visibility: BatchVisibility = {};
+    let nextDrafts: Record<string, string> | undefined;
+    let badgeStable = true;
     let nextHiddenPreviews: Map<number, number> | null = null;
-    for (const { event } of mine) {
+    for (const envelope of mine) {
+      const event = currentOutboxEvent(envelope.event);
+      if (
+        event.type !== "presence" &&
+        event.type !== "typing" &&
+        event.type !== "readOutbox" &&
+        event.type !== "edited" &&
+        event.type !== "draft" &&
+        event.type !== "ephemeralMessage" &&
+        event.type !== "ephemeralMessagesDeleted" &&
+        event.type !== "outgoingQueue"
+      ) {
+        badgeStable = false;
+      }
+      if (event.type === "draft") {
+        const topic = event.topicId ?? null;
+        const key = forumDraftKey(activeSlot, event.peerId, topic);
+        // Even unchanged drafts invalidate a late snapshot or pending upload.
+        draftsChangedDuringLoad?.add(key);
+        cancelCloudDraftTimer(key);
+        if ((active?.id === event.peerId && (forumTopic?.id ?? null) === topic) ||
+            (splitDialog?.id === event.peerId && topic === null)) continue;
+        draftOwners.delete(key);
+        const text = event.text.trim() ? event.text : "";
+        if (((nextDrafts ?? drafts)[key] ?? "") === text && !draftsNeedSave) continue;
+        nextDrafts ??= { ...drafts };
+        if (text) nextDrafts[key] = text;
+        else delete nextDrafts[key];
+        continue;
+      }
+      // Ignore stale deliveries after a tombstone, including their sound and archive effects.
+      if (event.type === "message" && (event.message.deleted ||
+          outboxMutations.isDeleted(event.message.peerId, event.message.id))) continue;
       if (event.type === "ephemeralMessage" || event.type === "ephemeralMessagesDeleted") {
         acceptEphemeralEvent(activeSlot, event);
         continue;
@@ -3479,9 +4443,21 @@
             (privacy?.hideBlockedMessages &&
               (event.hiddenByBlockList || hiddenByBlockList(event.message, blockedPeersFor(activeSlot), false)))),
       );
-      handleEvent(event, readList, ensureList, chatEvents, hidden);
+      handleEvent(event, batch, chatEvents, hidden, removed, visibility);
+      if (event.type === "message" || event.type === "edited") {
+        if (event.message.id > 0) chatHistoryChanged(activeSlot, event.message.peerId);
+      } else if (event.type === "deleted" && event.ids.length) {
+        chatHistoryChanged(activeSlot, event.peerId, "removed");
+      } else if (event.type === "outgoingQueue") {
+        chatHistoryChanged(activeSlot, event.peerId);
+      } else if (event.type === "resyncRequired") {
+        chatHistoryChanged(activeSlot, null);
+      }
+      if (event.type === "message" && !hidden && !event.message.outgoing && prefs.autoArchiveEnabled) {
+        (archiveCandidates ??= new Set()).add(event.message.peerId);
+      }
       if (hidden && event.type === "message" &&
-          readList().find((row) => row.id === event.message.peerId)?.lastId === event.message.id) {
+          batch.get(event.message.peerId)?.lastId === event.message.id) {
         nextHiddenPreviews ??= new Map(hiddenPreviewIds);
         nextHiddenPreviews.set(event.message.peerId, event.message.id);
         if (nextHiddenPreviews.size > 2000) {
@@ -3491,23 +4467,115 @@
       }
       updateForumFromEvent(event, hidden);
     }
+    if (nextDrafts) {
+      drafts = nextDrafts;
+      persistDrafts();
+    }
     if (nextHiddenPreviews) hiddenPreviewIds = nextHiddenPreviews;
-    // Publish only when a mutation actually happened (typing/connection
-    // or no-op batches leave the list untouched).
-    if (list && listDirty) dialogs = list;
+    const updated = batch.rows();
+    if (updated !== dialogs) {
+      if (badgeStable) badgeRevisions.set(updated, badgeRevision);
+      dialogs = updated;
+    }
+    if (removed.size) void restoreDeletedPreviews(removed);
+    // The sweep reads the published list, including peers first seen in this batch.
+    if (archiveCandidates && Date.now() >= (autoArchiveFloodUntilBySlot.get(activeSlot) ?? 0)) {
+      for (const id of archiveCandidates) {
+        const candidate = batch.get(id);
+        if (candidate && evaluateAutoArchive([candidate], prefs).length) {
+          void runAutoArchiveNow(false);
+          break;
+        }
+      }
+    }
     // One chat batch: the open chat rebuilds its message list once, not per event.
+    // While the lazy Chat chunk is still loading, preserve events in arrival order
+    // per active chat key so nothing is dropped before mount.
     if (chatEvents.length) {
-      chat?.receiveBatch(chatEvents);
-      splitChat?.receiveBatch(chatEvents);
+      // During a switch, bind:this can still reference the outgoing pane.
+      // Hold arrivals for the selected key until its own instance is mounted.
+      if (mainChatKey && chat?.mountedPaneKey === mainChatKey) {
+        chat.receiveBatch(chatEvents);
+      } else if (mainChatKey && active) {
+        pendingChatEvents = queueChatEvents(
+          pendingChatEvents, mainChatKey, active.id, forumTopic?.id ?? null, chatEvents,
+        );
+      }
+      if (splitVisible && splitChatKey && splitChat?.mountedPaneKey === splitChatKey) {
+        splitChat.receiveBatch(chatEvents);
+      } else if (splitChatKey && splitDialog) {
+        pendingSplitChatEvents = queueChatEvents(
+          pendingSplitChatEvents, splitChatKey, splitDialog.id, null, chatEvents,
+        );
+      }
+    }
+  }
+
+  // Keep only the latest preview lookup for each peer in this account visit.
+  const previewRequests = new Map<number, RemovedPreview>();
+
+  async function restoreDeletedPreviews(removed: Map<number, RemovedPreview>) {
+    const job = startAccountJob(activeSlot);
+    const peerIds = [...removed.keys()];
+    for (const [id, request] of removed) previewRequests.set(id, request);
+    try {
+      for (let i = 0; i < peerIds.length; i += 500) {
+        const ids = peerIds.slice(i, i + 500);
+        const rows = await api.cachedDialogsById(ids, job.slot);
+        if (destroyed || !accountJobIsCurrent(job)) return;
+        const changes = new DialogUpdates(dialogs);
+        for (const row of rows) {
+          const deleted = removed.get(row.id);
+          if (!deleted || previewRequests.get(row.id) !== deleted || deleted.invalidated || row.lastId === deleted.lastId ||
+              outboxMutations.isDeleted(row.id, row.lastId)) continue;
+          const current = changes.get(row.id);
+          if (current?.lastId !== 0) continue;
+          // Deletion can reduce the badge, but must not undo a live read receipt.
+          const unread = current.unread === deleted.unread ? Math.min(current.unread, row.unread) : current.unread;
+          if (row.lastId <= 0) {
+            changes.patch(row.id, { unread });
+            continue;
+          }
+          changes.patch(row.id, {
+            lastId: row.lastId, lastDate: row.lastDate, lastText: row.lastText, unread,
+            lastOutgoing: row.lastOutgoing, lastSenderId: row.lastSenderId,
+            lastReplySenderId: row.lastReplySenderId,
+          });
+        }
+        const restored = changes.rows();
+        if (restored !== dialogs) {
+          // A predecessor may be much older than the deleted head. Reorder
+          // a separate copy. Retries still query the indexed original order.
+          dialogs = restored.slice().sort((a, b) => a.pinned || b.pinned
+            ? Number(b.pinned) - Number(a.pinned) : b.lastDate - a.lastDate);
+        }
+        // Coalesce any deletions that arrived during this lookup. A fresh
+        // request reads the committed predecessor even after a large burst.
+        const retry = new Map<number, RemovedPreview>();
+        for (const id of ids) {
+          const request = removed.get(id)!;
+          if (previewRequests.get(id) !== request) continue;
+          previewRequests.delete(id);
+          if (request.invalidated && changes.get(id)?.lastId === 0) {
+            retry.set(id, { lastId: request.lastId, unread: request.unread });
+          }
+        }
+        if (retry.size) void restoreDeletedPreviews(retry);
+      }
+    } catch {
+      // An ordinary refresh can fill the gap. Never restore deleted text on error.
+    } finally {
+      for (const [id, request] of removed) if (previewRequests.get(id) === request) previewRequests.delete(id);
     }
   }
 
   function handleEvent(
     event: UiEvent,
-    readList: () => Dialog[],
-    ensureList: () => Dialog[],
+    batch: DialogUpdates,
     chatEvents: UiEvent[],
     hiddenByModeration: boolean,
+    removed: Map<number, RemovedPreview>,
+    visibility: BatchVisibility,
   ) {
     if (event.type === "connection") {
       online = event.online;
@@ -3516,62 +4584,96 @@
         loadPage(true);
         if (privacy?.hideBlockedMessages) void refreshBlockedPeers(activeSlot);
       }
+    } else if (event.type === "outgoingQueue") {
+      for (const row of event.messages) showLatestIn(batch, row);
+      chatEvents.push(event);
     } else if (event.type === "resyncRequired") {
       // Server reported DifferenceTooLong (#013): reload dialogs and open chat head.
       loadPage(true);
       void loadFolders(me.id, activeSlot);
       chatEvents.push(event);
+    } else if (event.type === "deleted") {
+      floatingRound.handleDeletedMessages(activeSlot, event.peerId, event.ids);
+      if (event.ids.length) {
+        for (const changes of dialogPages) changes.remove(event.peerId, event.ids);
+        const ids = new Set(event.ids);
+        const clearHead = (row: Dialog) => {
+          if (row.lastId > 0 && ids.has(row.lastId)) {
+            removed.set(row.id, { lastId: row.lastId, unread: row.unread });
+            batch.patch(row.id, emptyPreview);
+          } else if (row.lastId === 0) {
+            const request = previewRequests.get(row.id);
+            if (request) request.invalidated = true;
+          }
+        };
+        if (event.peerId === null) {
+          for (const row of batch.rows()) if (!hasOwnMessageIds(row.id)) clearHead(row);
+        } else {
+          const row = batch.get(event.peerId);
+          if (row) clearHead(row);
+        }
+      }
+      chatEvents.push(event);
+    } else if (event.type === "edited") {
+      const row = event.message;
+      const dialog = batch.get(row.peerId);
+      if (dialog && dialog.lastId === row.id && !row.deleted && !outboxMutations.isDeleted(row.peerId, row.id)) {
+        const lastText = previewTextOf(row);
+        if (dialog.lastText !== lastText) batch.patch(row.peerId, { lastText });
+      }
+      chatEvents.push(event);
     } else if (event.type === "unreadMark") {
-      const dialog = readList().find((d) => d.id === event.peerId);
+      const dialog = batch.get(event.peerId);
       if (dialog && Boolean(dialog.unreadMark) !== event.unreadMark) {
-        listDirty = patchIn(ensureList(), event.peerId, { unreadMark: event.unreadMark }) || listDirty;
+        batch.patch(event.peerId, { unreadMark: event.unreadMark });
       }
     } else if (event.type === "dialogArchived") {
-      const dialog = readList().find((d) => d.id === event.peerId);
-      if (dialog && dialog.archived !== event.archived) {
-        listDirty = patchIn(ensureList(), event.peerId, { archived: event.archived }) || listDirty;
+      const dialog = batch.get(event.peerId);
+      if (dialog) {
+        pendingDialogFlags.delete(event.peerId);
+        if (dialog.archived !== event.archived) {
+          batch.patch(event.peerId, { archived: event.archived });
+        }
+      } else {
+        const prevFlags = pendingDialogFlags.get(event.peerId);
+        pendingDialogFlags.set(event.peerId, { ...prevFlags, archived: event.archived });
       }
       patchStoryMeta(event.peerId, { archived: event.archived });
     } else if (event.type === "dialogMuted") {
-      const dialog = readList().find((d) => d.id === event.peerId);
-      if (dialog && dialog.muted !== event.muted) {
-        listDirty = patchIn(ensureList(), event.peerId, { muted: event.muted }) || listDirty;
+      const dialog = batch.get(event.peerId);
+      if (dialog) {
+        pendingDialogFlags.delete(event.peerId);
+        if (dialog.muted !== event.muted) {
+          batch.patch(event.peerId, { muted: event.muted });
+        }
+      } else {
+        const prevFlags = pendingDialogFlags.get(event.peerId);
+        pendingDialogFlags.set(event.peerId, { ...prevFlags, muted: event.muted });
       }
       patchStoryMeta(event.peerId, { muted: event.muted });
     } else if (event.type === "foldersChanged") {
       void loadFolders(me.id, activeSlot);
-    } else if (event.type === "draft") {
-      const key = forumDraftKey(activeSlot, event.peerId, event.topicId ?? null);
-      // Cancel any pending debounced upload so an older local timer cannot overwrite the server draft.
-      cancelCloudDraftTimer(key);
-      const isCurrentlyEditing = active?.id === event.peerId && (forumTopic?.id ?? null) === (event.topicId ?? null);
-      const trimmed = event.text.trim() ? event.text : "";
-      if (!isCurrentlyEditing) {
-        const { [key]: _, ...rest } = drafts;
-        drafts = trimmed ? { ...rest, [key]: trimmed } : rest;
-        try {
-          localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
-        } catch {
-          /* ignore quota */
-        }
-      }
     } else if (event.type === "readOutbox") {
-      const dialog = readList().find((d) => d.id === event.peerId);
+      const dialog = batch.get(event.peerId);
       if (dialog && event.maxId > dialog.readOutbox) {
-        listDirty = patchIn(ensureList(), event.peerId, { readOutbox: event.maxId }) || listDirty;
+        batch.patch(event.peerId, { readOutbox: event.maxId });
       }
       // Forward both sources to Chat. A dialog opened from search can be a
       // stub outside this list, and Chat uses the source for its read time.
       chatEvents.push(event);
     } else if (event.type === "readInbox") {
       // Read on another device: the badge drops to the server's remaining count.
-      const dialog = readList().find((d) => d.id === event.peerId);
-      if (dialog && (dialog.unread !== event.stillUnread || (event.stillUnread === 0 && dialog.unreadMark))) {
-        listDirty =
-          patchIn(ensureList(), event.peerId, {
-            unread: event.stillUnread,
-            ...(event.stillUnread === 0 ? { unreadMark: false } : {}),
-          }) || listDirty;
+      const dialog = batch.get(event.peerId);
+      for (const changes of dialogPages) changes.readInbox(event.peerId, event.stillUnread);
+      pendingInboxReads.delete(event.peerId);
+      if (!dialog) {
+        pendingInboxReads.set(event.peerId, event.stillUnread);
+        if (pendingInboxReads.size > 2000) pendingInboxReads.delete(pendingInboxReads.keys().next().value!);
+      } else if (dialog.unread !== event.stillUnread || (event.stillUnread === 0 && dialog.unreadMark)) {
+        batch.patch(event.peerId, {
+          unread: event.stillUnread,
+          ...(event.stillUnread === 0 ? { unreadMark: false } : {}),
+        });
       }
       // Same for the open chat's "new messages below" counter.
       chatEvents.push(event);
@@ -3581,7 +4683,7 @@
         if (event.action === "cancel") {
           retractLookerEvent(activeSlot, event.userId, event.peerId);
         } else {
-          const chatRow = readList().find((d) => d.id === event.peerId);
+          const chatRow = batch.get(event.peerId);
           if (chatRow && chatRow.kind !== "user") {
             recordLookerEvent(activeSlot, event.userId, {
               peerId: event.peerId,
@@ -3593,7 +4695,7 @@
         }
       }
     } else if (event.type === "presence") {
-      const dialog = readList().find((d) => d.id === event.peerId);
+      const dialog = batch.get(event.peerId);
       if (dialog) {
         const cur = dialog.presence;
         const next = event.presence;
@@ -3601,13 +4703,13 @@
           cur === next ||
           (cur !== null && next !== null && cur.kind === next.kind && cur.at === next.at);
         if (!same) {
-          listDirty = patchIn(ensureList(), event.peerId, { presence: next }) || listDirty;
+          batch.patch(event.peerId, { presence: next });
         }
       }
     } else if (event.type === "dialogPinned") {
-      const target = readList().find((d) => d.id === event.peerId);
+      const target = batch.get(event.peerId);
       if (target) {
-        const next = ensureList();
+        const next = batch.rows();
         const nextServerOrder = event.pinned
           ? next.reduce((min, d) => (d.serverPinned ? Math.min(min, d.serverPinOrder ?? 1) : min), 1) - 1
           : 0;
@@ -3621,11 +4723,10 @@
         const sorted = nextEffPinned
           ? pinOrder([updated, ...next.filter((d) => d.id !== event.peerId)])
           : insertUnpinnedByDate(next, updated);
-        next.splice(0, next.length, ...sorted);
-        listDirty = true;
+        batch.replace(sorted);
       }
     } else if (event.type === "pinnedDialogs") {
-      const next = ensureList();
+      const next = batch.rows();
       const orderMap = new Map(event.order.map((id, i) => [id, i + 1]));
       const updated = next.map((d) => {
         if (d.archived) return d;
@@ -3642,12 +4743,13 @@
         return { ...d, serverPinned, serverPinOrder, pinned };
       });
       const sorted = pinOrder(updated);
-      next.splice(0, next.length, ...sorted);
-      listDirty = true;
+      batch.replace(sorted);
     } else {
       if (event.type === "message") {
-        showLatestIn(readList, ensureList, event.message, event);
-        if (!event.message.outgoing && !hiddenByModeration) {
+        const viewingThisMessage = !event.message.outgoing &&
+          viewingLatest(event.message.peerId, event.topicId ?? null, visibility);
+        const firstDelivery = showLatestIn(batch, event.message, event, event.message.outgoing || viewingThisMessage);
+        if (firstDelivery && !event.message.outgoing && !hiddenByModeration) {
           if (event.topicId === undefined) ontyping(event.message.peerId, 0, "cancel");
           ontyping(event.message.peerId, 0, "cancel", event.topicId ?? GENERAL_TOPIC_ID);
           const senderId = event.message.senderId ?? 0;
@@ -3657,7 +4759,7 @@
             senderId !== me.id &&
             event.message.peerId !== senderId
           ) {
-            const chatRow = readList().find((d) => d.id === event.message.peerId);
+            const chatRow = batch.get(event.message.peerId);
             const title = chatRow ? dialogTitle(chatRow) : sanitizeDisplayLabel(event.peer.title);
             if (title) {
               recordLookerEvent(activeSlot, senderId, {
@@ -3666,12 +4768,6 @@
                 action: "message",
                 at: event.message.date * 1000,
               });
-            }
-          }
-          if (prefs.autoArchiveEnabled && Date.now() >= (autoArchiveFloodUntilBySlot.get(activeSlot) ?? 0)) {
-            const candidate = readList().find((d) => d.id === event.message.peerId);
-            if (candidate && evaluateAutoArchive([candidate], prefs).length > 0) {
-              void runAutoArchiveNow(false);
             }
           }
           if (
@@ -3700,21 +4796,17 @@
                 });
             }
           }
-          const viewingThisMessage =
-            document.hasFocus() &&
-            event.message.peerId === activeId &&
-            (forumTopicId === null || forumTopicId === (event.topicId ?? null));
-          if (!event.silent && !hiddenByModeration && prefs.customNotifySound !== "default" && prefs.customNotifySound !== "mute") {
+          if (!event.silent && !isStreamerActive() && prefs.customNotifySound !== "default" && prefs.customNotifySound !== "mute") {
             const ageSec = Math.abs(Date.now() / 1000 - event.message.date);
             if (ageSec <= 120) {
-              const chatRow = readList().find((d) => d.id === event.message.peerId);
-              const isMuted = chatRow ? chatRow.muted : event.message.peerId < 0;
+              const chatRow = batch.get(event.message.peerId);
+              const isMuted = mutedForDelivery(chatRow, event);
               if (!isMuted && !viewingThisMessage) {
                 playCustomNotifySound(prefs.customNotifySound);
               }
             }
           }
-          if (!event.silent && !hiddenByModeration && prefs.keywordRadarEnabled && event.message.text) {
+          if (!event.silent && !isStreamerActive() && prefs.keywordRadarEnabled && event.message.text) {
             const compiled = getCompiledKeywordRadar(
               prefs.keywordRadarWords,
               prefs.keywordRadarAutoSelf ? me.name : "",
@@ -3722,18 +4814,17 @@
             );
             const matched = matchKeywordRadar(event.message.text, compiled);
             if (matched) {
-              const chatRow = readList().find((d) => d.id === event.message.peerId);
+              const chatRow = batch.get(event.message.peerId);
               const title = chatRow ? dialogTitle(chatRow) : sanitizeDisplayLabel(event.peer.title) || "Чат";
               if (!viewingThisMessage) {
-                const isMuted = chatRow ? chatRow.muted : event.message.peerId < 0;
-                const isSpoilerChat = Boolean(
-                  effectivePrivacy(privacy, activeSlot)?.spoilerChatIds?.includes(event.message.peerId),
-                );
+                const isMuted = mutedForDelivery(chatRow, event);
+                const isSpoilerChat = coveredPeers.has(event.message.peerId);
                 const baseTitle = isSpoilerChat ? `Радар · ${title}` : `Радар (${matched}) · ${title}`;
                 const baseBody = isSpoilerChat ? "Новое сообщение" : stripZalgo(event.message.text);
                 if (pluginEngine.hasNotificationHooks) {
                   const eventSlot = activeSlot;
                   const eventPeerId = event.message.peerId;
+                  const notifJob = startAccountJob(eventSlot);
                   void pluginEngine
                     .runNotification({
                       peerId: eventPeerId,
@@ -3743,38 +4834,39 @@
                       slot: eventSlot,
                     })
                     .then((res) => {
-                      if (destroyed || activeSlot !== eventSlot || res.suppress) return;
-                      if (eventPeerId === activeId && document.hasFocus()) return;
+                      if (destroyed || activeSlot !== eventSlot || !accountJobIsCurrent(notifJob) || res.suppress) return;
+                      if (isStreamerActive() || viewingLatest(eventPeerId, event.topicId ?? null)) return;
                       // Re-check spoiler-chat status right before notifying in case the user marked it while hooks ran.
                       const spoilerNow =
                         isSpoilerChat ||
-                        Boolean(effectivePrivacy(privacy, eventSlot)?.spoilerChatIds?.includes(eventPeerId));
+                        coveredPeers.has(eventPeerId);
                       const maskedTitle = `Радар · ${title}`;
                       const maskedBody = "Новое сообщение";
                       const finalTitle = spoilerNow ? maskedTitle : (res.title ?? baseTitle);
                       const finalBody = spoilerNow ? maskedBody : (res.body ?? baseBody);
                       showToast(finalTitle, "ok", 3500);
                       if (isMuted && prefs.keywordRadarBreakMute) {
-                        void api.showLocalNotification(finalTitle, finalBody);
+                        void api.showLocalNotification(finalTitle, finalBody, eventSlot, eventPeerId);
                       }
                     })
                     .catch(() => {
-                      if (!destroyed && activeSlot === eventSlot) {
+                      if (!destroyed && activeSlot === eventSlot && accountJobIsCurrent(notifJob) &&
+                          !isStreamerActive() && !viewingLatest(eventPeerId, event.topicId ?? null)) {
                         const spoilerNow =
                           isSpoilerChat ||
-                          Boolean(effectivePrivacy(privacy, eventSlot)?.spoilerChatIds?.includes(eventPeerId));
+                          coveredPeers.has(eventPeerId);
                         const finalTitle = spoilerNow ? `Радар · ${title}` : baseTitle;
                         const finalBody = spoilerNow ? "Новое сообщение" : baseBody;
                         showToast(finalTitle, "ok", 3500);
                         if (isMuted && prefs.keywordRadarBreakMute) {
-                          void api.showLocalNotification(finalTitle, finalBody);
+                          void api.showLocalNotification(finalTitle, finalBody, eventSlot, eventPeerId);
                         }
                       }
                     });
                 } else {
                   showToast(baseTitle, "ok", 3500);
                   if (isMuted && prefs.keywordRadarBreakMute) {
-                    void api.showLocalNotification(baseTitle, baseBody);
+                    void api.showLocalNotification(baseTitle, baseBody, activeSlot, event.message.peerId);
                   }
                 }
               }
@@ -3805,7 +4897,9 @@
     confirmLogout = null;
     const ret = overlayInvoker;
     overlayInvoker = null;
-    if (ret?.isConnected) void tick().then(() => ret.focus());
+    if (ret?.isConnected) void tick().then(() => {
+      if (!destroyed && ret.isConnected && !drawer && !modalOpen()) ret.focus({ preventScroll: true });
+    });
   }
 
   function stepDialog(delta: -1 | 1) {
@@ -3870,6 +4964,7 @@
       }
       return;
     }
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (hiddenUnlockOpen) {
       if (event.key === "Escape" && !event.repeat) {
         event.preventDefault();
@@ -3911,6 +5006,37 @@
     }
     // PluginDlpModal owns Escape and navigation shortcuts while a DLP prompt is active.
     if (activeDlpPrompt) return;
+    if (editorCovered && !overlayAboveDrawerOpen(maskedPanel)) {
+      if (event.key === "Tab") trapFocusInContainer(event, maskedPanel);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        maskedPanel?.focus({ preventScroll: true });
+      }
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (
+      quickSwitcherOpen &&
+      !QuickSwitcherModalLazy.current &&
+      quickSwitcherFallbackEl &&
+      !overlayAboveDrawerOpen(quickSwitcherFallbackEl)
+    ) {
+      if (event.key === "Tab") {
+        trapFocusInContainer(event, quickSwitcherFallbackEl);
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (event.key === "Escape" && !event.repeat) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeQuickSwitcherFallback();
+        return;
+      }
+    }
+    if (drawer && navigateDrawer(event)) {
+      event.stopImmediatePropagation();
+      return;
+    }
     // Ctrl+/ or Ctrl+Shift+K (Cmd on macOS): toggle Quick Switcher spotlight.
     // Never bind plain Ctrl+K without Shift — Chat.svelte owns Ctrl+K for Insert Link.
     if (
@@ -3926,11 +5052,12 @@
       event.preventDefault();
       event.stopImmediatePropagation();
       if (quickSwitcherOpen) {
-        quickSwitcherOpen = false;
+        if (QuickSwitcherModalLazy.current) quickSwitcherOpen = false;
+        else closeQuickSwitcherFallback();
       } else {
         drawer = false;
         overlayInvoker = null;
-        quickSwitcherOpen = true;
+        openQuickSwitcher();
       }
       return;
     }
@@ -3975,7 +5102,7 @@
     }
     if (event.key !== "Escape" || event.repeat) return;
     if (
-      quickSwitcherOpen ||
+      (quickSwitcherOpen && QuickSwitcherModalLazy.current) ||
       contactsOpen ||
       groupMentionsOpen ||
       cleanerOpen ||
@@ -3995,6 +5122,9 @@
     if (overlayAboveDrawerOpen()) {
       return;
     }
+    // Settings consumes the key inside search, nested questions and descriptions.
+    // Keep a way out while the lazy component is still loading.
+    if ((settings || saver) && SettingsModalLazy.current) return;
     if (drawer || settings || saver) {
       // stopImmediate (not stopPropagation): other window-capture listeners
       // would otherwise peel a second layer with the same key.
@@ -4002,11 +5132,12 @@
       closeOverlays();
       return;
     }
+    if (dialogList?.handleEscape?.(event)) return;
     if (layerOpen()) return;
     if (infoId !== null) {
       // A docked profile is closed here; the overlay panel closes itself, so
       // in that case the key must keep propagating to its own handler.
-      if (wide) {
+      if (dockId !== null) {
         event.stopPropagation();
         infoId = null;
       }
@@ -4014,8 +5145,15 @@
     }
     // This handler consumes the key: no layer below may also react to it.
     event.stopPropagation();
+    if (splitVisible) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      splitPeerId = null;
+      return;
+    }
     const hadActive = activeId !== null;
-    activeId = null;
+    splitPeerId = null;
+    leavePrimaryChat();
     // Otherwise the chat's row keeps its keyboard-focus outline.
     if (hadActive && document.activeElement instanceof HTMLElement) document.activeElement.blur();
   }
@@ -4032,44 +5170,67 @@
     await logoutAccount(account);
   }
 
-  let switchingAccount = false;
+  let switchingAccount = $state(false);
+  let addingAccount = $state(false);
+  const chatObscured = $derived(isStreamerActive() || appLocked || securityCurtain || switchingAccount || drawer || settings || saver);
+
+  async function acceptAccountState(next: UiState, maskGen: number) {
+    // Adopting a temporary login can change its slot. An unfinished login
+    // has no active slot and must not start any account-scoped requests.
+    const nextSlot = next.stage === "ready" ? String(next.me.id) : "";
+    activateAccount(nextSlot);
+    if (nextSlot) activeSlot = nextSlot;
+    resetForAccountChange();
+    onstate(next);
+    await tick();
+    // App normally remounts Main. Only a surviving view needs to resume.
+    if (destroyed || maskGen !== securityMaskGen || next.stage !== "ready") return;
+    resumeAccountPlugins();
+    loadAccounts();
+    loadPage(true);
+    void loadFolders(next.me.id, activeSlot);
+    void refreshStories(activeSlot);
+  }
 
   /** Switching replaces every list and the profile, so the app starts over. */
   async function switchAccount(account: AccountInfo) {
     if (switchingAccount) return;
     if (account.slot === activeSlot) {
-      drawer = false;
+      if (drawer) closeOverlays();
       return;
     }
     switchingAccount = true;
     const previousSlot = activeSlot;
-    // Invalidate first, while the backend switch is still awaiting its lock or
+    // Immutable rows can be newer than the disk cache. Retain the reference
+    // only for rollback, never across a completed switch or security reset.
+    const previousDialogs = dialogs;
+    const previousStories = storiesGroups;
+    const maskGen = securityMaskGen;
+    // Preserve both composers before invalidating their account jobs. The
+    // destructive logout and wipe paths deliberately skip this flush.
+    chat?.flushDraft();
+    splitChat?.flushDraft();
+    // Invalidate while the backend switch is still awaiting its lock or
     // network state. Old confirmations cannot start under the new active slot,
     // and no old job may publish into the cleared list during the transition.
+    stopAccountPlugins();
     activateAccount("");
     resetForAccountChange();
     try {
       const next = await api.accountsSwitch(account.slot);
-      if (destroyed) return;
-      activateAccount(account.slot);
-      activeSlot = account.slot;
-      // Flush any live events from the old account that arrived while `accountsSwitch` was awaiting.
-      resetForAccountChange();
-      onstate(next);
-      await tick();
-      if (destroyed) return;
-      loadAccounts();
-      loadPage(true);
-      if (next.stage === "ready") {
-        void loadFolders(next.me.id, activeSlot);
-      }
+      if (destroyed || maskGen !== securityMaskGen) return;
+      await acceptAccountState(next, maskGen);
     } catch (err) {
-      if (destroyed) return;
-      activateAccount(previousSlot);
-      activeSlot = previousSlot;
-      resetForAccountChange();
-      loadPage(true);
-      void loadFolders(me.id, activeSlot);
+      if (destroyed || maskGen !== securityMaskGen) return;
+      if (activeSlot === previousSlot) {
+        activateAccount(previousSlot);
+        resetForAccountChange();
+        resumeAccountPlugins();
+        dialogs = previousDialogs;
+        storiesGroups = previousStories;
+        if (!previousStories.length) void refreshStories(previousSlot);
+        void startDialogs();
+      }
       showToast(describeError(err), "error");
     } finally {
       switchingAccount = false;
@@ -4077,17 +5238,39 @@
   }
 
   async function addAccount() {
+    if (switchingAccount) return;
+    switchingAccount = addingAccount = true;
+    const maskGen = securityMaskGen;
+    const job = startAccountJob(activeSlot);
     try {
-      // The state turns "needPhone"; App swaps this view for the login flow,
-      // which offers «Отменить» because other accounts already exist.
-      onstate(await api.accountsAdd());
+      chat?.flushDraft();
+      splitChat?.flushDraft();
+      stopAccountPlugins();
+      const next = await api.accountsAdd();
+      if (destroyed || maskGen !== securityMaskGen || !accountJobIsCurrent(job)) return;
+      if (next.stage === "ready" && String(next.me.id) === activeSlot) {
+        onstate(next);
+        resumeAccountPlugins();
+        loadAccounts();
+        return;
+      }
+      // Until the new login opens, the previous account remains usable.
+      // Capture edits made while waiting before invalidating its jobs.
+      chat?.flushDraft();
+      splitChat?.flushDraft();
+      await acceptAccountState(next, maskGen);
     } catch (err) {
+      if (destroyed || maskGen !== securityMaskGen || !accountJobIsCurrent(job)) return;
+      resumeAccountPlugins();
       showToast(describeError(err), "error");
+    } finally {
+      addingAccount = switchingAccount = false;
     }
   }
 
   /** Drawer logout asks first: the session and cache erase cannot be undone. */
   function askLogout(account: AccountInfo) {
+    if (switchingAccount) return;
     confirmLogout = account;
   }
 
@@ -4105,7 +5288,9 @@
     switchingAccount = true;
     const isActive = account.slot === activeSlot;
     if (isActive) {
+      stopAccountPlugins();
       activateAccount("");
+      invalidateDialogPages();
     }
     let backendCommitted = false;
     try {
@@ -4142,19 +5327,26 @@
         // already cleared by resetForAccountChange.
         if (next.stage === "ready") loadPage(true);
         if (next.stage === "ready") {
+          resumeAccountPlugins();
           void loadFolders(next.me.id, activeSlot);
+          void refreshStories(activeSlot);
         }
       } else {
         forgetMediaUrls(account.slot);
         if (roundPlayback.session?.slot === account.slot) {
-          roundPlayback.clearSession("switch");
-          void api.roundWindowClose().catch(() => {});
+          void floatingRound.closeFloatingSession("switch");
         }
       }
       if (!destroyed) loadAccounts();
     } catch (err) {
       if (!backendCommitted && isActive && !destroyed) {
         activateAccount(activeSlot);
+        resumeAccountPlugins();
+        chat?.resumeAfterFailedLogout();
+        splitChat?.resumeAfterFailedLogout();
+        if (!storiesGroups.length) void refreshStories(activeSlot);
+        void loadAccounts();
+        void startDialogs();
       }
       showToast(describeError(err), "error");
     } finally {
@@ -4170,25 +5362,38 @@
   start();
 </script>
 
-<svelte:window onkeydowncapture={onescape} onmouseup={onMouseHistoryNav} bind:innerWidth={winW} />
+{#snippet chatLoading()}
+  <div class="forum-discovery">
+    {#if ChatLazy.error}
+      <p role="alert">Не удалось загрузить чат</p>
+      <button type="button" onclick={() => void ChatLazy.load()}>Повторить</button>
+    {:else}
+      <p role="status">Загрузка чата…</p>
+    {/if}
+  </div>
+{/snippet}
+
+<svelte:window onkeydowncapture={onescape} onmouseup={onMouseHistoryNav} onresize={resizeWindow} />
 
 <div
   class="layout"
   class:floating
-  class:resizing
+  class:resizing={resizing || infoResizing || splitDragging}
+  class:split-visible={splitVisible}
   class:morphing
   class:compact-mode={compact}
   use:holdDescriptionScope
-  inert={appLocked || securityCurtain}
-  aria-hidden={appLocked || securityCurtain ? "true" : undefined}
+  inert={appLocked || securityCurtain || editorCovered || drawer}
+  aria-hidden={appLocked || securityCurtain || editorCovered || drawer ? "true" : undefined}
   style:--pill-dock-h={prefs.showPillStack && pillDockH > 0 ? `${pillDockH + 20}px` : "0px"}
-  style:grid-template-columns="{forumSidebarOpen && activeForum?.mode === 'ready' ? forumSidebarW : sidebarW}px 1fr{dockId !== null ? ` ${DOCK_W}px` : ''}"
+  style:grid-template-columns="{renderedSidebarW}px 1fr{dockId !== null ? ` ${effectiveDockW}px` : ''}"
 >
   <aside class="glass-panel-static">
     {#if active && activeForum?.mode === "ready" && forumSidebarOpen && ForumSidebarLazy.current}
       {@const ForumSidebar = ForumSidebarLazy.current}
       <ForumSidebar
         topics={activeForum.topics}
+        peerId={active.id}
         activeTopicId={forumTopicId}
         title={dialogTitle(active)}
         slot={activeSlot}
@@ -4203,14 +5408,17 @@
     {:else}
     {#key activeSlot}
     <DialogList
+      bind:this={dialogList}
       bind:showArchive
       bind:folderId
       bind:visibleDialogs
       {compact}
       {morphing}
       dialogs={displayDialogs}
+      summary={dialogSummary}
       {unlimitedPins}
       {activeId}
+      {locallyViewedByPeer}
       {now}
       {typing}
       drafts={listDrafts}
@@ -4256,10 +5464,13 @@
       {privacy}
       {securityStatus}
       onquickToggleGhost={() => void quickToggleGhostForActive()}
-      ontoggleSpoilerChat={(pid, en) => void handleToggleSpoilerChat(pid, en)}
+      {coveredPeers}
+      pendingSpoiler={(pid) => chatPreferences.pending("spoiler", activeSlot, pid)}
+      ontoggleSpoilerChat={(pid, en) => void chatPreferences.set("spoiler", activeSlot, pid, en)}
       onheaderHoldUnlock={() => void handleHeaderHoldUnlock()}
-      stories={normalizedStories}
+      stories={storiesGroups}
       onopenstory={(pid, scope = "main") => {
+        if (isStreamerActive()) return;
         activeStoryScope = scope;
         activeStoryPeerId = pid;
         void StoriesViewerModalLazy.load().then((mod) => {
@@ -4294,17 +5505,20 @@
   </aside>
   <section>
     {#if prefs.quickChatsBarEnabled && quickChatDialogs.length > 0}
-      <QuickChatsDock
-        dialogs={quickChatDialogs}
-        {activeId}
-        splitId={splitVisible ? splitDialog?.id ?? null : null}
-        slot={activeSlot}
-        showNames={prefs.quickChatsBarShowNames}
-        onopen={open}
-        onopensplit={openSplitChat}
-        onremove={removeQuickChat}
-        onreorder={reorderQuickChats}
-      />
+      {#key activeSlot}
+        <QuickChatsDock
+          dialogs={quickChatDialogs}
+          {activeId}
+          splitId={splitVisible ? splitDialog?.id ?? null : null}
+          slot={activeSlot}
+          showNames={prefs.quickChatsBarShowNames}
+          streamerMode={isStreamerActive()}
+          onopen={open}
+          onopensplit={openSplitChat}
+          onremove={removeQuickChat}
+          onreorder={reorderQuickChats}
+        />
+      {/key}
     {/if}
     <div class="stage-panes">
     <div class="primary-pane">
@@ -4312,25 +5526,32 @@
       {#if possibleForum !== null && (!activeForum || activeForum.mode === "loading" || activeForum.mode === "error")}
         <div class="forum-discovery">
           {#if activeForum?.mode === "error"}
-            <p role="alert">{activeForum.error}</p>
+            <p role="alert">{isStreamerActive() ? "Не удалось загрузить темы" : activeForum.error}</p>
             <button type="button" onclick={() => (forumRetry += 1)}>Повторить</button>
-            <button type="button" onclick={() => { if (activeForum) forum = { ...activeForum, mode: "ordinary" }; }}>Все сообщения</button>
+            <button type="button" onclick={openAllAfterForumError}>Все сообщения</button>
           {:else}
             <p role="status">Загрузка чата…</p>
           {/if}
         </div>
       {:else if activeForum?.mode === "ready" && forumTopicId !== null && !forumTopic}
         <div class="forum-discovery">
-          <p>Нет доступных тем</p>
+          <p role="status">{pendingForumJump !== null ? "Загрузка темы…" : "Нет доступных тем"}</p>
           <button type="button" onclick={() => (forumSidebarOpen = true)}>Темы форума</button>
         </div>
       {:else}
-      {#key `${activeSlot}:${active.id}:${forumTopic?.id ?? "all"}:${chatEpoch}`}
+      {#key mainChatKey}
         {@const mountedSlot = activeSlot}
         {@const mountedPeer = active.id}
         {@const mountedTopic = forumTopic?.id ?? null}
+        {#if ChatLazy.current}
+        {@const Chat = ChatLazy.current}
         <Chat
           bind:this={chat}
+          readBlocked={chatObscured || localChannelsOpen || channelFeedOpen || pendingForumJump !== null}
+          localChannel={!activeDialog}
+          savedLocalChannel={savedLocally(active)}
+          onlocalchannelchange={localChannelChanged}
+          paneKey={mainChatKey}
           dialog={forumTopic ? { ...active, readOutbox: forumTopic.readOutboxMaxId } : active}
           {forumTopic}
           onforum={activeForum?.mode === "ready" ? () => (forumSidebarOpen = !forumSidebarOpen) : undefined}
@@ -4338,7 +5559,7 @@
           onforumread={forumRead}
           slot={activeSlot}
           appSettings={privacy}
-          onsettingsUpdated={(next) => (privacy = next)}
+          {chatPreferences}
           selfName={me.name}
           selfUsername={me.username}
           {mentionLookup}
@@ -4349,6 +5570,7 @@
           {otherUnreadCount}
           onnextunread={openNextUnread}
           {onread}
+          onlocalview={markLocallyViewed}
           {onsent}
           oninfo={toggleInfo}
           onclean={() => {
@@ -4365,15 +5587,19 @@
             settings = true;
           }}
           onopenchat={openChat}
+          onopenprofile={openMessageProfile}
           initialDraft={drafts[forumDraftKey(activeSlot, active.id, forumTopic?.id ?? null)] ?? ""}
-          {jumpTo}
-          onjumped={() => (jumpTo = null)}
+          jumpTo={jumpForPane(jumpTo, mountedSlot, mountedPeer, mountedTopic)}
+          onjumped={(finished) => { if (jumpTo === finished) jumpTo = null; }}
           ondraft={(text, update) =>
             // The immutable payload names the chat that produced the text.
-            // The mutable chatSlot/chatPeer already point at the NEXT chat
-            // when a fast switch flushes this one's draft on unmount.
-            saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? mountedTopic)}
+            // During unmount the selection may already point at another chat.
+            saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? mountedTopic, update)}
+          onacceptdraft={acceptClosedDraft}
         />
+        {:else}
+        {@render chatLoading()}
+        {/if}
       {/key}
       {/if}
     {:else}
@@ -4384,17 +5610,19 @@
       {/if}
       <div class="empty-stage">
         <div class="empty-card glass-panel-static">
-          <Logo size={48} />
-          <h2 class="empty-title streamer-mask">Привет, {sanitizeDisplayLabel(me.name)}</h2>
+          <div class="empty-mark" aria-hidden="true"><Logo size={58} /></div>
+          <h2 class="empty-title">{isStreamerActive() ? "Выберите чат" : `Привет, ${sanitizeDisplayLabel(me.name)}`}</h2>
           <div class="empty-actions">
             <button
               type="button"
-              class="empty-action"
+              class="empty-action primary"
+              aria-keyshortcuts="Control+/ Control+Shift+K"
               use:squish={{ dragPull: true, scale: 0.95 }}
-              onclick={() => (quickSwitcherOpen = true)}
+              onclick={openQuickSwitcher}
             >
-              <Icon name="command" size={16} />
-              <span>Быстрый переход (Ctrl+/)</span>
+              <Icon name="command" size={20} />
+              <span>Быстрый переход</span>
+              <kbd aria-hidden="true">Ctrl+/</kbd>
             </button>
             <button
               type="button"
@@ -4402,8 +5630,9 @@
               use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={openSaved}
             >
-              <Icon name="bookmark" size={16} />
+              <Icon name="bookmark" size={20} />
               <span>Избранное</span>
+              <Icon name="chevron-right" size={15} animate={false} />
             </button>
             <button
               type="button"
@@ -4412,34 +5641,20 @@
               use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={() => openOverlay("settings")}
             >
-              <Icon name="settings" size={16} />
+              <Icon name="settings" size={20} />
               <span>Настройки</span>
+              <Icon name="chevron-right" size={15} animate={false} />
             </button>
           </div>
         </div>
       </div>
-    {/if}
-    {#if infoId !== null && !wide && InfoPanelLazy.current}
-      {@const InfoPanel = InfoPanelLazy.current}
-      {@const targetInfoId = infoId}
-      <InfoPanel
-        peerId={targetInfoId}
-        slot={activeSlot}
-        {now}
-        profile={infoProfile}
-        onclose={() => (infoId = null)}
-        onmuted={(muted) => {
-          patch(targetInfoId, { muted });
-          patchStoryMeta(targetInfoId, { muted });
-        }}
-        onopenchat={openChat}
-      />
     {/if}
     </div>
     {#if splitVisible && splitDialog}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
       <div
         class="split-grip"
+        style:width={`${SPLIT_GRIP_W}px`}
         role="separator"
         aria-orientation="vertical"
         aria-label="Ширина второго чата"
@@ -4469,9 +5684,9 @@
       ></div>
       <div class="split-pane" style:width="{effectiveSplitW}px" data-testid="split-chat-pane">
         <div class="split-pane-bar">
-          <span class="split-pane-label streamer-mask">
+          <span class="split-pane-label">
             <Icon name="layers" size={13} />
-            <span>{sanitizeDisplayLabel(splitDialog.title)}</span>
+            <span>{isStreamerActive() ? screenLabel(splitDialog.id) : sanitizeDisplayLabel(splitDialog.title)}</span>
           </span>
           <div class="split-pane-actions">
             <button
@@ -4495,15 +5710,22 @@
           </div>
         </div>
         <div class="split-pane-body">
-          {#key `split:${activeSlot}:${splitDialog.id}:${chatEpoch}`}
+          {#key splitChatKey}
             {@const mountedSlot = activeSlot}
             {@const mountedPeer = splitDialog.id}
+            {#if ChatLazy.current}
+            {@const Chat = ChatLazy.current}
             <Chat
               bind:this={splitChat}
+              readBlocked={chatObscured || localChannelsOpen || channelFeedOpen || !splitVisible}
+              localChannel={!splitJoined}
+              savedLocalChannel={savedLocally(splitDialog)}
+              onlocalchannelchange={localChannelChanged}
+              paneKey={splitChatKey}
               dialog={splitDialog}
               slot={activeSlot}
               appSettings={privacy}
-              onsettingsUpdated={(next) => (privacy = next)}
+              {chatPreferences}
               selfName={me.name}
               selfUsername={me.username}
               {mentionLookup}
@@ -4512,6 +5734,7 @@
               {otherUnreadCount}
               onnextunread={openNextUnread}
               {onread}
+              onlocalview={markLocallyViewed}
               {onsent}
               oninfo={() => ((infoId = splitDialog.id), (infoProfile = false))}
               onclean={() => {
@@ -4528,39 +5751,110 @@
                 settings = true;
               }}
               onopenchat={openChat}
+              onopenprofile={openMessageProfile}
               initialDraft={drafts[forumDraftKey(activeSlot, splitDialog.id, null)] ?? ""}
               jumpTo={null}
               onjumped={() => {}}
               ondraft={(text, update) =>
-                saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? null)}
+                saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? null, update)}
+              onacceptdraft={acceptClosedDraft}
             />
+            {:else}
+            {@render chatLoading()}
+            {/if}
           {/key}
         </div>
       </div>
     {/if}
     </div>
   </section>
-  {#if dockId !== null && InfoPanelLazy.current}
+  {#key ownProfileOverlay}
+  {#if panelPeerId !== null && InfoPanelLazy.current}
     {@const InfoPanel = InfoPanelLazy.current}
-    {@const targetDockId = dockId}
-    <div class="dock glass-panel-static">
-      {#key dockId}
+    {@const targetInfoId = panelPeerId}
+    <div bind:this={infoLayer} class:dock={dockId !== null} class:glass-panel-static={dockId !== null} class:resizing={infoResizing}
+      class:profile-layer={dockId === null}
+      style:inset-inline-end={dockId === null && splitVisible ? `${effectiveSplitW + SPLIT_GRIP_W}px` : undefined}>
+      {#if dockId !== null}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div
+          class="dock-grip"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Ширина панели информации"
+          title="Потяните, чтобы изменить ширину (двойной клик — сбросить)"
+          aria-valuenow={effectiveDockW}
+          aria-valuemin={INFO_MIN_W}
+          aria-valuemax={maxDockW}
+          tabindex="0"
+          onpointerdown={dockDragStart}
+          onpointermove={dockDragMove}
+          onpointerup={dockDragEnd}
+          onpointercancel={dockDragEnd}
+          ondblclick={() => {
+            infoHorizontal = false;
+            persistInfoWidth(DOCK_W);
+            try {
+              localStorage.setItem(INFO_HORIZ_KEY, "0");
+            } catch {
+              // ignore
+            }
+          }}
+          onkeydown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              const next = Math.min(maxDockW, effectiveDockW + 24);
+              persistInfoWidth(next);
+              infoHorizontal = next >= 480;
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              const next = Math.max(INFO_MIN_W, effectiveDockW - 24);
+              persistInfoWidth(next);
+              infoHorizontal = next >= 480;
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              persistInfoWidth(INFO_MIN_W);
+              infoHorizontal = false;
+            } else if (e.key === "End") {
+              e.preventDefault();
+              persistInfoWidth(maxDockW);
+              infoHorizontal = maxDockW >= 480;
+            } else {
+              return;
+            }
+            try {
+              localStorage.setItem(INFO_HORIZ_KEY, infoHorizontal ? "1" : "0");
+            } catch {
+              // ignore
+            }
+          }}
+        ></div>
+      {/if}
+      {#key `${activeSlot}:${targetInfoId}`}
         <InfoPanel
-          peerId={targetDockId}
+          bind:this={infoPanel}
+          peerId={targetInfoId}
+          summary={activeDialog?.id === targetInfoId ? activeDialog : findDialog(dialogs, targetInfoId)}
           slot={activeSlot}
+          {privacy}
           {now}
           profile={infoId !== null && infoProfile}
-          docked
-          onclose={closeDock}
-          onmuted={(muted) => {
-            patch(targetDockId, { muted });
-            patchStoryMeta(targetDockId, { muted });
+          docked={dockId !== null}
+          horizontal={infoHorizontal || panelWidth >= 480}
+          {panelWidth}
+          ontogglehorizontal={toggleInfoHorizontal}
+          onresizewidth={resizeInfoOverlay}
+          onclose={closeInfoPanel}
+          onpeermuted={(id, muted) => {
+            patch(id, { muted });
+            patchStoryMeta(id, { muted });
           }}
           onopenchat={openChat}
         />
       {/key}
     </div>
   {/if}
+  {/key}
 </div>
 
 <div
@@ -4606,7 +5900,26 @@
 <Toast />
 <CurrencyPopover />
 
-{#if isStreamerActive()}
+{#if editorCovered}
+  <div
+    class="masked-modal modal"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="masked-title"
+    aria-describedby="masked-hint"
+    tabindex="-1"
+    bind:this={maskedPanel}
+  >
+    <div class="masked-card glass-panel-static">
+      <Icon name="eye-off" size={32} />
+      <h2 id="masked-title">Окно скрыто</h2>
+      <p id="masked-hint">Вернуться к окну можно кнопкой ниже или сочетанием Ctrl+Shift+P.</p>
+      <button type="button" disabled={pendingStreamerMode === false} onclick={() => toggleStreamerMode(false)} use:squish>
+        Выключить режим стримера
+      </button>
+    </div>
+  </div>
+{:else if isStreamerActive()}
   <button
     type="button"
     class="streamer-pill glass-surface"
@@ -4620,10 +5933,12 @@
   </button>
 {/if}
 
-{#if activeStoryPeerId !== null && StoriesViewerModalLazy.current}
+{#if !isStreamerActive() && activeStoryPeerId !== null && StoriesViewerModalLazy.current}
   {@const StoriesViewerModal = StoriesViewerModalLazy.current}
+  {@const resolveViewerStories = prepareStories(storiesGroups, now)}
+  {@const viewerStories = resolveViewerStories(dialogs)}
   <StoriesViewerModal
-    groups={viewerStoryGroups}
+    groups={visibleStoryGroups(viewerStories, activeStoryScope === "archive")}
     initialPeerId={activeStoryPeerId}
     slot={activeSlot}
     ghostStories={privacy?.ghostStories ?? false}
@@ -4653,366 +5968,379 @@
 {/if}
 
 {#if prefs.showPillStack}
-  <div class="pill-stack-dock" bind:clientHeight={pillDockH}>
+  <div
+    class="pill-stack-dock"
+    bind:clientHeight={pillDockH}
+    inert={drawer}
+    aria-hidden={drawer ? "true" : undefined}
+  >
     <PillStack {privacy} slot={activeSlot} onopenplugins={() => (pluginsOpen = true)} />
   </div>
 {/if}
 
 {#if drawer}
-  <div class="backdrop" onclick={closeOverlays} role="presentation"></div>
-  <nav class="drawer glass-panel-static" aria-label="Меню">
-    <div class="profile-head">
-      <div class="profile streamer-mask">
-        <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={52} slot={activeSlot} />
-        <div class="drawer-name-row">
-          <span class="name">{sanitizeDisplayLabel(me.name)}</span>
-          {#if Number.isSafeInteger(me.id) && me.id > 0}
-            <button
-              type="button"
-              class="drawer-id-pill"
-              title="Нажмите, чтобы скопировать ID"
-              aria-label={`Скопировать ID ${me.id}`}
-              onclick={(e) => void copyDrawerId(e)}
-            >{me.id}</button>
-          {/if}
-          {#if me.username}
-            <button
-              type="button"
-              class="drawer-id-pill"
-              title="QR-код профиля"
-              aria-label="QR-код профиля"
-              onclick={() => {
-                ownQrOpen = true;
-                void QrProfileModalLazy.load().then((mod) => {
-                  if (!mod && ownQrOpen) {
-                    ownQrOpen = false;
-                    showToast("Не удалось загрузить QR-окно", "error");
-                  }
-                });
-              }}
-            >QR</button>
-          {/if}
-        </div>
-        {#if me.phone}
-          {@const drawerNeedsReveal = needsPhoneReveal(prefs.hidePhoneMode, drawerPhoneRevealed)}
+  {@const hideProfile = isStreamerActive()}
+  <div class="backdrop" onclick={closeOverlays} role="presentation"
+    transition:profileBackdropTransition use:watchSheetMotion
+    onintrostart={startSheetIntro} onoutrostart={startSheetOutro}></div>
+  <div class="drawer glass-panel-static glass-sheet" role="dialog" aria-modal="true" aria-label="Меню"
+    transition:accountMenuTransition use:watchSheetMotion
+    onintrostart={startSheetIntro} onoutrostart={startSheetOutro}>
+    <nav class="drawer-inner" aria-label="Меню" tabindex="-1" bind:this={drawerEl}>
+    <div class="drawer-body">
+      <div class="profile-head">
+        {#if hideProfile}
+          <span class="profile-avatar masked" aria-hidden="true"><Icon name="eye-off" size={23} /></span>
+          <span class="name">Профиль скрыт</span>
+        {:else}
+          {@const displayName = drawerDisplayName(me, "Мой профиль")}
           <button
             type="button"
-            class="drawer-phone-btn"
-            class:blurred={isPhoneBlurred(prefs.hidePhoneMode, drawerPhoneRevealed)}
-            title={drawerNeedsReveal ? "Нажмите, чтобы показать номер" : "Нажмите, чтобы скопировать номер"}
-            aria-label={drawerNeedsReveal ? "Показать номер телефона" : "Скопировать номер телефона"}
-            onclick={(e) => void copyDrawerPhone(e)}
-          >{formatMaskedPhone(me.phone, prefs.hidePhoneMode, drawerPhoneRevealed)}</button>
+            class="profile-avatar"
+            aria-label="Открыть мой профиль"
+            title="Открыть мой профиль"
+            onclick={openOwnProfileFromDrawer}
+          >
+            <Avatar peerId={me.id} photoId={me.photoId} title={displayName} size={50} slot={activeSlot} />
+          </button>
+          <span class="name" dir="auto">{displayName}</span>
+        {/if}
+        <div class="profile-actions">
+          <button
+            type="button"
+            class="theme-pill"
+            role="switch"
+            aria-checked={theme === "dark"}
+            aria-label="Ночной режим"
+            title={`Ночной режим · ${THEME_LABEL[theme]}`}
+            onclick={toggleTheme}
+          >
+            <ThemeGlyph {theme} size={18} />
+            <span class="theme-label">{THEME_LABEL[theme]}</span>
+          </button>
+          <button type="button" class="drawer-close" aria-label="Закрыть меню" title="Закрыть меню · Esc" onclick={closeOverlays}>
+            <Icon name="close" size={17} />
+          </button>
+        </div>
+        {#if !hideProfile}
+          <div class="profile-details">
+            {#if me.phone}
+              {@const drawerNeedsReveal = needsPhoneReveal(prefs.hidePhoneMode, drawerPhoneRevealed)}
+              <button
+                type="button"
+                class="drawer-phone-btn"
+                class:blurred={isPhoneBlurred(prefs.hidePhoneMode, drawerPhoneRevealed)}
+                title={drawerNeedsReveal ? "Нажмите, чтобы показать номер" : "Нажмите, чтобы скопировать номер"}
+                aria-label={drawerNeedsReveal ? "Показать номер телефона" : "Скопировать номер телефона"}
+                onclick={(e) => void copyDrawerPhone(e)}
+              >{formatMaskedPhone(me.phone, prefs.hidePhoneMode, drawerPhoneRevealed)}</button>
+            {/if}
+            {#if Number.isSafeInteger(me.id) && me.id > 0}
+              <button
+                type="button"
+                class="drawer-id-pill"
+                title="Нажмите, чтобы скопировать ID"
+                aria-label={`Скопировать ID ${me.id}`}
+                onclick={(e) => void copyDrawerId(e)}
+              >{me.id}</button>
+            {/if}
+            {#if me.username}
+              <button
+                type="button"
+                class="drawer-qr"
+                title="QR-код профиля"
+                aria-label="QR-код профиля"
+                onclick={() => {
+                  ownQrOpen = true;
+                  void QrProfileModalLazy.load().then((mod) => {
+                    if (!mod && ownQrOpen) {
+                      ownQrOpen = false;
+                      showToast("Не удалось загрузить QR-окно", "error");
+                    }
+                  });
+                }}
+              ><Icon name="qr-code" size={15} />QR</button>
+            {/if}
+          </div>
         {/if}
       </div>
-      <button
-        type="button"
-        class="theme-pill"
-        role="switch"
-        aria-checked={theme === "dark"}
-        aria-label="Ночной режим"
-        title="Ночной режим"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onclick={toggleTheme}
-      >
-        <ThemeGlyph {theme} />
-        <span class="theme-label">{THEME_LABEL[theme]}</span>
-      </button>
-    </div>
 
-    <div class="accounts" role="group" aria-label="Аккаунты">
-      <div class="accounts-list">
-        {#each accounts as account (account.slot)}
-          {@const accLabel = accountDisplayLabel(account)}
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            class="account"
-            class:active={account.slot === activeSlot}
-            class:offline={!account.online}
-            role="button"
-            tabindex="0"
-            title={accLabel}
-            use:squish={{ dragPull: true, scale: 0.96 }}
-            onclick={() => switchAccount(account)}
-            onkeydown={(event) => {
-              if (event.target instanceof Element && event.target.closest("button")) return;
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                switchAccount(account);
-              }
-            }}
-            oncontextmenu={(event) =>
-              openMenu(
-                event,
-                [
-                  {
-                    label: "Выйти из аккаунта",
-                    danger: true,
-                    action: () => askLogout(account),
-                  },
-                ],
-                null,
-                menuOwner,
-              )}
-          >
-            <Avatar peerId={account.userId} photoId={account.photoId} title={accLabel} size={32} slot={account.slot} />
-            {#if account.unread > 0}
-              <span class="account-unread">{account.unread > 999 ? "999+" : account.unread}</span>
-            {/if}
-            {#if account.slot === activeSlot}
-              <span class="account-dot" aria-label="Активный аккаунт"></span>
-            {/if}
-            <!-- Always reachable «Выйти» button alongside the context menu. -->
+      <div class="accounts" role="group" aria-label="Аккаунты" aria-busy={switchingAccount}>
+        <div class="accounts-bar">
+          {#if accounts.length}
             <button
               type="button"
-              class="account-leave"
-              aria-label="Выйти из аккаунта"
-              title={`Выйти из аккаунта: ${accLabel}`}
-              onpointerdown={(event) => event.stopPropagation()}
-              onclick={(event) => {
-                event.stopPropagation();
-                askLogout(account);
-              }}><Icon name="close" size={13} tone="solid" /></button
+              class="accounts-toggle"
+              aria-expanded={drawerAccountsOpen}
+              aria-controls={drawerAccountsOpen ? "drawer-accounts-list" : undefined}
+              onclick={() => setDrawerAccounts(!drawerAccountsOpen)}
             >
-            <span class="account-name streamer-mask">{accLabel}</span>
+              <span>Аккаунты</span>
+              {#if drawerAccountsUnread > 0 && !hideProfile}
+                <span class="account-unread" aria-label={`Непрочитанных в других аккаунтах: ${drawerAccountsUnread}`}>
+                  {drawerAccountsUnread > 999 ? "999+" : drawerAccountsUnread}
+                </span>
+              {:else if accounts.length > 1}
+                <span class="account-count">{accounts.length}</span>
+              {/if}
+              <span class="drawer-chevron" aria-hidden="true"><Icon name="chevron-down" size={14} /></span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="add-account"
+            disabled={switchingAccount}
+            aria-label="Добавить аккаунт"
+            title="Добавить аккаунт"
+            onclick={addAccount}
+          >
+            <Icon name={addingAccount ? "loading-ring" : "plus"} size={16} strokeWidth={2.1} />
+            <span>{accounts.length ? "Добавить" : "Добавить аккаунт"}</span>
+          </button>
+        </div>
+        {#if drawerAccountsOpen && accounts.length}
+          <div class="accounts-list" id="drawer-accounts-list">
+            {#each accounts as account, index (account.slot)}
+              {@const activeAccount = account.slot === activeSlot}
+              {@const fallback = `Аккаунт ${index + 1}`}
+              {@const accLabel = hideProfile ? fallback : drawerDisplayName(account, fallback)}
+              {@const accountTitle = activeAccount ? "Текущий аккаунт" : accLabel}
+              {@const unread = hideProfile ? 0 : activeAccount ? unreadTotal : account.unread}
+              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+              <div
+                class="account"
+                class:active={activeAccount}
+                class:offline={!activeAccount && !account.online}
+                role="group"
+                title={accLabel}
+                aria-label={accLabel}
+                oncontextmenu={(event) =>
+                  switchingAccount ? event.preventDefault() : openMenu(
+                    event,
+                    [
+                      {
+                        label: "Выйти из аккаунта",
+                        danger: true,
+                        action: () => askLogout(account),
+                      },
+                    ],
+                    null,
+                    menuOwner,
+                  )}
+              >
+                <button
+                  type="button"
+                  class="account-switch"
+                  aria-label={unread > 0 ? `${accountTitle}, непрочитанных ${unread}` : accountTitle}
+                  disabled={switchingAccount}
+                  aria-current={activeAccount ? "true" : undefined}
+                  onclick={() => switchAccount(account)}
+                >
+                  {#if activeAccount || hideProfile}
+                    <span class="account-placeholder" aria-hidden="true">
+                      <Icon name={activeAccount ? "check-circle" : "user"} size={18} />
+                    </span>
+                  {:else}
+                    <Avatar peerId={account.userId} photoId={account.photoId} title={accLabel} size={30} slot={account.slot} />
+                  {/if}
+                  <span id={`drawer-account-${index}`} class="account-name" dir="auto">{accountTitle}</span>
+                  {#if unread > 0}
+                    <span class="account-unread">{unread > 999 ? "999+" : unread}</span>
+                  {/if}
+                </button>
+                <button
+                  type="button"
+                  class="account-leave"
+                  disabled={switchingAccount}
+                  aria-label="Выйти из аккаунта"
+                  aria-describedby={`drawer-account-${index}`}
+                  title={`Выйти из аккаунта: ${accLabel}`}
+                  onpointerdown={(event) => event.stopPropagation()}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    askLogout(account);
+                  }}
+                ><Icon name="leave" size={16} tone="solid" /></button>
+              </div>
+            {/each}
           </div>
-        {/each}
-        <button
-          type="button"
-          class="add-account"
-          use:squish={{ dragPull: true, scale: 0.96 }}
-          aria-label="Добавить аккаунт"
-          title="Добавить аккаунт"
-          onclick={addAccount}
-        >
-          <span class="add-ico"><Icon name="plus" size={15} strokeWidth={2.1} /></span>
-          <span class="add-account-label">Добавить</span>
-        </button>
-      </div>
-    </div>
-
-    <div
-      class="drawer-nav"
-      role="group"
-      aria-label="Навигация"
-      bind:this={drawerNavEl}
-      onpointerleave={() => {
-        hoveredNavEl = null;
-        drawerNavSpring?.sync(null);
-      }}
-      onfocusout={(e) => {
-        const next = e.relatedTarget as Node | null;
-        if (!next || !drawerNavEl?.contains(next)) {
-          hoveredNavEl = null;
-          drawerNavSpring?.sync(null);
-        }
-      }}
-    >
-      <span
-        class="drawer-nav-pill"
-        class:visible={hoveredNavEl !== null}
-        bind:this={drawerNavPillEl}
-        aria-hidden="true"
-      ></span>
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={() => {
-          closeOverlays();
-          infoId = me.id;
-          infoProfile = true;
-        }}
-      >
-        <Icon name="user" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Мой профиль</span>
-      </button>
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={openSaved}
-      >
-        <Icon name="bookmark" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Избранное</span>
-      </button>
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={() => {
-          closeOverlays();
-          showArchive = true;
-        }}
-      >
-        <Icon name="archive" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Архив</span>
-      </button>
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={() => {
-          closeOverlays();
-          contactsOpen = true;
-        }}
-      >
-        <Icon name="users" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Контакты</span>
-      </button>
-      <button
-        type="button"
-        class="drawer-nav-item drawer-more-toggle"
-        aria-expanded={drawerMoreOpen}
-        aria-controls="drawer-more-group"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={(e) => {
-          drawerMoreOpen = !drawerMoreOpen;
-          hoverNavItem(e.currentTarget);
-        }}
-      >
-        <Icon name="more" size={18} strokeWidth={2.8} class="menu-ico" tone="solid" />
-        <span>Ещё</span>
-        {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
-          <span class="drawer-more-badge">{pluginEngine.activeCount}</span>
         {/if}
-        <span class="drawer-more-chevron" class:open={drawerMoreOpen} aria-hidden="true"></span>
-      </button>
-      {#if drawerMoreOpen}
-      <div id="drawer-more-group" class="drawer-more-group" role="group" aria-label="Дополнительные разделы">
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={() => {
-          drawer = false;
-          overlayInvoker = null;
-          folderManagerOpen = true;
-        }}
-      >
-        <Icon name="folder" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Папки</span>
-      </button>
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={() => {
-          closeOverlays();
-          channelFeedOpen = true;
-        }}
-      >
-        <Icon name="layers" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Лента каналов</span>
-      </button>
-      <button
-        type="button"
-        class="drawer-nav-item"
-        use:squish={{ dragPull: true, scale: 0.95 }}
-        onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-        onfocusin={(e) => hoverNavItem(e.currentTarget)}
-        onclick={() => {
-          closeOverlays();
-          pluginsOpen = true;
-        }}
-      >
-        <Icon name="puzzle" size={18} strokeWidth={1.8} class="menu-ico" />
-        <span>Плагины{#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode} ({pluginEngine.activeCount}){/if}</span>
-      </button>
-      {#if passcodeState.enabled}
+      </div>
+
+      <div class="drawer-nav" role="group" aria-label="Навигация" bind:this={drawerNavEl}>
+        <div class="drawer-shortcuts">
+          <button type="button" class="drawer-nav-item shortcut-profile" onclick={openOwnProfileFromDrawer}>
+            <Icon name="user" size={21} strokeWidth={1.8} class="menu-ico" />
+            <span>Мой профиль</span>
+          </button>
+          <button type="button" class="drawer-nav-item shortcut-bookmark" onclick={openSaved}>
+            <Icon name="bookmark" size={21} strokeWidth={1.8} class="menu-ico" />
+            <span>Избранное</span>
+          </button>
+        </div>
         <button
           type="button"
           class="drawer-nav-item"
-          use:squish={{ dragPull: true, scale: 0.95 }}
-          onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-          onfocusin={(e) => hoverNavItem(e.currentTarget)}
           onclick={() => {
             closeOverlays();
-            appLocked = true;
+            showArchive = true;
           }}
         >
-          <Icon name="shield" size={18} strokeWidth={1.8} class="menu-ico" />
-          <span>Заблокировать</span>
+          <Icon name="archive" size={20} strokeWidth={1.8} class="menu-ico" />
+          <span>Архив</span>
         </button>
-      {/if}
-      {#each pluginEngine.getMenuItems("drawer") as pItem (`${pItem.pluginId}:${pItem.id}`)}
         <button
           type="button"
           class="drawer-nav-item"
-          use:squish={{ dragPull: true, scale: 0.95 }}
-          onpointerenter={(e) => hoverNavItem(e.currentTarget)}
-          onfocusin={(e) => hoverNavItem(e.currentTarget)}
-          onclick={async () => {
-            const targetSlot = activeSlot;
+          onclick={() => {
             closeOverlays();
-            try {
-              const res = await pluginEngine.invokeMenuItem(pItem.pluginId, pItem.id, { slot: targetSlot });
-              if (destroyed || appLocked || activeSlot !== targetSlot) return;
-              let copied = true;
-              if (res?.copyText) {
-                try {
-                  await navigator.clipboard.writeText(res.copyText);
-                } catch {
-                  copied = false;
-                  showToast("Не удалось скопировать в буфер обмена", "error");
-                }
-              }
-              if (res?.toast && copied) showToast(res.toast);
-            } catch (err) {
-              if (!destroyed && !appLocked && activeSlot === targetSlot) {
-                showToast(describeError(err), "error");
-              }
-            }
+            contactsOpen = true;
           }}
         >
-          <Icon name="sparkle" size={18} strokeWidth={1.8} class="menu-ico" />
-          <span>{pItem.label}</span>
+          <Icon name="users" size={20} strokeWidth={1.8} class="menu-ico" />
+          <span>Контакты</span>
         </button>
-      {/each}
+        <button
+          type="button"
+          class="drawer-nav-item"
+          onclick={() => {
+            closeOverlays();
+            openQuickSwitcher();
+          }}
+        >
+          <Icon name="search" size={20} strokeWidth={1.8} class="menu-ico" />
+          <span>Быстрый переход</span>
+          <kbd aria-hidden="true">Ctrl+/</kbd>
+        </button>
+        <button
+          type="button"
+          class="drawer-nav-item drawer-more-toggle"
+          aria-expanded={drawerMoreOpen}
+          aria-controls={drawerMoreOpen ? "drawer-more-group" : undefined}
+          onclick={() => setDrawerMore(!drawerMoreOpen)}
+        >
+          <Icon name="more" size={20} strokeWidth={2.8} class="menu-ico" tone="solid" />
+          <span>Ещё</span>
+          {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
+            <span class="drawer-more-badge">{pluginEngine.activeCount}</span>
+          {/if}
+          <span class="drawer-chevron" aria-hidden="true"><Icon name="chevron-down" size={16} /></span>
+        </button>
+        {#if drawerMoreOpen}
+          <div id="drawer-more-group" class="drawer-more-group" role="group" aria-label="Дополнительные разделы">
+            <button
+              type="button"
+              class="drawer-nav-item"
+              onclick={() => {
+                drawer = false;
+                overlayInvoker = null;
+                folderManagerOpen = true;
+              }}
+            >
+              <Icon name="folder" size={19} strokeWidth={1.8} class="menu-ico" />
+              <span>Папки</span>
+            </button>
+            <button
+              type="button"
+              class="drawer-nav-item"
+              onclick={() => {
+                closeOverlays();
+                channelFeedOpen = true;
+              }}
+            >
+              <Icon name="layers" size={19} strokeWidth={1.8} class="menu-ico" />
+              <span>Лента каналов</span>
+            </button>
+            <button
+              type="button"
+              class="drawer-nav-item"
+              onclick={() => {
+                closeOverlays();
+                pluginsOpen = true;
+              }}
+            >
+              <Icon name="puzzle" size={19} strokeWidth={1.8} class="menu-ico" />
+              <span>Плагины{#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode} ({pluginEngine.activeCount}){/if}</span>
+            </button>
+            {#if passcodeState.enabled}
+              <button
+                type="button"
+                class="drawer-nav-item"
+                onclick={() => {
+                  closeOverlays();
+                  appLocked = true;
+                }}
+              >
+                <Icon name="shield" size={19} strokeWidth={1.8} class="menu-ico" />
+                <span>Заблокировать</span>
+              </button>
+            {/if}
+            {#each pluginEngine.getMenuItems("drawer") as pItem (`${pItem.pluginId}:${pItem.id}`)}
+              <button
+                type="button"
+                class="drawer-nav-item"
+                onclick={async () => {
+                  const job = startAccountJob(activeSlot);
+                  const current = () => !destroyed && !appLocked && activeSlot === job.slot && accountJobIsCurrent(job);
+                  closeOverlays();
+                  if (!current()) return;
+                  try {
+                    const res = await pluginEngine.invokeMenuItem(pItem.pluginId, pItem.id, { slot: job.slot, location: "drawer" });
+                    if (!current()) return;
+                    let copied = true;
+                    if (res?.copyText) {
+                      try {
+                        await navigator.clipboard.writeText(res.copyText);
+                      } catch {
+                        copied = false;
+                        if (current()) showToast("Не удалось скопировать в буфер обмена", "error");
+                      }
+                    }
+                    if (res?.toast && copied && current()) showToast(res.toast);
+                  } catch (err) {
+                    if (current()) {
+                      showToast(describeError(err), "error");
+                    }
+                  }
+                }}
+              >
+                <Icon name="sparkle" size={19} strokeWidth={1.8} class="menu-ico" />
+                <span>{pItem.label}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
-      {/if}
-    </div>
 
+      <div class="drawer-updater">
+        <SidebarUpdateCard
+          state={updater.state}
+          motion={prefs.highQuality && isProgressMotionAllowed()}
+          hasConsumedCompletion={(token) => updater.hasConsumedCompletion(token)}
+          onCompletionConsumed={(token) => updater.markCompletionConsumed(token)}
+          onDownload={() => void updater.startDownload(true)}
+          onCancel={() => void updater.cancelDownload()}
+          onPostpone={() => updater.postponeInstall()}
+          onSkip={() => updater.skipCurrentUpdate()}
+          onInstall={() => void updater.installNow()}
+          onRetry={() => void updater.retry()}
+          onOpenWhatsNew={(ver, notes) => {
+            whatsNewIsInstalled = false;
+            whatsNewRelease = buildPreviewChangelogEntry(ver, notes);
+          }}
+        />
+      </div>
+    </div>
     <div class="drawer-footer">
-      <SidebarUpdateCard
-        state={updater.state}
-        motion={prefs.highQuality && isProgressMotionAllowed()}
-        hasConsumedCompletion={(token) => updater.hasConsumedCompletion(token)}
-        onCompletionConsumed={(token) => updater.markCompletionConsumed(token)}
-        onDownload={() => void updater.startDownload(true)}
-        onCancel={() => void updater.cancelDownload()}
-        onSkip={() => updater.skipCurrentUpdate()}
-        onInstall={() => void updater.installNow()}
-        onRetry={() => void updater.retry()}
-        onOpenWhatsNew={(ver, notes) => {
-          whatsNewIsInstalled = false;
-          whatsNewRelease = buildPreviewChangelogEntry(ver, notes);
-        }}
-      />
       <div class="drawer-footer-actions">
         <button
           type="button"
           class="settings-btn"
-          use:squish={{ dragPull: true, scale: 0.95 }}
           onclick={() => {
             openOverlay("settings");
           }}
         >
-          <Icon name="settings" size={18} strokeWidth={1.8} class="menu-ico" />
+          <Icon name="settings" size={20} strokeWidth={1.8} class="menu-ico" />
           <span>Настройки</span>
         </button>
         <button
@@ -5020,12 +6348,11 @@
           class="saver-icon-btn"
           aria-label="Экономия памяти"
           title="Экономия памяти"
-          use:squish={{ dragPull: true, scale: 0.95 }}
           onclick={() => {
             openOverlay("saver");
           }}
         >
-          <Icon name="cpu" size={18} strokeWidth={1.8} class="menu-ico" />
+          <Icon name="cpu" size={20} strokeWidth={1.8} class="menu-ico" />
         </button>
       </div>
       <button
@@ -5049,9 +6376,10 @@
           }
         }}
         title="Что нового · удерживайте 3 сек или Shift+Enter для скрытых аккаунтов"
-      ><Logo size={18} /> project_alpha α {formatDisplayVersion(version)}</button>
+      ><Logo size={15} /> project_alpha α {formatDisplayVersion(version)}</button>
     </div>
-  </nav>
+    </nav>
+  </div>
 {/if}
 
 {#if contactsOpen && ContactsLazy.current}
@@ -5083,7 +6411,8 @@
     }}
     {privacy}
     {autostart}
-    {cacheBytes}
+    autostartBusy={autostartLoading || autostartSaving}
+    bind:cacheBytes
     {clearingMedia}
     {filterDate}
     {filterBusy}
@@ -5102,7 +6431,7 @@
     onpasscodeChanged={(next) => (passcodeState = next)}
     ontoggleAutostart={toggleAutostart}
     onclearMedia={clearMedia}
-    onrefreshFilter={refreshFilter}
+    onrefreshFilter={() => void refreshFilter()}
     onresetFilter={resetFilter}
     onapplyProxy={applyProxy}
     onchooseDevicePreset={chooseDevicePreset}
@@ -5138,7 +6467,7 @@
     {securityStatus}
     onimportScamRegistry={importScamRegistry}
     onclearScamRegistry={clearScamRegistry}
-    onprivacyUpdated={(next) => (privacy = next)}
+    onprivacyUpdated={acceptSettings}
     onsecurityUpdated={async (st, meta) => {
       securityStatus = st;
       const wiped = meta?.wipedSlots ?? [];
@@ -5167,10 +6496,7 @@
       cleanerOpen = false;
       cleanerPeerId = null;
     }}
-    ondeleted={(peerId) => {
-      dialogs = dialogs.filter((d) => d.id !== peerId);
-      if (activeId === peerId) activeId = null;
-    }}
+    ondeleted={removeDeletedDialog}
   />
 {/if}
 
@@ -5179,20 +6505,12 @@
   <LocalChannelsModal
     open={localChannelsOpen}
     accountSlot={activeSlot}
-    onopenchannel={async (peerId) => {
-      const targetSlot = activeSlot;
+    onopenchannel={(peerId, row) => {
       localChannelsOpen = false;
-      try {
-        await api.markLocalChannelRead(peerId, targetSlot);
-      } catch (err) {
-        if (!destroyed && activeSlot === targetSlot) showToast(describeError(err), "error");
-      }
-      if (!destroyed && activeSlot === targetSlot) {
-        void syncLocalChannels(false);
-        void openChat({ id: peerId });
-      }
+      open(findDialog(dialogs, peerId) ?? localChannelDialog(row));
     }}
-    onchanged={(total) => (localChannelsUnread = total)}
+    onchanged={updateLocalChannels}
+    oninvalidated={() => void syncLocalChannels(false, true)}
     onclose={() => (localChannelsOpen = false)}
   />
 {/if}
@@ -5223,7 +6541,13 @@
     }}
   />
 {:else if whatsNewRelease && WhatsNewModalLazy.error}
-  <div class="whats-new-err-backdrop" role="dialog" aria-modal="true" aria-label="Ошибка загрузки окна «Что нового»">
+  <div
+    class="whats-new-err-backdrop"
+    use:whatsNewDialog={{ onEscape: () => (whatsNewRelease = null) }}
+    role="dialog"
+    aria-modal="true"
+    aria-label="Ошибка загрузки окна «Что нового»"
+  >
     <div class="whats-new-err-card">
       <p>Не удалось загрузить окно «Что нового».</p>
       <div class="whats-new-err-actions">
@@ -5242,7 +6566,7 @@
     {accounts}
     {activeSlot}
     {theme}
-    spoilerChatIds={effectivePrivacy(privacy, activeSlot)?.spoilerChatIds ?? []}
+    spoilerChatIds={coveredPeers}
     onclose={() => (quickSwitcherOpen = false)}
     onopenchat={(peerId) => {
       quickSwitcherOpen = false;
@@ -5287,6 +6611,32 @@
       channelFeedOpen = true;
     }}
   />
+{:else if quickSwitcherOpen}
+  <div class="qs-fallback-backdrop" onclick={closeQuickSwitcherFallback} role="presentation">
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+    <div
+      class="modal qs-fallback-card glass-panel-static glass-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Быстрый переход"
+      tabindex="-1"
+      bind:this={quickSwitcherFallbackEl}
+      onclick={(event) => event.stopPropagation()}
+    >
+      {#if QuickSwitcherModalLazy.error}
+        <p role="alert">Не удалось загрузить быстрый переход.</p>
+        <div class="whats-new-err-actions">
+          <button type="button" onclick={() => void QuickSwitcherModalLazy.load()}>Повторить</button>
+          <button type="button" onclick={closeQuickSwitcherFallback}>Закрыть</button>
+        </div>
+      {:else}
+        <p role="status">Загрузка быстрого перехода…</p>
+        <div class="whats-new-err-actions">
+          <button type="button" onclick={closeQuickSwitcherFallback}>Закрыть</button>
+        </div>
+      {/if}
+    </div>
+  </div>
 {/if}
 
 {#if channelFeedOpen && ChannelFeedModalLazy.current}
@@ -5294,11 +6644,25 @@
   <ChannelFeedModal
     accountSlot={activeSlot}
     {dialogs}
-    onmarkread={(pid, slot) => {
-      if (slot === activeSlot) patch(pid, { unread: 0 });
+    onlocalchannels={updateLocalChannels}
+    onmarkread={(pid, slot, snapshot) => {
+      if (slot !== activeSlot) return;
+      const current = findDialog(dialogs, pid);
+      // A delivery while the request was in flight owns its new unread count.
+      if (current && current.lastId === snapshot.lastId && current.unread === snapshot.unread &&
+        current.unreadMark === snapshot.unreadMark) onread(pid);
     }}
     onopenpost={(post: FeedPost) => {
       channelFeedOpen = false;
+      if (post.isLocal && !localDialogFor(post.peerId) && !findDialog(dialogs, post.peerId)) {
+        // The light-weight local list may still be loading when a post is opened.
+        rememberLocalPreview({
+          id: post.peerId, kind: "channel", title: post.peerTitle, photoId: post.peerPhotoId,
+          lastText: post.message.text, lastId: post.message.id, lastDate: post.message.date, lastOutgoing: false,
+          unread: 0, pinned: false, localPinOrder: 0, archived: false, readOutbox: 0,
+          unreadReactions: 0, muted: false, contact: false, bot: false, presence: null,
+        });
+      }
       openFound({
         message: post.message,
         peer: { kind: "channel", title: post.peerTitle, photoId: post.peerPhotoId },
@@ -5324,12 +6688,15 @@
   {@const FolderManagerModal = FolderManagerModalLazy.current}
   <FolderManagerModal
     {folders}
+    waitingForWrite={folderWritePending}
     {dialogs}
     selfId={me.id}
     slot={activeSlot}
     onupdated={(next?: Folder[]) => {
-      if (Array.isArray(next)) folders = next;
-      else void loadFolders();
+      if (Array.isArray(next)) {
+        foldersGen++;
+        folders = applyFolderOrder(next, loadFolderOrder(activeSlot));
+      } else void loadFolders();
     }}
     onclose={() => (folderManagerOpen = false)}
   />
@@ -5402,14 +6769,18 @@
   }
 
   .layout {
+    position: relative;
     height: 100%;
     display: grid;
     grid-template-columns: 336px 1fr;
+    /* Keep the dock's height queries stable while the chat and rail animate.
+       An implicit auto row measures both at zero height on each intrinsic pass. */
+    grid-template-rows: minmax(0, 1fr);
+    --dur-layout: calc(280ms * var(--anim-speed-scale, 1));
     background: var(--bg);
     transition:
-      grid-template-columns 280ms cubic-bezier(0.22, 1, 0.36, 1),
-      padding 280ms cubic-bezier(0.22, 1, 0.36, 1),
-      gap 280ms cubic-bezier(0.22, 1, 0.36, 1);
+      padding var(--dur-layout) cubic-bezier(0.22, 1, 0.36, 1),
+      gap var(--dur-layout) cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .layout.floating {
@@ -5417,6 +6788,10 @@
     gap: 8px;
   }
 
+  /* Do not animate through a transiently clipped primary chat on split. */
+  .layout.split-visible {
+    transition: none;
+  }
   .layout.resizing {
     cursor: col-resize;
     user-select: none;
@@ -5433,9 +6808,9 @@
     border-left: none;
     border-right: 1px solid var(--border);
     transition:
-      border-radius 280ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 260ms ease,
-      box-shadow 280ms ease;
+      border-radius var(--dur-layout) cubic-bezier(0.22, 1, 0.36, 1),
+      border-color var(--dur-layout) ease,
+      box-shadow var(--dur-layout) ease;
   }
 
   .pill-stack-dock {
@@ -5460,7 +6835,7 @@
     box-shadow:
       inset 0 1px 1px rgb(255 255 255 / 24%),
       0 0 12px rgb(0 0 0 / 14%);
-    transition: opacity 280ms ease;
+    transition: opacity var(--dur-layout) ease;
   }
 
   .layout.morphing aside::after {
@@ -5481,8 +6856,8 @@
     --surface-shadow: 0 0 transparent;
     background-image: none;
     box-shadow: none;
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     border: 0;
     border-inline-end: 1px solid var(--border);
     border-radius: 0;
@@ -5492,10 +6867,8 @@
     border-radius: inherit;
   }
 
-  :global(:root[data-reduced-motion="true"]) .layout,
-  :global(:root[data-reduced-motion="true"]) aside,
-  :global(:root[data-reduced-motion="true"]) aside::after,
-  :global(:root[data-reduced-motion="true"]) section {
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) :is(.layout, aside, section),
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) aside::after {
     transition: none !important;
   }
 
@@ -5547,12 +6920,15 @@
     background: var(--accent);
     opacity: 0;
     pointer-events: none;
-    transition: opacity 150ms ease, width 150ms ease;
+    transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui);
   }
 
-  .grip:hover::after,
   .layout.resizing .grip::after {
     opacity: 0.65;
+  }
+
+  @media (hover: hover) {
+    .grip:hover::after { opacity: 0.65; }
   }
 
   .grip:focus-visible {
@@ -5560,7 +6936,7 @@
   }
 
   .grip:focus-visible::after {
-    width: 3px;
+    transform: translateX(-50%) scaleX(1.5);
     opacity: 0.85;
   }
 
@@ -5574,8 +6950,8 @@
     overflow: hidden;
     background: var(--chat-bg);
     transition:
-      border-radius 280ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 260ms ease;
+      border-radius var(--dur-layout) cubic-bezier(0.22, 1, 0.36, 1),
+      border-color var(--dur-layout) ease;
   }
 
   .stage-panes {
@@ -5597,7 +6973,7 @@
 
   .split-grip {
     flex-shrink: 0;
-    width: 6px;
+    touch-action: none;
     cursor: col-resize;
     position: relative;
     background: transparent;
@@ -5612,7 +6988,7 @@
     left: 2px;
     width: 1px;
     background: var(--contour-edge, var(--border));
-    transition: width 120ms ease, background-color 120ms ease;
+    transition: width var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
   }
 
   .split-grip:hover::after,
@@ -5635,14 +7011,14 @@
 
   .split-pane-bar {
     flex-shrink: 0;
-    height: 32px;
+    min-height: max(32px, 1.5em);
     padding: 0 8px 0 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     border-bottom: 1px solid var(--contour-edge, var(--border));
-    background: color-mix(in srgb, var(--bg-elevated, var(--bg)) 78%, transparent);
+    background: color-mix(in srgb, var(--bg-raised) 78%, transparent);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
   }
@@ -5659,6 +7035,10 @@
     color: var(--text);
   }
 
+  .split-pane-label > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .split-pane-actions {
     display: inline-flex;
     align-items: center;
@@ -5736,18 +7116,70 @@
     border: 1px solid var(--contour-edge);
   }
 
+  /* Anchor profile sheets to the chat's grid area. A conversation profile
+     becomes column three when there is room, keeping its media and scroll. */
+  .profile-layer {
+    position: absolute;
+    grid-column: 2;
+    grid-row: 1;
+    inset: 0;
+    z-index: var(--z-panel, 25);
+    overflow: hidden;
+  }
+  .layout.floating .profile-layer {
+    margin: 1px;
+    border-radius: calc(var(--radius-sheet, 20px) - 1px);
+  }
+
   .dock {
+    position: relative;
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .dock-grip {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 8px;
+    z-index: 8;
+    cursor: col-resize;
+    touch-action: none;
+    background: transparent;
+  }
+
+  .dock-grip::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 24px;
+    bottom: 24px;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--dur-ui) var(--ease-ui), width var(--dur-ui) var(--ease-ui);
+  }
+
+  .dock-grip:hover::after,
+  .dock.resizing .dock-grip::after,
+  .dock-grip:focus-visible::after {
+    opacity: 0.72;
+  }
+
+  .dock-grip:focus-visible {
+    outline: none;
   }
 
   .layout:not(.floating) .dock {
     --surface-shadow: 0 0 transparent;
     background-image: none;
     box-shadow: none;
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     border: 0;
     border-inline-start: 1px solid var(--border);
     border-radius: 0;
@@ -5766,14 +7198,15 @@
     display: flex;
     align-items: safe center;
     justify-content: center;
-    padding: 24px;
+    padding: clamp(10px, 4%, 24px);
+    container: empty-stage / inline-size;
   }
 
   .empty-card {
-    width: min(380px, 100%);
+    width: min(396px, 100%);
     min-width: 0;
     overflow: hidden;
-    padding: 24px;
+    padding: clamp(14px, 5cqi, 24px);
     border-radius: var(--radius-sheet, 22px);
     display: flex;
     flex-direction: column;
@@ -5785,8 +7218,10 @@
   .empty-title {
     max-width: 100%;
     min-width: 0;
-    margin: 4px 0 0;
-    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
+    margin: 0 0 6px;
+    line-height: 1.25;
+    text-wrap: balance;
+    font-size: calc(21px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text);
     overflow: hidden;
@@ -5799,68 +7234,107 @@
     unicode-bidi: isolate;
   }
 
-  .empty-actions {
-    width: 100%;
+  .empty-mark {
     display: flex;
-    flex-direction: column;
-    gap: 8px;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    gap: 14px;
+  }
+
+  .empty-mark::before,
+  .empty-mark::after {
+    content: "";
+    width: 22%;
+    height: 1px;
+    background: linear-gradient(to right, transparent, color-mix(in srgb, var(--accent) 45%, transparent));
+  }
+
+  .empty-mark::after {
+    transform: scaleX(-1);
+  }
+
+  .empty-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
+    gap: 6px;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+    container: empty-actions / inline-size;
   }
 
   .empty-action {
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 8px;
-    width: 100%;
+    gap: 12px;
+    min-height: 46px;
     padding: 10px 14px;
-    border: 1px solid rgb(255 255 255 / 12%);
     border-radius: var(--radius-control, 12px);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(var(--glass-rgb, 16 22 34) / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--bg-input) 56%, transparent);
     color: var(--text);
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font: inherit;
     font-weight: 500;
+    line-height: 1.35;
     cursor: pointer;
-    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    text-align: start;
+    transition: background-color var(--dur-ui) var(--ease-ui), border-color var(--dur-ui) var(--ease-ui);
+  }
+
+  .empty-action > span {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .empty-action :global(.ox-icon) {
-    color: var(--text-dim);
-    transition: color 150ms ease;
+    flex: none;
+    color: var(--text-dim-glass);
+    transition: color var(--dur-ui) var(--ease-ui);
   }
 
-  .empty-action:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(var(--glass-rgb, 16 22 34) / 72%));
-    border-color: color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 20%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 14%),
-      0 4px 12px rgb(0 0 0 / 16%);
+  .empty-action.primary {
+    min-height: 50px;
+    margin-bottom: 4px;
+    background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-input));
+    border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+    font-weight: 600;
   }
 
-  .empty-action:hover :global(.ox-icon) {
+  .empty-action kbd {
+    padding: 2px 7px;
+    border: 1px solid var(--field-border);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--glass-panel-solid) 68%, transparent);
+    color: var(--text-dim-glass);
+    font: inherit;
+    font-size: 0.85em;
+    white-space: nowrap;
+  }
+
+  .empty-action:is(:hover, :focus-visible) {
+    background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-hover));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  .empty-action.primary:is(:hover, :focus-visible) {
+    background-color: color-mix(in srgb, var(--accent) 24%, var(--bg-input));
+  }
+
+  .empty-action.primary :global(.ox-icon),
+  .empty-action:is(:hover, :focus-visible) :global(.ox-icon) {
     color: var(--accent);
   }
 
-  :global(:root[data-theme="light"]) .empty-action {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 94%),
-      0 2px 8px rgb(15 23 42 / 6%);
-  }
+  @container empty-actions (max-width: 19em) {
+    .empty-action {
+      gap: 8px;
+      padding-inline: 10px;
+    }
 
-  :global(:root[data-theme="light"]) .empty-action:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 96%) 0%, rgb(246 248 252 / 86%) 100%);
-    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
-    box-shadow:
-      inset 0 1px 0 #ffffff,
-      0 4px 12px rgb(15 23 42 / 9%);
+    .empty-action kbd {
+      display: none;
+    }
   }
 
   .backdrop {
@@ -5868,367 +7342,329 @@
     inset: 0;
     z-index: var(--z-drawer, 30);
     background: var(--scrim);
-    animation: drawer-backdrop-in 180ms ease both;
-  }
-
-  @keyframes drawer-backdrop-in {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
+    animation: none;
   }
 
   .drawer {
     position: fixed;
     inset: 12px auto 12px 12px;
+    margin: auto 0;
     z-index: calc(var(--z-drawer, 30) + 1);
-    width: min(280px, calc(100vw - 24px));
+    width: min(clamp(332px, calc(315px * var(--text-scale, 1)), 396px), calc(100% - 24px));
+    max-height: calc(100% - 24px);
+    height: fit-content;
     display: flex;
     flex-direction: column;
-    overflow-y: auto;
-    border-radius: var(--radius-card);
-    animation: drawer-in 250ms var(--ease-out-expo) both;
+    overflow: hidden;
+    border-radius: var(--radius-sheet);
+    color: var(--text);
+    font-size: var(--fs-md);
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+    container: menu / inline-size;
+    transform-origin: left center;
+    animation: none;
   }
 
-  .drawer:focus {
+  .drawer:global([data-sheet-exiting]), .backdrop:global([data-sheet-exiting]) { pointer-events: none; }
+
+  .drawer:focus,
+  .drawer-inner:focus {
     outline: none;
   }
 
-  @keyframes drawer-in {
-    from {
-      opacity: 0;
-      transform: translateX(-20px) scale(0.985);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  .profile-head,
-  .accounts,
-  .drawer-nav,
-  .drawer-footer {
-    flex-shrink: 0;
-  }
-
-  .profile-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
-    overflow: hidden;
-    margin: 8px;
-    padding: 12px;
-    border-radius: var(--radius-card);
-    border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
-    background: color-mix(in srgb, var(--bg-input) 58%, transparent);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
-  }
-
-  :global(:root[data-theme="light"]) .profile-head {
-    background: linear-gradient(180deg, rgb(255 255 255 / 86%) 0%, rgb(246 248 252 / 72%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 94%),
-      0 2px 10px rgb(15 23 42 / 6%);
-  }
-
-  .profile {
+  .drawer-inner {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    min-width: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
   }
 
-  .drawer .theme-pill {
-    flex: none;
+  .drawer-body {
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+    scroll-padding-block: 6px;
+  }
+
+  .drawer-updater:not(:empty) {
+    padding: 4px 10px 8px;
+  }
+
+  .drawer button {
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 5px;
-    min-height: 34px;
-    padding: 0 8px;
-    border-radius: var(--radius-pill);
-    border: 1px solid color-mix(in srgb, var(--contour-edge) 85%, transparent);
-    background: color-mix(in srgb, var(--bg-input) 80%, transparent);
-    color: var(--text);
-    white-space: nowrap;
-    font-size: var(--fs-xs);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%);
-    transition: transform 160ms ease;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-weight: 500;
+    text-align: start;
+    overflow-wrap: anywhere;
   }
 
-  .drawer .theme-pill:hover {
-    background: var(--bg-hover);
+  .drawer button:focus-visible {
+    outline-offset: -2px;
   }
 
-  :global(:root[data-theme="light"]) .drawer .theme-pill {
-    background: rgb(255 255 255 / 78%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 94%),
-      0 2px 6px rgb(15 23 42 / 6%);
+  .drawer button:hover:where(:enabled),
+  .drawer button:focus-visible {
+    background-color: var(--hover-quiet);
   }
 
-  :global(:root[data-theme="light"]) .drawer .theme-pill:hover {
-    background: rgb(255 255 255 / 94%);
-    border-color: color-mix(in srgb, var(--accent) 40%, rgb(15 23 42 / 14%));
+  .drawer button:active:enabled {
+    background-color: var(--hover-quiet-active);
   }
 
-  .drawer-name-row {
+  .profile-head {
+    position: relative;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0 10px;
+    padding: 14px 12px 12px 17px;
+    background:
+      radial-gradient(ellipse at 4% 0, color-mix(in srgb, var(--accent) 18%, transparent), transparent 78%),
+      linear-gradient(110deg, var(--cat-blue-bg), transparent 85%);
+  }
+
+  :global(:root[data-icon-pack="hellas"]) .profile-head {
+    padding-bottom: 21px;
+  }
+
+  :global(:root[data-icon-pack="hellas"]) .profile-head::after {
+    content: "";
+    position: absolute;
+    inset: auto 14px 4px;
+    height: 8px;
+    background: linear-gradient(to right, transparent, var(--cat-amber-fg) 17% 83%, transparent);
+    mask: url("../assets/hellas-meander.svg") center / 14px 8px repeat-x;
+    opacity: 0.55;
+    pointer-events: none;
+  }
+
+  .drawer .profile-avatar {
+    grid-row: span 2;
+    display: grid;
+    place-items: center;
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    background: var(--cat-blue-bg);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent), 0 3px 10px rgb(0 0 0 / 12%);
+  }
+
+  .drawer .profile-avatar:is(:hover, :focus-visible):enabled {
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 14px var(--cat-blue-bg);
+  }
+
+  .profile-head .name {
+    min-width: 0;
+    font-size: var(--fs-lg);
+    font-weight: 650;
+    line-height: 1.2;
+    text-wrap: pretty;
+  }
+
+  .profile-details,
+  .profile-actions {
     display: flex;
     align-items: center;
+    gap: 4px;
+  }
+
+  .profile-details {
+    grid-column: 2 / -1;
     flex-wrap: wrap;
-    gap: 6px;
-    max-width: 100%;
-    margin-top: 8px;
+    gap: 3px 5px;
   }
 
-  .name {
-    max-width: 100%;
-    min-width: 0;
-    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    letter-spacing: -0.01em;
+  .theme-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: isolate;
   }
 
-  .drawer .profile .drawer-id-pill {
-    flex-shrink: 0;
-    padding: 1px 7px;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--contour-edge) 75%, transparent);
-    background: color-mix(in srgb, var(--text) 7%, transparent);
-    color: var(--text-dim-glass, var(--text-dim));
-    font: inherit;
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: 0.01em;
-    line-height: 1.3;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  .drawer .theme-pill,
+  .drawer .drawer-close,
+  .drawer .account-leave {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    color: var(--text-dim-glass);
   }
 
-  .drawer .profile .drawer-id-pill:hover {
+  .drawer .theme-pill {
+    background-color: var(--hover-quiet);
     color: var(--text);
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   }
 
-  .drawer .profile .drawer-id-pill:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
-    outline-offset: 2px;
+  .drawer .theme-pill:hover:enabled {
+    background-color: var(--hover-quiet-active);
   }
 
-  .drawer .profile .drawer-phone-btn {
-    align-self: flex-start;
-    padding: 1px 4px;
-    margin: -1px -4px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text-dim-glass, var(--text-dim));
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+  .drawer .drawer-phone-btn,
+  .drawer .drawer-id-pill,
+  .drawer .drawer-qr {
+    min-height: 24px;
+    max-width: 100%;
+    border-radius: var(--radius-xs);
+    color: var(--text-dim-glass);
+    font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    transition: filter 220ms var(--ease-out-expo), color 150ms ease, background-color 150ms ease;
+    gap: 4px;
+    padding-inline: 5px;
   }
 
-  .drawer .profile .drawer-phone-btn.blurred {
+  .drawer .drawer-phone-btn {
+    flex-basis: 100%;
+    justify-content: flex-start;
+    margin-left: -4px;
+    font-size: var(--fs-sm);
+  }
+
+  .drawer-phone-btn.blurred {
     filter: blur(5px);
     user-select: none;
   }
 
-  .drawer .profile .drawer-phone-btn:hover {
-    color: var(--text);
-    background: color-mix(in srgb, var(--text) 6%, transparent);
+  .drawer .drawer-id-pill,
+  .drawer .drawer-qr {
+    background-color: var(--hover-quiet);
   }
 
-  .accounts {
-    display: flex;
-    flex-direction: column;
-    padding: 0 0 8px;
-    border-bottom: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
-    margin-bottom: 4px;
-    min-height: 0;
+  .drawer .drawer-id-pill::before {
+    content: "ID";
+    font-weight: 650;
   }
 
-  .accounts-list {
-    display: flex;
-    flex-direction: row;
-    align-items: stretch;
-    gap: 6px;
-    max-height: none;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding: 6px 12px 8px;
-    scroll-padding-inline: 12px;
-    overscroll-behavior-x: contain;
-    scrollbar-width: thin;
-    scroll-snap-type: x proximity;
-  }
-
-  .account {
-    position: relative;
-    display: flex;
-    flex: none;
-    width: 64px;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    margin: 0;
-    padding: 6px 4px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-control, 12px);
-    cursor: pointer;
-    scroll-snap-align: start;
-    transition: background-color 160ms ease, box-shadow 180ms ease;
-  }
-
-  .account:hover {
-    background: color-mix(in srgb, var(--text) 6%, transparent);
-  }
-
-  .account:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
-  }
-
-  .account.active {
-    background: rgb(var(--glass-rgb, 16 22 34) / 52%);
-    background-image:
-      radial-gradient(120% 70% at 50% -18%, rgb(255 255 255 / 18%) 0%, transparent 60%),
-      linear-gradient(
-        156deg,
-        color-mix(in srgb, var(--contour-top) 18%, transparent) 0%,
-        transparent 44%,
-        color-mix(in srgb, var(--irid-violet) 12%, transparent) 100%
-      );
-    color: var(--text);
-    box-shadow:
-      0 6px 18px -6px rgb(0 0 0 / 42%),
-      inset 0 1.2px 0.8px rgb(255 255 255 / 54%),
-      inset 0 0 0 1px color-mix(in srgb, var(--contour-top) 44%, var(--irid-cyan) 30%),
-      inset 0 -1px 0.8px rgb(190 225 255 / 20%);
-  }
-
-  :global(:root[data-theme="light"]) .account.active {
-    background: rgb(255 255 255 / 88%);
-    color: var(--text);
-    box-shadow:
-      0 6px 16px -6px rgb(15 28 46 / 12%),
-      inset 0 1px 0 #ffffff,
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, rgb(15 28 46 / 10%));
-  }
-
-  /* Offline accounts stay clickable (switch reconnects them) while badges keep full contrast. */
-  .account.offline > :not(.account-unread, .account-dot, .account-leave) {
-    opacity: 0.62;
-  }
-
-  .account-name {
-    flex: none;
-    width: 100%;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    text-align: center;
-    unicode-bidi: isolate;
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    line-height: 1.15;
-  }
-
-  .account.active .account-name {
+  .drawer .drawer-qr {
+    color: color-mix(in srgb, var(--cat-blue-fg) 85%, var(--text));
     font-weight: 600;
   }
 
-  .account-unread {
-    position: absolute;
-    top: 26px;
-    right: 6px;
-    z-index: 1;
-    min-width: 16px;
-    max-width: calc(100% - 8px);
-    padding: 1px 4px;
-    border-radius: 999px;
-    background: var(--accent);
-    color: var(--accent-text);
-    font-size: calc(10.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 700;
-    line-height: 1.25;
-    text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
-    box-shadow: 0 1px 3px rgb(0 0 0 / 30%);
+  .drawer .profile-details button:hover:enabled {
+    background-color: var(--hover-quiet-active);
+    color: var(--text);
   }
 
-  .account-dot {
-    position: absolute;
-    top: 7px;
-    left: 12px;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg) 55%, transparent);
-    pointer-events: none;
+  .accounts {
+    margin: 0 10px;
+    padding-block: 4px;
+    border-bottom: 1px solid var(--hairline);
   }
 
-  /* Scoped under `.drawer` so these beat the generic `.drawer button` rule. */
-  .drawer .account-leave {
-    position: absolute;
-    top: 2px;
-    right: 2px;
-    z-index: 2;
-    flex: none;
-    display: inline-flex;
+  .accounts-bar,
+  .account,
+  .drawer-footer-actions {
+    display: flex;
     align-items: center;
-    justify-content: center;
-    min-width: 24px;
-    min-height: 24px;
-    padding: 2px;
-    border: none;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--bg-input) 88%, transparent);
-    color: inherit;
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    line-height: 1;
-    opacity: 0.72;
-    pointer-events: auto;
-    transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+    gap: 4px;
   }
 
-  .account:hover .account-leave,
-  .account:focus-within .account-leave,
-  .account-leave:focus-visible {
-    opacity: 1;
-    pointer-events: auto;
+  .accounts-bar {
+    flex-wrap: wrap;
   }
 
-  @media (hover: none) {
-    .account.active .account-leave {
-      opacity: 1;
-      pointer-events: auto;
-    }
+  .drawer .accounts-toggle,
+  .drawer .add-account {
+    min-height: 34px;
+    gap: 5px;
+    padding: 4px 9px;
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    color: var(--text-dim-glass);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .drawer .account-leave {
-      transition: none;
-    }
+  .drawer .add-account {
+    margin-inline-start: auto;
+    color: var(--cat-blue-fg);
+  }
+
+  .drawer-chevron {
+    display: inline-flex;
+    flex: none;
+    color: var(--text-dim-glass);
+    transition: transform var(--dur-reveal) var(--ease-out-expo);
+  }
+
+  [aria-expanded="true"] .drawer-chevron {
+    transform: rotate(180deg);
+  }
+
+  .accounts-list {
+    display: grid;
+    gap: 2px;
+    max-height: clamp(92px, 26vh, 198px);
+    overflow: auto;
+    scrollbar-width: thin;
+    scroll-padding-block: 4px;
+    padding: 2px 0 4px;
+  }
+
+  .account {
+    min-width: 0;
+    border-radius: var(--radius-control);
+  }
+
+  .account.active {
+    background: var(--cat-blue-bg);
+  }
+
+  .drawer .account-switch {
+    justify-content: flex-start;
+    flex: 1;
+    gap: 9px;
+    min-height: 40px;
+    padding: 4px 7px;
+    font-size: var(--fs-sm);
+    font-weight: 600;
+  }
+
+  .account-name {
+    min-width: 0;
+    text-align: start;
+  }
+
+  .account-placeholder {
+    display: grid;
+    place-items: center;
+    flex: 0 0 30px;
+    height: 30px;
+    color: var(--cat-blue-fg);
+  }
+
+  .account-unread,
+  .account-count,
+  .drawer-more-badge {
+    flex: none;
+    padding: 2px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--hover-quiet);
+    color: var(--text-dim-glass);
+    font-size: var(--fs-xs);
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .account-unread {
+    color: var(--accent-text);
+    background: var(--accent);
+    font-weight: 650;
+  }
+
+  .account-switch .account-unread {
+    margin-inline-start: auto;
   }
 
   .drawer .account-leave:hover {
@@ -6236,323 +7672,191 @@
     color: var(--danger-text);
   }
 
-  .drawer .add-account {
-    flex: none;
-    width: 64px;
-    flex-direction: column;
-    align-items: center;
+  .drawer-nav {
+    display: grid;
+    gap: 1px;
+    padding: 8px 10px;
+  }
+
+  .drawer .drawer-nav-item,
+  .drawer .settings-btn,
+  .drawer .saver-icon-btn {
     justify-content: flex-start;
-    gap: 4px;
-    margin: 0;
-    padding: 6px 4px;
-    border: 1px dashed var(--border);
-    border-radius: var(--radius-control, 12px);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
-    line-height: 1.15;
-    text-align: center;
-    box-shadow: none;
-    transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
-  }
-
-  .add-account-label {
-    width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .add-ico {
-    width: 32px;
-    height: 32px;
-    border-radius: 999px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    color: var(--accent);
-    flex: none;
-    transition: background-color 150ms ease, border-color 150ms ease;
-  }
-
-  .drawer .add-account:hover .add-ico {
-    background: var(--icon-tile-hover-bg);
-    border-color: var(--icon-tile-hover-border);
-  }
-
-  .drawer .add-account:hover {
-    background: rgb(var(--glass-rgb, 16 22 34) / 48%);
-    border-color: color-mix(in srgb, var(--contour-top) 42%, var(--contour-edge));
-    color: var(--text);
-    box-shadow:
-      0 4px 12px rgb(0 0 0 / 24%),
-      inset 0 1px 0 rgb(255 255 255 / 22%);
-  }
-
-  :global(:root[data-theme="light"]) .drawer .add-account {
-    background: rgb(255 255 255 / 64%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 92%),
-      0 1px 3px rgb(15 23 42 / 6%);
-    color: var(--text-dim);
-  }
-
-  :global(:root[data-theme="light"]) .drawer .add-account:hover {
-    background: rgb(255 255 255 / 90%);
-    border-color: rgb(15 23 42 / 20%);
-    box-shadow:
-      0 2px 8px rgb(15 23 42 / 8%),
-      inset 0 1px 0 rgb(255 255 255 / 96%);
-    color: var(--text);
-  }
-
-  .drawer button {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 12px;
-    border: none;
-    border-radius: var(--radius-control, 12px);
-    background: transparent;
-    color: var(--text);
-    font-weight: 400;
-    text-align: left;
+    min-height: 40px;
+    padding: 7px 11px;
+    gap: 13px;
   }
 
   .drawer :global(.menu-ico) {
     flex: none;
-    opacity: 0.84;
-    transition: color 150ms ease, opacity 150ms ease;
+    color: var(--text-dim-glass);
+    transition: color var(--dur-ui) var(--ease-ui);
   }
 
-  .drawer-nav {
-    position: relative;
-    display: flex;
+  .drawer button:is(:hover, :focus-visible) :global(.menu-ico) {
+    color: var(--cat-blue-fg);
+  }
+
+  .drawer .drawer-nav-item kbd {
+    margin-inline-start: auto;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-xs);
+    padding: 2px 5px;
+    font-family: inherit;
+    font-size: var(--fs-xs);
+    color: var(--text-dim-glass);
+    white-space: nowrap;
+  }
+
+  .drawer-shortcuts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    margin-bottom: 5px;
+  }
+
+  .drawer-shortcuts .drawer-nav-item {
     flex-direction: column;
-    gap: 2px;
-    padding: 4px 8px;
-  }
-
-  .drawer-nav-pill {
-    position: absolute;
-    left: 0;
-    top: 0;
-    border-radius: var(--radius-control, 12px);
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity 150ms ease;
-    z-index: 0;
-  }
-
-  .drawer-nav-pill.visible {
-    opacity: 1;
-  }
-
-  .drawer .drawer-nav-item {
-    position: relative;
-    z-index: 1;
-    border-radius: var(--radius-control, 12px);
-    padding: 10px 12px;
-    outline: none;
-  }
-
-  .drawer .drawer-nav-item:hover {
-    background: transparent;
-    outline: none;
-  }
-
-  .drawer-more-badge {
-    margin-left: auto;
-    min-width: 18px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
-    color: var(--text);
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
+    justify-content: center;
+    min-height: 62px;
+    gap: 5px;
+    padding: 9px;
     text-align: center;
+    text-wrap: balance;
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    background-color: var(--shortcut-bg);
+    border-radius: var(--radius-card);
   }
 
-  .drawer-more-chevron {
-    width: 7px;
-    height: 7px;
-    margin-left: auto;
-    margin-right: 6px;
-    border-right: 1.6px solid currentColor;
-    border-bottom: 1.6px solid currentColor;
-    transform: rotate(-45deg);
-    opacity: 0.7;
-    transition: transform 160ms ease;
+  .drawer-shortcuts .shortcut-profile {
+    --shortcut-bg: var(--cat-blue-bg);
+    --shortcut-fg: var(--cat-blue-fg);
   }
 
-  .drawer-more-badge + .drawer-more-chevron {
-    margin-left: 6px;
+  .drawer-shortcuts .shortcut-bookmark {
+    --shortcut-bg: var(--cat-violet-bg);
+    --shortcut-fg: var(--cat-violet-fg);
   }
 
-  .drawer-more-chevron.open {
-    transform: rotate(45deg);
+  .drawer .drawer-shortcuts .drawer-nav-item :global(.menu-ico) {
+    color: var(--shortcut-fg);
+  }
+
+  .drawer-shortcuts .drawer-nav-item:is(:hover, :focus-visible):enabled {
+    background-color: color-mix(in srgb, var(--shortcut-fg) 12%, var(--shortcut-bg));
+  }
+
+  .drawer .drawer-more-toggle .drawer-chevron {
+    margin-inline-start: auto;
   }
 
   .drawer-more-group {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
+    display: grid;
+    margin: 2px 0 2px 20px;
+    padding-left: 7px;
+    border-left: 1px solid var(--hairline);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .drawer-more-chevron {
-      transition: none;
-    }
-  }
-
-  .drawer .drawer-nav-item:focus-visible {
-    background: transparent;
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
-  }
-
-  .drawer .drawer-nav-item:hover :global(.menu-ico),
-  .drawer .drawer-nav-item:focus-visible :global(.menu-ico) {
-    color: var(--accent);
-    opacity: 1;
+  .drawer-more-group .drawer-nav-item {
+    font-size: var(--fs-sm);
+    min-height: 36px;
   }
 
   .drawer-footer {
-    margin-top: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px;
-    border-top: 1px solid color-mix(in srgb, var(--contour-edge) 70%, transparent);
-  }
-
-  .drawer-footer-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    flex: none;
+    padding: 6px 10px;
+    border-top: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--bg-input) 23%, transparent);
   }
 
   .drawer .settings-btn {
     flex: 1;
-    min-width: 0;
-    border-radius: var(--radius-control, 12px);
-    padding: 10px 12px;
-    background: rgb(var(--glass-rgb, 16 22 34) / 34%);
-    border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
-    font-weight: 500;
-    transition: background-color 150ms ease, border-color 150ms ease;
-  }
-
-  .drawer .settings-btn:hover {
-    background: rgb(var(--glass-rgb, 16 22 34) / 52%);
-    border-color: color-mix(in srgb, var(--contour-top) 38%, var(--contour-edge));
+    font-weight: 600;
   }
 
   .drawer .saver-icon-btn {
-    flex: none;
-    width: 40px;
-    height: 40px;
     justify-content: center;
+    width: 40px;
     padding: 0;
-    border-radius: var(--radius-control, 12px);
-    background: rgb(var(--glass-rgb, 16 22 34) / 34%);
-    border: 1px solid color-mix(in srgb, var(--contour-top) 24%, var(--contour-edge));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%);
-    transition: background-color 150ms ease, border-color 150ms ease;
-  }
-
-  .drawer .saver-icon-btn:hover {
-    background: rgb(var(--glass-rgb, 16 22 34) / 52%);
-    border-color: color-mix(in srgb, var(--contour-top) 38%, var(--contour-edge));
-  }
-
-  :global(:root[data-theme="light"]) .drawer .settings-btn,
-  :global(:root[data-theme="light"]) .drawer .saver-icon-btn {
-    background: rgb(255 255 255 / 72%);
-    border-color: rgb(15 23 42 / 12%);
-    box-shadow: inset 0 1px 0 #ffffff;
-  }
-
-  :global(:root[data-theme="light"]) .drawer .settings-btn:hover,
-  :global(:root[data-theme="light"]) .drawer .saver-icon-btn:hover {
-    background: rgb(255 255 255 / 92%);
-    border-color: rgb(15 23 42 / 20%);
+    flex: none;
   }
 
   .drawer .version {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
-    border: none;
-    border-radius: var(--radius-sm, 10px);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    cursor: pointer;
-    text-align: left;
-    transition: background-color 140ms ease, color 140ms ease;
+    width: 100%;
+    min-height: 28px;
+    gap: 7px;
+    padding: 4px 8px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim-glass);
+    text-align: center;
+    flex-wrap: wrap;
   }
 
   .drawer .version:hover {
-    background: var(--bg-hover);
     color: var(--text);
   }
 
-  :global(:root[data-reduced-motion="true"]) .backdrop,
-  :global(:root[data-reduced-motion="true"]) .drawer {
-    animation: none !important;
+  /* Use the actual text size so a narrow window and larger type reflow together. */
+  @container menu (max-width: 18em) {
+    .profile-head { padding-inline: 10px; gap: 4px 8px; }
+    .profile-head .name { grid-column: 1 / -1; grid-row: 2; }
+    .drawer .profile-avatar { grid-row: 1; }
+    .profile-actions { grid-column: 3; grid-row: 1; }
+    .profile-details { grid-column: 1 / -1; }
+    .drawer-nav-item kbd { display: none; }
+    .accounts-bar { gap: 0; }
+    .drawer .accounts-toggle,
+    .drawer .add-account { gap: 3px; padding-inline: 4px; }
+    .drawer-shortcuts { grid-template-columns: 1fr; }
+    .drawer-shortcuts .drawer-nav-item { flex-direction: row; min-height: 40px; gap: 8px; }
   }
 
+  @media (max-height: 510px) {
+    .drawer-footer { padding-block: 3px; }
+    .drawer-nav { padding-block: 5px; }
+    .drawer .drawer-nav-item { min-height: 36px; padding-block: 5px; }
+    .drawer-shortcuts .drawer-nav-item { flex-direction: row; }
+  }
+
+  .drawer-more-group,
+  .accounts-list {
+    animation: drawer-sections-in var(--dur-reveal) var(--ease-out-expo) backwards;
+  }
+
+  @keyframes drawer-sections-in {
+    from { opacity: 0; transform: translateY(-5px); }
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-bg-idle="true"], [data-eco="true"], [data-hq="false"])) :is(.backdrop, .drawer, .accounts-list, .drawer-more-group) {
+    animation-duration: 0s !important;
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-bg-idle="true"], [data-eco="true"], [data-hq="false"])) .drawer :is(button, .drawer-chevron, :global(.menu-ico)),
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"])) :is(.grip, .split-grip, .dock-grip)::after,
   :global(:root[data-reduced-motion="true"]) .grip::after,
   :global(:root[data-reduced-motion="true"]) .empty-action,
   :global(:root[data-reduced-motion="true"]) .empty-action :global(.ox-icon),
-  :global(:root[data-reduced-motion="true"]) .drawer .theme-pill,
-  :global(:root[data-reduced-motion="true"]) .drawer .profile .drawer-phone-btn,
-  :global(:root[data-reduced-motion="true"]) .drawer .profile .drawer-id-pill,
   :global(:root[data-reduced-motion="true"]) section,
-  :global(:root[data-reduced-motion="true"]) .account,
-  :global(:root[data-reduced-motion="true"]) .account-leave,
-  :global(:root[data-reduced-motion="true"]) .drawer .add-account,
-  :global(:root[data-reduced-motion="true"]) .add-ico,
-  :global(:root[data-reduced-motion="true"]) .drawer :global(.menu-ico),
-  :global(:root[data-reduced-motion="true"]) .drawer-nav-pill,
-  :global(:root[data-reduced-motion="true"]) .drawer .settings-btn,
-  :global(:root[data-reduced-motion="true"]) .drawer .saver-icon-btn,
-  :global(:root[data-reduced-motion="true"]) .drawer-more-chevron,
   :global(:root[data-reduced-motion="true"]) .forum-discovery button {
     transition: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .backdrop,
-    .drawer {
-      animation: none !important;
+    .drawer,
+    .accounts-list,
+    .drawer-more-group {
+      animation-duration: 0s !important;
     }
 
     .grip::after,
     .empty-action,
     .empty-action :global(.ox-icon),
-    .drawer .theme-pill,
-    .drawer .profile .drawer-phone-btn,
-    .drawer .profile .drawer-id-pill,
-    section,
-    .account,
-    .account-leave,
-    .drawer .add-account,
-    .add-ico,
+    .drawer button,
+    .drawer .drawer-chevron,
     .drawer :global(.menu-ico),
-    .drawer-nav-pill,
-    .drawer .settings-btn,
-    .drawer .saver-icon-btn,
+    section,
     .forum-discovery button {
       transition: none !important;
     }
@@ -6570,20 +7874,20 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     background: var(--scrim, rgb(5 10 18 / 55%));
-    backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
   }
 
   :global(:root[data-eco="true"]) .hidden-pin-backdrop,
   :global(:root[data-hq="false"]) .hidden-pin-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .hidden-pin-backdrop {
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
   }
 
@@ -6629,6 +7933,47 @@
     background: var(--bg);
   }
 
+  .masked-modal {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-confirm, 79) - 1);
+    display: grid;
+    place-items: center;
+    background: rgb(0 0 0 / 38%);
+    outline: none;
+  }
+  .masked-card {
+    display: grid;
+    justify-items: center;
+    gap: 12px;
+    width: min(392px, calc(100vw - 28px));
+    max-height: calc(100dvh - 28px);
+    padding: 22px;
+    border-radius: 22px;
+    text-align: center;
+    color: var(--text);
+    background-color: var(--bg-raised);
+    box-shadow: var(--glass-shadow);
+    overflow: auto;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+  }
+  .masked-card :global(svg) { color: var(--accent); }
+  .masked-card h2 { margin: 0; font-size: 1.24em; }
+  .masked-card p { margin: 0; line-height: 1.4; text-wrap: pretty; }
+  .masked-card button {
+    padding: 10px 14px;
+    border-radius: 13px;
+    font: inherit;
+    font-weight: 600;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+    cursor: pointer;
+  }
+  .masked-card button:hover { background: color-mix(in srgb, var(--accent) 21%, var(--bg)); }
+  .masked-card button:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: 2px; }
+
   .streamer-pill {
     position: fixed;
     bottom: 14px;
@@ -6664,12 +8009,15 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: var(--backdrop-scrim, rgba(8, 12, 20, 0.56));
+    background: rgb(8 12 20 / 56%);
     backdrop-filter: blur(10px);
   }
 
   .whats-new-err-card {
-    max-width: 340px;
+    max-width: min(340px, calc(100% - 24px));
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
     padding: 18px 20px;
     border-radius: 16px;
     border: 1px solid var(--contour-edge, var(--border));
@@ -6683,7 +8031,37 @@
 
   .whats-new-err-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  .qs-fallback-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal, 50);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: min(12vh, 96px) 16px 24px;
+    background: var(--scrim);
+  }
+
+  .qs-fallback-card {
+    width: min(400px, 100%);
+    max-height: calc(100dvh - 48px);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    padding: 18px 20px;
+    border-radius: var(--radius-sheet, 22px);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .qs-fallback-card p {
+    margin: 0;
+    font-size: var(--fs-md);
   }
 </style>

@@ -1,13 +1,17 @@
 <script lang="ts">
+  import { rangeFill } from "./rangeFill";
   import { onDestroy, onMount } from "svelte";
   import Icon from "./Icon.svelte";
   import { liquidGlass, squish } from "./liquidGlass";
   import { trapFocusInContainer } from "./overlay";
+  import { mediaKeyBlocked } from "./mediaOverlay";
+  import { portalToOverlays } from "./portal";
 
   let {
     title,
     artist = "",
     coverUrl = "",
+    allowLyrics = true,
     playing = false,
     position = 0,
     duration = 0,
@@ -20,6 +24,7 @@
     title: string;
     artist?: string;
     coverUrl?: string;
+    allowLyrics?: boolean;
     playing?: boolean;
     position?: number;
     duration?: number;
@@ -144,6 +149,7 @@
   $effect(() => {
     void title;
     void artist;
+    void allowLyrics;
     seeking = false;
     seekValue = 0;
     lyricsAbort?.abort();
@@ -169,7 +175,7 @@
 
   /** Click-only LRCLIB lyrics lookup (strictly never fires automatically). */
   async function loadLyrics() {
-    if (lyricsState === "loading") return;
+    if (!allowLyrics || lyricsState === "loading") return;
     lyricsAbort?.abort();
     const ac = new AbortController();
     lyricsAbort = ac;
@@ -193,6 +199,7 @@
         signal: ac.signal,
         headers: { Accept: "application/json" },
       });
+      if (lyricsAbort !== ac) return;
       if (ac.signal.aborted && !timedOut) return;
       if (res.status === 404) {
         lyrics = "";
@@ -213,6 +220,7 @@
         lyricsState = "loaded";
       }
     } catch (err) {
+      if (lyricsAbort !== ac) return;
       if (ac.signal.aborted && !timedOut) return;
       lyricsError = timedOut
         ? "Превышено время ожидания"
@@ -229,8 +237,18 @@
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
+    const clearSeeking = () => {
+      if (seeking) seeking = false;
+    };
+    window.addEventListener("pointerup", clearSeeking);
+    window.addEventListener("pointercancel", clearSeeking);
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      window.removeEventListener("pointerup", clearSeeking);
+      window.removeEventListener("pointercancel", clearSeeking);
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) {
+        invoker.focus();
+      }
     };
   });
 
@@ -240,7 +258,7 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if ((event.key !== "Escape" && event.key !== "Tab") || mediaKeyBlocked(event, box)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -254,7 +272,7 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="fap-wrap">
+<div class="fap-wrap" use:portalToOverlays>
   <div class="fap-backdrop" role="presentation" onclick={onclose}></div>
   <div
     class="fap-modal glass-panel-static"
@@ -287,9 +305,9 @@
           {/if}
         </div>
         <div class="fap-meta">
-          <h3 class="fap-title">{title || "Аудиозапись"}</h3>
+          <h3 class="fap-title" {title}>{title || "Аудиозапись"}</h3>
           {#if artist}
-            <p class="fap-artist">{artist}</p>
+            <p class="fap-artist" title={artist}>{artist}</p>
           {/if}
         </div>
       </div>
@@ -297,6 +315,9 @@
       <div class="fap-seek">
         <input
           class="os-range"
+          use:rangeFill={[displayPosition, duration]}
+          aria-valuetext="{fmt(displayPosition)} из {fmt(duration)}"
+          disabled={duration <= 0}
           type="range"
           min="0"
           max={Math.max(1, duration)}
@@ -333,8 +354,8 @@
       </div>
 
       <div class="fap-controls">
-        <button type="button" class="fap-pill" use:squish={{ scale: 0.94 }} onclick={onrate}>
-          {playbackRate}x
+        <button type="button" class="fap-pill" aria-label={`Скорость воспроизведения ${playbackRate}×`} use:squish={{ scale: 0.94 }} onclick={onrate}>
+          {playbackRate}×
         </button>
         <button
           type="button"
@@ -345,15 +366,18 @@
         >
           <Icon name={playing ? "pause" : "play"} size={22} tone="solid" />
         </button>
-        <button
-          type="button"
-          class="fap-pill"
-          disabled={lyricsState === "loading"}
-          use:squish={{ scale: 0.94 }}
-          onclick={() => void loadLyrics()}
-        >
-          {lyricsState === "loading" ? "Поиск…" : "Текст песни"}
-        </button>
+        {#if allowLyrics}
+          <button
+            type="button"
+            class="fap-pill"
+            title="Найти текст по названию трека в LRCLIB"
+            disabled={lyricsState === "loading"}
+            use:squish={{ scale: 0.94 }}
+            onclick={() => void loadLyrics()}
+          >
+            {lyricsState === "loading" ? "Поиск…" : "Текст песни"}
+          </button>
+        {/if}
       </div>
 
       {#if lyricsState === "loaded"}
@@ -371,6 +395,7 @@
 
 <style>
   .fap-wrap {
+    pointer-events: auto;
     position: fixed;
     inset: 0;
     z-index: var(--z-modal, 50);
@@ -383,13 +408,13 @@
     position: absolute;
     inset: 0;
     background: var(--scrim, rgb(5 10 18 / 56%));
-    backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
   }
   :global(:root[data-eco="true"]) .fap-backdrop,
   :global(:root[data-hq="false"]) .fap-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
   .fap-modal {
     position: relative;
@@ -478,7 +503,7 @@
   }
   .fap-seek input[type="range"] {
     width: 100%;
-    accent-color: var(--fap-accent, var(--accent));
+    --range-accent: color-mix(in srgb, var(--accent) 70%, var(--fap-accent, var(--accent)));
   }
   .fap-times {
     display: flex;
@@ -489,14 +514,14 @@
   }
   .fap-controls {
     display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
     gap: 12px;
   }
   .fap-controls > :first-child {
     justify-self: end;
   }
-  .fap-controls > :last-child {
+  .fap-controls > .fap-pill:last-child {
     justify-self: start;
   }
   .fap-play {
@@ -512,6 +537,8 @@
     cursor: pointer;
   }
   .fap-pill {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     border: 1px solid color-mix(in srgb, var(--fg, var(--text)) 14%, transparent);
     background: color-mix(in srgb, var(--fg, var(--text)) 8%, transparent);
     color: var(--text);
@@ -538,6 +565,7 @@
   .fap-lyrics pre {
     margin: 0;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
     font-family: inherit;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.5;

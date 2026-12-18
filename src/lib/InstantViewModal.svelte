@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { api, type InstantViewArticle, type InlineButton } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
+  import { showToast } from "./notify.svelte";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { squish } from "./liquidGlass/spring";
   import Icon from "./Icon.svelte";
@@ -28,7 +29,10 @@
   let loading = $state(true);
   let error = $state("");
   let copied = $state(false);
+  let copyStatus = $state("");
+  let copyError = $state("");
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyErrorTimer: ReturnType<typeof setTimeout> | null = null;
   let loadSeq = 0;
 
   async function fetchArticle(targetUrl: string, targetSlot: string) {
@@ -78,25 +82,45 @@
       ivDestroyed = true;
       window.removeEventListener("keydown", onKey, true);
       if (copiedTimer) clearTimeout(copiedTimer);
-      if (invoker?.isConnected) invoker.focus();
+      if (copyErrorTimer) clearTimeout(copyErrorTimer);
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) {
+        invoker.focus();
+      }
     };
   });
 
   let ivDestroyed = false;
 
   async function copyText(value: string) {
+    if (copyErrorTimer) {
+      clearTimeout(copyErrorTimer);
+      copyErrorTimer = null;
+    }
+    copyError = "";
     try {
       await navigator.clipboard.writeText(value);
       if (ivDestroyed) return;
       copied = true;
+      copyStatus = "Скопировано в буфер обмена";
       if (copiedTimer) clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => {
         if (ivDestroyed) return;
         copied = false;
+        copyStatus = "";
         copiedTimer = null;
       }, 1500);
     } catch {
-      /* clipboard blocked */
+      if (ivDestroyed) return;
+      copied = false;
+      copyStatus = "";
+      copyError = "Не удалось скопировать в буфер обмена. Попробуйте ещё раз.";
+      showToast(copyError, "error");
+      copyErrorTimer = setTimeout(() => {
+        if (ivDestroyed) return;
+        copyError = "";
+        copyErrorTimer = null;
+      }, 5000);
     }
   }
 
@@ -144,6 +168,11 @@
         </button>
       </div>
     </header>
+
+    <span class="sr-only" role="status" aria-live="polite">{copyStatus}</span>
+    {#if copyError}
+      <div class="iv-copy-error" role="alert">{copyError}</div>
+    {/if}
 
     <div class="iv-body">
       {#if loading}
@@ -205,8 +234,8 @@
     justify-content: center;
     padding: 20px;
     background: var(--scrim);
-    backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
     overscroll-behavior: contain;
     animation: iv-fade-in calc(180ms * var(--anim-speed-scale, 1)) ease-out;
   }
@@ -293,6 +322,28 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 24px 28px 32px;
+  }
+
+  .iv-copy-error {
+    flex: none;
+    padding: 8px 16px;
+    border-bottom: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    overflow-wrap: anywhere;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .iv-state {

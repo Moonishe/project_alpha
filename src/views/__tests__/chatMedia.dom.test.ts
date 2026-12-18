@@ -124,7 +124,10 @@ describe("message media cache eviction", () => {
     await vi.waitFor(() => expect(document.querySelectorAll(".album .image img")).toHaveLength(2));
 
     const second = [...document.querySelectorAll<HTMLElement>(".album button.image")][1];
-    openContextMenu(second);
+    const menu = openContextMenu(second);
+    expect(menu.find((item) => item.label === "Очистить кэш файла")?.icon).toBe("clear");
+    expect(menu.find((item) => item.label === "Очистить кэш альбома")?.icon).toBe("layers");
+    expect(menu.find((item) => item.label === "Удалить")?.icon).toBe("delete");
     runMenuAction("Очистить кэш альбома");
     await settle();
     expect(callsOf("evict_message_media_cache")[0].args[0]).toEqual({
@@ -188,6 +191,46 @@ describe("message media cache eviction", () => {
   });
 });
 
+it("resumes an expanded round at its inline frame and marks only the current playing video", async () => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  stubCommand("message_file", (args: unknown[]) => `C:/cache/${(args[0] as { messageId: number }).messageId}.mp4`);
+  stubCommand("mark_voice_read", null);
+  try {
+    const media = { text: "", playable: true, duration: 50, outgoing: false };
+    mountChat({ cached: [makeMessage(98, { ...media, kind: "round" }), makeMessage(99, { ...media, kind: "round" })] });
+    await settle();
+    click('.message[data-key="98"] .round-player .center');
+    await settle();
+    const inline = query('.message[data-key="98"] video') as HTMLVideoElement;
+    inline.currentTime = 4.25;
+    inline.dispatchEvent(new Event("timeupdate"));
+    click('.message[data-key="98"] button.expand');
+    await settle();
+    const expanded = query(".viewer video") as HTMLVideoElement;
+    // Hold playback between a successful seek and the first actual playing event.
+    vi.spyOn(expanded, "play").mockResolvedValue(undefined);
+    Object.defineProperties(expanded, { readyState: { value: 1 }, duration: { value: 50 } });
+    expanded.dispatchEvent(new Event("loadedmetadata"));
+    expect.soft(expanded.currentTime).toBe(4.25);
+    expect(callsOf("mark_voice_read")).toHaveLength(0);
+    click(".viewer-next");
+    await settle();
+    const next = query(".viewer video") as HTMLVideoElement;
+    expect(next).not.toBe(expanded);
+    Object.defineProperty(expanded, "paused", { value: false });
+    Object.defineProperty(next, "paused", { value: false });
+    expanded.dispatchEvent(new Event("playing"));
+    expect(callsOf("mark_voice_read")).toHaveLength(0);
+    next.dispatchEvent(new Event("playing"));
+    next.dispatchEvent(new Event("playing"));
+    await settle();
+    expect(callsOf("mark_voice_read")).toHaveLength(1);
+    expect(callsOf("mark_voice_read")[0].args[0]).toMatchObject({ messageId: 99 });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("opens an inline GIF at its displayed frame and starts viewer navigation from zero", async () => {
   settings.autoplayGifs = true;
   stubCommand("message_file", (args: unknown[]) => `C:/cache/${(args[0] as { messageId: number }).messageId}.mp4`);
@@ -217,6 +260,124 @@ it("opens an inline GIF at its displayed frame and starts viewer navigation from
   const back = query(".viewer video") as HTMLVideoElement;
   expect(back.currentTime).toBe(0);
   expect(back.autoplay).toBe(true);
+});
+
+it.each(["video", "voice"] as const)("releases the pending %s only when its message is removed", async (kind) => {
+  const request = deferredInvoke<string>("message_file");
+  stubCommand("cancel_download", true);
+  const size = kind === "video" ? 160 : 0;
+  const row = makeMessage(190, { kind, imageW: size, imageH: size, text: "", playable: true, duration: 12 });
+  const { component, target } = mountChat({ cached: [row] });
+  await settle();
+  click(kind === "video" ? '.message[data-key="190"] button.image' : '.message[data-key="190"] .voice-play');
+  await settle();
+  expect(callsOf("message_file")).toHaveLength(1);
+  component.receive({ type: "deleted", peerId: 8, ids: [190], keepLocally: false });
+  await settle();
+  expect(callsOf("cancel_download")).toHaveLength(0);
+  component.receive({ type: "deleted", peerId: 7, ids: [190], keepLocally: false });
+  await settle();
+  expect.soft(callsOf("cancel_download").map((call) => call.args[0])).toEqual([
+    { peerId: 7, messageId: 190, slot: "111", channelId: expect.any(Number) },
+  ]);
+  request.resolve("C:/cache/late.mp4");
+  await settle();
+  expect(target.querySelector('.message[data-key="190"]')).toBeNull();
+  expect(target.querySelector(".viewer, audio")).toBeNull();
+});
+
+it.each([false, true])("releases only a removed video and respects local retention (keep=%s)", async (keepLocally) => {
+  stubCommand("message_file", "C:/cache/clip.mp4");
+  const row = makeMessage(191, { kind: "video", imageW: 160, imageH: 160, text: "", playable: true });
+  const { component, target } = mountChat({ cached: [row] });
+  await settle();
+  click('.message[data-key="191"] button.image');
+  await settle();
+  const video = target.querySelector<HTMLVideoElement>(".viewer video")!;
+  expect(video).toBeTruthy();
+  component.receive({ type: "deleted", peerId: 7, ids: [191], keepLocally });
+  await settle();
+  expect(video.isConnected).toBe(keepLocally);
+  expect(video.hasAttribute("src")).toBe(keepLocally);
+});
+
+it("lets higher overlays and native fullscreen handle Escape before closing the current media", async () => {
+  mountChat({ cached: [makeMessage(192, { kind: "photo", imageW: 400, imageH: 240 })] });
+  await settle();
+  click('.message[data-key="192"] button.image');
+  await settle();
+  const viewer = query(".viewer")!;
+  const escape = async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    await settle();
+  };
+  expect(viewer).not.toBeNull();
+  const overlay = document.createElement("div");
+  overlay.className = "stories-modal";
+  overlay.style.zIndex = "9000";
+  document.body.append(overlay);
+  try {
+    await escape();
+    expect(query(".viewer")).toBe(viewer);
+  } finally {
+    overlay.remove();
+  }
+  const original = Object.getOwnPropertyDescriptor(document, "fullscreenElement");
+  Object.defineProperty(document, "fullscreenElement", { configurable: true, value: viewer });
+  try {
+    await escape();
+    expect(query(".viewer")).toBe(viewer);
+  } finally {
+    if (original) Object.defineProperty(document, "fullscreenElement", original);
+    else Reflect.deleteProperty(document, "fullscreenElement");
+  }
+  await escape();
+  expect(viewer.hasAttribute("inert")).toBe(true);
+  expect(query(".viewer:not(.closing)")).toBeNull();
+});
+
+it("searches and closes search only in the focused split pane", async () => {
+  const first = mountChat({ dialog: { id: 41 } });
+  await settle();
+  const second = mountChat({ dialog: { id: 42 }, activate: false });
+  await settle();
+  const input = second.target.querySelector<HTMLTextAreaElement>("footer textarea")!;
+  input.focus();
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, cancelable: true, bubbles: true }));
+  await settle();
+  expect(first.target.querySelector(".chat-search")).toBeNull();
+  const search = second.target.querySelector<HTMLInputElement>(".chat-search input")!;
+  expect(search).not.toBeNull();
+  search.focus();
+  search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
+  await settle();
+  expect(second.target.querySelector(".chat-search")).toBeNull();
+});
+
+it("routes Escape from outside split panes to the pane that owns its overlay", async () => {
+  const first = mountChat({ dialog: { id: 41 } });
+  await settle();
+  const firstInput = first.target.querySelector<HTMLTextAreaElement>("footer textarea")!;
+  firstInput.value = "keep this draft";
+  firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+
+  const second = mountChat({ dialog: { id: 42 }, activate: false });
+  await settle();
+  const input = second.target.querySelector<HTMLTextAreaElement>("footer textarea")!;
+  input.focus();
+  input.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "f", code: "KeyF", ctrlKey: true, cancelable: true, bubbles: true,
+  }));
+  await settle();
+  expect(second.target.querySelector(".chat-search")).not.toBeNull();
+
+  input.blur();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+  await settle();
+
+  expect(second.target.querySelector(".chat-search")).toBeNull();
+  expect(first.target.querySelector<HTMLTextAreaElement>("footer textarea")?.value).toBe("keep this draft");
 });
 
 it("keeps protected attachments readable while hiding export actions", async () => {
@@ -366,7 +527,7 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
 
   it("plays a preserved voice note without the playable flag", async () => {
     stubCommand("deleted_media_path", () => "C:/kept/voice.ogg");
-    mountChat({
+    const { target } = mountChat({
       slot: "111",
       cached: [
         preservedMedia({ kind: "voice", mediaPath: "C:/kept/voice.ogg", duration: 5 }),
@@ -379,8 +540,10 @@ describe("preserved media without dimensions opens from the UI (N-10)", () => {
 
     expect(callsOf("deleted_media_path")).toHaveLength(1);
     expect(callsOf("message_file")).toHaveLength(0);
-    const audio = query('.message[data-key="1"] audio');
-    expect(audio).not.toBeNull();
+    // The decoder belongs to this chat and survives virtualization of the row.
+    const audio = target.querySelector<HTMLAudioElement>('audio[data-audio-id="1"]');
+    expect(target.querySelectorAll("audio")).toHaveLength(1);
+    expect(audio?.autoplay).toBe(true);
     expect(audio?.getAttribute("src")).toBe("C:/kept/voice.ogg");
   });
 

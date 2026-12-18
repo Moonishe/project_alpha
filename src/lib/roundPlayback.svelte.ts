@@ -10,6 +10,19 @@ export type RoundSession = {
   volume: number;
   playing: boolean;
   owner: RoundOwner;
+  src?: string;
+  title?: string;
+  duration?: number;
+  muted?: boolean;
+  playbackRate?: number;
+};
+
+export type RoundSessionMeta = {
+  src?: string;
+  title?: string;
+  duration?: number;
+  muted?: boolean;
+  playbackRate?: number;
 };
 
 export function roundSessionId(
@@ -168,13 +181,56 @@ function createRoundPlaybackController() {
     position: number,
     volume?: number,
     playing?: boolean,
+    muted?: boolean,
   ): boolean {
     if (!sessionState || sessionState.generation !== generation) return false;
+    if (playing !== undefined && pendingSnapshot && generation === pendingSnapshot.toGeneration) {
+      pendingResume = playing;
+      pendingSnapshot = { ...pendingSnapshot, playing };
+    }
+    const clampedVol =
+      volume !== undefined && Number.isFinite(volume)
+        ? Math.max(0, Math.min(1, volume))
+        : sessionState.volume;
+    const nextPosition = Number.isFinite(position) && position >= 0 ? position : sessionState.position;
+    const nextPlaying = playing ?? sessionState.playing;
+    const nextMuted = muted ?? sessionState.muted;
+    // A progress event may repeat the same snapshot during a handoff. Keep
+    // the pending resume decision above, but avoid waking every mounted row.
+    if (
+      nextPosition === sessionState.position &&
+      clampedVol === sessionState.volume &&
+      nextPlaying === sessionState.playing &&
+      nextMuted === sessionState.muted
+    ) return true;
     sessionState = {
       ...sessionState,
-      position: Number.isFinite(position) && position >= 0 ? position : sessionState.position,
-      volume: volume !== undefined && Number.isFinite(volume) ? volume : sessionState.volume,
-      playing: playing !== undefined ? playing : sessionState.playing,
+      position: nextPosition,
+      volume: clampedVol,
+      playing: nextPlaying,
+      muted: nextMuted,
+    };
+    return true;
+  }
+
+  function updateMeta(generation: number, meta: RoundSessionMeta): boolean {
+    if (!sessionState || sessionState.generation !== generation) return false;
+    const hasDuration = meta.duration !== undefined && Number.isFinite(meta.duration) && meta.duration >= 0;
+    const hasRate = meta.playbackRate !== undefined && Number.isFinite(meta.playbackRate) && meta.playbackRate > 0;
+    if (
+      (meta.src === undefined || meta.src === sessionState.src) &&
+      (meta.title === undefined || meta.title === sessionState.title) &&
+      (!hasDuration || meta.duration === sessionState.duration) &&
+      (meta.muted === undefined || meta.muted === sessionState.muted) &&
+      (!hasRate || meta.playbackRate === sessionState.playbackRate)
+    ) return true;
+    sessionState = {
+      ...sessionState,
+      ...(meta.src !== undefined ? { src: meta.src } : {}),
+      ...(meta.title !== undefined ? { title: meta.title } : {}),
+      ...(hasDuration ? { duration: meta.duration } : {}),
+      ...(meta.muted !== undefined ? { muted: meta.muted } : {}),
+      ...(hasRate ? { playbackRate: meta.playbackRate } : {}),
     };
     return true;
   }
@@ -207,12 +263,16 @@ function createRoundPlaybackController() {
     get lastClearReason(): RoundClearReason | null {
       return lastClearReasonState;
     },
+    get desiredPlaying(): boolean {
+      return Boolean(pendingResume || sessionState?.playing);
+    },
     activateInline,
     handoffToFloating,
     handoffToInline,
     confirmHandoff,
     rollback,
     updateProgress,
+    updateMeta,
     stopForExternalAudio,
     clearSession,
   };

@@ -14,42 +14,43 @@ export type AutoArchiveSettings = {
 
 const TELEGRAM_SERVICE_PEER_ID = 777000;
 
-/**
- * Pure filter returning dialogs that should be archived under the given settings.
- */
+function eligible(dialog: Dialog, cfg: AutoArchiveSettings, nowSec: number): boolean {
+  if (!cfg.autoArchiveEnabled || dialog.id === TELEGRAM_SERVICE_PEER_ID || dialog.kind === "saved" || dialog.archived) return false;
+  if (cfg.autoArchiveSkipPinned && dialog.pinned) return false;
+  if (cfg.autoArchiveSkipUnread && (dialog.unread > 0 || dialog.unreadMark)) return false;
+  if (cfg.autoArchiveOnlyPrivate && dialog.kind !== "user") return false;
+  return (
+    (cfg.autoArchiveMuted && dialog.muted) ||
+    (cfg.autoArchiveNonContacts && dialog.kind === "user" && !dialog.contact && !dialog.bot) ||
+    (cfg.autoArchiveBots && dialog.bot) ||
+    (cfg.autoArchiveInactive && dialog.lastDate > 0 &&
+      nowSec - dialog.lastDate >= Math.max(1, cfg.autoArchiveInactiveHours) * 3600)
+  );
+}
+
+/** Pure filter for previews and incoming dialog updates. */
 export function evaluateAutoArchive(
   dialogs: Dialog[],
   cfg: AutoArchiveSettings,
   nowSec = Math.floor(Date.now() / 1000),
 ): Dialog[] {
-  if (!cfg.autoArchiveEnabled) return [];
+  return cfg.autoArchiveEnabled ? dialogs.filter((d) => eligible(d, cfg, nowSec)) : [];
+}
 
-  const inactiveThresholdSec = Math.max(1, cfg.autoArchiveInactiveHours) * 3600;
-  const result: Dialog[] = [];
+export type AutoArchiveResult = {
+  archivedIds: number[];
+  floodWaitSec: number | null;
+  failedCount?: number;
+  busy?: boolean;
+};
 
-  for (const dialog of dialogs) {
-    if (dialog.id === TELEGRAM_SERVICE_PEER_ID) continue;
-    if (dialog.kind === "saved") continue;
-    if (dialog.archived) continue;
-    if (cfg.autoArchiveSkipPinned && dialog.pinned) continue;
-    if (cfg.autoArchiveSkipUnread && dialog.unread > 0) continue;
-    if (cfg.autoArchiveOnlyPrivate && dialog.kind !== "user") continue;
-
-    const matchMuted = cfg.autoArchiveMuted && dialog.muted;
-    const matchNonContacts =
-      cfg.autoArchiveNonContacts && dialog.kind === "user" && !dialog.contact && !dialog.bot;
-    const matchBots = cfg.autoArchiveBots && dialog.bot;
-    const matchInactive =
-      cfg.autoArchiveInactive &&
-      dialog.lastDate > 0 &&
-      nowSec - dialog.lastDate >= inactiveThresholdSec;
-
-    if (matchMuted || matchNonContacts || matchBots || matchInactive) {
-      result.push(dialog);
-    }
-  }
-
-  return result;
+export function autoArchiveSummaryText(result: AutoArchiveResult): string {
+  if (result.busy) return "Архивация уже выполняется";
+  const parts: string[] = [];
+  if (result.archivedIds.length) parts.push(`Архивировано чатов: ${result.archivedIds.length}`);
+  if (result.failedCount) parts.push(`Не удалось архивировать: ${result.failedCount}`);
+  if (result.floodWaitSec !== null) parts.push(`Повторите через ${result.floodWaitSec} с`);
+  return parts.join(". ") || "Подходящих чатов не найдено";
 }
 
 export function parseFloodWaitSec(err: unknown): number | null {
@@ -126,37 +127,57 @@ export async function runAutoArchiveSweep(
     signal?: AbortSignal;
     getLiveState?: () => { dialogs: Dialog[]; cfg: AutoArchiveSettings };
   },
-): Promise<{ archivedIds: number[]; floodWaitSec: number | null }> {
+): Promise<AutoArchiveResult> {
   const readLive = () => opts?.getLiveState?.() ?? { dialogs, cfg };
   const initial = readLive();
-  const candidateIds = evaluateAutoArchive(initial.dialogs, initial.cfg, opts?.nowSec).map((d) => d.id);
+  const candidates = new Map<number, number>();
+  const initialNow = opts?.nowSec ?? Math.floor(Date.now() / 1000);
+  initial.dialogs.forEach((dialog, index) => {
+    if (eligible(dialog, initial.cfg, initialNow)) candidates.set(dialog.id, index);
+  });
   const staggerMs = opts?.staggerMs ?? 350;
   const archivedIds: number[] = [];
 
-  for (let i = 0; i < candidateIds.length; i += 1) {
+  let failedCount = 0;
+  let remaining = candidates.size;
+  let reindexed: Dialog[] | undefined;
+  const result = (floodWaitSec: number | null): AutoArchiveResult =>
+    failedCount ? { archivedIds, floodWaitSec, failedCount } : { archivedIds, floodWaitSec };
+  for (const [targetId, index] of candidates) {
     if (opts?.signal?.aborted) break;
-    const targetId = candidateIds[i];
+    remaining--;
     const live = readLive();
-    const stillEligible = evaluateAutoArchive(live.dialogs, live.cfg, opts?.nowSec).some(
-      (d) => d.id === targetId,
-    );
-    if (!stillEligible) continue;
+    if (!live.cfg.autoArchiveEnabled) break;
+    // Flag patches replace the array but usually preserve positions. On a move,
+    // refresh only existing keys so the original set and order stay intact.
+    let current = live.dialogs[index];
+    if (current?.id !== targetId) {
+      if (reindexed === live.dialogs) continue;
+      live.dialogs.forEach(({ id }, position) => {
+        if (candidates.has(id)) candidates.set(id, position);
+      });
+      reindexed = live.dialogs;
+      current = live.dialogs[candidates.get(targetId)!];
+      if (current?.id !== targetId) continue;
+    }
+    if (!eligible(current, live.cfg, opts?.nowSec ?? Math.floor(Date.now() / 1000))) continue;
+    // An await can allow even the same array to change in place.
+    reindexed = undefined;
     try {
       await archiveFn(targetId);
       archivedIds.push(targetId);
     } catch (err) {
-      if (opts?.signal?.aborted) break;
+      // An in-flight RPC can report a real cooldown after an account switch.
       const flood = parseFloodWaitSec(err);
-      if (flood !== null) {
-        return { archivedIds, floodWaitSec: flood };
-      }
-      // Non-flood error on one chat should not abort remaining chats.
+      if (flood !== null) return result(flood);
+      if (opts?.signal?.aborted) break;
+      failedCount++;
     }
-    if (i + 1 < candidateIds.length && staggerMs > 0) {
+    if (remaining > 0 && staggerMs > 0) {
       const ok = await sleepAbortable(staggerMs, opts?.signal);
       if (!ok) break;
     }
   }
 
-  return { archivedIds, floodWaitSec: null };
+  return result(null);
 }

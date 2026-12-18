@@ -4,6 +4,9 @@
   import { squish } from "./liquidGlass";
   import { trapFocusInContainer } from "./overlay";
   import type { PluginDlpDecision, PluginDlpPrompt } from "./plugins/dlp";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
 
   let {
     prompt,
@@ -39,6 +42,7 @@
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229 || event.repeat || event.defaultPrevented) return;
     if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
@@ -82,7 +86,7 @@
       {#each prompt.findings as finding, index (`${finding.kind}:${index}`)}
         <li>
           <span class="dlp-label">{finding.label}</span>
-          <code class="dlp-preview">{finding.preview}</code>
+          <code class="dlp-preview">{masked ? "Скрыто в режиме стримера" : finding.preview}</code>
         </li>
       {/each}
     </ul>
@@ -97,7 +101,8 @@
         type="button"
         class="dlp-btn ghost"
         use:squish={{ scale: 0.95 }}
-        onclick={() => onresolve("once")}
+        disabled={masked}
+        onclick={() => !masked && onresolve("once")}
       >Один раз</button>
       <button
         type="button"
@@ -126,15 +131,15 @@
     inset: 0;
     border: none;
     background: var(--scrim);
-    backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
     animation: dlp-fade-in calc(var(--dur-modal, 220ms) * var(--anim-speed-scale, 1)) var(--ease-ui, ease) both;
   }
 
   :global(:root[data-eco="true"]) .dlp-backdrop,
   :global(:root[data-hq="false"]) .dlp-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .dlp-box {

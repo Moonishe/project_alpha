@@ -8,18 +8,24 @@
     error: string;
     size: number;
     message: Message;
-    /** A one-shot seek captured from a playing inline GIF. */
+    /** A one-shot seek captured from a playing inline GIF or video message. */
     resumeAt?: number;
   };
 </script>
 
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import Progress from "./Progress.svelte";
   import { formatFileSize } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
-  import { overlayAboveDrawerOpen } from "./overlay";
+  import { stopChatPlayback } from "./chatPlayback";
+  import { mediaKeyBlocked, stopVideo } from "./mediaOverlay";
+  import { screenMask } from "./streamer";
+  import { pageVisible } from "./viewport.svelte";
+
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
   import {
     portalToOverlays,
     viewerBackdropTransition,
@@ -42,6 +48,8 @@
     onnext,
     oncontextmenu,
     onvideofallback,
+    onroundplaying,
+    onretry,
   }: {
     viewer: ViewerState;
     bytes?: number;
@@ -57,12 +65,16 @@
     onnext?: () => void;
     oncontextmenu?: (event: MouseEvent) => void;
     onvideofallback?: () => void;
+    onroundplaying?: (message: Message) => void;
+    onretry?: () => void;
   } = $props();
 
   const MIN_SCALE = 1;
   const MAX_SCALE = 8;
   const ZOOM_STEP = 1.25;
   const DBLCLICK_SCALE = 2.5;
+  const KEY_PAN_STEP = 64;
+  const KEY_PAN_FAST_STEP = 160;
 
   let scale = $state(1);
   let tx = $state(0);
@@ -72,6 +84,7 @@
   let naturalW = $state(0);
   let naturalH = $state(0);
   let oneToOneActive = $state(false);
+  let imageRect = $state<DOMRectReadOnly>();
 
   let viewportEl = $state<HTMLDivElement>();
   let stageEl = $state<HTMLDivElement>();
@@ -79,20 +92,40 @@
   let imgEl = $state<HTMLImageElement>();
 
   let openedAt = 0;
-  let lastMessageId = $state<number | null>(null);
+  let lastItem: string | null = null;
   let lastSrc = "";
   let playbackError = $state("");
+  let retryNonce = $state(0);
   let invoker: HTMLElement | null = null;
   let viewerEl = $state<HTMLDivElement>();
   let closing = $state(false);
   let outroing = $state(false);
+  let mayAutoplay = $state(true);
+  const autoplayItem = $derived(`${viewer.message.peerId}:${viewer.message.id}`);
+  $effect(() => {
+    // Once interrupted, only navigating to a different media item can restore
+    // automatic playback. A late URL for the same item must stay paused.
+    void autoplayItem;
+    mayAutoplay = untrack(() => !masked && pageVisible());
+  });
+  $effect(() => {
+    if (masked || !pageVisible()) {
+      mayAutoplay = false;
+      if (masked) stopVideo(videoEl);
+      else if (videoEl && document.pictureInPictureElement !== videoEl) videoEl.pause();
+    }
+  });
 
   onMount(() => {
     openedAt = performance.now();
-    lastMessageId = viewer.message.id;
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     viewerEl?.focus();
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") cancelPendingFrames();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       const active = document.activeElement;
       const shouldRestore =
         !active || active === document.body || (viewerEl ? viewerEl.contains(active) : false);
@@ -132,12 +165,12 @@
     closing = true;
     setClosingDom(true);
     cancelPendingFrames();
-    videoEl?.pause();
+    stopVideo(videoEl);
     onclose();
   }
 
   function clampScale(next: number): number {
-    return Math.min(MAX_SCALE, Math.max(MIN_SCALE, next));
+    return Math.min(Math.max(scale, MAX_SCALE), Math.max(MIN_SCALE, next));
   }
 
   function cancelPendingFrames() {
@@ -150,8 +183,12 @@
       dragRaf = 0;
     }
     pendingWheelDelta = 0;
+    const pointer = dragPointerId;
     dragging = false;
     dragPointerId = null;
+    if (pointer !== null && stageEl?.hasPointerCapture?.(pointer)) {
+      stageEl.releasePointerCapture(pointer);
+    }
   }
 
   function resetZoom() {
@@ -171,12 +208,15 @@
     oneToOneActive = false;
   }
 
-  // Reset transform and any previous decoder error when switching messages, peers, or source.
-  let lastPeerId: number | null = null;
+  // A new caption or progress update must not remount a failed decoder.
+  const mediaSrc = $derived(viewer.src ?? "");
+  const loading = $derived(viewer.loading);
+  const videoMode = $derived(viewer.video);
   $effect(() => {
-    const peerId = viewer.message.peerId;
-    const id = viewer.message.id;
-    const src = viewer.src ?? "";
+    const item = autoplayItem;
+    const src = mediaSrc;
+    void loading;
+    void videoMode;
     closing = false;
     outroing = false;
     playbackError = "";
@@ -187,18 +227,31 @@
       oneToOneActive = false;
       lastSrc = src;
     }
-    if (
-      (lastMessageId !== null && (id !== lastMessageId || peerId !== lastPeerId)) ||
-      (lastMessageId !== null && srcChanged && src !== "")
-    ) {
-      resetTransform();
+    if (lastItem !== null && (item !== lastItem || (srcChanged && src !== ""))) {
+      untrack(resetTransform);
     }
-    lastPeerId = peerId;
-    lastMessageId = id;
+    lastItem = item;
   });
 
   const displayError = $derived(viewer.error || playbackError);
+  const canRetry = $derived(Boolean(displayError && (onretry || (playbackError && viewer.src))));
   const resumeAt = $derived(Number.isFinite(viewer.resumeAt) ? Math.max(0, viewer.resumeAt ?? 0) : 0);
+
+  function handleRetry() {
+    if (closing || outroing) return;
+    playbackError = "";
+    retryNonce += 1;
+    onretry?.();
+    if (document.activeElement === document.body) {
+      viewerEl?.focus({ preventScroll: true });
+    }
+  }
+
+  function handleRoundPlaying(event: Event) {
+    if (masked || closing || outroing || !viewer || viewer.loading || event.currentTarget !== videoEl ||
+        (!pageVisible() && document.pictureInPictureElement !== videoEl)) return;
+    if (viewer.message.kind === "round" && videoEl && !videoEl.paused) onroundplaying?.(viewer.message);
+  }
 
   function handleVideoError(event: Event) {
     if (closing || outroing || !viewer) return;
@@ -217,7 +270,7 @@
 
   function releaseVideo(el: HTMLVideoElement | undefined) {
     if (!el) return;
-    el.pause();
+    stopVideo(el);
     el.removeAttribute("src");
     el.load();
   }
@@ -237,8 +290,15 @@
         if (event?.type !== "canplay") return;
       }
       pending = false;
-      void node.play().catch(() => {});
+      if (mayAutoplay && !masked && pageVisible()) void node.play().catch(() => {});
     };
+    const guard = () => {
+      if (masked || closing || outroing) stopVideo(node);
+      else if (!pageVisible() && document.pictureInPictureElement !== node) node.pause();
+      else if (!node.paused) stopChatPlayback();
+    };
+    node.addEventListener("play", guard);
+    node.addEventListener("enterpictureinpicture", guard);
     if (pending) {
       node.addEventListener("loadedmetadata", seek);
       node.addEventListener("durationchange", seek);
@@ -247,6 +307,8 @@
     }
     return {
       destroy() {
+        node.removeEventListener("play", guard);
+        node.removeEventListener("enterpictureinpicture", guard);
         node.removeEventListener("loadedmetadata", seek);
         node.removeEventListener("durationchange", seek);
         node.removeEventListener("canplay", seek);
@@ -304,18 +366,22 @@
     }
   }
 
+  // A quarter-turn exchanges the available axes. Recalculate 1:1 using
+  // the pre-transform width, also on resize or when the caption reflows.
+  $effect(() => {
+    if (!oneToOneActive || !imgEl || !naturalW) return;
+    void rotate;
+    const rendered = imageRect?.width || imgEl.clientWidth;
+    if (rendered > 0) scale = Math.max(MIN_SCALE, naturalW / rendered);
+  });
+
   function toggleOneToOne() {
     if (!imgEl || naturalW <= 0) return;
     if (oneToOneActive) {
       resetZoom();
       return;
     }
-    const renderedW = imgEl.clientWidth;
-    if (renderedW <= 0) return;
-    const target = clampScale(naturalW / renderedW);
-    tx = 0;
-    ty = 0;
-    scale = target;
+    resetZoom();
     oneToOneActive = true;
   }
 
@@ -329,6 +395,22 @@
 
   function rotateRight() {
     rotate = (rotate + 90) % 360;
+  }
+
+  function panBy(dx: number, dy: number) {
+    if (scale <= MIN_SCALE) return;
+    cancelPendingFrames();
+    let nextTx = tx + dx;
+    let nextTy = ty + dy;
+    const rect = viewportEl?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      const limitX = (rect.width * scale) / 2;
+      const limitY = (rect.height * scale) / 2;
+      nextTx = Math.max(-limitX, Math.min(limitX, nextTx));
+      nextTy = Math.max(-limitY, Math.min(limitY, nextTy));
+    }
+    tx = nextTx;
+    ty = nextTy;
   }
 
   function handleWheel(event: WheelEvent) {
@@ -349,15 +431,23 @@
     }
   }
 
-  function isVideoControlsHit(target: EventTarget | null, clientY: number): boolean {
+  function isVideoControlsHit({ target, clientX, clientY }: MouseEvent): boolean {
     if (!(target instanceof HTMLVideoElement)) return false;
     const r = target.getBoundingClientRect();
-    return r.height > 0 && clientY >= r.bottom - 52;
+    if (!r.width || !r.height) return false;
+    // Native controls occupy the video's local bottom edge before the stage transform.
+    const inset = 52 * scale;
+    switch (rotate) {
+      case 90: return clientX <= r.left + inset;
+      case 180: return clientY <= r.top + inset;
+      case 270: return clientX >= r.right - inset;
+      default: return clientY >= r.bottom - inset;
+    }
   }
 
   function handleDoubleClick(event: MouseEvent) {
     if (viewer.loading || viewer.error || !viewer.src) return;
-    if (isVideoControlsHit(event.target, event.clientY)) return;
+    if (isVideoControlsHit(event)) return;
     if (scale > MIN_SCALE) {
       resetZoom();
     } else {
@@ -367,7 +457,7 @@
 
   function handlePointerDown(event: PointerEvent) {
     if (dragging || scale <= MIN_SCALE || event.button !== 0) return;
-    if (isVideoControlsHit(event.target, event.clientY)) return;
+    if (isVideoControlsHit(event)) return;
     dragging = true;
     dragPointerId = event.pointerId;
     dragStartX = event.clientX;
@@ -464,8 +554,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (closing || outroing) return;
-    if (overlayAboveDrawerOpen(viewerEl)) return;
+    if (closing || outroing || mediaKeyBlocked(event, viewerEl)) return;
     if (event.key === "Tab") {
       trapTab(event);
       return;
@@ -477,11 +566,58 @@
       requestClose();
       return;
     }
-    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.ctrlKey || event.metaKey) return;
+    if (event.altKey) {
+      if (event.key === "ArrowLeft" && hasPrev) {
+        event.preventDefault();
+        onprev?.();
+      } else if (event.key === "ArrowRight" && hasNext) {
+        event.preventDefault();
+        onnext?.();
+      }
+      return;
+    }
     if (
       event.target instanceof HTMLVideoElement &&
       (event.key === "ArrowLeft" || event.key === "ArrowRight")
     ) {
+      return;
+    }
+    if (scale > MIN_SCALE && !viewer.loading && !displayError && viewer.src) {
+      const step = event.shiftKey ? KEY_PAN_FAST_STEP : KEY_PAN_STEP;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        panBy(step, 0);
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        panBy(-step, 0);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        panBy(0, step);
+        return;
+      }
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        panBy(0, -step);
+        return;
+      }
+    }
+    if (event.key === "PageUp") {
+      if (hasPrev) {
+        event.preventDefault();
+        onprev?.();
+      }
+      return;
+    }
+    if (event.key === "PageDown") {
+      if (hasNext) {
+        event.preventDefault();
+        onnext?.();
+      }
       return;
     }
     if (event.key === "ArrowLeft") {
@@ -542,7 +678,8 @@
 <div
   class="viewer"
   class:closing={closing || outroing}
-  inert={closing || outroing || undefined}
+  class:masked
+  inert={closing || outroing || masked || undefined}
   role="dialog"
   aria-modal="true"
   aria-label="Просмотр"
@@ -565,7 +702,7 @@
     <button type="button" class="viewer-tool" onclick={zoomOut} disabled={scale <= MIN_SCALE} aria-label="Уменьшить" use:squish={{ dragPull: true, scale: 0.92 }}>
       <Icon name="minus" size={16} tone="solid" />
     </button>
-    <button type="button" class="viewer-tool viewer-zoom-label" onclick={resetZoom} aria-label="Сбросить масштаб" use:squish={{ dragPull: true, scale: 0.92 }}>{Math.round(scale * 100)}%</button>
+    <button type="button" class="viewer-tool viewer-zoom-label" onclick={resetZoom} aria-label="Сбросить масштаб" title={scale > MIN_SCALE ? "Сбросить масштаб (0) · Стрелки — перемещение" : "Сбросить масштаб (0)"} use:squish={{ dragPull: true, scale: 0.92 }}>{Math.round(scale * 100)}%</button>
     <button type="button" class="viewer-tool" onclick={zoomIn} disabled={scale >= MAX_SCALE} aria-label="Увеличить" use:squish={{ dragPull: true, scale: 0.92 }}>
       <Icon name="plus" size={16} tone="solid" />
     </button>
@@ -615,6 +752,7 @@
       out:viewerChromeTransition|global={{ y: 0, exit: true }}
       onclick={() => onprev?.()}
       aria-label="Предыдущее"
+      title={scale > MIN_SCALE ? "Предыдущее (Alt+←)" : "Предыдущее (←)"}
     >
       <Icon name="chevron-left" size={20} tone="solid" />
     </button>
@@ -629,6 +767,7 @@
       out:viewerChromeTransition|global={{ y: 0, exit: true }}
       onclick={() => onnext?.()}
       aria-label="Следующее"
+      title={scale > MIN_SCALE ? "Следующее (Alt+→)" : "Следующее (→)"}
     >
       <Icon name="chevron-right" size={20} tone="solid" />
     </button>
@@ -636,6 +775,7 @@
 
   <div
     class="viewer-viewport"
+    class:sideways={rotate % 180 !== 0}
     bind:this={viewportEl}
     onwheel={handleWheel}
     in:viewerMediaTransition|global
@@ -660,15 +800,15 @@
         onpointerdown={handlePointerDown}
         onlostpointercapture={finishDrag}
       >
-        {#key `${viewer.message.peerId}:${viewer.message.id}:${viewer.src}:${resumeAt}`}
+        {#key `${viewer.message.peerId}:${viewer.message.id}:${viewer.src}:${resumeAt}:${retryNonce}`}
           {#if isRound}
             <div class="round-frame">
               <!-- svelte-ignore a11y_media_has_caption -->
-              <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls controlsList={!canSave ? "nodownload" : undefined} autoplay={!resumeAt} onerror={handleVideoError}></video>
+              <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls controlsList={!canSave ? "nodownload" : undefined} autoplay={!resumeAt && mayAutoplay && !masked} onerror={handleVideoError} onplaying={handleRoundPlaying}></video>
             </div>
           {:else}
             <!-- svelte-ignore a11y_media_has_caption -->
-            <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls controlsList={!canSave ? "nodownload" : undefined} autoplay={!resumeAt} onerror={handleVideoError}></video>
+            <video use:videoLifecycle={resumeAt} bind:this={videoEl} src={viewer.src} controls controlsList={!canSave ? "nodownload" : undefined} autoplay={!resumeAt && mayAutoplay && !masked} onerror={handleVideoError}></video>
           {/if}
         {/key}
       </div>
@@ -684,10 +824,11 @@
         onpointerdown={handlePointerDown}
         onlostpointercapture={finishDrag}
       >
-        {#key viewer.src}
+        {#key `${viewer.src}:${retryNonce}`}
           <img
             use:imageLifecycle
             bind:this={imgEl}
+            bind:contentRect={imageRect}
             src={viewer.src}
             alt=""
             draggable="false"
@@ -709,7 +850,20 @@
     {/if}
 
     {#if displayError}
-      <p class="viewer-state error">{displayError}</p>
+      <div class="viewer-error-box" role="alert">
+        <p class="viewer-state error">{displayError}</p>
+        {#if canRetry}
+          <button
+            type="button"
+            class="viewer-retry"
+            onclick={handleRetry}
+            use:squish={{ dragPull: true, scale: 0.94 }}
+          >
+            <Icon name="refresh" size={16} tone="solid" />
+            Повторить
+          </button>
+        {/if}
+      </div>
     {/if}
   </div>
 
@@ -738,7 +892,7 @@
       outroing = true;
       setClosingDom(true);
       cancelPendingFrames();
-      videoEl?.pause();
+      stopVideo(videoEl);
     }}
   ></button>
 </div>
@@ -761,6 +915,7 @@
     box-sizing: border-box;
   }
 
+  .viewer.masked { visibility: hidden; }
   .viewer.closing {
     pointer-events: none;
   }
@@ -778,8 +933,8 @@
     border: none;
     border-radius: 0;
     background: rgb(6 10 18 / 68%);
-    backdrop-filter: blur(22px) saturate(1.26);
     -webkit-backdrop-filter: blur(22px) saturate(1.26);
+    backdrop-filter: blur(22px) saturate(1.26);
     cursor: zoom-out;
   }
 
@@ -789,15 +944,15 @@
 
   :global(:root[data-hq="false"]) .viewer-backdrop,
   :global(:root[data-eco="true"]) .viewer-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     background: rgb(6 10 18 / 88%);
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .viewer-backdrop {
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
       background: rgb(6 10 18 / 88%);
     }
   }
@@ -1011,6 +1166,16 @@
     display: block;
   }
 
+  /* These bounds apply before rotation. Keep both edges clear of the
+     toolbar and caption, including after a resize or text scaling. */
+  .viewer-viewport.sideways .viewer-stage,
+  .viewer-viewport.sideways .viewer-stage > img,
+  .viewer-viewport.sideways .viewer-stage > video {
+    flex: none;
+    max-width: 100cqh;
+    max-height: 100cqw;
+  }
+
   .round-frame {
     border-radius: 18px;
     aspect-ratio: 1;
@@ -1029,6 +1194,14 @@
     border-radius: 0;
   }
 
+  .viewer-error-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+  }
+
   .viewer-state {
     flex: none;
     margin: 0;
@@ -1042,6 +1215,32 @@
 
   .viewer-state.error {
     color: var(--danger);
+  }
+
+  .viewer-retry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 6px 14px;
+    border: 1px solid rgb(255 255 255 / 22%);
+    border-radius: var(--radius-pill, 9999px);
+    background: rgb(16 22 32 / 78%);
+    color: #fff;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+
+  .viewer-retry:hover {
+    background: rgb(255 255 255 / 20%);
+  }
+
+  .viewer-retry:focus-visible {
+    outline: 2px solid var(--accent, #5ea5e8);
+    outline-offset: 2px;
   }
 
   .viewer-loading {
@@ -1085,7 +1284,8 @@
   :global(:root[data-reduced-motion="true"]) .viewer-tool,
   :global(:root[data-reduced-motion="true"]) .viewer-save,
   :global(:root[data-reduced-motion="true"]) .viewer-close,
-  :global(:root[data-reduced-motion="true"]) .viewer-nav {
+  :global(:root[data-reduced-motion="true"]) .viewer-nav,
+  :global(:root[data-reduced-motion="true"]) .viewer-retry {
     transition: none;
   }
 
@@ -1093,7 +1293,8 @@
     .viewer-tool,
     .viewer-save,
     .viewer-close,
-    .viewer-nav {
+    .viewer-nav,
+    .viewer-retry {
       transition: none;
     }
   }

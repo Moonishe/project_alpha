@@ -117,7 +117,11 @@ describe("Wave 8 UI decomposition & modal a11y", () => {
         senderOf: (m) => m.senderName,
         snippetOf: (m) => m.text,
         oncancelcompose,
-        outgoingQueue: [queueEntry],
+        outgoingQueue: [
+          queueEntry,
+          { ...queueEntry, id: 43, error: "CORRUPT_ROW: parse error" },
+          { ...queueEntry, id: 44, error: "PEER_PURGE_PENDING" },
+        ],
         onqueueaction,
         failedOutgoing: [{ id: 9, error: "timeout", payload: { label: "Photo.jpg" } }],
         outgoingLabel: (p) => String((p as { label: string }).label),
@@ -134,6 +138,8 @@ describe("Wave 8 UI decomposition & modal a11y", () => {
     expect(oncancelcompose).toHaveBeenCalledTimes(1);
 
     const retryButtons = getAllByRole("button", { name: "Повторить" });
+    expect(retryButtons).toHaveLength(2); // network error and failed upload
+    expect(container.querySelectorAll(".queue-cancel")).toHaveLength(3);
     await fireEvent.click(retryButtons[0]);
     expect(onqueueaction).toHaveBeenCalledWith(queueEntry, false);
 

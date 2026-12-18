@@ -6,6 +6,8 @@
  * `running | indeterminate -> complete` transition, and settles immediately when motion
  * is restricted (`reduced-motion`, `eco`, `hq="false"`, `bg-idle`).
  */
+import { isUiMotionAllowed, uiMotionDuration } from "./uiMotion";
+import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
 
 export type ProgressState = "idle" | "indeterminate" | "running" | "complete" | "error";
 
@@ -18,24 +20,7 @@ export interface ProgressMotionOptions {
 const SHEEN_WATCHDOG_MS = 600;
 
 export function isProgressMotionAllowed(): boolean {
-  if (typeof document === "undefined") return false;
-  const ds = document.documentElement.dataset;
-  if (
-    ds.reducedMotion === "true" ||
-    ds.eco === "true" ||
-    ds.hq === "false" ||
-    ds.bgIdle === "true"
-  ) {
-    return false;
-  }
-  if (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    return false;
-  }
-  return true;
+  return isUiMotionAllowed() && document.documentElement.dataset.hq !== "false";
 }
 
 export function normalizeProgress(done: number, total: number | null | undefined): number {
@@ -84,23 +69,7 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
     }
   };
 
-  const mql =
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-reduced-motion: reduce)")
-      : null;
-  const onMediaChange = () => syncMotionRestriction();
-  mql?.addEventListener?.("change", onMediaChange);
-
-  const observer =
-    typeof MutationObserver !== "undefined" && typeof document !== "undefined"
-      ? new MutationObserver(syncMotionRestriction)
-      : null;
-  if (observer && typeof document !== "undefined") {
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-reduced-motion", "data-eco", "data-hq", "data-bg-idle"],
-    });
-  }
+  const unsubscribeMotion = subscribeMotionPolicy(syncMotionRestriction);
 
   node.addEventListener("animationend", handleAnimationEnd);
 
@@ -167,12 +136,7 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
       node.setAttribute("data-completion-seq", String(completionSeq));
       node.setAttribute("data-progress-sheen", "true");
       clearTimer();
-      const rawScale =
-        typeof document !== "undefined"
-          ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"))
-          : 1;
-      const speedScale = Number.isFinite(rawScale) && rawScale > 0 ? Math.min(4, rawScale) : 1;
-      watchdog = setTimeout(finishSheen, Math.round(SHEEN_WATCHDOG_MS * speedScale));
+      watchdog = setTimeout(finishSheen, uiMotionDuration(SHEEN_WATCHDOG_MS));
     }
   };
 
@@ -187,8 +151,7 @@ export function progressMotion(node: HTMLElement, initial: ProgressMotionOptions
     destroy() {
       clearTimer();
       node.removeEventListener("animationend", handleAnimationEnd);
-      mql?.removeEventListener?.("change", onMediaChange);
-      observer?.disconnect();
+      unsubscribeMotion();
     },
   };
 }

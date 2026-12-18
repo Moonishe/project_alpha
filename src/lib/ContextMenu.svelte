@@ -1,10 +1,23 @@
 <script lang="ts">
   import { tick } from "svelte";
   import Icon, { ICON_PATHS, type IconName } from "./Icon.svelte";
+  import MessageSeenRow from "./MessageSeenRow.svelte";
   import { createPillSpring, liquidGlass } from "./liquidGlass";
-  import { closeMenu, contextMenu, nextMenuIndex, type MenuItem, type MenuQuickAction } from "./menu.svelte";
+  import { closeMenu, contextMenu, menuRows, nextMenuIndex, type MenuItem } from "./menu.svelte";
   import { rememberToastAnchor } from "./notify.svelte";
+  import { overlayAboveDrawerOpen } from "./overlay";
+  import { scrollStripWithWheel } from "./smoothScroll";
 
+  const PRIORITY_OVERLAY = ".lock-overlay, .security-curtain, .hidden-pin-backdrop, .dlp-overlay, .dlp-box";
+
+  function higherOverlayOpen(self?: HTMLElement | null): boolean {
+    for (const el of document.querySelectorAll(PRIORITY_OVERLAY)) {
+      if (!el.closest("[inert], [hidden]")) return true;
+    }
+    return Boolean(self?.isConnected && overlayAboveDrawerOpen(self));
+  }
+
+  const rows = $derived(menuRows(contextMenu.items, contextMenu.quickActions));
   let box = $state<HTMLDivElement>();
   let stripEl = $state<HTMLDivElement>();
   let stripOverflowing = $state(false);
@@ -15,8 +28,7 @@
   let placed = $state(false);
   let left = $state(0);
   let top = $state(0);
-  let originX = $state<"left" | "right">("left");
-  let originY = $state<"top" | "bottom">("top");
+  let menuOrigin = $state("0px 0px");
   /** Index of the focused actionable button, shared by menu items and emojis. */
   let active = $state(0);
   let morphedIndex = $state<number | null>(null);
@@ -25,6 +37,9 @@
   let pressedIndex = $state<number | null>(null);
   let expandedSubmenuIndex = $state<number | null>(null);
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  // On touch, WebView2 emits pointerleave after pointerup and before click.
+  // Keep only the released gesture's decision, never the next tap's.
+  let releasedHold: { index: number; pointerId: number } | null = null;
 
   function clearHoldMorph() {
     if (holdTimer !== null) {
@@ -47,11 +62,22 @@
     }, delayMs);
   }
 
-  // Keep the menu inside the window when opened near an edge or when a submenu expands.
+  // Measure the final size again after font, scale or content changes.
   $effect(() => {
-    const { x, y, items, strip, quickActions } = contextMenu;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(positionMenu);
+    observer.observe(box);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
     void expandedSubmenuIndex;
-    if (!box || (items.length === 0 && !strip && quickActions.length === 0)) {
+    positionMenu();
+  });
+
+  function positionMenu() {
+    const { x, y, items, strip, quickActions, seenRow } = contextMenu;
+    if (!box || (items.length === 0 && !strip && quickActions.length === 0 && !seenRow)) {
       placed = false;
       stripOverflowing = false;
       return;
@@ -66,19 +92,21 @@
     } else {
       stripOverflowing = false;
     }
-    const clampedLeft = Math.max(4, Math.min(x, window.innerWidth - box.offsetWidth - 4));
-    const clampedTop = Math.max(4, Math.min(y, window.innerHeight - box.offsetHeight - 4));
-    left = clampedLeft;
-    top = clampedTop;
-    originX = clampedLeft < x ? "right" : "left";
-    originY = clampedTop < y ? "bottom" : "top";
+    const width = box.offsetWidth;
+    const height = box.offsetHeight;
+    left = Math.max(4, Math.min(x, window.innerWidth - width - 4));
+    top = Math.max(4, Math.min(y, window.innerHeight - height - 4));
+    // Pivot around the pointer even when only part of the menu would overflow.
+    const pivotX = Math.min(width, Math.max(0, x - left));
+    const pivotY = Math.min(height, Math.max(0, y - top));
+    menuOrigin = `${pivotX}px ${pivotY}px`;
     placed = true;
     const focused =
       document.activeElement instanceof HTMLButtonElement && scrollEl?.contains(document.activeElement)
         ? document.activeElement
         : null;
     hoverSpring?.sync(focused);
-  });
+  }
 
   $effect(() => {
     if (!scrollEl || !hoverPillEl) {
@@ -115,9 +143,10 @@
       list[i].tabIndex = i === clamped ? 0 : -1;
     }
     const target = list[clamped];
+    if (target !== document.activeElement) clearHoldMorph();
     target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     if (scrollEl?.contains(target)) {
-      target.scrollIntoView?.({ block: "nearest" });
       hoveredDanger = target.classList.contains("danger");
       hoverSpring?.sync(target);
     } else {
@@ -146,112 +175,102 @@
   // depends on the menu state only, not on `active` (which arrows change).
   let focusInvoker: HTMLElement | null = null;
   $effect(() => {
-    const hasMenu =
-      contextMenu.items.length > 0 ||
-      Boolean(contextMenu.strip) ||
-      contextMenu.quickActions.length > 0;
+    const { items, strip, quickActions, seenRow } = contextMenu;
+    const hasMenu = items.length > 0 || Boolean(strip) || quickActions.length > 0 || Boolean(seenRow);
+    releasedHold = null;
     clearHoldMorph();
     expandedSubmenuIndex = null;
-    if (!hasMenu) return;
-    const activeEl = document.activeElement as HTMLElement | null;
-    if (activeEl && !box?.contains(activeEl)) {
+    const activeEl = document.activeElement;
+    if (!hasMenu) {
+      // Effect cleanup can still see the previous menu snapshot. Restore only
+      // on the closed render, and don't steal focus from a new dialog or input.
+      const target = focusInvoker;
+      focusInvoker = null;
+      if (target?.isConnected && (!activeEl || activeEl === document.body || box?.contains(activeEl)) &&
+          !higherOverlayOpen()) {
+        target.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (activeEl instanceof HTMLElement && activeEl !== document.body && !box?.contains(activeEl)) {
       focusInvoker = activeEl;
     }
     active = 0;
-    tick().then(() => {
+    void tick().then(() => {
+      if (contextMenu.items !== items || contextMenu.strip !== strip || contextMenu.quickActions !== quickActions || contextMenu.seenRow !== seenRow) return;
+      // Svelte may retain the same DOM nodes when a menu is replaced in place.
+      if (scrollEl) scrollEl.scrollTop = 0;
+      if (stripEl) stripEl.scrollLeft = 0;
       const list = buttons();
       for (let i = 0; i < list.length; i++) {
         list[i].tabIndex = i === 0 ? 0 : -1;
       }
-      box?.focus({ preventScroll: true });
+      if (!higherOverlayOpen(box)) box?.focus({ preventScroll: true });
     });
-    return () => {
-      clearHoldMorph();
-      expandedSubmenuIndex = null;
-      if (
-        contextMenu.items.length === 0 &&
-        !contextMenu.strip &&
-        contextMenu.quickActions.length === 0 &&
-        focusInvoker
-      ) {
-        const target = focusInvoker;
-        focusInvoker = null;
-        if (target.isConnected) target.focus({ preventScroll: true });
-      }
-    };
+    return clearHoldMorph;
   });
 
+  // Up/down treat each horizontal band as a row. Tab still visits each button.
+  function moveVertical(delta: number) {
+    const current = document.activeElement;
+    const list = buttons().filter(button => {
+      const band = button.closest(".quick-bar, .strip");
+      return !band || (band.contains(current) ? button === current : button === band.querySelector("button:not(:disabled)"));
+    });
+    const index = nextMenuIndex(list.findIndex(button => button === current), delta, list.length);
+    if (index >= 0) focusElement(list[index]);
+  }
+
+  function expandSubmenu(index: number, enter: boolean) {
+    expandedSubmenuIndex = index;
+    const owner = contextMenu.items;
+    void tick().then(() => {
+      if (contextMenu.items !== owner || expandedSubmenuIndex !== index) return;
+      const first = box?.querySelector<HTMLButtonElement>(`button[data-parent-idx="${index}"]:not(:disabled)`);
+      if (first && enter && !higherOverlayOpen(box)) focusElement(first);
+      else first?.parentElement?.scrollIntoView?.({ block: "nearest" });
+    });
+  }
+
+  function collapseSubmenu() {
+    const index = expandedSubmenuIndex;
+    expandedSubmenuIndex = null;
+    if (!higherOverlayOpen(box)) {
+      focusElement(box?.querySelector<HTMLButtonElement>(`button[data-item-idx="${index}"]`) ?? null);
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      if (document.activeElement === box) {
-        const list = buttons();
-        if (list.length > 0) {
-          focusButton(event.key === "ArrowDown" ? 0 : list.length - 1);
-        }
-        return;
-      }
-      move(event.key === "ArrowDown" ? 1 : -1);
+      moveVertical(event.key === "ArrowDown" ? 1 : -1);
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      const delta = event.key === "ArrowRight" ? 1 : -1;
-      const curEl = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
-      if (!curEl && document.activeElement === box) {
-        const firstStripOrQuick = quickButtons()[0] ?? stripButtons()[0];
-        event.preventDefault();
-        if (firstStripOrQuick) focusElement(firstStripOrQuick);
-        else focusButton(0);
+      const right = event.key === "ArrowRight";
+      const current = document.activeElement;
+      event.preventDefault();
+      if (!(current instanceof HTMLButtonElement)) {
+        focusButton(0);
         return;
       }
-      if (curEl?.classList.contains("quick-btn")) {
-        const qBtns = quickButtons();
-        const idx = qBtns.indexOf(curEl);
-        if (idx >= 0 && qBtns.length > 0) {
-          event.preventDefault();
-          const next = nextMenuIndex(idx, delta, qBtns.length);
-          if (next >= 0) focusElement(qBtns[next]);
-        }
+      const band = current.classList.contains("quick-btn") ? quickButtons()
+        : current.classList.contains("emoji") ? stripButtons() : null;
+      if (band?.length) {
+        focusElement(band[nextMenuIndex(band.indexOf(current), right ? 1 : -1, band.length)]);
         return;
       }
-      if (curEl?.classList.contains("emoji")) {
-        const emojis = stripButtons();
-        const idx = emojis.indexOf(curEl);
-        if (idx >= 0 && emojis.length > 0) {
-          event.preventDefault();
-          const next = nextMenuIndex(idx, delta, emojis.length);
-          if (next >= 0) focusElement(emojis[next]);
-        }
+      if (current.dataset.parentIdx !== undefined) {
+        if (!right) collapseSubmenu();
         return;
       }
-      if (curEl?.dataset.parentIdx !== undefined) {
-        if (event.key === "ArrowLeft") {
-          event.preventDefault();
-          const parentIdx = Number(curEl.dataset.parentIdx);
-          expandedSubmenuIndex = null;
-          void tick().then(() => {
-            const parentBtn = box?.querySelector<HTMLButtonElement>(`button[data-item-idx="${parentIdx}"]`) ?? null;
-            focusElement(parentBtn);
-          });
-        }
-        return;
-      }
-      if (curEl?.dataset.itemIdx !== undefined) {
-        const itemIdx = Number(curEl.dataset.itemIdx);
-        const focusedItem = contextMenu.items[itemIdx];
-        if (focusedItem?.submenu?.length) {
-          event.preventDefault();
-          expandedSubmenuIndex = event.key === "ArrowRight" ? itemIdx : null;
-          return;
-        }
-        if (focusedItem?.holdVariant) {
-          event.preventDefault();
-          if (holdTimer !== null) {
-            clearTimeout(holdTimer);
-            holdTimer = null;
-          }
-          chargingIndex = null;
-          morphedIndex = event.key === "ArrowRight" ? itemIdx : null;
-          return;
-        }
+      const index = Number(current.dataset.itemIdx);
+      const item = rows[index];
+      if (item?.submenu?.length) {
+        if (right) expandSubmenu(index, true);
+        else if (expandedSubmenuIndex === index) collapseSubmenu();
+      } else if (item?.holdVariant) {
+        clearHoldMorph();
+        if (right) morphedIndex = index;
       }
     } else if (event.key === "Home" || event.key === "End") {
       event.preventDefault();
@@ -267,19 +286,7 @@
         return;
       }
       move(event.shiftKey ? -1 : 1);
-    } else if (event.key === "Escape") {
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      closeMenu();
     }
-  }
-
-  async function runQuickAction(qa: MenuQuickAction) {
-    rememberToastAnchor(contextMenu.x, contextMenu.y);
-    clearHoldMorph();
-    closeMenu();
-    await tick();
-    qa.action();
   }
 
   async function runSubmenuItem(sub: MenuItem, event?: MouseEvent) {
@@ -294,15 +301,18 @@
   async function run(item: MenuItem, index: number, event?: MouseEvent) {
     if (item.disabled) return;
     if (item.submenu?.length) {
-      expandedSubmenuIndex = expandedSubmenuIndex === index ? null : index;
+      if (expandedSubmenuIndex === index) collapseSubmenu();
+      else expandSubmenu(index, event?.detail === 0);
       return;
     }
     rememberToastAnchor(event?.clientX || contextMenu.x, event?.clientY || contextMenu.y);
-    const useHold = morphedIndex === index && Boolean(item.holdVariant);
+    const released = releasedHold?.index === index && event?.detail !== 0 &&
+      (!(event instanceof PointerEvent) || releasedHold.pointerId === event.pointerId);
+    const useHold = (morphedIndex === index || released) && Boolean(item.holdVariant);
     const fn = useHold ? item.holdVariant!.action : item.action;
     clearHoldMorph();
     closeMenu();
-    // Let the menu's focus-restoration cleanup finish BEFORE the action
+    // Let the menu restore focus BEFORE the action
     // mounts a Confirm: otherwise the old invoker steals its initial focus.
     await tick();
     fn();
@@ -351,6 +361,15 @@
     }
   }
 
+  function pointerUpItem(event: PointerEvent, index: number) {
+    if (pressedIndex !== index) return;
+    if (morphedIndex === index && event.pointerType === "touch") {
+      releasedHold = { index, pointerId: event.pointerId };
+    }
+    pressedIndex = null;
+    if (chargingIndex === index) clearHoldMorph();
+  }
+
   function pointerLeaveItem(index: number) {
     if (pressedIndex === index) return;
     if (chargingIndex === index || morphedIndex === index) {
@@ -367,17 +386,21 @@
 
 <svelte:window
   onkeydowncapture={(event) => {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
-    if ((contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0) && event.key === "Escape") {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (higherOverlayOpen(box)) return;
+    if (contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0 || contextMenu.seenRow) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      closeMenu();
+      if (event.repeat) return;
+      if (expandedSubmenuIndex !== null) collapseSubmenu();
+      else closeMenu();
     }
   }}
   onpointerup={() => {
     if (pressedIndex !== null) clearHoldMorph();
   }}
   onpointercancel={() => {
+    releasedHold = null;
     if (pressedIndex !== null) clearHoldMorph();
   }}
   onblur={closeMenu}
@@ -387,21 +410,26 @@
      event: the chat writes scrollTop programmatically (windowing anchor, auto-pin,
      incoming messages), which fired `scroll` and instantly closed the menu. -->
 <svelte:document
-  onpointerdowncapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
+  onpointerdowncapture={(event) => {
+    releasedHold = null;
+    if (!box?.contains(event.target as Node)) closeMenu();
+  }}
   onwheelcapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
   ontouchmovecapture={(event) => !box?.contains(event.target as Node) && closeMenu()}
 />
 
-{#if contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0}
+{#if contextMenu.items.length > 0 || contextMenu.strip || contextMenu.quickActions.length > 0 || contextMenu.seenRow}
   <div
     class="menu glass-wrap"
     class:placed
+    class:has-quick={contextMenu.quickActions.length > 0}
     role="menu"
+    aria-label="Контекстное меню"
     tabindex="-1"
     bind:this={box}
     style:left="{left}px"
     style:top="{top}px"
-    style:--menu-origin="{originX} {originY}"
+    style:transform-origin={menuOrigin}
     onkeydown={handleKeydown}
     oncontextmenu={(e) => {
       if (contextMenu.onRepeatRmb?.(e)) {
@@ -410,21 +438,43 @@
       }
     }}
   >
+    {#if contextMenu.seenRow}
+      {@const seenRow = contextMenu.seenRow}
+      {#key seenRow}
+        <MessageSeenRow row={seenRow} onopen={() => void run({ label: "Прочитали", action: seenRow.action }, -100)} />
+      {/key}
+    {/if}
     {#if contextMenu.quickActions.length > 0}
       <div class="quick-bar glass-surface" use:liquidGlass={{ radius: 18, tier: "capsule", chromatic: true }}>
-        {#each contextMenu.quickActions as qa (qa.id)}
+        {#each contextMenu.quickActions as qa, offset (qa.id)}
+          {@const index = -1 - offset}
+          {@const variant = morphedIndex === index ? qa.holdVariant : undefined}
+          {@const icon = variant?.icon ?? qa.icon}
+          {@const label = variant?.label ?? qa.label}
           <button
             type="button"
             role="menuitem"
             class="quick-btn"
             class:danger={qa.danger}
-            title={qa.label}
-            aria-label={qa.label}
+            class:morphed={Boolean(variant)}
+            class:charging={chargingIndex === index}
+            style:--charge-ms="{chargeMs}ms"
+            title={label}
+            aria-label={label}
             tabindex="-1"
-            onclick={() => void runQuickAction(qa)}
+            onpointerdown={(event) => pointerDownItem(event, qa, index)}
+            onpointerup={(event) => pointerUpItem(event, index)}
+            onpointerleave={() => pointerLeaveItem(index)}
+            onclick={(event) => void run(qa, index, event)}
           >
-            {#if qa.icon in ICON_PATHS}
-              <Icon name={qa.icon as IconName} size={17} tone={qa.danger ? "danger" : "auto"} />
+            {#if icon in ICON_PATHS}
+              <Icon name={icon as IconName} size={20} tone={qa.danger ? "danger" : "auto"} />
+            {/if}
+            <span class="quick-caption" aria-hidden="true">
+              {variant ? (qa.id === "pin" ? "У себя" : "Без автора") : qa.id === "copy" ? "Копия" : label}
+            </span>
+            {#if chargingIndex === index || variant}
+              <span class="morph-charge" class:done={Boolean(variant)} aria-hidden="true"></span>
             {/if}
           </button>
         {/each}
@@ -435,12 +485,14 @@
         class="strip glass-surface"
         class:scrollable={contextMenu.strip.emojis.length > 7 || stripOverflowing}
         bind:this={stripEl}
+        onwheel={scrollStripWithWheel}
         use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
       >
         {#each contextMenu.strip.emojis as emoji (emoji)}
           <button
             type="button"
-            role="menuitem"
+            role="menuitemcheckbox"
+            aria-checked={emoji === contextMenu.strip.active}
             class="emoji"
             class:on={emoji === contextMenu.strip.active}
             tabindex="-1"
@@ -449,7 +501,7 @@
         {/each}
       </div>
     {/if}
-    {#if contextMenu.items.length > 0}
+    {#if rows.length > 0}
       <div class="menu-items glass-surface" use:liquidGlass={{ radius: 18, tier: "menu", chromatic: true }}>
         <div
           class="menu-items-scroll"
@@ -458,7 +510,7 @@
           onpointerleave={clearHoverPill}
         >
           <div class="menu-hover-pill" class:danger={hoveredDanger} bind:this={hoverPillEl} aria-hidden="true"></div>
-          {#each contextMenu.items as item, index}
+          {#each rows as item, index (item)}
             {@const isMorphed = Boolean(item.holdVariant) && morphedIndex === index}
             {@const isCharging = Boolean(item.holdVariant) && chargingIndex === index}
             {#if item.separator}
@@ -466,6 +518,8 @@
             {/if}
             <button
               role="menuitem"
+              type="button"
+              aria-expanded={item.submenu?.length ? expandedSubmenuIndex === index : undefined}
               data-item-idx={index}
               class:danger={item.danger}
               class:has-hold={Boolean(item.holdVariant)}
@@ -477,10 +531,7 @@
               aria-label={isMorphed && item.holdVariant ? item.holdVariant.label : item.label}
               onpointerenter={(event) => hoverItem(item, index, event.currentTarget)}
               onpointerdown={(event) => pointerDownItem(event, item, index)}
-              onpointerup={() => {
-                pressedIndex = null;
-                if (chargingIndex === index) clearHoldMorph();
-              }}
+              onpointerup={(event) => pointerUpItem(event, index)}
               onpointerleave={() => pointerLeaveItem(index)}
               onclick={(event) => run(item, index, event)}
             >
@@ -489,17 +540,17 @@
                 <span class="ico hold-ico" class:swapped={altIcon !== item.icon} aria-hidden="true">
                   {#if altIcon === item.icon}
                     {#if item.icon && item.icon in ICON_PATHS}
-                      <Icon name={item.icon as IconName} size={17} tone={item.danger ? "danger" : "auto"} />
+                      <Icon name={item.icon as IconName} size={19} tone={item.danger ? "danger" : "auto"} />
                     {/if}
                   {:else}
                     <span class="ico-layer primary">
                       {#if item.icon && item.icon in ICON_PATHS}
-                        <Icon name={item.icon as IconName} size={17} tone={item.danger ? "danger" : "auto"} />
+                        <Icon name={item.icon as IconName} size={19} tone={item.danger ? "danger" : "auto"} />
                       {/if}
                     </span>
                     <span class="ico-layer alt">
                       {#if altIcon && altIcon in ICON_PATHS}
-                        <Icon name={altIcon as IconName} size={17} />
+                        <Icon name={altIcon as IconName} size={19} />
                       {/if}
                     </span>
                   {/if}
@@ -518,7 +569,7 @@
               {:else}
                 <span class="ico" aria-hidden="true">
                   {#if item.icon && item.icon in ICON_PATHS}
-                    <Icon name={item.icon as IconName} size={17} tone={item.danger ? "danger" : "auto"} />
+                    <Icon name={item.icon as IconName} size={19} tone={item.danger ? "danger" : "auto"} />
                   {/if}
                 </span>
                 <span class="menu-label">{item.label}</span>
@@ -656,13 +707,13 @@
   .emoji {
     width: 100%;
     min-width: 34px;
-    height: 34px;
+    height: max(34px, 1.25em);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0;
     border-radius: 999px;
-    font-size: calc(19px * var(--text-scale, var(--scale, 1)));
+    font-size: clamp(16px, calc(19px * var(--text-scale, var(--scale, 1))), 32px);
     line-height: 1;
   }
 
@@ -678,7 +729,17 @@
     overflow: visible;
     padding: 0;
     gap: 8px;
-    pointer-events: none;
+    pointer-events: auto;
+  }
+
+  .menu.glass-wrap.has-quick {
+    width: min(calc(346px * max(1, var(--ui-scale, 1))), calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+  }
+
+  /* Keep one pivot for the stack. Parent opacity would break backdrop sampling. */
+  .menu.glass-wrap.placed {
+    animation: menu-pop var(--dur-ui, 155ms) var(--ease-out-expo) backwards;
   }
 
   .strip.glass-surface {
@@ -698,8 +759,6 @@
     border-radius: 22px;
     background-color: var(--glass-bg-elevated);
     overflow: visible;
-    transform-origin: var(--menu-origin, top left);
-    animation: menu-pop calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .strip.glass-surface:not(.scrollable) > .emoji {
@@ -725,10 +784,6 @@
     width: max(36px, 1.8em);
   }
 
-  .strip.glass-surface > .emoji {
-    animation: menu-content-fade calc(130ms * var(--anim-speed-scale, 1)) ease-out both;
-  }
-
   .quick-bar.glass-surface {
     flex: none;
     pointer-events: auto;
@@ -736,24 +791,61 @@
     box-sizing: border-box;
     display: grid;
     grid-auto-flow: column;
-    grid-auto-columns: 1fr;
+    grid-auto-columns: minmax(0, 1fr);
     align-items: center;
     gap: 2px;
     padding: 4px 6px;
+    container-type: inline-size;
     border-radius: 18px;
     background-color: var(--glass-bg-elevated);
-    transform-origin: var(--menu-origin, top left);
-    animation: menu-pop calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .quick-btn {
+    position: relative;
     min-width: 0;
-    height: 34px;
+    min-height: 46px;
     display: inline-flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 0 8px;
+    gap: 4px;
+    padding: 4px 1px;
     border-radius: 12px;
+    transition: background-color var(--dur-ui, 155ms) ease, color var(--dur-ui, 155ms) ease;
+  }
+
+  .quick-caption {
+    max-width: 100%;
+    font-size: clamp(11px, calc(11px * var(--text-scale, 1)), 14px);
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  @container (max-width: 378px) {
+    .quick-caption { font-size: clamp(11px, calc(11px * var(--text-scale, 1)), 12px); }
+  }
+
+  .quick-btn.morphed {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  .menu-items-scroll > :is(button, .sep, .submenu-list) {
+    flex-shrink: 0;
+  }
+
+  .menu-items-scroll button {
+    min-height: 34px;
+    line-height: 1.32;
+  }
+
+  @media (max-height: 550px) {
+    .menu.glass-wrap { gap: 5px; }
+    .menu-items-scroll button { min-height: 31px; padding-block: 5px; }
+    .menu-items-scroll .sep { margin-block: 3px; }
   }
 
   .submenu-list {
@@ -787,8 +879,6 @@
     padding: 0;
     border-radius: 18px;
     background-color: var(--glass-bg-elevated);
-    transform-origin: var(--menu-origin, top left);
-    animation: menu-pop calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   .menu-items-scroll {
@@ -802,7 +892,6 @@
     display: flex;
     flex-direction: column;
     padding: 4px;
-    animation: menu-content-fade calc(130ms * var(--anim-speed-scale, 1)) ease-out both;
   }
 
   .menu-hover-pill {
@@ -913,9 +1002,8 @@
   .menu-label {
     min-width: 0;
     max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    white-space: normal;
     unicode-bidi: isolate;
   }
 
@@ -984,19 +1072,13 @@
   }
 
   .menu.glass-wrap .ico {
-    transition:
-      transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-      color calc(140ms * var(--anim-speed-scale, 1)) ease;
+    /* Icon.svelte owns the glyph motion, including low-quality mode. */
+    transition: color var(--dur-ui, 155ms) ease;
   }
 
   .menu.glass-wrap button:hover:not(:disabled):not(.danger) .ico,
   .menu.glass-wrap button:focus-visible:not(.danger) .ico {
     color: var(--accent);
-  }
-
-  .menu.glass-wrap button:hover:not(:disabled):not(.charging):not(.morphed) .ico,
-  .menu.glass-wrap button:focus-visible:not(.charging):not(.morphed) .ico {
-    transform: translateX(2px) scale(1.08);
   }
 
   .menu.glass-wrap .emoji {
@@ -1024,25 +1106,31 @@
   :global(:root[data-eco="true"]) .menu-items.glass-surface,
   :global(:root[data-hq="false"]) .menu-items.glass-surface {
     background: var(--bg-raised);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   @keyframes menu-pop {
     from {
-      transform: translateY(-4px) scale(0.96);
+      transform: scale(0.968);
     }
     to {
       transform: none;
     }
   }
 
-  @keyframes menu-content-fade {
-    from {
-      opacity: 0;
+  @media (forced-colors: active) {
+    .menu.glass-wrap .glass-surface {
+      background: Canvas;
+      outline: 1px solid CanvasText;
+      backdrop-filter: none;
     }
-    to {
-      opacity: 1;
+    .menu.glass-wrap button:is(:hover, :focus-visible):not(:disabled) {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+    .menu.glass-wrap .emoji.on {
+      border: 2px solid ButtonText;
     }
   }
 
@@ -1051,62 +1139,41 @@
     .quick-bar.glass-surface,
     .menu-items.glass-surface {
       background: var(--bg-raised);
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
   }
 
-  :global(:root[data-reduced-motion="true"]) .strip.glass-surface,
-  :global(:root[data-reduced-motion="true"]) .strip.glass-surface > .emoji,
-  :global(:root[data-reduced-motion="true"]) .quick-bar.glass-surface,
-  :global(:root[data-reduced-motion="true"]) .menu-items.glass-surface,
-  :global(:root[data-reduced-motion="true"]) .menu-items-scroll,
-  :global(:root[data-reduced-motion="true"]) .morph-charge {
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .menu.glass-wrap.placed {
+    animation-duration: 0s;
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .morph-charge {
     animation: none;
   }
 
-  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .ico,
-  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .emoji,
-  :global(:root[data-reduced-motion="true"]) .menu-hover-pill,
-  :global(:root[data-reduced-motion="true"]) .hold-ico,
-  :global(:root[data-reduced-motion="true"]) .hold-ico.swapped .ico-layer,
-  :global(:root[data-reduced-motion="true"]) .morph-layer,
-  :global(:root[data-reduced-motion="true"]) .morph-charge,
-  :global(:root[data-reduced-motion="true"]) .morph-charge.done {
-    transition: none;
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .menu.glass-wrap
+    :is(button, .ico, .emoji, .ico-layer, .morph-layer, .morph-charge, .menu-hover-pill) {
+    transition: none !important;
   }
 
-  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap button:hover:not(:disabled) .ico,
-  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap button:focus-visible .ico,
-  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .emoji:hover,
-  :global(:root[data-reduced-motion="true"]) .menu.glass-wrap .strip.glass-surface.scrollable .emoji:hover {
-    transform: none;
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .menu.glass-wrap :is(.ico, .emoji) {
+    transition: none !important;
+    transform: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .strip.glass-surface,
-    .strip.glass-surface > .emoji,
-    .quick-bar.glass-surface,
-    .menu-items.glass-surface,
-    .menu-items-scroll,
+    .menu.glass-wrap.placed {
+      animation-duration: 0s;
+    }
     .morph-charge {
       animation: none;
     }
-    .menu.glass-wrap .ico,
-    .menu.glass-wrap .emoji,
-    .menu-hover-pill,
-    .hold-ico,
-    .hold-ico.swapped .ico-layer,
-    .morph-layer,
-    .morph-charge,
-    .morph-charge.done {
-      transition: none;
+    .menu.glass-wrap :is(button, .ico, .emoji, .ico-layer, .morph-layer, .morph-charge, .menu-hover-pill) {
+      transition: none !important;
     }
-    .menu.glass-wrap button:hover:not(:disabled) .ico,
-    .menu.glass-wrap button:focus-visible .ico,
-    .menu.glass-wrap .emoji:hover,
-    .menu.glass-wrap .strip.glass-surface.scrollable .emoji:hover {
-      transform: none;
+    .menu.glass-wrap :is(.ico, .emoji) {
+      transform: none !important;
     }
   }
 </style>

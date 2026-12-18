@@ -193,6 +193,12 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
       b.textContent?.trim(),
     );
     expect(buttonLabels).toEqual(["Копировать", "Переслать", "Удалить"]);
+    // In a narrow pane only the icons and the numeric count are visible.
+    expect(selectBar?.querySelector(".sb-count")?.getAttribute("aria-label")).toBe("Выбрано: 1");
+    for (const button of selectBar!.querySelectorAll<HTMLButtonElement>("button.ghost")) {
+      expect(button.getAttribute("aria-label")).toBe(button.textContent?.trim());
+      expect(button.title).toBe(button.getAttribute("aria-label"));
+    }
   });
 
   it("filters the loaded chat search matches by type and resets navigation", async () => {
@@ -250,17 +256,17 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
 
     const glassHeader = ruleBody(css, "header:not(.ios-capsule).glass-surface");
     expect(declaration(glassHeader, "--chat-header-surface-alpha")).toContain(
-      "clamp(0.84, calc(var(--glass-surface-alpha, 0.38) + 0.44), 0.94)",
+      "clamp(0.54, calc(var(--glass-surface-alpha, 0.38) * 0.62 + 0.40), 0.98)",
     );
     expect(declaration(glassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
-    expect(declaration(glassHeader, "backdrop-filter")).toBe("blur(22px) saturate(1.48) brightness(1.02)");
+    expect(declaration(glassHeader, "backdrop-filter")).toBe("var(--glass-panel-blur, var(--glass-blur))");
 
     const lightGlassHeader = ruleBody(
       css,
       ':global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface',
     );
     expect(declaration(lightGlassHeader, "--chat-header-surface-alpha")).toContain(
-      "clamp(0.88, calc(var(--glass-surface-alpha, 0.56) + 0.30), 0.96)",
+      "clamp(0.66, calc(var(--glass-surface-alpha, 0.56) * 0.56 + 0.46), 0.99)",
     );
     expect(declaration(lightGlassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
 

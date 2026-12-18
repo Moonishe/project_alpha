@@ -82,6 +82,20 @@ describe("Composer context menu, formatting & shortcuts", () => {
     expect(menuButton("Добавить ссылку").querySelector(".shortcut")?.textContent).toBe("Ctrl+K");
   });
 
+  it.each(["Вырезать", "Копировать", "Отразить текст"])("keeps a combined emoji intact in %s", async label => {
+    const initialDraft = "А👩‍💻ёБ";
+    mountChat({ slot: "111", initialDraft });
+    mountMenuHost();
+    await settle();
+    const el = textarea();
+    el.setSelectionRange(2, 7);
+    openComposerMenu(el);
+    menuButton(label).click();
+    await settle();
+    if (label !== "Отразить текст") expect(writes).toEqual(["👩‍💻ё"]);
+    expect(el.value).toBe(label === "Вырезать" ? "АБ" : label === "Копировать" ? initialDraft : "Аё👩‍💻Б");
+  });
+
   it("disables Cut/Copy when nothing is selected, enables with selection, and Cut removes + copies text", async () => {
     mountChat({ slot: "111", cached: [], initialDraft: "hello world" });
     mountMenuHost();

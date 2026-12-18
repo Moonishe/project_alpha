@@ -44,6 +44,35 @@ export function normalizeWheelDeltaPx(event: WheelEvent, clientHeight: number): 
   return event.deltaY;
 }
 
+/** Map a vertical wheel to a horizontal strip. Leave two-axis gestures,
+ * browser shortcuts and scrolling past either edge to the parent. */
+export function scrollStripWithWheel(event: WheelEvent): void {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+      !event.deltaY || event.deltaX) return;
+  const strip = event.currentTarget as HTMLElement;
+  const width = strip.clientWidth;
+  const max = strip.scrollWidth - width;
+  if (max <= 0) return;
+  const unit = event.deltaMode === 1 ? LINE_HEIGHT_PX : event.deltaMode === 2 ? width : 1;
+  const before = strip.scrollLeft;
+  const next = Math.max(0, Math.min(max, before + event.deltaY * unit));
+  if (before === next) return;
+  strip.scrollLeft = next;
+  event.preventDefault();
+}
+
+const smoothShiftHandlers = new WeakMap<HTMLElement, (appliedDelta: number) => void>();
+
+/**
+ * Informs an active `smoothWheel` animation that the container performed a
+ * legitimate anchor-height compensation shift so the animation adjusts its
+ * target smoothly instead of cancelling as an external jump.
+ */
+export function notifySmoothScrollShift(node: HTMLElement | null | undefined, appliedDelta: number): void {
+  if (!node || !Number.isFinite(appliedDelta) || appliedDelta === 0) return;
+  smoothShiftHandlers.get(node)?.(appliedDelta);
+}
+
 export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
   let enabled = initial.enabled;
   let speed = Math.max(0.5, Math.min(2.0, initial.speed ?? 1.0));
@@ -105,6 +134,10 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
   }
 
   function onWheel(event: WheelEvent) {
+    if (!event.cancelable || event.defaultPrevented) {
+      stop();
+      return;
+    }
     if (!enabled || isReducedMotion()) return;
     if (!isDiscreteMouseWheel(event)) {
       stop();
@@ -119,9 +152,16 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
     // and cancel any outer momentum so both containers do not scroll simultaneously.
     let cur = event.target as HTMLElement | null;
     while (cur && cur !== node) {
+      const style = getComputedStyle(cur);
+      if (
+        (style.overflowY === "auto" || style.overflowY === "scroll") &&
+        (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none")
+      ) {
+        stop();
+        return;
+      }
       if (cur.scrollHeight > cur.clientHeight + 1) {
-        const overflowY = getComputedStyle(cur).overflowY;
-        if (overflowY === "auto" || overflowY === "scroll") {
+        if (style.overflowY === "auto" || style.overflowY === "scroll") {
           const canDown = event.deltaY > 0 && cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1;
           const canUp = event.deltaY < 0 && cur.scrollTop > 1;
           if (canDown || canUp) {
@@ -137,6 +177,9 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
     if (maxTop <= 0) return;
 
     const deltaPx = normalizeWheelDeltaPx(event, node.clientHeight) * speed;
+    if (rafId && deltaPx * (targetTop - node.scrollTop) < 0) {
+      stop();
+    }
     // Allow boundary propagation (e.g., overscroll or outer scroll) when already at edge.
     if ((deltaPx < 0 && node.scrollTop <= 0 && !rafId) || (deltaPx > 0 && node.scrollTop >= maxTop - 0.5 && !rafId)) {
       return;
@@ -174,6 +217,18 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
   node.addEventListener("pointerdown", onInterrupt, { passive: true });
   node.addEventListener("touchstart", onInterrupt, { passive: true });
   node.addEventListener("keydown", onKeyDown, { passive: true });
+  smoothShiftHandlers.set(node, (appliedDelta: number) => {
+    if (!rafId) return;
+    // Do not mask an external programmatic jump (e.g. jump-to-message) that occurred
+    // before this anchor-height compensation shift.
+    if (lastAppliedTop >= 0 && Math.abs(node.scrollTop - appliedDelta - lastAppliedTop) > 2.5) {
+      stop();
+      return;
+    }
+    const maxTop = maxScrollTop();
+    targetTop = Math.max(0, Math.min(maxTop, targetTop + appliedDelta));
+    lastAppliedTop = node.scrollTop;
+  });
 
   return {
     update(next: SmoothWheelOptions) {
@@ -183,6 +238,7 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
     },
     destroy() {
       stop();
+      smoothShiftHandlers.delete(node);
       node.removeEventListener("wheel", onWheel);
       node.removeEventListener("pointerdown", onInterrupt);
       node.removeEventListener("touchstart", onInterrupt);

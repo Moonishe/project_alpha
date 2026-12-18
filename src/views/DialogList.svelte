@@ -1,35 +1,28 @@
 <script module lang="ts">
   import { dialogTitle, folderMatcher, type Dialog, type Folder } from "../lib/ipc";
+  import { normalizeListQuery, normalizedDialogTitle } from "../lib/listSearch";
+  import { prepareStories, visibleStoryGroups } from "../lib/dialogStories";
 
   export function folderPreferenceKey(slot: string | undefined): string | null {
     return slot ? `${slot}:folder` : null;
   }
 
-  /** Lower-cased titles, computed once per Dialog object: a search keystroke
-   * must not re-lower every title of the list. A patched dialog is a new
-   * object, so its entry simply falls out of the WeakMap; nothing leaks.
-   * INVARIANT: dialogs are immutable rows — every update path replaces the
-   * object (dialogBatch.patchIn/liftIn, loadPage's IPC rows). Assigning a
-   * title in place would leave this cache stale. */
-  const lowerTitleCache = new WeakMap<Dialog, string>();
-
-  function lowerTitle(d: Dialog): string {
-    let lower = lowerTitleCache.get(d);
-    if (lower === undefined) {
-      lower = dialogTitle(d).toLocaleLowerCase();
-      lowerTitleCache.set(d, lower);
-    }
-    return lower;
-  }
 </script>
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
+  import { isUiMotionAllowed } from "../lib/uiMotion";
+  import { beginGhostReadExceptions, canReadUnderGhost } from "../lib/ghostReadExceptions.svelte";
   import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type GlobalSearchFilter, type PeerStoryGroup, type SecurityStatus, describeError } from "../lib/ipc";
-  import { applyChatOrder, clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
+  import { clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
-  import { openMenu } from "../lib/menu.svelte";
+  import { summarizeDialogs } from "../lib/dialogUpdates";
+  import { archivedSearchPeers, cachedSearchRow, canSearchMessages, visibleSearchMessages } from "../lib/listSearch";
+  import { blockedPeersFor, blockedPeersReady } from "../lib/moderation.svelte";
+  import { openMenu, type MenuItem } from "../lib/menu.svelte";
+  import { focusVirtualRow } from "../lib/focusVirtualRow";
+  import { selectedTargetWarmup } from "../lib/selectedTargetWarmup";
   import { layerAboveCompactSearchOpen, modalOpen } from "../lib/overlay";
   import {
     listDensityPctToMetrics,
@@ -40,6 +33,10 @@
   import { createPillSpring, glassShine, squish } from "../lib/liquidGlass";
   import VirtualList from "../lib/VirtualList.svelte";
   import Avatar from "../lib/Avatar.svelte";
+  import { screenMask } from "../lib/streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
   import BirthdaysPill from "../lib/BirthdaysPill.svelte";
   import Icon from "../lib/Icon.svelte";
   import { folderIcon } from "../lib/folderIcons";
@@ -49,10 +46,12 @@
     loadOwedState,
     snoozeOwedPeer,
     toggleIgnoreOwedPeer,
+    type OwedStatus,
   } from "../lib/owedTracker";
 
   let {
     dialogs,
+    summary,
     activeId,
     now,
     loading,
@@ -98,9 +97,12 @@
     securityStatus = null,
     onquickToggleGhost,
     ontoggleSpoilerChat,
+    pendingSpoiler,
+    coveredPeers,
     onheaderHoldUnlock,
     stories = [],
     onopenstory,
+    locallyViewedByPeer = {},
   }: {
     onpin: (dialog: Dialog) => void;
     onopensplit?: (dialog: Dialog) => void;
@@ -147,10 +149,15 @@
     securityStatus?: SecurityStatus | null;
     onquickToggleGhost?: () => void;
     ontoggleSpoilerChat?: (peerId: number, enabled: boolean) => void;
+    pendingSpoiler?: (peerId: number) => boolean | undefined;
+    coveredPeers?: ReadonlySet<number>;
     onheaderHoldUnlock?: () => void;
     stories?: PeerStoryGroup[];
     onopenstory?: (peerId: number, scope?: "main" | "archive") => void;
+    /** Highest message ID genuinely seen in the open chat viewport per peer (Ghost Mode). */
+    locallyViewedByPeer?: Record<number, number>;
     dialogs: Dialog[];
+    summary?: ReturnType<typeof summarizeDialogs>;
     activeId: number | null;
     /** Unix seconds, for expiring online dots. */
     now: number;
@@ -191,8 +198,11 @@
       effectiveSlotPrivacy?.ghostOnline,
     ),
   );
+  function spoilerRequested(id: number) {
+    return pendingSpoiler?.(id) ?? spoilerChatIds.has(id);
+  }
   const spoilerChatIds = $derived(
-    new Set(
+    coveredPeers ?? new Set(
       slot
         ? [
             ...(privacy?.spoilerChatsBySlot?.[slot] ?? []),
@@ -251,6 +261,7 @@
   const ghostTypingInFlight = new Map<number, symbol>();
   const ghostTypingDesired = new Map<number, boolean>();
   let ghostSlotEpoch = 0;
+  let ghostReadList: ReturnType<typeof beginGhostReadExceptions> | undefined;
   let ghostLoadFailed = $state(false);
   let ghostTypingLoadFailed = $state(false);
 
@@ -261,6 +272,8 @@
     const currentSlot = slot;
     let live = true;
     ghostSlotEpoch += 1;
+    const permissions = beginGhostReadExceptions(currentSlot);
+    ghostReadList = permissions;
     ghostExcepted = new Set();
     ghostTypingExcepted = new Set();
     ghostTouched.clear();
@@ -280,6 +293,7 @@
           if (ghostExcepted.has(id)) loaded.add(id);
           else loaded.delete(id);
         }
+        permissions.loaded(ids, ghostTouched);
         ghostExcepted = loaded;
       },
       () => {
@@ -304,22 +318,37 @@
     );
     return () => {
       live = false;
+      ghostSlotEpoch += 1;
+      permissions.dispose();
     };
   });
 
   let query = $state("");
   let compactSearchOpen = $state(false);
-  let compactSearchInput = $state<HTMLInputElement>();
+  let searchInput = $state<HTMLInputElement>();
   let compactSearchButton = $state<HTMLButtonElement>();
   let paneEl = $state<HTMLDivElement>();
 
-  $effect(() => {
-    if (!compact && compactSearchOpen) compactSearchOpen = false;
+  // Resizing can replace the input. Keep the query reachable and preserve an
+  // active selection, without taking focus away from the conversation.
+  $effect.pre(() => {
+    const small = compact;
+    untrack(() => {
+      const focused = searchInput && searchInput === document.activeElement;
+      const start = searchInput?.selectionStart;
+      const end = searchInput?.selectionEnd;
+      compactSearchOpen = small && (!!focused || !!query.trim());
+      if (focused) void tick().then(() => {
+        if (layerAboveCompactSearchOpen()) return;
+        searchInput?.focus({ preventScroll: true });
+        if (start != null && end != null) searchInput?.setSelectionRange(start, end);
+      });
+    });
   });
 
   function openCompactSearch() {
     compactSearchOpen = true;
-    void tick().then(() => compactSearchInput?.focus());
+    void tick().then(() => searchInput?.focus());
   }
 
   function closeCompactSearch(restoreFocus = true) {
@@ -328,117 +357,131 @@
     if (restoreFocus) void tick().then(() => compactSearchButton?.focus());
   }
 
-  /** Handles drag-cancel Escape, Ctrl+1..9 folder switching, and Escape closing compact search. */
-  function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && folderReorderActive) {
+  function setArchive(open: boolean) {
+    query = "";
+    compactSearchOpen = false;
+    showArchive = open;
+    void tick().then(() => {
+      if (layerAboveCompactSearchOpen()) return;
+      const row = !open && paneEl?.querySelector<HTMLButtonElement>(".archive-row");
+      (row || searchInput || compactSearchButton)?.focus();
+    });
+  }
+
+  function ignoreShortcut(event: KeyboardEvent) {
+    return event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat;
+  }
+
+  /** Main calls this during capture, before it considers closing the chat. */
+  export function handleEscape(event: KeyboardEvent): boolean {
+    if (event.key !== "Escape" || ignoreShortcut(event) || layerAboveCompactSearchOpen()) return false;
+    if (folderReorderActive) cancelFolderReorder(true, true);
+    else if (dragActive) cancelChatDrag();
+    else if (compactSearchOpen) closeCompactSearch();
+    else {
+      const target = event.target instanceof Node ? event.target : document.activeElement;
+      if (!paneEl?.contains(target)) return false;
+      if (query) {
+        query = "";
+        searchInput?.focus();
+      } else if (showArchive) setArchive(false);
+      else return false;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return true;
+  }
+
+  function navigateRows(event: KeyboardEvent) {
+    if (!paneEl || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || dragActive || folderReorderActive) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !paneEl.contains(target)) return;
+    const fromInput = target === searchInput;
+    const down = event.key === "ArrowDown";
+    const searching = !!query.trim();
+    if (event.key === "Enter") {
+      if (!fromInput || !searching || layerAboveCompactSearchOpen()) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      cancelFolderReorder(true);
+      if (!event.repeat) paneEl.querySelector<HTMLButtonElement>(".results .dialog")?.click();
       return;
     }
-    if (event.key === "Escape" && dragActive) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      cancelChatDrag();
+    if (fromInput ? !down : !target.matches(".dialog, .results .retry")) return;
+    if (layerAboveCompactSearchOpen()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const focusInput = () => (searchInput ?? compactSearchButton)?.focus();
+    if (searching) {
+      const buttons = [...paneEl.querySelectorAll<HTMLButtonElement>(".results .dialog, .results .retry")];
+      const index = fromInput ? -1 : buttons.findIndex(button => button === target);
+      const next = index + (down ? 1 : -1);
+      if (next < 0) focusInput();
+      else buttons[next]?.focus();
+      return;
+    }
+    const archive = paneEl.querySelector<HTMLButtonElement>(".archive-row");
+    if (fromInput && archive) {
+      archive.focus();
+      return;
+    }
+    if (target === archive && !down) {
+      focusInput();
+      return;
+    }
+    const current = fromInput || target === archive ? -1 : shown.findIndex(d => d.id === Number(target.dataset.dialogId));
+    const next = current + (down ? 1 : -1);
+    if (next < 0) {
+      if (archive) archive.focus();
+      else focusInput();
+      return;
+    }
+    const viewport = paneEl.querySelector<HTMLElement>(".list-stage .viewport");
+    if (!viewport || !shown[next]) return;
+    const selector = '.dialog[data-dialog-id="' + shown[next].id + '"]';
+    focusVirtualRow(viewport, selector, next, rowHeight, down && current >= 0 ? "end" : "start");
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "Enter") {
+      navigateRows(event);
+      return;
+    }
+    if (event.key === "Escape") {
+      handleEscape(event);
       return;
     }
     if (
+      !ignoreShortcut(event) &&
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
       !event.shiftKey &&
       orderedFolders.length > 0 &&
       /^Digit[1-9]$/.test(event.code) &&
-      !modalOpen()
+      !modalOpen() && !layerAboveCompactSearchOpen()
     ) {
       const index = Number(event.code.slice(5)) - 1;
-      if (index === 0) {
-        event.preventDefault();
-        query = "";
-        chooseFolder(0);
-        return;
-      }
-      const targetFolder = orderedFolders[index - 1];
-      if (targetFolder) {
-        event.preventDefault();
-        query = "";
-        chooseFolder(targetFolder.id);
-        return;
-      }
+      const id = index === 0 ? 0 : orderedFolders[index - 1]?.id;
+      if (id === undefined) return;
+      event.preventDefault();
+      if (compactSearchOpen) closeCompactSearch();
+      else query = "";
+      chooseFolder(id);
     }
-    if (event.key !== "Escape" || !compactSearchOpen) return;
-    // A layer above the sidebar (menu/Confirm/picker/viewer/chat search/
-    // drawer/modal) owns this key. Without this guard the window-capture
-    // listener swallowed the first Escape meant for that layer.
-    if (layerAboveCompactSearchOpen()) {
-      return;
-    }
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    closeCompactSearch();
   }
 
-  const dialogSummary = $derived.by(() => {
-    let archivedCount = 0;
-    const unreadDialogs: Dialog[] = [];
-    const trackUnread = folders.length > 0;
-    for (const d of dialogs) {
-      if (d.archived) archivedCount += 1;
-      if (trackUnread && (d.unread > 0 || d.unreadMark) && (settings.countMutedInFolders || !d.muted)) unreadDialogs.push(d);
-    }
-    return { archivedCount, unreadDialogs };
-  });
+  const dialogSummary = $derived(summary ?? summarizeDialogs(dialogs, folders.length ? settings.countMutedInFolders : null));
   const archivedCount = $derived(dialogSummary.archivedCount);
-  const dialogLookup = $derived.by(() => {
-    const map = new Map<number, Dialog>();
-    for (const d of dialogs) map.set(d.id, d);
-    return map;
-  });
-
-  function activeStoryItems(grp: PeerStoryGroup, nowSec: number) {
-    if (!grp.items || grp.items.length === 0) return [];
-    return grp.items.filter((item) => !item.expireDate || item.expireDate > nowSec);
-  }
-
-  const resolvedStories = $derived.by(() =>
-    stories.flatMap((grp) => {
-      const items = activeStoryItems(grp, now);
-      if (items.length === 0) return [];
-      const live = dialogLookup.get(grp.peerId);
-      const storiesHidden = Boolean(grp.storiesHidden);
-      // Never let an unverified placeholder live dialog (`archived: false`) downgrade
-      // authoritative `archived: true` or promote unknown `null` into the main strip.
-      const archived: boolean | null =
-        grp.archived === true || live?.archived === true
-          ? true
-          : grp.archived === false
-            ? false
-            : null;
-      // Preserve authoritative remote/event mute state rather than letting an
-      // unverified placeholder live dialog (`muted: false`) light up the Archive ring.
-      const muted = Boolean(grp.muted) || storiesHidden;
-      const photoId = live ? live.photoId : (grp.photoId ?? null);
-      const unreadCount = items.filter((s) => s.id > grp.maxReadId && !s.out).length;
-      return [
-        {
-          ...grp,
-          items,
-          unreadCount,
-          photoId,
-          archived,
-          muted,
-          storiesHidden,
-        },
-      ];
-    }),
+  const archivedPreviewText = $derived(
+    dialogSummary.archivedPreviewNames.length > 0
+      ? dialogSummary.archivedPreviewNames.join(", ")
+      : archivedCount > 0
+        ? `${formatCount(archivedCount)} ${chatsWord(archivedCount)}`
+        : "Архивированные чаты",
   );
-
-  const visibleStories = $derived.by(() =>
-    resolvedStories.filter((grp) => {
-      if (showArchive) return grp.archived === true;
-      // Fail closed: exclude archived AND unknown archive status from main strip.
-      return grp.archived === false && !grp.storiesHidden;
-    }),
-  );
+  const resolveStories = $derived(prepareStories(stories, now));
+  const resolvedStories = $derived(resolveStories(dialogs));
+  const visibleStories = $derived(visibleStoryGroups(resolvedStories, showArchive));
 
   const archiveHasAnyStories = $derived(
     resolvedStories.some((grp) => grp.archived === true),
@@ -460,8 +503,13 @@
   // Local titles match immediately. Remote message search has an explicit
   // lifecycle so a transport failure can never masquerade as zero results.
   type SearchState = "idle" | "loading" | "results" | "empty" | "error";
-  let found = $state.raw<FoundMessage[]>([]);
-  let people = $state.raw<FoundChat[]>([]);
+  let messageHits = $state.raw<FoundMessage[]>([]);
+  const searchModeration = $derived(privacy?.hideBlockedMessages ? {
+    blocked: slot && blockedPeersReady(slot) ? blockedPeersFor(slot) : undefined,
+    replies: privacy.hideBlockedReplies,
+  } : null);
+  const remoteQueryReady = $derived(canSearchMessages(query.trim()));
+  let remotePeople = $state.raw<FoundChat[]>([]);
   const SEARCH_FILTER_TABS: Array<{ id: GlobalSearchFilter; label: string }> = [
     { id: "all", label: "Все" },
     { id: "channels", label: "Каналы" },
@@ -505,16 +553,60 @@
   let peopleSearchError = $state("");
   let localResultsLimit = $state(30);
   let searchRetry = $state(0);
+  const mediaOnly = $derived(isMediaSearchFilter(searchFilter));
+  function matchesSearchKind(kind: Dialog["kind"], filter = searchFilter): boolean {
+    switch (filter) {
+      case "all": return true;
+      case "channels": return kind === "channel";
+      case "groups": return kind === "group";
+      case "users": return kind === "user" || kind === "saved";
+      default: return false;
+    }
+  }
+
+  // Name lookup is independent of which chat type is selected.
+  let peoplePending = $state(false);
+  $effect(() => {
+    const needle = query.trim();
+    const searchSlot = slot;
+    void searchRetry;
+    remotePeople = [];
+    peopleSearchError = "";
+    peoplePending = false;
+    if (!remoteQueryReady || mediaOnly || showArchive) return;
+    peoplePending = true;
+    let live = true;
+    const timer = setTimeout(() => {
+      api.searchPeople(needle, searchSlot).then(
+        (list) => {
+          if (!live) return;
+          remotePeople = list ?? [];
+          peoplePending = false;
+        },
+        (err) => {
+          if (!live) return;
+          peopleSearchError = describeError(err);
+          peoplePending = false;
+        },
+      );
+    }, 450);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  });
+
   let searchSequence = 0;
   $effect(() => {
     const needle = query.trim();
     void searchRetry;
     const sequence = ++searchSequence;
-    found = [];
-    people = [];
+    messageHits = [];
+    const searchSlot = slot;
     searchError = "";
-    peopleSearchError = "";
     localResultsLimit = 30;
+    const results = untrack(() => paneEl?.querySelector<HTMLElement>(".results"));
+    if (results) results.scrollTop = 0;
     if (needle.length === 0) {
       if (searchFilter !== "all") searchFilter = "all";
       remoteSearch = "idle";
@@ -522,31 +614,21 @@
     }
     const activeFilter = searchFilter;
     const isMediaFilter = isMediaSearchFilter(activeFilter);
-    if (!isMediaFilter && needle.length < 2) {
+    if (!isMediaFilter && !remoteQueryReady) {
       remoteSearch = "idle";
       return;
     }
     remoteSearch = "loading";
     let live = true;
     const timer = setTimeout(() => {
-      if (needle.length >= 2) {
-        api.searchPeople(needle, slot).then(
-          (list) => {
-            if (live && sequence === searchSequence) people = list ?? [];
-          },
-          (err) => {
-            if (live && sequence === searchSequence) peopleSearchError = describeError(err);
-          },
-        );
-      }
       const req = activeFilter === "all"
-        ? api.searchGlobal(needle, slot)
-        : api.searchGlobal(needle, slot, activeFilter);
+        ? api.searchGlobal(needle, searchSlot)
+        : api.searchGlobal(needle, searchSlot, activeFilter);
       req.then(
         (list) => {
           if (!live || sequence !== searchSequence) return;
-          found = list;
-          remoteSearch = list.length > 0 ? "results" : "empty";
+          messageHits = list ?? [];
+          remoteSearch = messageHits.length > 0 ? "results" : "empty";
         },
         (err) => {
           if (!live || sequence !== searchSequence) return;
@@ -567,6 +649,8 @@
   const activeFolderId = $derived(folderId ?? 0);
   let folderOrderIds = $state.raw<number[]>([]);
   $effect(() => {
+    // The manager and the rollback handler update the stored order before publishing folders.
+    void folders;
     folderOrderIds = loadFolderOrder(slot);
   });
   const orderedFolders = $derived(applyFolderOrder(folders, folderOrderIds));
@@ -609,7 +693,7 @@
     const targetFolderId = activeFolderId;
     void folders.length;
     void orderedFolders.length;
-    void folderUnread;
+    // Badge updates must not undo manual scrolling to browse other folders.
     revealActiveTab(targetFolderId);
   });
   function chooseFolder(id: number) {
@@ -624,31 +708,51 @@
     }
   }
   const folder = $derived(folders.find((f) => f.id === activeFolderId) ?? null);
+  // Compiling a matcher allocates membership sets. Share them until the folder rules change.
+  const folderMatchers = $derived(new Map(folders.map((f) => [f.id, folderMatcher(f)])));
   /** Unread chats per folder, for the tab badges. */
   const folderUnread = $derived.by(() => {
     const badges: Record<number, number> = {};
-    // No tabs, no badges: skip the dialog scan entirely (the empty object is
-    // the same result the loop below would produce).
-    if (folders.length === 0) return badges;
-    // Badges only ever count unread, unmuted chats, pre-filtered in
-    // dialogSummary's single pass over dialogs.
+    if (!folderMatchers.size) return badges;
+    for (const id of folderMatchers.keys()) badges[id] = 0;
     const { unreadDialogs } = dialogSummary;
-    for (const f of folders) {
-      // The same matcher as the list below: a badge can never disagree with
-      // the rows it counts.
-      const belongs = folderMatcher(f);
-      let count = 0;
-      for (const d of unreadDialogs) if (belongs(d)) count += 1;
-      badges[f.id] = count;
+    if (!unreadDialogs.length) return badges;
+    for (const d of unreadDialogs) {
+      for (const [id, belongs] of folderMatchers) {
+        if (belongs(d)) badges[id] += 1;
+      }
     }
     return badges;
   });
 
+  // Avoid remeasuring tabs and interrupting a moving pill on unrelated updates.
+  const badgeLayout = $derived(folders.map((f) => folderUnread[f.id]).join(","));
+
+  function navigateTabs(event: KeyboardEvent & { currentTarget: HTMLElement }) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey ||
+        event.altKey || event.shiftKey || folderReorderActive || folderHoldId !== null) return;
+    const strip = event.currentTarget;
+    const vertical = strip.getAttribute("aria-orientation") === "vertical";
+    const prev = vertical ? "ArrowUp" : "ArrowLeft";
+    const next = vertical ? "ArrowDown" : "ArrowRight";
+    if (![prev, next, "Home", "End"].includes(event.key)) return;
+    const tabs = [...strip.querySelectorAll<HTMLButtonElement>('button[role="tab"]')];
+    const index = tabs.findIndex((tab) => tab === event.target);
+    if (index < 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
+      (index + (event.key === next ? 1 : -1) + tabs.length) % tabs.length;
+    if (target === index) return;
+    tabs[target].focus({ preventScroll: strip === stripEl });
+    tabs[target].click();
+  }
+
   /** A vertical mouse wheel scrolls the tab strip sideways. */
   function sideways(strip: HTMLElement) {
-    if (settings.folderPosition === "side" && !compactSearchOpen) return;
+    if (strip.getAttribute("aria-orientation") === "vertical") return;
     const onwheel = (event: WheelEvent) => {
-      if (strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
+      if (event.ctrlKey || event.metaKey || strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
       event.preventDefault();
       strip.scrollLeft += event.deltaY;
     };
@@ -685,7 +789,7 @@
   // scroll. Folder changes re-read the geometry once the DOM settles.
   $effect(() => {
     void folders.length;
-    void folderUnread;
+    void badgeLayout;
     const strip = stripEl;
     if (!strip) return;
     measureScroll(strip);
@@ -730,9 +834,14 @@
     window.removeEventListener("pointermove", onFolderPointerMove);
     window.removeEventListener("pointerup", onFolderPointerUp);
     window.removeEventListener("pointercancel", onFolderPointerCancel);
+    window.removeEventListener("blur", onFolderWindowBlur);
   }
 
-  function cancelFolderReorder(suppressTrailing = false) {
+  function onFolderWindowBlur() {
+    cancelFolderReorder();
+  }
+
+  function cancelFolderReorder(suppressTrailing = false, waitForRelease = false) {
     cleanupFolderReorderListeners();
     folderHoldId = null;
     folderHoldPointerId = null;
@@ -742,6 +851,7 @@
     folderDragFromIdx = -1;
     folderDragTargetIdx = -1;
     if (suppressTrailing) {
+      folderSuppressCleanup?.();
       suppressFolderDragClick = true;
       stripEl?.addEventListener("click", swallowFolderClick, { capture: true, once: true });
       const clearSuppression = () => {
@@ -751,6 +861,8 @@
         }
         window.removeEventListener("pointerup", scheduleClear, true);
         window.removeEventListener("pointercancel", scheduleClear, true);
+        window.removeEventListener("blur", clearSuppression);
+        window.removeEventListener("pointerdown", clearSuppression, true);
         suppressFolderDragClick = false;
         stripEl?.removeEventListener("click", swallowFolderClick, { capture: true });
         folderSuppressCleanup = null;
@@ -759,12 +871,12 @@
         if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
         folderSuppressResetTimer = setTimeout(clearSuppression, 0);
       };
-      folderSuppressCleanup?.();
       folderSuppressCleanup = clearSuppression;
       window.addEventListener("pointerup", scheduleClear, true);
       window.addEventListener("pointercancel", scheduleClear, true);
-      if (folderSuppressResetTimer !== null) clearTimeout(folderSuppressResetTimer);
-      folderSuppressResetTimer = setTimeout(clearSuppression, 350);
+      window.addEventListener("blur", clearSuppression);
+      window.addEventListener("pointerdown", clearSuppression, true);
+      if (!waitForRelease) scheduleClear();
     }
   }
 
@@ -865,6 +977,7 @@
     window.addEventListener("pointermove", onFolderPointerMove);
     window.addEventListener("pointerup", onFolderPointerUp);
     window.addEventListener("pointercancel", onFolderPointerCancel);
+    window.addEventListener("blur", onFolderWindowBlur);
     folderChargeTimer = setTimeout(() => {
       folderChargeTimer = null;
       if (folderHoldId === id && !folderReorderActive) {
@@ -1137,6 +1250,7 @@
       measureRaf = requestAnimationFrame(() => {
         measureRaf = 0;
         measureScroll(strip);
+        pillSpring?.sync(strip.querySelector<HTMLElement>(".tab.on"), true);
       });
     };
     const onscroll = () => measureScroll(strip);
@@ -1157,7 +1271,7 @@
   function scrollFolders(direction: -1 | 1) {
     const strip = stripEl;
     if (!strip) return;
-    strip.scrollBy({ left: direction * strip.clientWidth * 0.8, behavior: "smooth" });
+    strip.scrollBy({ left: direction * strip.clientWidth * 0.8, behavior: isUiMotionAllowed() ? "smooth" : "instant" });
   }
 
   /** Keep the active tab visible by adjusting ONLY stripEl's own scroll offset
@@ -1223,28 +1337,9 @@
     pillSpring = spring;
     lastPillFolder = untrack(() => activeFolderId);
 
-    let syncRaf = 0;
-    const syncImmediate = () => {
-      spring.sync(strip.querySelector<HTMLElement>(".tab.on"), true);
-    };
-    const scheduleSync = () => {
-      if (syncRaf) return;
-      syncRaf = requestAnimationFrame(() => {
-        syncRaf = 0;
-        syncImmediate();
-        measureScroll(strip);
-      });
-    };
-
-    syncImmediate();
-
-    const observer = new ResizeObserver(scheduleSync);
-    observer.observe(strip);
-    observeFolderTabs(observer, strip);
+    spring.sync(strip.querySelector<HTMLElement>(".tab.on"), true);
 
     return () => {
-      if (syncRaf) cancelAnimationFrame(syncRaf);
-      observer.disconnect();
       spring.destroy();
       if (pillSpring === spring) pillSpring = null;
     };
@@ -1254,7 +1349,7 @@
     const currentFolder = activeFolderId;
     void folders;
     void orderedFolders;
-    void folderUnread;
+    void badgeLayout;
     const strip = stripEl;
     const spring = pillSpring;
     if (!strip || !spring) return;
@@ -1270,25 +1365,37 @@
     };
   });
 
-  /** Compiled once per selected folder, shared by the list filter. Null while
-   * "Все чаты" is active. */
-  const activeFolderMatcher = $derived(folder ? folderMatcher(folder) : null);
+  const activeFolderMatcher = $derived(folderMatchers.get(activeFolderId));
+  const folderPinRank = $derived(folder?.pinnedPeers?.length
+    ? new Map(folder.pinnedPeers.map((id, i) => [id, i])) : null);
 
   let manualOrder = $state.raw<number[]>([]);
+  const manualOrderRank = $derived.by(() => {
+    if (!manualOrder.length) return null;
+    const rank = new Map<number, number>();
+    for (const id of manualOrder) {
+      if (!rank.has(id)) rank.set(id, rank.size);
+    }
+    return rank;
+  });
 
   $effect(() => {
     manualOrder = loadChatOrder(slot, activeFolderId);
   });
 
   let cachedSearchGen = 0;
+  let cachePending = $state(false);
   let cachedSearchResult = $state.raw<{ query: string; slot: string | undefined; hits: Dialog[] } | null>(null);
 
   $effect(() => {
     const trimmed = query.trim();
     const searchSlot = slot;
+    void searchRetry;
     const gen = ++cachedSearchGen;
     cachedSearchResult = null;
-    if (!trimmed || typeof api?.searchCachedDialogs !== "function") return;
+    cachePending = false;
+    if (!trimmed || mediaOnly || typeof api?.searchCachedDialogs !== "function") return;
+    cachePending = true;
     const timer = setTimeout(() => {
       void api
         .searchCachedDialogs(trimmed, searchSlot, 150)
@@ -1296,7 +1403,10 @@
           if (gen !== cachedSearchGen || slot !== searchSlot || query.trim() !== trimmed) return;
           cachedSearchResult = { query: trimmed, slot: searchSlot, hits: Array.isArray(hits) ? hits : [] };
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (gen === cachedSearchGen) cachePending = false;
+        });
     }, 120);
     return () => {
       clearTimeout(timer);
@@ -1304,55 +1414,85 @@
     };
   });
 
+  const cachedHits = $derived(
+    cachedSearchResult && cachedSearchResult.query === query.trim() && cachedSearchResult.slot === slot
+      ? cachedSearchResult.hits : [],
+  );
+  const archivePeers = $derived(showArchive && messageHits.length ? archivedSearchPeers(dialogs, cachedHits) : null);
+  const found = $derived(visibleSearchMessages(messageHits, archivePeers, searchModeration));
+
+  const searchMatch = $derived.by(() => {
+    const needle = normalizeListQuery(query);
+    if (!needle || mediaOnly) return null;
+    const archive = showArchive;
+    const filter = searchFilter;
+    return (d: Dialog) => (!archive || d.archived) && matchesSearchKind(d.kind, filter) && normalizedDialogTitle(d).includes(needle);
+  });
+  const localHits = $derived(searchMatch ? dialogs.filter(searchMatch) : null);
   const shown = $derived.by(() => {
-    const trimmed = query.trim();
-    const needle = trimmed.toLocaleLowerCase();
-    // Searching looks through every chat, archived or not.
-    if (needle) {
-      const localHits = dialogs.filter((dialog) => lowerTitle(dialog).includes(needle));
-      const extra = cachedSearchResult;
-      if (!extra || extra.query !== trimmed || extra.slot !== slot || !Array.isArray(extra.hits) || extra.hits.length === 0) {
-        return localHits;
+    if (localHits && searchMatch) {
+      if (!cachedHits.length) return localHits;
+      // Index only the bounded cache page. A live row wins even when it no longer matches.
+      const extra = new Map<number, Dialog>();
+      for (const hit of cachedHits) if (!extra.has(hit.id) && searchMatch(hit)) extra.set(hit.id, hit);
+      for (const row of dialogs) {
+        extra.delete(row.id);
+        if (!extra.size) return localHits;
       }
-      const inMemoryIds = new Set(dialogs.map((d) => d.id));
-      const merged = [...localHits];
-      for (const hit of extra.hits) {
-        if (inMemoryIds.has(hit.id)) continue;
-        if (!lowerTitle(hit).includes(needle)) continue;
-        inMemoryIds.add(hit.id);
-        merged.push(hit);
-      }
-      return merged;
+      return localHits.concat(Array.from(extra.values(), (hit) => cachedSearchRow(hit, searchModeration)));
     }
+    if (mediaOnly && normalizeListQuery(query)) return [];
     if (activeFolderMatcher && !showArchive) {
       // #016: Inside a folder, ALWAYS use the folder's own pinnedPeers order (never
       // global localPinOrder or global dialog.pinned), and apply manualOrder only to
       // the remaining non-folder-pinned rows so global pins never outrank folder pins.
-      const matched = dialogs.filter(activeFolderMatcher);
-      const pinnedPeers = folder?.pinnedPeers ?? [];
-      if (pinnedPeers.length === 0) {
-        return manualOrder.length > 0 ? applyChatOrder(matched, manualOrder) : matched;
-      }
-      const pinRank = new Map(pinnedPeers.map((id, i) => [id, i]));
+      const pinRank = folderPinRank;
+      const orderRank = manualOrderRank;
+      const matches = activeFolderMatcher;
       const pinned: Dialog[] = [];
-      const rest: Dialog[] = [];
-      for (const d of matched) {
-        if (pinRank.has(d.id)) pinned.push(d);
-        else rest.push(d);
+      const untracked: Dialog[] = [];
+      const tracked: Dialog[] = [];
+      for (const d of dialogs) {
+        if (!matches(d)) continue;
+        if (pinRank?.has(d.id)) pinned.push(d);
+        else if (orderRank?.has(d.id)) tracked.push(d);
+        else untracked.push(d);
       }
-      pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
-      return [...pinned, ...(manualOrder.length > 0 ? applyChatOrder(rest, manualOrder) : rest)];
+      if (pinRank && pinned.length > 1) {
+        pinned.sort((a, b) => (pinRank.get(a.id) ?? 0) - (pinRank.get(b.id) ?? 0));
+      }
+      if (orderRank && tracked.length > 1) {
+        tracked.sort((a, b) => (orderRank.get(a.id) ?? 0) - (orderRank.get(b.id) ?? 0));
+      }
+      if (!pinned.length && !tracked.length) return untracked;
+      return [...pinned, ...untracked, ...tracked];
     }
-    const baseList = dialogs.filter((dialog) => dialog.archived === showArchive);
-    if (!showArchive && manualOrder.length > 0) {
-      const pinnedRows = baseList.filter((d) => d.pinned);
-      const unpinnedRows = baseList.filter((d) => !d.pinned);
-      return [...pinnedRows, ...applyChatOrder(unpinnedRows, manualOrder)];
+    const archive = showArchive;
+    const orderRank = !archive ? manualOrderRank : null;
+    if (archivedCount === 0 && !orderRank) {
+      return archive ? [] : dialogs;
     }
-    return baseList;
+    if (!orderRank) {
+      return dialogs.filter((dialog) => dialog.archived === archive);
+    }
+    const pinnedRows: Dialog[] = [];
+    const untracked: Dialog[] = [];
+    const tracked: Dialog[] = [];
+    const checkArchived = archivedCount > 0;
+    for (const row of dialogs) {
+      if (checkArchived && row.archived !== archive) continue;
+      if (row.pinned) pinnedRows.push(row);
+      else if (orderRank.has(row.id)) tracked.push(row);
+      else untracked.push(row);
+    }
+    if (tracked.length > 1) {
+      tracked.sort((a, b) => (orderRank.get(a.id) ?? 0) - (orderRank.get(b.id) ?? 0));
+    }
+    return [...pinnedRows, ...untracked, ...tracked];
   });
 
-  const hasFolders = $derived(folders.length > 0 && !query.trim());
+  const hasFolders = $derived(folders.length > 0 && !query.trim() && !showArchive);
+  const pinFolder = $derived(hasFolders ? folder : null);
   const isSide = $derived(settings.folderPosition === "side");
   const renderSide = $derived(isSide && !compactSearchOpen);
 
@@ -1497,6 +1637,11 @@
     window.removeEventListener("pointermove", onDragPointerMove);
     window.removeEventListener("pointerup", onDragPointerUp);
     window.removeEventListener("pointercancel", onDragPointerCancel);
+    window.removeEventListener("blur", onChatWindowBlur);
+  }
+
+  function onChatWindowBlur() {
+    finishChatDrag(dragActive);
   }
 
   function finishChatDrag(suppressTrailing: boolean, waitForPointerRelease = false) {
@@ -1628,6 +1773,7 @@
     window.addEventListener("pointermove", onDragPointerMove);
     window.addEventListener("pointerup", onDragPointerUp);
     window.addEventListener("pointercancel", onDragPointerCancel);
+    window.addEventListener("blur", onChatWindowBlur);
     holdTimer = setTimeout(activateChatDrag, DRAG_HOLD_MS);
   }
 
@@ -1641,10 +1787,19 @@
     });
   });
 
+  const dragIndices = $derived.by(() => {
+    if (!dragActive || !dragDialog) return null;
+    const indices = new Map<number, number>();
+    const rows = shown;
+    for (let i = 0; i < rows.length; i++) indices.set(rows[i].id, i);
+    return indices;
+  });
+
   $effect(() => {
     const stage = listStageEl;
+    const indexById = dragIndices;
     if (!stage) return;
-    if (!dragActive || !dragDialog) {
+    if (!indexById) {
       for (const row of stage.querySelectorAll<HTMLElement>(".row")) {
         row.style.transform = "";
         row.style.transition = "";
@@ -1654,10 +1809,6 @@
     const fromIdx = dragFromIndex;
     const targetIdx = dragTargetIndex;
     const height = rowHeight;
-    const indexById = new Map<number, number>();
-    for (let i = 0; i < shown.length; i += 1) {
-      indexById.set(shown[i].id, i);
-    }
     void dragScrollTop;
     for (const row of stage.querySelectorAll<HTMLElement>(".row")) {
       const btn = row.querySelector<HTMLElement>(".dialog[data-dialog-id]");
@@ -1691,21 +1842,29 @@
   });
 
   function openCompactFolderMenu(event: MouseEvent) {
-    const items = [
+    const items: MenuItem[] = [
       {
         label: "Все чаты",
-        icon: "chat",
+        icon: activeFolderId === 0 ? "check" : "chat",
+        shortcut: orderedFolders.length ? "Ctrl+1" : undefined,
         action: () => chooseFolder(0),
       },
-      ...orderedFolders.map((f) => ({
-        label:
+      ...orderedFolders.map((f, index) => ({
+        label: masked ? `Папка ${index + 1}` :
           folderUnread[f.id] > 0
             ? `${sanitizeDisplayLabel(f.title)} (${formatCount(folderUnread[f.id])})`
             : sanitizeDisplayLabel(f.title),
-        icon: "folder",
+        icon: f.id === activeFolderId ? "check" : masked ? "folder" : folderIcon(f) ?? "folder",
+        shortcut: index < 8 ? `Ctrl+${index + 2}` : undefined,
         action: () => chooseFolder(f.id),
       })),
     ];
+    if (onmanagefolders) items.push({
+      label: "Управление папками",
+      icon: "settings",
+      separator: true,
+      action: onmanagefolders,
+    });
     openMenu(event, items, null);
   }
 
@@ -1737,7 +1896,7 @@
       items.push({
         label: `Архив (${formatCount(archivedCount)})`,
         icon: "archive",
-        action: () => (showArchive = true),
+        action: () => setArchive(true),
       });
     }
     if (onmanagefolders) {
@@ -1763,19 +1922,27 @@
     onvisiblechange?.(shown);
   });
 
+  const people = $derived.by(() => {
+    if (!remotePeople.length || mediaOnly || showArchive) return [];
+    const displayed = new Set(shown.slice(0, localResultsLimit).map((dialog) => dialog.id));
+    return remotePeople.filter((peer) => {
+      if (!matchesSearchKind(peer.kind) || displayed.has(peer.id)) return false;
+      displayed.add(peer.id);
+      return true;
+    });
+  });
+
   const searchStatus = $derived.by<SearchState>(() => {
     const needle = query.trim();
     if (needle.length === 0) return "idle";
-    if (!isMediaSearchFilter(searchFilter) && needle.length < 2) {
-      return shown.length > 0 ? "results" : "idle";
-    }
     if (remoteSearch === "loading" || remoteSearch === "error") return remoteSearch;
-    return shown.length > 0 || people.length > 0 || found.length > 0 ? "results" : "empty";
+    if (shown.length || people.length || found.length) return "results";
+    return peoplePending || cachePending ? "loading" : "empty";
   });
 
   function retrySearch() {
     const needle = query.trim();
-    if (needle.length >= 2 || (needle.length > 0 && isMediaSearchFilter(searchFilter))) {
+    if (remoteQueryReady || (needle.length > 0 && mediaOnly)) {
       searchRetry += 1;
     }
   }
@@ -1794,15 +1961,42 @@
     owedState = loadOwedState(slot ?? "");
   });
 
+  function compactDialogAriaLabel(dialog: Dialog, owed: OwedStatus | null): string {
+    const base = masked ? mask.label(dialog.id) : dialogTitle(dialog);
+    const parts = [base];
+    if (dialog.unread > 0) parts.push(`непрочитанных ${dialog.unread}`);
+    else if (dialog.unreadMark) parts.push("не прочитан");
+    if (dialog.unreadReactions > 0) parts.push("новые реакции");
+    if (dialog.muted) parts.push("без звука");
+    if (!masked && owed) parts.push(`ждёт ответа: ${owed.label}`);
+    return parts.join(", ");
+  }
+
+  function owedStatusFor(dialog: Dialog): OwedStatus | null {
+    if (!settings.showOwedRings || masked) return null;
+    const viewedWatermark = Math.max(
+      locallyViewedByPeer[dialog.id] ?? 0,
+      owedState.locallyViewed[String(dialog.id)] ?? 0,
+    );
+    return computeOwedStatus(dialog, owedState, now * 1000, {
+      streamerMode: masked,
+      locallyViewed: Boolean(
+        effectiveSlotPrivacy?.ghostRead && !canReadUnderGhost(slot ?? "", dialog.id) &&
+        viewedWatermark > 0 && viewedWatermark >= dialog.lastId,
+      ),
+    });
+  }
+
   function menuFor(event: MouseEvent, dialog: Dialog) {
     const capturedSlot = slot;
+    const capturedGhostEpoch = ghostSlotEpoch;
     const capturedFolderId = activeFolderId;
-    const capturedFolder = folder && !showArchive ? folder : null;
+    const capturedFolder = pinFolder;
     const pinnedInScope = capturedFolder
       ? (capturedFolder.pinnedPeers?.includes(dialog.id) ?? false)
       : dialog.pinned;
     const inQuickDock = quickChatIds.includes(dialog.id);
-    openMenu(event, [
+    const navigation: MenuItem[] = [
       { label: "Открыть", icon: "open", action: () => onopen(dialog) },
       ...(onopensplit
         ? [{ label: "Открыть чат рядом", icon: "layers" as const, action: () => onopensplit(dialog) }]
@@ -1816,6 +2010,14 @@
             },
           ]
         : []),
+    ];
+    // When titles are hidden the destination can't be confirmed safely.
+    if (masked) {
+      openMenu(event, navigation);
+      return;
+    }
+    openMenu(event, [
+      ...navigation,
       ...(!capturedFolder || onpinfolder
         ? [
             {
@@ -1852,11 +2054,9 @@
               action: () => onmute(dialog),
             },
           ]),
-      ...(settings.showOwedRings && !settings.streamerMode && dialog.kind === "user" && !dialog.bot
+      ...(settings.showOwedRings && !masked && dialog.kind === "user" && !dialog.bot
         ? (() => {
-            const owedNow = computeOwedStatus(dialog, owedState, now * 1000, {
-              streamerMode: settings.streamerMode,
-            });
+            const owedNow = owedStatusFor(dialog);
             const ignored = owedState.ignored.includes(dialog.id);
             const extra: Array<{ label: string; icon: string; action: () => void }> = [];
             if (owedNow) {
@@ -1898,7 +2098,7 @@
         icon: "read",
         disabled: ghostLoadFailed,
         action: () => {
-          if (ghostLoadFailed) return;
+          if (ghostLoadFailed || slot !== capturedSlot || capturedGhostEpoch !== ghostSlotEpoch) return;
           const peerId = dialog.id;
           const prev = ghostExcepted.has(peerId);
           const next = !prev;
@@ -1910,6 +2110,8 @@
           };
           setVisible(next);
           ghostTouched.add(peerId);
+          // Revoke immediately. Only the final acknowledged write can allow reads.
+          ghostReadList?.set(peerId, false);
           ghostDesired.set(peerId, next);
           if (ghostInFlight.has(peerId)) return;
           const runEpoch = ghostSlotEpoch;
@@ -1930,7 +2132,10 @@
                 }
               }
             } finally {
-              if (ghostInFlight.get(peerId) === runToken) ghostInFlight.delete(peerId);
+              if (ghostInFlight.get(peerId) === runToken) {
+                ghostInFlight.delete(peerId);
+                if (ghostSlotEpoch === runEpoch && slot === capturedSlot) ghostReadList?.set(peerId, confirmed);
+              }
             }
           })();
         },
@@ -1947,7 +2152,7 @@
         icon: "edit",
         disabled: ghostTypingLoadFailed,
         action: () => {
-          if (ghostTypingLoadFailed) return;
+          if (ghostTypingLoadFailed || slot !== capturedSlot || capturedGhostEpoch !== ghostSlotEpoch) return;
           const peerId = dialog.id;
           const prev = ghostTypingExcepted.has(peerId);
           const next = !prev;
@@ -1989,11 +2194,11 @@
         },
       },
       {
-        label: spoilerChatIds.has(dialog.id)
+        label: spoilerRequested(dialog.id)
           ? "Показать превью чата"
           : "Скрыть превью спойлером",
         icon: "spoiler",
-        action: () => ontoggleSpoilerChat?.(dialog.id, !spoilerChatIds.has(dialog.id)),
+        action: () => ontoggleSpoilerChat?.(dialog.id, !spoilerRequested(dialog.id)),
       },
       { label: "Информация", icon: "info", action: () => oninfo(dialog) },
       ...(manualOrder.length > 0 && !showArchive && !query.trim()
@@ -2040,17 +2245,90 @@
 
 {#snippet unreadReactionBadge(onAvatar = false)}
   <span class="reaction-badge" class:on-avatar={onAvatar} role="img" aria-label="Новые реакции" title="Новые реакции">
-    <Icon name="reaction-unread" size={onAvatar ? 14 : 16} strokeWidth={2.05} tone="solid" />
+    <Icon name="reaction-unread" size={onAvatar ? 14 : 16} strokeWidth={2.05} tone="solid" animate={false} />
   </span>
 {/snippet}
 
 {#snippet folderGlyph(folder: Folder, size: number)}
-  {@const name = folderIcon(folder)}
+  {@const name = masked ? "folder" : folderIcon(folder)}
   {#if name}
     <Icon {name} {size} tone="solid" />
   {:else}
     {folder.emoticon}
   {/if}
+{/snippet}
+
+{#snippet folderTabs(side: boolean)}
+  <div
+    class="folders" class:side class:top={!side}
+    role="tablist" tabindex="-1"
+    aria-orientation={side ? "vertical" : "horizontal"}
+    aria-label="Папки чатов" onkeydown={navigateTabs}
+    bind:this={stripEl}
+    {@attach sideways}
+    {@attach foldersDrag}
+    {@attach foldersChrome}
+  >
+    <div
+      class="folder-pill" class:side
+      bind:this={pillEl}
+      aria-hidden="true"
+    ></div>
+    <button
+      type="button"
+      class="tab"
+      role="tab"
+      data-folder-id={0}
+      aria-selected={activeFolderId === 0}
+      tabindex={activeFolderId === 0 ? 0 : -1}
+      class:on={activeFolderId === 0}
+      class:lens-hovered={lensHoveredId === 0}
+      title={side ? "Все чаты" : undefined}
+      use:squish={{ scale: 0.96 }}
+      use:glassShine
+      onclick={() => chooseFolder(0)}
+    >
+      {#if side}
+        <span class="tab-ico" aria-hidden="true">
+          <Icon name="chat" size={18} strokeWidth={1.8} />
+        </span>
+      {/if}
+      <span class="tab-label">Все чаты</span>
+    </button>
+    {#each orderedFolders as f, idx (f.id)}
+      {@const label = masked ? `Папка ${idx + 1}` : sanitizeDisplayLabel(f.title)}
+      <button
+        type="button"
+        class="tab"
+        role="tab"
+        data-folder-id={f.id}
+        aria-selected={activeFolderId === f.id}
+        tabindex={activeFolderId === f.id ? 0 : -1}
+        class:on={activeFolderId === f.id}
+        class:lens-hovered={lensHoveredId === f.id}
+        class:folder-hold-charging={folderHoldChargingId === f.id}
+        class:folder-dragging={folderReorderActive && folderDragId === f.id}
+        class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
+        class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
+        title={label}
+        use:squish={{ scale: 0.96 }}
+        use:glassShine
+        onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
+        onclick={() => {
+          if (suppressFolderDragClick) {
+            suppressFolderDragClick = false;
+            return;
+          }
+          chooseFolder(f.id);
+        }}
+      >
+        <span class={side ? "tab-ico" : "tab-ico-inline"} aria-hidden="true">
+          {@render folderGlyph(f, side ? 18 : 15)}
+        </span>
+        <span class="tab-label">{label}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+      </button>
+    {/each}
+  </div>
 {/snippet}
 
 {#snippet draftMark()}
@@ -2060,18 +2338,17 @@
 {#snippet dialogRow(dialog: Dialog)}
   {@const active = dialog.id === activeId}
   {@const avatarOnly = compact && !compactSearchOpen}
-  {@const owed =
-    settings.showOwedRings && !settings.streamerMode
-      ? computeOwedStatus(dialog, owedState, now * 1000, { streamerMode: settings.streamerMode })
-      : null}
+  {@const owed = owedStatusFor(dialog)}
   <button
     type="button"
     class="dialog"
     class:active
     class:drag-origin={dragActive && dragDialog?.id === dialog.id}
     data-dialog-id={dialog.id}
+    use:selectedTargetWarmup={{ slot, peerId: dialog.id, enabled: !masked }}
     aria-current={active ? "true" : undefined}
-    title={avatarOnly ? dialogTitle(dialog) : owed ? `Ждёт ответа: ${owed.label}` : undefined}
+    aria-label={avatarOnly ? compactDialogAriaLabel(dialog, owed) : undefined}
+    title={masked ? undefined : avatarOnly ? dialogTitle(dialog) : owed ? `Ждёт ответа: ${owed.label}` : undefined}
     onpointerdown={(event) => handleRowPointerDown(event, dialog)}
     onclick={() => {
       if (suppressDragClick) {
@@ -2089,21 +2366,25 @@
       menuFor(event, dialog);
     }}
   >
-    <span class="ava" class:has-owed={Boolean(owed)}>
+    <span class="ava" class:has-owed={Boolean(owed)} aria-hidden={avatarOnly ? "true" : undefined}>
       {#if owed}
-        {@const circ = 2 * Math.PI * 22}
+        {@const circ = 2 * Math.PI * 22.5}
         <svg class="owed-ring" viewBox="0 0 48 48" aria-hidden="true">
-          <circle class="owed-ring-track" cx="24" cy="24" r="22" />
+          <circle class="owed-ring-track" cx="24" cy="24" r="22.5" />
           <circle
             class="owed-ring-arc"
             cx="24"
             cy="24"
-            r="22"
+            r="22.5"
             stroke={owed.stroke}
             stroke-dasharray={`${(owed.ratio * circ).toFixed(1)} ${circ.toFixed(1)}`}
           />
         </svg>
       {/if}
+      {#if masked && avatarOnly}
+        {@const number = mask.label(dialog.id).split(" ").at(-1) ?? ""}
+        <span class="anonymous-number" aria-hidden="true" style:font-size="{Math.min(16, avatarSize / (number.length * 0.74 + 0.8))}px">{number}</span>
+      {:else}
       <Avatar
         peerId={dialog.id}
         photoId={dialog.photoId}
@@ -2112,10 +2393,11 @@
         size={avatarSize}
         {slot}
       />
+      {/if}
       {#if owed && !(avatarOnly && dialog.unreadReactions > 0)}
         <span class="owed-pill owed-{owed.tier}" title={`Ждёт ответа: ${owed.label}`}>{owed.label}</span>
       {/if}
-      {#if isOnline(dialog.presence, now)}<span class="online"></span>{/if}
+      {#if !masked && isOnline(dialog.presence, now)}<span class="online"></span>{/if}
       {#if avatarOnly && (dialog.unread > 0 || dialog.unreadMark)}
         {#if dialog.unread > 0}
           <span class="unread badge" class:quiet={dialog.muted}>{dialog.unread > 99 ? "99+" : dialog.unread}</span>
@@ -2130,17 +2412,17 @@
     <span class="body" aria-hidden={avatarOnly}>
       <span class="top">
         <span class="title-group">
-          <span class="title">{dialogTitle(dialog)}</span>
+          <span class="title" title={masked ? undefined : dialogTitle(dialog)}>{masked ? mask.label(dialog.id) : dialogTitle(dialog)}</span>
           {#if dialog.muted}
             <span class="muted-icon" aria-label="Без звука">
-              <Icon name="bell-off" size={14} strokeWidth={2} tone={active ? "solid" : "auto"} />
+              <Icon name="bell-off" size={14} strokeWidth={2} tone={active ? "solid" : "auto"} animate={false} />
             </span>
           {/if}
         </span>
         {#if dialog.lastOutgoing && (dialog.kind === "user" || dialog.kind === "group")}
           {@const read = dialog.lastId > 0 && dialog.lastId <= dialog.readOutbox}
           <span class="ticks" role="img" aria-label={read ? "Прочитано" : "Отправлено"}>
-            <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" />
+            <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" animate={false} />
           </span>
         {/if}
         <span class="date">{formatListDate(dialog.lastDate)}</span>
@@ -2148,10 +2430,12 @@
       <span class="bottom">
         <span
           class="preview"
-          class:spoiler-blur={spoilerChatIds.has(dialog.id)}
+          class:spoiler-blur={!masked && spoilerChatIds.has(dialog.id)}
           aria-hidden={spoilerChatIds.has(dialog.id) ? "true" : undefined}
         >
-          {#if typing[dialog.id]}
+          {#if masked}
+            Скрыто
+          {:else if typing[dialog.id]}
             <span class="typing">{typingText(typing[dialog.id].action)}</span>
           {:else if drafts[dialog.id] && dialog.id !== activeId}
             {@render draftMark()}{drafts[dialog.id].replace(/\s+/g, " ")}
@@ -2164,12 +2448,12 @@
         {#if !avatarOnly && dialog.unreadReactions > 0}
           {@render unreadReactionBadge()}
         {/if}
-        {#if folder && !showArchive ? (folder.pinnedPeers?.includes(dialog.id) ?? false) : dialog.pinned}
+        {#if pinFolder ? (pinFolder.pinnedPeers?.includes(dialog.id) ?? false) : dialog.pinned}
           <span class="pin" aria-label="Закреплён">
-            <Icon name="pin" size={14} filled tone={active ? "solid" : "auto"} />
+            <Icon name="pin" size={14} filled tone={active ? "solid" : "auto"} animate={false} />
           </span>
         {/if}
-        {#if !avatarOnly && isVoicePreview(dialog)}
+        {#if !masked && !avatarOnly && isVoicePreview(dialog)}
           <span class="voice-unread-dot" title="Непрослушанное голосовое" aria-label="Непрослушанное голосовое"></span>
         {/if}
         {#if dialog.unread > 0}
@@ -2210,17 +2494,10 @@
           class="search"
           type="search"
           bind:value={query}
-          bind:this={compactSearchInput}
-          placeholder="Поиск"
-          aria-label="Поиск"
+          bind:this={searchInput}
+          placeholder={showArchive ? "Поиск в архиве" : "Поиск"}
+          aria-label={showArchive ? "Поиск в архиве" : "Поиск"}
           spellcheck="false"
-          onkeydown={(event) => {
-            // Escape peels this layer only; Main and Chat defer to it.
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              closeCompactSearch();
-            }
-          }}
         />
         <button type="button" class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => closeCompactSearch()} aria-label="Закрыть поиск">
           <Icon name="close" size={20} strokeWidth={2} />
@@ -2228,7 +2505,7 @@
       </div>
     {:else}
       {#if showArchive && !query.trim()}
-        <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => (showArchive = false)} aria-label="Назад к чатам">
+        <button class="icon" use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => setArchive(false)} aria-label="Назад к чатам">
           <Icon name="chevron-left" size={20} strokeWidth={2} />
         </button>
       {:else}
@@ -2248,8 +2525,9 @@
           class="search"
           type="search"
           bind:value={query}
+          bind:this={searchInput}
           placeholder={showArchive ? "Поиск в архиве" : "Поиск"}
-          aria-label="Поиск"
+          aria-label={showArchive ? "Поиск в архиве" : "Поиск"}
           spellcheck="false"
         />
       {:else}
@@ -2262,7 +2540,7 @@
         >
           <Icon name="search" size={20} strokeWidth={2} />
         </button>
-        {#if hasFolders}
+        {#if hasFolders || (onmanagefolders && !showArchive)}
           <button
             type="button"
             class="icon folder-menu-btn"
@@ -2362,33 +2640,9 @@
     {/if}
   </header>
 
-  {#if !query.trim() && (((archivedCount > 0 || archiveHasAnyStories) && !showArchive) || (settings.showBirthdaysPill && (!compact || compactSearchOpen)))}
+  {#if !masked && !query.trim() && settings.showBirthdaysPill && (!compact || compactSearchOpen)}
     <div class="quick-chips" class:compact-mode={compact && !compactSearchOpen}>
-      {#if (archivedCount > 0 || archiveHasAnyStories) && !showArchive}
-        <button
-          type="button"
-          class="archive quick-chip"
-          class:icon-only={compact && !compactSearchOpen}
-          class:has-stories={archiveHasUnmutedStories}
-          class:has-unread-stories={archiveHasUnreadUnmutedStories}
-          title={compact || archivedCount === 0 ? "Архив" : `Архив · ${formatCount(archivedCount)} ${chatsWord(archivedCount)}`}
-          aria-label={archivedCount > 0 ? `Архив (${formatCount(archivedCount)})` : "Архив"}
-          onclick={() => (showArchive = true)}
-        >
-          <span class="archive-icon" aria-hidden="true">
-            <Icon name="archive" size={compact && !compactSearchOpen ? 18 : 14} filled />
-          </span>
-          <span class="body" aria-hidden={compact && !compactSearchOpen}>
-            <span class="title">Архив</span>
-            {#if archivedCount > 0}
-              <span class="preview">{formatCount(archivedCount)} {chatsWord(archivedCount)}</span>
-            {/if}
-          </span>
-        </button>
-      {/if}
-      {#if settings.showBirthdaysPill && (!compact || compactSearchOpen)}
-        <BirthdaysPill {slot} compactChip onopenchat={(id) => onopenchat?.(id)} />
-      {/if}
+      <BirthdaysPill {slot} online={online && systemOnline} compactChip onopenchat={(id) => onopenchat?.(id)} />
     </div>
   {/if}
 
@@ -2421,70 +2675,7 @@
         class:can-left={canScrollLeft}
         class:can-right={canScrollRight}
       >
-        <div
-          class="folders side"
-          role="tablist"
-          aria-orientation="vertical"
-          bind:this={stripEl}
-          {@attach sideways}
-          {@attach foldersDrag}
-          {@attach foldersChrome}
-        >
-          <div
-            class="folder-pill side"
-            bind:this={pillEl}
-            aria-hidden="true"
-          ></div>
-          <button
-            type="button"
-            class="tab"
-            role="tab"
-            data-folder-id={0}
-            aria-selected={activeFolderId === 0}
-            class:on={activeFolderId === 0}
-            class:lens-hovered={lensHoveredId === 0}
-            title="Все чаты"
-            use:squish={{ scale: 0.96 }}
-            use:glassShine
-            onclick={() => chooseFolder(0)}
-          >
-            <span class="tab-ico" aria-hidden="true">
-              <Icon name="chat" size={18} strokeWidth={1.8} />
-            </span>
-            <span class="tab-label">Все чаты</span>
-          </button>
-          {#each orderedFolders as f, idx (f.id)}
-            <button
-              type="button"
-              class="tab"
-              role="tab"
-              data-folder-id={f.id}
-              aria-selected={activeFolderId === f.id}
-              class:on={activeFolderId === f.id}
-              class:lens-hovered={lensHoveredId === f.id}
-              class:folder-hold-charging={folderHoldChargingId === f.id}
-              class:folder-dragging={folderReorderActive && folderDragId === f.id}
-              class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
-              class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
-              title={sanitizeDisplayLabel(f.title)}
-              use:squish={{ scale: 0.96 }}
-              use:glassShine
-              onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
-              onclick={() => {
-                if (suppressFolderDragClick) {
-                  suppressFolderDragClick = false;
-                  return;
-                }
-                chooseFolder(f.id);
-              }}
-            >
-              <span class="tab-ico" aria-hidden="true">
-                {@render folderGlyph(f, 18)}
-              </span>
-              <span class="tab-label">{sanitizeDisplayLabel(f.title)}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
-            </button>
-          {/each}
-        </div>
+        {@render folderTabs(true)}
         <button
           type="button"
           class="folders-manage-btn side"
@@ -2514,64 +2705,7 @@
                 </span>
               {/if}
             </span>
-            <div
-              class="folders top"
-              role="tablist"
-              aria-orientation="horizontal"
-              bind:this={stripEl}
-              {@attach sideways}
-              {@attach foldersDrag}
-              {@attach foldersChrome}
-            >
-              <div
-                class="folder-pill"
-                bind:this={pillEl}
-                aria-hidden="true"
-              ></div>
-              <button
-                type="button"
-                class="tab"
-                role="tab"
-                data-folder-id={0}
-                aria-selected={activeFolderId === 0}
-                class:on={activeFolderId === 0}
-                class:lens-hovered={lensHoveredId === 0}
-                use:squish={{ scale: 0.96 }}
-                use:glassShine
-                onclick={() => chooseFolder(0)}
-              >
-                <span class="tab-label">Все чаты</span>
-              </button>
-              {#each orderedFolders as f, idx (f.id)}
-                <button
-                  type="button"
-                  class="tab"
-                  role="tab"
-                  data-folder-id={f.id}
-                  aria-selected={activeFolderId === f.id}
-                  class:on={activeFolderId === f.id}
-                  class:lens-hovered={lensHoveredId === f.id}
-                  class:folder-hold-charging={folderHoldChargingId === f.id}
-                  class:folder-dragging={folderReorderActive && folderDragId === f.id}
-                  class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
-                  class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
-                  title={sanitizeDisplayLabel(f.title)}
-                  use:squish={{ scale: 0.96 }}
-                  use:glassShine
-                  onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
-                  onclick={() => {
-                    if (suppressFolderDragClick) {
-                      suppressFolderDragClick = false;
-                      return;
-                    }
-                    chooseFolder(f.id);
-                  }}
-                >
-                  <span class="tab-ico-inline" aria-hidden="true">{@render folderGlyph(f, 15)}</span>
-                  <span class="tab-label">{sanitizeDisplayLabel(f.title)}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
-                </button>
-              {/each}
-            </div>
+            {@render folderTabs(false)}
             <span class="fold-nav-slot right" class:open={canScrollRight}>
               {#if canScrollRight}
                 <button class="fold-nav right" onclick={() => scrollFolders(1)} aria-label="Прокрутить вправо">
@@ -2599,14 +2733,14 @@
 
     <div class="pane-main">
       <div class="list">
-        {#if !query.trim() && !compact && visibleStories.length > 0 && onopenstory}
+        {#if !masked && !query.trim() && !compact && visibleStories.length > 0 && onopenstory}
           <div class="stories-strip" role="region" aria-label="Stories" {@attach sideways}>
             {#each visibleStories as grp (grp.peerId)}
               <button
                 type="button"
                 class="story-pill"
                 class:unread={grp.unreadCount > 0}
-                title={grp.title}
+                title={masked ? undefined : sanitizeDisplayLabel(grp.title)}
                 onclick={() => onopenstory(grp.peerId, showArchive ? "archive" : "main")}
               >
                 <span class="story-ring">
@@ -2614,18 +2748,53 @@
                     peerId={grp.peerId}
                     photoId={grp.photoId ?? null}
                     title={grp.title}
-                    size={34}
+                    size={36}
                     {slot}
                   />
                 </span>
-                <span class="story-name">{sanitizeDisplayLabel(grp.title)}</span>
+                <span class="story-name">{masked ? "История" : sanitizeDisplayLabel(grp.title)}</span>
               </button>
             {/each}
           </div>
         {/if}
+        {#if !query.trim() && !showArchive && (archivedCount > 0 || archiveHasAnyStories)}
+          {@const archiveCompact = compact && !compactSearchOpen}
+          <button
+            type="button"
+            class="dialog archive archive-row"
+            class:icon-only={archiveCompact}
+            class:has-stories={archiveHasUnmutedStories}
+            class:has-unread-stories={archiveHasUnreadUnmutedStories}
+            title={archiveCompact || archivedCount === 0 ? "Архив" : `Архив · ${formatCount(archivedCount)} ${chatsWord(archivedCount)}`}
+            aria-label={archivedCount > 0 ? `Архив (${formatCount(archivedCount)})` : "Архив"}
+            onclick={() => setArchive(true)}
+          >
+            <span class="ava archive-ava" aria-hidden="true">
+              <span class="archive-ava-circle">
+                <Icon name="archive" size={Math.max(18, Math.round(avatarSize * 0.44))} filled tone="solid" />
+              </span>
+              {#if archiveCompact && archivedCount > 0}
+                <span class="unread badge quiet">{archivedCount > 99 ? "99+" : archivedCount}</span>
+              {/if}
+            </span>
+            <span class="body" aria-hidden={archiveCompact}>
+              <span class="top">
+                <span class="title-group">
+                  <span class="title">Архив</span>
+                </span>
+                {#if archivedCount > 0}
+                  <span class="archive-count-pill">{formatCount(archivedCount)}</span>
+                {/if}
+              </span>
+              <span class="bottom">
+                <span class="preview">{masked ? "Скрытые чаты" : archivedPreviewText}</span>
+              </span>
+            </span>
+          </button>
+        {/if}
         {#if query.trim()}
           <div class="results">
-            <div class="search-filter-tabs" role="tablist" aria-label="Фильтр глобального поиска">
+            <div class="search-filter-tabs" role="tablist" tabindex="-1" aria-label="Фильтр глобального поиска" onkeydown={navigateTabs} {@attach sideways}>
               {#each SEARCH_FILTER_TABS as tab (tab.id)}
                 <button
                   type="button"
@@ -2633,6 +2802,7 @@
                   class="search-filter-tab"
                   class:active={searchFilter === tab.id}
                   aria-selected={searchFilter === tab.id}
+                  tabindex={searchFilter === tab.id ? 0 : -1}
                   onclick={() => (searchFilter = tab.id)}
                 >
                   {#if tab.id === "all"}<Icon name="filter-lines" size={12} tone="solid" />{/if}
@@ -2640,6 +2810,9 @@
                 </button>
               {/each}
             </div>
+            {#if showArchive}
+              <p class="archive-search-note">Только загруженные чаты архива. В выдаче Telegram могут быть не все сообщения.</p>
+            {/if}
             {#each shown.slice(0, localResultsLimit) as dialog (dialog.id)}
               <div class="result-row">{@render dialogRow(dialog)}</div>
             {/each}
@@ -2663,16 +2836,16 @@
                 >
                   <Avatar peerId={p.id} photoId={p.photoId} title={p.title} size={avatarSize} {slot} />
                   <span class="body">
-                    <span class="top"><span class="title">{sanitizeDisplayLabel(p.title) || "Без названия"}</span></span>
+                    <span class="top"><span class="title">{masked ? mask.label(p.id) : sanitizeDisplayLabel(p.title) || "Без названия"}</span></span>
                     <span class="bottom"><span class="preview">{kindLabel(p.kind)}</span></span>
                   </span>
                 </button>
               {/each}
             {/if}
-            {#if found.length > 0 || searchStatus === "loading"}
+            {#if found.length > 0 || remoteSearch === "loading"}
               <p class="section">Сообщения</p>
             {/if}
-            {#each found as hit (hit.message.peerId + ":" + hit.message.id)}
+            {#each found as { hit, redact } (hit.message.peerId + ":" + hit.message.id)}
               <button
                 type="button"
                 class="dialog hit"
@@ -2691,7 +2864,7 @@
                 />
                 <span class="body">
                   <span class="top">
-                    <span class="title">{hit.peer.kind === "saved" ? "Избранное" : sanitizeDisplayLabel(hit.peer.title) || "Без названия"}</span>
+                    <span class="title">{masked ? mask.label(hit.message.peerId) : hit.peer.kind === "saved" ? "Избранное" : sanitizeDisplayLabel(hit.peer.title) || "Без названия"}</span>
                     <span class="date">{formatListDate(hit.message.date)}</span>
                   </span>
                   <span class="bottom">
@@ -2699,25 +2872,27 @@
                       class="preview"
                       class:spoiler-blur={spoilerChatIds.has(hit.message.peerId)}
                       aria-hidden={spoilerChatIds.has(hit.message.peerId) ? "true" : undefined}
-                    >{previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
+                    >{masked || redact ? "Сообщение скрыто" : previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
                   </span>
                 </span>
               </button>
             {/each}
             {#if searchStatus === "loading" && found.length === 0}
-              <p class="dim placeholder" role="status">Поиск сообщений…</p>
+              <p class="dim placeholder" role="status">{remoteSearch === "loading" ? "Поиск сообщений…" : "Поиск людей и чатов…"}</p>
             {:else if searchStatus === "error"}
               <div class="search-error" role="alert">
                 <p>{searchError}</p>
                 <button class="retry" onclick={retrySearch}>Повторить</button>
               </div>
-            {:else if peopleSearchError && people.length === 0 && found.length === 0}
+            {:else if peopleSearchError && people.length === 0}
               <div class="search-error" role="alert">
                 <p>{peopleSearchError}</p>
                 <button class="retry" onclick={retrySearch}>Повторить</button>
               </div>
             {:else if searchStatus === "empty"}
-              <p class="dim placeholder">Ничего не найдено</p>
+              <p class="dim placeholder" role="status">
+                {!mediaOnly && !remoteQueryReady ? "Чатов не найдено. Для поиска сообщений введите ещё один символ." : "Ничего не найдено"}
+              </p>
             {/if}
           </div>
         {:else if shown.length === 0}
@@ -2760,12 +2935,14 @@
                   </span>
                   <span class="body" aria-hidden={compact && !compactSearchOpen}>
                     <span class="top">
-                      <span class="title">{dialogTitle(dragDialog)}</span>
+                      <span class="title">{masked ? mask.label(dragDialog.id) : dialogTitle(dragDialog)}</span>
                       <span class="date">{formatListDate(dragDialog.lastDate)}</span>
                     </span>
                     <span class="bottom">
                       <span class="preview" class:spoiler-blur={spoilerChatIds.has(dragDialog.id)}>
-                        {#if typing[dragDialog.id]}
+                        {#if masked}
+                          Сообщение скрыто
+                        {:else if typing[dragDialog.id]}
                           <span class="typing">{typingText(typing[dragDialog.id].action)}</span>
                         {:else if drafts[dragDialog.id] && dragDialog.id !== activeId}
                           {@render draftMark()}{drafts[dragDialog.id].replace(/\s+/g, " ")}
@@ -2807,8 +2984,8 @@
     container-type: inline-size;
     container-name: dialog-header;
     transition:
-      padding 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      gap 260ms cubic-bezier(0.22, 1, 0.36, 1);
+      padding var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1),
+      gap var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .icon {
@@ -2824,8 +3001,8 @@
     background: transparent;
     color: var(--text-dim);
     transition:
-      width 240ms cubic-bezier(0.22, 1, 0.36, 1),
-      height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      width var(--dur-modal) cubic-bezier(0.22, 1, 0.36, 1),
+      height var(--dur-modal) cubic-bezier(0.22, 1, 0.36, 1),
       background 150ms ease,
       border-color 150ms ease,
       color 150ms ease;
@@ -2844,7 +3021,7 @@
   .search {
     flex: 1;
     min-width: 0;
-    height: 36px;
+    height: max(36px, 1.5em);
     padding: 0 14px;
     border: 1px solid var(--border, rgb(255 255 255 / 12%));
     border-radius: var(--radius-pill, 9999px);
@@ -2936,117 +3113,15 @@
   }
 
   :global(:root[data-reduced-motion="true"]) header,
-  :global(:root[data-reduced-motion="true"]) .icon,
-  :global(:root[data-reduced-motion="true"]) .quick-chips .archive {
+  :global(:root[data-reduced-motion="true"]) .icon {
     transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
     header,
-    .icon,
-    .quick-chips .archive {
+    .icon {
       transition: none;
     }
-  }
-
-  .quick-chips .archive {
-    flex: none;
-    width: auto;
-    height: auto;
-    min-height: 28px;
-    margin: 0;
-    padding: 3px 10px 3px 8px;
-    gap: 6px;
-    border: 1px solid var(--border, rgb(255 255 255 / 12%));
-    border-radius: var(--radius-pill, 9999px);
-    background: var(--bg-input);
-    color: var(--text);
-    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
-  }
-
-  .quick-chips .archive.has-stories {
-    border-color: color-mix(in srgb, var(--accent) 78%, transparent);
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 52%, transparent),
-      0 0 10px color-mix(in srgb, var(--accent) 22%, transparent);
-  }
-
-  .quick-chips .archive.has-unread-stories {
-    border-color: var(--accent);
-    box-shadow:
-      0 0 0 1.5px color-mix(in srgb, var(--accent) 68%, transparent),
-      0 0 14px color-mix(in srgb, var(--accent) 32%, transparent);
-  }
-
-  .quick-chips .archive.has-stories .archive-icon {
-    color: var(--accent);
-  }
-
-  .quick-chips .archive:hover {
-    background: var(--hover-quiet, var(--bg-hover));
-  }
-
-  .quick-chips .archive .archive-icon {
-    width: 18px;
-    height: 18px;
-    border: none;
-    background: transparent;
-    box-shadow: none;
-    color: var(--text-dim);
-  }
-
-  .quick-chips .archive:hover .archive-icon {
-    background: transparent;
-    border-color: transparent;
-    color: var(--accent);
-  }
-
-  .quick-chips .archive .body {
-    flex: none;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .quick-chips .archive .title {
-    font-size: inherit;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-
-  .quick-chips .archive .preview {
-    flex: none;
-    overflow: visible;
-    text-overflow: clip;
-    min-height: 18px;
-    padding: 2px 6px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--text) 10%, transparent);
-    color: var(--text);
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-    line-height: 1.2;
-    white-space: nowrap;
-  }
-
-  .quick-chips .archive.icon-only {
-    width: 36px;
-    min-height: 36px;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .quick-chips .archive.icon-only .body {
-    display: none;
-  }
-
-  .quick-chips .archive.icon-only .archive-icon {
-    width: 20px;
-    height: 20px;
   }
 
   .local-channels-btn.compact {
@@ -3180,8 +3255,8 @@
     grid-template-rows: 1fr;
     opacity: 1;
     transition:
-      grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 180ms ease;
+      grid-template-rows var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1),
+      opacity var(--dur-ui) var(--ease-ui);
   }
 
   .collapse-chrome.collapsed {
@@ -3241,7 +3316,7 @@
     height: auto;
     min-height: 0;
     overflow: hidden;
-    animation: folder-list-in 150ms var(--ease-out-expo) both;
+    animation: folder-list-in var(--dur-ui) var(--ease-out-expo) backwards;
   }
 
   .list-stage.dragging {
@@ -3307,9 +3382,19 @@
     }
   }
 
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) :is(.list-stage, .pane.compact.searching),
+  :global(:root[data-hq="false"]) .pane.compact.searching {
+    animation-duration: 0s !important;
+  }
+
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"])) :is(header, .icon, .collapse-chrome, .folders-wrap.side, .body, .tab, .tab-ico) {
+    transition: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .list-stage {
-      animation: none;
+    .list-stage,
+    .pane.compact.searching {
+      animation-duration: 0s !important;
     }
 
     .collapse-chrome,
@@ -3499,8 +3584,8 @@
     max-width: 100%;
     box-sizing: border-box;
     overflow: hidden;
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     background-color: color-mix(in srgb, var(--text) 5%, transparent);
     background-image: none;
     border: 1px solid var(--border);
@@ -3547,9 +3632,9 @@
     display: flex;
     flex-direction: column;
     transition:
-      width 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      margin 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 180ms ease;
+      width var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1),
+      margin var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1),
+      opacity var(--dur-ui) var(--ease-ui);
   }
 
   .folders-wrap.side.collapsed {
@@ -3636,7 +3721,7 @@
     height: 24px;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 180ms ease;
+    transition: opacity var(--dur-ui) var(--ease-ui);
   }
 
   .fold-nav-slot.open {
@@ -3662,8 +3747,8 @@
     padding: 0;
     border-radius: 999px;
     background: color-mix(in srgb, var(--glass-panel-solid) 78%, rgb(255 255 255 / 8%));
-    backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
     border: 1px solid rgb(255 255 255 / 16%);
     box-shadow:
       0 2px 8px rgb(0 0 0 / 24%),
@@ -3713,8 +3798,8 @@
   :global(:root[data-eco="true"]) .fold-nav-exit,
   :global(:root[data-hq="false"]) .fold-nav,
   :global(:root[data-hq="false"]) .fold-nav-exit {
-    backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -3731,8 +3816,8 @@
     pointer-events: none;
     opacity: 0;
     border-radius: 999px;
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     background: color-mix(in srgb, var(--accent) 18%, rgb(255 255 255 / 10%));
     box-shadow:
       0 2px 8px rgb(0 0 0 / 16%),
@@ -3779,7 +3864,7 @@
     background: transparent;
     color: var(--text-dim);
     font-weight: 600;
-    transition: color 180ms ease, background-color 180ms ease;
+    transition: color var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
   }
 
   .tab.lens-hovered {
@@ -3825,7 +3910,7 @@
     height: 22px;
     font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
-    transition: transform 220ms var(--ease-out-expo), color 180ms ease;
+    transition: transform var(--dur-modal) var(--ease-out-expo), color var(--dur-ui) var(--ease-ui);
   }
 
   .tab.on .tab-ico {
@@ -3980,7 +4065,7 @@
     color: var(--accent-text);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
-    line-height: 18px;
+    line-height: max(18px, 1.25em);
     text-align: center;
   }
 
@@ -3999,10 +4084,10 @@
     right: 4px;
     z-index: 2;
     min-width: 15px;
-    height: 15px;
+    height: max(15px, 1.2em);
     padding: 0 4px;
     font-size: calc(9.5px * var(--text-scale, var(--scale, 1)));
-    line-height: 15px;
+    line-height: max(15px, 1.2em);
     border-radius: 999px;
     font-weight: 700;
     background: var(--accent);
@@ -4015,6 +4100,8 @@
   }
 
   .results {
+    scroll-padding-block: calc(1.25em + 18px) 6px;
+    overscroll-behavior: contain;
     height: 100%;
     box-sizing: border-box;
     padding-bottom: var(--pill-dock-h, 0px);
@@ -4125,8 +4212,20 @@
     height: var(--list-avatar-size, 48px);
     align-items: center;
     justify-content: center;
+    overflow: visible;
   }
 
+  .anonymous-number {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    background: var(--bg-active);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    font-weight: 650;
+  }
   .owed-ring {
     position: absolute;
     inset: -3px;
@@ -4134,20 +4233,90 @@
     height: calc(100% + 6px);
     transform: rotate(-90deg);
     pointer-events: none;
-    z-index: 1;
+    z-index: 2;
   }
 
   .owed-ring-track {
     fill: none;
-    stroke: color-mix(in srgb, var(--text) 12%, transparent);
-    stroke-width: 2.2;
+    stroke: color-mix(in srgb, var(--text) 14%, transparent);
+    stroke-width: 2;
   }
 
   .owed-ring-arc {
     fill: none;
-    stroke-width: 2.4;
+    stroke-width: 2.2;
     stroke-linecap: round;
     transition: stroke-dasharray 240ms ease, stroke 240ms ease;
+  }
+
+  /* Archive chat row pinned above all chats with crisp circular story ring around its avatar */
+  .archive-row {
+    flex: none;
+    width: calc(100% - 12px);
+    margin: 4px 6px 2px;
+    border-bottom: 1px solid color-mix(in srgb, var(--contour-edge, var(--border)) 65%, transparent);
+  }
+
+  .archive-row.icon-only {
+    justify-content: center;
+    padding: 4px;
+  }
+
+  .archive-row.icon-only .body {
+    display: none;
+  }
+
+  .archive-ava-circle {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--accent) 28%, var(--bg-input)) 0%,
+      color-mix(in srgb, var(--bg-raised) 82%, var(--accent) 18%) 100%
+    );
+    color: color-mix(in srgb, var(--text) 78%, var(--accent));
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--contour-edge));
+    box-sizing: border-box;
+    transition: transform 150ms ease, background 150ms ease;
+  }
+
+  .archive-row:hover .archive-ava-circle {
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--accent) 36%, var(--bg-input)) 0%,
+      color-mix(in srgb, var(--bg-raised) 74%, var(--accent) 26%) 100%
+    );
+  }
+
+  .archive-row.has-stories .archive-ava::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--accent) 52%, transparent);
+    pointer-events: none;
+    box-sizing: border-box;
+  }
+
+  .archive-row.has-unread-stories .archive-ava::after {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+
+  .archive-count-pill {
+    flex: none;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--text-dim);
+    background: color-mix(in srgb, var(--text) 9%, transparent);
+    font-variant-numeric: tabular-nums;
   }
 
   .owed-pill {
@@ -4294,15 +4463,25 @@
     color: var(--text-dim);
   }
 
+  .archive-search-note {
+    margin: 4px 14px 8px;
+    font-size: 0.84em;
+    line-height: 1.35;
+    color: var(--text-dim);
+  }
+
   .pane.compact.searching {
     position: absolute;
     inset: 0 auto 0 0;
-    width: min(308px, calc(100vw - 12px));
+    /* The rail can be only 76px wide. Do not inherit its max-width while
+       the search panel overlays the conversation. */
+    width: min(clamp(340px, 24em, 420px), calc(100vw - 20px));
+    max-width: none;
     height: 100%;
     z-index: var(--z-popover, 20);
     background: var(--glass-panel-solid);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     border-right: 1px solid var(--contour-edge);
     box-shadow: var(--glass-shadow);
   }
@@ -4310,8 +4489,8 @@
   :global(:root[data-eco="true"]) .pane.compact.searching,
   :global(:root[data-hq="false"]) .pane.compact.searching {
     background: var(--glass-panel-solid);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   @media (prefers-reduced-transparency: reduce) {
@@ -4319,9 +4498,17 @@
     .fold-nav,
     .fold-nav-exit {
       background: var(--glass-panel-solid);
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
+  }
+
+  @keyframes compact-search-in {
+    from { opacity: 0.78; transform: translateX(-8px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  .pane.compact.searching {
+    animation: compact-search-in var(--dur-ui) cubic-bezier(0.2, 0.72, 0.22, 1);
   }
 
   .pane.compact.searching header {
@@ -4380,7 +4567,9 @@
     border-radius: 16px;
   }
 
-  .compact:not(.searching) .dialog {
+  /* Only virtual rows have a fixed-height wrapper. The archive is a direct
+     child of the list and keeps its density-based height. */
+  .compact:not(.searching) .dialog:not(.archive) {
     height: calc(100% - 4px);
   }
 
@@ -4395,28 +4584,28 @@
 
   /* Choreographed morph into compact rail */
   .pane.compact.morphing:not(.searching) header > button {
-    animation: ox-compact-icon-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: ox-compact-icon-in var(--dur-reveal) cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
 
   .pane.compact.morphing:not(.searching) header > button:nth-child(2) {
-    animation-delay: 28ms;
+    animation-delay: calc(20ms * var(--anim-speed-scale, 1));
   }
 
   .pane.compact.morphing:not(.searching) header > button:nth-child(3) {
-    animation-delay: 56ms;
+    animation-delay: calc(40ms * var(--anim-speed-scale, 1));
   }
 
   .pane.compact.morphing:not(.searching) header > button:nth-child(4) {
-    animation-delay: 84ms;
+    animation-delay: calc(60ms * var(--anim-speed-scale, 1));
   }
 
   .pane.compact.morphing:not(.searching) .badge {
-    animation: ox-compact-badge-pop 280ms cubic-bezier(0.22, 1, 0.36, 1) 70ms both;
+    animation: ox-compact-badge-pop var(--dur-reveal) cubic-bezier(0.22, 1, 0.36, 1) calc(60ms * var(--anim-speed-scale, 1)) backwards;
   }
 
   /* Choreographed morph expanding back to full sidebar */
   .pane:not(.compact).morphing header > :is(.search, .local-channels-btn) {
-    animation: ox-expand-search-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: ox-expand-search-in var(--dur-modal) cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
 
   @keyframes ox-compact-icon-in {
@@ -4457,6 +4646,15 @@
     }
   }
 
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .tab.folder-hold-charging {
+    animation: none;
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .pane.morphing :is(header > button, .badge, .search) {
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     header,
     .icon,
@@ -4476,11 +4674,15 @@
       transition: none !important;
     }
 
-    .tab.folder-hold-charging,
+    .tab.folder-hold-charging {
+      animation: none;
+    }
+
     .pane.compact.morphing:not(.searching) header > button,
     .pane.compact.morphing:not(.searching) .badge,
     .pane:not(.compact).morphing header > :is(.search, .local-channels-btn) {
-      animation: none !important;
+      animation-duration: 0s !important;
+      animation-delay: 0s !important;
     }
   }
 
@@ -4570,9 +4772,11 @@
   .stories-strip {
     flex: none;
     display: flex;
-    gap: 8px;
-    padding: 8px 10px 6px;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 10px 8px;
     overflow-x: auto;
+    overflow-y: visible;
     scrollbar-width: none;
     border-bottom: 1px solid var(--contour-edge, rgba(255, 255, 255, 0.06));
   }
@@ -4583,11 +4787,11 @@
 
   .story-pill {
     flex: none;
-    width: 54px;
+    width: 56px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
     border: 0;
     background: transparent;
     color: var(--text);
@@ -4596,18 +4800,18 @@
   }
 
   .story-ring {
-    width: 42px;
-    height: 42px;
+    flex: none;
+    width: 44px;
+    height: 44px;
     box-sizing: border-box;
-    border-radius: 999px;
+    border-radius: 50%;
     padding: 2px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    overflow: hidden;
-    border: 2px solid color-mix(in srgb, var(--text-dim) 40%, transparent);
-    background: color-mix(in srgb, var(--bg-input) 85%, transparent);
-    transition: transform 150ms ease, border-color 150ms ease;
+    border: 2px solid color-mix(in srgb, var(--text-dim) 42%, transparent);
+    background: transparent;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
   }
 
   .story-pill.unread .story-ring {
@@ -4615,7 +4819,7 @@
   }
 
   .story-pill:hover .story-ring {
-    transform: scale(1.06);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent);
   }
 
   .story-name {
@@ -4652,6 +4856,11 @@
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .search-filter-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .search-filter-tab:hover {

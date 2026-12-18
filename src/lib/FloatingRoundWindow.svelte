@@ -4,6 +4,7 @@
   import type { RoundWindowCommand, RoundWindowSession } from "./generated-types";
   import { api, formatDuration } from "./ipc";
   import Icon from "./Icon.svelte";
+  import { rangeFill } from "./rangeFill";
 
   type RoundApiExt = {
     roundWindowCommand?: (command: RoundWindowCommand) => Promise<void>;
@@ -18,14 +19,134 @@
   let playing = $state(false);
   let position = $state(0);
   let duration = $state(0);
+  let volume = $state(1);
+  let lastNonZeroVolume = 1;
+  let volumeHud = $state<number | null>(null);
+  let volumeHudTimer: ReturnType<typeof setTimeout> | null = null;
   let error = $state(false);
   let lastProgressSentAt = 0;
-  let lastSentMediaKey = $state("");
+  let lastSentMediaKey = "";
+  let mediaGeneration = $state(0);
+  let lastAppliedPositionSec: number | null = null;
+  let autoplayMutedFallback = $state(false);
+  let playGen = 0;
   let destroyed = false;
+
+  function clampVolume(v: unknown): number {
+    return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+  }
+
+  function showVolumeHud(nextVol: number): void {
+    volumeHud = Math.round(nextVol * 100);
+    if (volumeHudTimer !== null) clearTimeout(volumeHudTimer);
+    volumeHudTimer = setTimeout(() => {
+      volumeHud = null;
+      volumeHudTimer = null;
+    }, 900);
+  }
+
+  function applyVolume(next: number, showHud = true): void {
+    if (!session || !safeSrc || error) return;
+    const nextVol = Math.round(Math.max(0, Math.min(1, next)) * 100) / 100;
+    if (nextVol > 0) lastNonZeroVolume = nextVol;
+    volume = nextVol;
+    if (nextVol > 0) autoplayMutedFallback = false;
+    session = {
+      ...session,
+      volume: nextVol,
+      muted: nextVol === 0,
+    };
+    if (video) {
+      video.volume = nextVol;
+      video.muted = nextVol === 0;
+    }
+    if (showHud) showVolumeHud(nextVol);
+    sendCommand("volume", nextVol);
+  }
+
+  function onWheelVolume(event: WheelEvent): void {
+    if (!session || !safeSrc || error) return;
+    event.preventDefault();
+    const delta = event.deltaY < 0 ? 0.08 : -0.08;
+    applyVolume(effectiveVolume + delta, true);
+  }
+
+  function toggleMute(event?: MouseEvent): void {
+    event?.stopPropagation();
+    if (!session || !safeSrc || error) return;
+    if (isMuted) {
+      applyVolume(lastNonZeroVolume > 0 ? lastNonZeroVolume : 0.5, true);
+    } else {
+      applyVolume(0, true);
+    }
+  }
+
+  function onRootKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (!session || !safeSrc || error) return;
+    if (event.code === "KeyM" || event.key === "m" || event.key === "M") {
+      event.preventDefault();
+      toggleMute();
+      return;
+    }
+    if (event.target instanceof HTMLInputElement) return;
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      applyVolume(effectiveVolume + 0.1, true);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      applyVolume(effectiveVolume - 0.1, true);
+    }
+  }
+
+  function retryPlayback(event?: MouseEvent): void {
+    event?.stopPropagation();
+    if (!session) return;
+    if (safeSrc) {
+      playGen += 1;
+      error = false;
+      playing = false;
+      reportedPlaying = false;
+      autoplayMutedFallback = false;
+      mediaGeneration += 1;
+      session = { ...session, playing: true };
+    } else {
+      error = false;
+      sendCommand("ready", null);
+    }
+  }
+
+  let reportedPlaying = false;
+  function requestPlay(el: HTMLVideoElement, allowMutedRetry = true): void {
+    const reqGen = ++playGen;
+    const current = () => reqGen === playGen && isCurrentVideo(el) && session?.playing;
+    el.muted = Boolean(session?.muted) || volume === 0 || autoplayMutedFallback;
+    const failed = () => {
+      if (!current() || !session) return;
+      playing = false;
+      reportedPlaying = false;
+      autoplayMutedFallback = false;
+      session = { ...session, playing: false };
+      sendCommand("pause", Number.isFinite(el.currentTime) ? el.currentTime : position);
+    };
+    el.play().catch((err) => {
+      if (!current()) return;
+      if (allowMutedRetry && !el.muted && err?.name === "NotAllowedError") {
+        autoplayMutedFallback = true;
+        el.muted = true;
+        void el.play().catch(failed);
+      } else {
+        failed();
+      }
+    });
+  }
 
   const total = $derived(duration || session?.durationSec || 0);
   const progress = $derived(total > 0 ? Math.min(1, position / total) : 0);
   const safeSrc = $derived(isSafeMediaUrl(session?.src) ? session!.src : null);
+  const needsUnmute = $derived(playing && autoplayMutedFallback && !session?.muted);
+  const isMuted = $derived(Boolean(session?.muted) || volume === 0 || autoplayMutedFallback);
+  const effectiveVolume = $derived(isMuted ? 0 : volume);
 
   function isSafeMediaUrl(raw: string | null | undefined): raw is string {
     if (!raw || typeof raw !== "string") return false;
@@ -71,54 +192,87 @@
     req.catch(() => {});
   }
 
+  function isCurrentVideo(el: Element): boolean {
+    return !destroyed && !error && video === el && video.dataset.generation === String(mediaGeneration);
+  }
+
+  function videoLifecycle(el: HTMLVideoElement) {
+    return {
+      destroy() {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      },
+    };
+  }
+
   function applySession(next: RoundWindowSession): void {
     if (!next || typeof next !== "object" || !isSafeMediaUrl(next.src)) {
-      video?.pause();
+      playGen += 1;
+      lastSentMediaKey = "";
       error = true;
       playing = false;
+      video?.pause();
       sendCommand("error", null, next ?? session);
       return;
     }
 
-    const mediaKey = `${next.sessionId ?? ""}:${next.peerId}:${next.messageId}:${next.src}`;
+    const mediaKey = JSON.stringify([next.slot, next.sessionId, next.peerId, next.messageId, next.src]);
     const sameMedia = mediaKey === lastSentMediaKey;
     lastSentMediaKey = mediaKey;
 
     if (!sameMedia) {
+      playGen += 1;
+      mediaGeneration += 1;
+      playing = false;
+      reportedPlaying = false;
+      volumeHud = null;
+      lastProgressSentAt = 0;
+      autoplayMutedFallback = false;
+      lastAppliedPositionSec = null;
       video?.pause();
     }
 
     session = next;
     error = false;
+    volume = clampVolume(next.volume);
+    if (volume > 0) lastNonZeroVolume = volume;
     duration = next.durationSec > 0 ? next.durationSec : sameMedia ? duration : 0;
-    if (!sameMedia && Number.isFinite(next.positionSec) && next.positionSec >= 0) {
-      position = next.positionSec;
-    }
-
     if (!sameMedia) {
+      position = Number.isFinite(next.positionSec) && next.positionSec >= 0 ? next.positionSec : 0;
       // Wait for the keyed <video> element to mount for the new media instead of playing the old one.
       return;
     }
 
     const el = video;
-    if (!el) return;
+    // Multiple IPC updates can arrive before Svelte replaces the old video.
+    if (!el || !isCurrentVideo(el)) return;
 
-    el.muted = Boolean(next.muted);
+    el.volume = volume;
+    el.muted = Boolean(next.muted) || volume === 0;
     el.playbackRate =
       Number.isFinite(next.playbackRate) && next.playbackRate > 0 ? next.playbackRate : 1;
 
+    const explicitPosChange =
+      lastAppliedPositionSec === null || Math.abs(next.positionSec - lastAppliedPositionSec) > 0.01;
     if (
       Number.isFinite(next.positionSec) &&
       next.positionSec >= 0 &&
-      (!sameMedia || Math.abs(el.currentTime - next.positionSec) > 0.75)
+      ((explicitPosChange && Math.abs(el.currentTime - next.positionSec) > 0.04) ||
+        Math.abs(el.currentTime - next.positionSec) > 0.75)
     ) {
       el.currentTime = next.positionSec;
       position = next.positionSec;
+      lastAppliedPositionSec = next.positionSec;
+    } else if (Number.isFinite(next.positionSec) && next.positionSec >= 0) {
+      lastAppliedPositionSec = next.positionSec;
     }
 
     if (next.playing) {
-      el.play().catch(() => {});
+      requestPlay(el);
     } else {
+      playGen += 1;
+      reportedPlaying = false;
       el.pause();
     }
   }
@@ -126,11 +280,21 @@
   function togglePlay(event?: MouseEvent): void {
     event?.stopPropagation();
     const el = video;
-    if (!el || !safeSrc || error) return;
+    if (!el || !session || !safeSrc || !isCurrentVideo(el)) return;
     if (el.paused) {
-      el.play().catch(() => {});
-      sendCommand("play", Number.isFinite(el.currentTime) ? el.currentTime : position);
+      autoplayMutedFallback = false;
+      el.volume = volume;
+      session = { ...session, playing: true };
+      requestPlay(el, false);
+    } else if (autoplayMutedFallback && el.muted && !session?.muted) {
+      autoplayMutedFallback = false;
+      if (volume === 0) volume = 0.5;
+      el.volume = volume;
+      el.muted = false;
     } else {
+      playGen += 1;
+      reportedPlaying = false;
+      session = { ...session, playing: false };
       el.pause();
       sendCommand("pause", Number.isFinite(el.currentTime) ? el.currentTime : position);
     }
@@ -139,12 +303,22 @@
   function returnToChat(event: MouseEvent): void {
     event.stopPropagation();
     const current = video && Number.isFinite(video.currentTime) ? video.currentTime : position;
+    // Navigation can take time or fail. Let confirmed playback continue until
+    // the controller closes this window, but cancel a pending autoplay retry.
+    playGen += 1;
+    if (!playing && session) {
+      reportedPlaying = false;
+      session = { ...session, playing: false };
+      video?.pause();
+    }
     sendCommand("return", current);
   }
 
   function closeFloating(event: MouseEvent): void {
     event.stopPropagation();
     const current = video && Number.isFinite(video.currentTime) ? video.currentTime : position;
+    playGen += 1;
+    if (session) session = { ...session, playing: false };
     video?.pause();
     playing = false;
     sendCommand("close", current);
@@ -176,7 +350,7 @@
             : invoke<RoundWindowSession | null>("round_window_session");
           void req
             .then((initial) => {
-              if (!destroyed && !session && initial) {
+              if (!destroyed && !session && !error && initial) {
                 applySession(initial);
               }
             })
@@ -194,15 +368,15 @@
 
   onDestroy(() => {
     destroyed = true;
-    if (video) {
-      video.pause();
-      video.removeAttribute("src");
-      video.load();
+    if (volumeHudTimer !== null) {
+      clearTimeout(volumeHudTimer);
+      volumeHudTimer = null;
     }
   });
 </script>
 
 <div class="floating-round-root">
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="floating-round"
     class:playing
@@ -210,20 +384,28 @@
     data-tauri-drag-region
     role="region"
     aria-label={session?.title || "Видеосообщение"}
+    onwheel={onWheelVolume}
+    onkeydown={onRootKeydown}
   >
     {#if safeSrc && !error}
-      {#key lastSentMediaKey}
+      {#key mediaGeneration}
       <!-- svelte-ignore a11y_media_has_caption -->
       <video
         bind:this={video}
+        use:videoLifecycle
+        data-generation={mediaGeneration}
         src={safeSrc}
         playsinline
         preload="auto"
         data-tauri-drag-region
-        onloadedmetadata={() => {
+        onloadedmetadata={(e) => {
+          if (!isCurrentVideo(e.currentTarget)) return;
           if (!video || !session) return;
           duration = video.duration || session.durationSec || 0;
-          video.muted = Boolean(session.muted);
+          const nextVol = clampVolume(session.volume);
+          volume = nextVol;
+          video.volume = nextVol;
+          video.muted = Boolean(session.muted) || nextVol === 0;
           video.playbackRate =
             Number.isFinite(session.playbackRate) && session.playbackRate > 0
               ? session.playbackRate
@@ -237,10 +419,11 @@
             position = session.positionSec;
           }
           if (session.playing) {
-            video.play().catch(() => {});
+            requestPlay(video);
           }
         }}
-        ontimeupdate={() => {
+        ontimeupdate={(e) => {
+          if (!isCurrentVideo(e.currentTarget)) return;
           if (!video) return;
           position = video.currentTime;
           const now = Date.now();
@@ -249,19 +432,42 @@
             sendCommand("progress", position);
           }
         }}
-        onplay={() => {
+        onplaying={(e) => {
+          const el = e.currentTarget;
+          if (!isCurrentVideo(el)) return;
+          if (!session?.playing) return el.pause();
+          if (el.paused) return;
           playing = true;
+          if (!reportedPlaying) {
+            reportedPlaying = true;
+            sendCommand("play", Number.isFinite(el.currentTime) ? el.currentTime : position);
+          }
         }}
-        onpause={() => {
+        onpause={(e) => {
+          const el = e.currentTarget;
+          if (!isCurrentVideo(el) || !el.paused) return;
           playing = false;
+          // Native playback can stop without a button click. Avoid echoing
+          // pauses already requested by this window or by the controller.
+          if (!session?.playing || el.ended) return;
+          playGen += 1;
+          reportedPlaying = false;
+          session = { ...session, playing: false };
+          sendCommand("pause", Number.isFinite(el.currentTime) ? el.currentTime : position);
         }}
-        onended={() => {
+        onended={(e) => {
+          if (!isCurrentVideo(e.currentTarget)) return;
           playing = false;
+          playGen += 1;
           position = 0;
+          reportedPlaying = false;
+          if (session) session = { ...session, playing: false };
           if (video) video.currentTime = 0;
           sendCommand("ended", 0);
         }}
-        onerror={() => {
+        onerror={(e) => {
+          if (!isCurrentVideo(e.currentTarget)) return;
+          playGen += 1;
           error = true;
           playing = false;
           sendCommand("error", null);
@@ -269,7 +475,7 @@
       ></video>
       {/key}
     {:else if error}
-      <div class="empty-state" data-tauri-drag-region>
+      <div class="empty-state" data-tauri-drag-region role="alert">
         <span>Ошибка видео</span>
       </div>
     {:else}
@@ -286,41 +492,92 @@
     <div class="edge-rim" aria-hidden="true"></div>
 
     <div class="controls">
-      <button
-        type="button"
-        class="ctrl-btn"
-        aria-label="Вернуться в чат"
-        title="Вернуться в чат"
-        onclick={returnToChat}
-      >
-        <Icon name="back" size={16} tone="solid" />
-      </button>
+      <div class="controls-row">
+        <button
+          type="button"
+          class="ctrl-btn"
+          aria-label="Вернуться в чат"
+          title="Вернуться в чат"
+          onclick={returnToChat}
+        >
+          <Icon name="back" size={16} tone="solid" />
+        </button>
 
-      <button
-        type="button"
-        class="ctrl-btn primary"
-        aria-label={playing ? "Пауза" : "Воспроизвести"}
-        title={playing ? "Пауза" : "Воспроизвести"}
-        disabled={!safeSrc || error}
-        onclick={togglePlay}
-      >
-        {#if playing}
-          <Icon name="pause" size={16} tone="solid" />
+        {#if error}
+          <button
+            type="button"
+            class="ctrl-btn primary"
+            aria-label="Повторить воспроизведение"
+            title="Повторить"
+            disabled={!session}
+            onclick={retryPlayback}
+          >
+            <Icon name="refresh" size={16} tone="solid" />
+          </button>
         {:else}
-          <Icon name="play" size={16} tone="solid" />
+          <button
+            type="button"
+            class="ctrl-btn primary"
+            aria-label={needsUnmute ? "Включить звук" : playing ? "Пауза" : "Воспроизвести"}
+            title={needsUnmute ? "Включить звук" : playing ? "Пауза" : "Воспроизвести"}
+            disabled={!safeSrc}
+            onclick={togglePlay}
+          >
+            {#if needsUnmute}
+              <Icon name="volume" size={16} tone="solid" />
+            {:else if playing}
+              <Icon name="pause" size={16} tone="solid" />
+            {:else}
+              <Icon name="play" size={16} tone="solid" />
+            {/if}
+          </button>
         {/if}
-      </button>
 
-      <button
-        type="button"
-        class="ctrl-btn"
-        aria-label="Закрыть"
-        title="Закрыть"
-        onclick={closeFloating}
-      >
-        <Icon name="close" size={16} tone="solid" />
-      </button>
+        <button
+          type="button"
+          class="ctrl-btn"
+          aria-label="Закрыть"
+          title="Закрыть"
+          onclick={closeFloating}
+        >
+          <Icon name="close" size={16} tone="solid" />
+        </button>
+      </div>
+
+      {#if safeSrc && !error}
+        <div class="volume-bar">
+          <button
+            type="button"
+            class="ctrl-btn vol-btn"
+            aria-label={isMuted ? "Включить звук" : "Выключить звук"}
+            aria-pressed={isMuted}
+            title={isMuted ? "Включить звук (M)" : `Выключить звук (${Math.round(effectiveVolume * 100)}%, M)`}
+            onfocus={() => showVolumeHud(effectiveVolume)}
+            onclick={toggleMute}
+          >
+            <Icon name={isMuted ? "mute" : "volume"} size={14} tone="solid" />
+          </button>
+          <input
+            type="range"
+            class="os-range vol-range"
+            min="0"
+            max="1"
+            step="0.05"
+            value={effectiveVolume}
+            aria-label="Громкость"
+            aria-valuetext={`${Math.round(effectiveVolume * 100)}%`}
+            use:rangeFill={[effectiveVolume, 1]}
+            onfocus={() => showVolumeHud(effectiveVolume)}
+            onclick={(e) => e.stopPropagation()}
+            oninput={(e) => applyVolume(e.currentTarget.valueAsNumber, true)}
+          />
+        </div>
+      {/if}
     </div>
+
+    {#if volumeHud !== null && !error}
+      <span class="vol-pill" role="status" aria-live="polite">{volumeHud}%</span>
+    {/if}
 
     {#if total > 0 && !error}
       <span class="time-pill">{formatDuration(playing || position > 0 ? position : total)}</span>
@@ -439,14 +696,62 @@
     position: absolute;
     inset: 0;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
+    gap: 8px;
     background: radial-gradient(circle, rgb(0 0 0 / 0.36) 0%, rgb(0 0 0 / 0.16) 72%);
     opacity: 0;
     transition: opacity 0.16s ease;
     pointer-events: none;
     z-index: 4;
+  }
+
+  .controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    pointer-events: none;
+  }
+
+  .volume-bar {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: min(132px, 64%);
+    padding: 2px 8px 2px 3px;
+    border-radius: 9999px;
+    background: rgb(14 20 30 / 0.72);
+    border: 1px solid rgb(255 255 255 / 0.2);
+    box-shadow: 0 4px 12px rgb(0 0 0 / 0.24);
+  }
+
+  .vol-btn {
+    width: 24px;
+    height: 24px;
+    flex: none;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .vol-range {
+    flex: 1;
+    min-width: 0;
+    --range-thumb: 12px;
+    --range-rest: rgb(255 255 255 / 28%);
+    height: 22px;
+  }
+
+  .vol-range::-webkit-slider-runnable-track {
+    height: 4px;
+  }
+
+  .vol-range::-webkit-slider-thumb {
+    height: 12px;
+    margin-top: -4px;
   }
 
   .floating-round:hover .controls,
@@ -466,8 +771,8 @@
     border: 1px solid rgb(255 255 255 / 0.22);
     border-radius: 50%;
     background: rgb(14 20 30 / 0.66);
-    backdrop-filter: blur(12px) saturate(1.5);
     -webkit-backdrop-filter: blur(12px) saturate(1.5);
+    backdrop-filter: blur(12px) saturate(1.5);
     color: #fff;
     display: inline-flex;
     align-items: center;
@@ -491,6 +796,24 @@
     transform: scale(0.96);
   }
 
+  .vol-pill {
+    position: absolute;
+    left: 50%;
+    top: 10px;
+    transform: translateX(-50%);
+    padding: 2px 8px;
+    border-radius: 9999px;
+    background: rgb(10 16 24 / 0.78);
+    box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 22%);
+    color: #fff;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+    pointer-events: none;
+    z-index: 4;
+  }
+
   .time-pill {
     position: absolute;
     left: 50%;
@@ -511,15 +834,15 @@
 
   :global([data-eco="true"]) .ctrl-btn,
   :global([data-hq="false"]) .ctrl-btn {
-    backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
     background: rgb(18 25 36 / 0.9);
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .ctrl-btn {
-      backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
+      backdrop-filter: none !important;
       background: rgb(18 25 36 / 0.9);
     }
   }

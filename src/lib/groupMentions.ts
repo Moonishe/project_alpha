@@ -106,28 +106,77 @@ function sanitizeConfig(raw: unknown): GroupMentionsConfig {
   return { enabled, groupsOnly, groups };
 }
 
-/** Loads and sanitizes the saved group-mentions configuration from localStorage. */
-export function loadGroupMentions(): GroupMentionsConfig {
-  if (typeof localStorage === "undefined") {
-    return { ...DEFAULT_CONFIG, groups: [] };
-  }
+// The editor must distinguish an absent configuration from one that cannot
+// be read. The message composer can still use the empty fallback below.
+export function readGroupMentions(): GroupMentionsConfig | null {
   try {
+    if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_CONFIG, groups: [] };
-    return sanitizeConfig(JSON.parse(raw));
+    if (raw === null) return { ...DEFAULT_CONFIG, groups: [] };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if ("groups" in parsed && !Array.isArray(parsed.groups)) return null;
+    const clean = sanitizeConfig(parsed);
+    return clean.groups.length === (parsed.groups?.length ?? 0) ? clean : null;
   } catch {
-    return { ...DEFAULT_CONFIG, groups: [] };
+    return null;
   }
 }
 
-/** Persists a sanitized copy of the group-mentions configuration to localStorage. */
-export function saveGroupMentions(config: GroupMentionsConfig): void {
-  if (typeof localStorage === "undefined") return;
+export function loadGroupMentions(): GroupMentionsConfig {
+  return readGroupMentions() ?? { ...DEFAULT_CONFIG, groups: [] };
+}
+
+function sameGroup(a: MentionGroup, b: MentionGroup): boolean {
+  return a.trigger === b.trigger && a.enabled === b.enabled && a.cooldownSec === b.cooldownSec &&
+    a.usernames.length === b.usernames.length && a.usernames.every((name, i) => b.usernames[i] === name);
+}
+
+/** Apply only edited rows to the current settings. Chat updates lastUsedAt
+ * independently, including while this editor is open in another window. */
+export function mergeGroupMentionChanges(
+  original: GroupMentionsConfig,
+  edited: GroupMentionsConfig,
+  current: GroupMentionsConfig,
+): GroupMentionsConfig | null {
+  const old = new Map(original.groups.map(g => [g.id, g]));
+  const next = new Map(edited.groups.map(g => [g.id, g]));
+  const latest = new Map(current.groups.map(g => [g.id, g]));
+  for (const [id, before] of old) {
+    const update = next.get(id);
+    if (update && sameGroup(before, update)) continue;
+    const saved = latest.get(id);
+    if (!saved || !sameGroup(before, saved)) return null;
+    if (!update) latest.delete(id);
+    else latest.set(id, { ...update, lastUsedAt: saved.lastUsedAt });
+  }
+  for (const [id, group] of next) {
+    if (old.has(id)) continue;
+    if (latest.has(id)) return null;
+    latest.set(id, group);
+  }
+  const groups = [...latest.values()];
+  for (const group of groups) {
+    const before = old.get(group.id);
+    if (!next.has(group.id) || (before && before.trigger === next.get(group.id)?.trigger)) continue;
+    if (groups.some(g => g.id !== group.id && g.trigger.toLowerCase() === group.trigger.toLowerCase())) return null;
+  }
+  return {
+    enabled: original.enabled === edited.enabled ? current.enabled : edited.enabled,
+    groupsOnly: original.groupsOnly === edited.groupsOnly ? current.groupsOnly : edited.groupsOnly,
+    groups,
+  };
+}
+
+/** Return the persisted value so a failed write can leave the editor untouched. */
+export function saveGroupMentions(config: GroupMentionsConfig): GroupMentionsConfig | null {
   try {
+    if (typeof localStorage === "undefined") return null;
     const clean = sanitizeConfig(config);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+    return clean;
   } catch {
-    // Storage unavailable; ignored.
+    return null;
   }
 }
 

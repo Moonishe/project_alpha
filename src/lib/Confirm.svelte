@@ -3,6 +3,7 @@
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
 
   let {
     title,
@@ -39,6 +40,8 @@
   $effect(() => {
     secondState = secondChecked;
   });
+  const descriptionId = $props.id();
+  let body = $state<HTMLDivElement>();
   let busy = $state(false);
   let box = $state<HTMLDivElement>();
   let cancelButton = $state<HTMLButtonElement>();
@@ -46,9 +49,11 @@
 
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    cancelButton?.focus();
+    if (!overlayAboveDrawerOpen(box?.parentElement)) cancelButton?.focus({ preventScroll: true });
     return () => {
-      if (invoker?.isConnected) invoker.focus();
+      if (invoker?.isConnected && !invoker.closest("[inert], [hidden]") && !overlayAboveDrawerOpen(box?.parentElement)) {
+        invoker.focus({ preventScroll: true });
+      }
     };
   });
 
@@ -85,39 +90,31 @@
     if (onsecondaryconfirm) runAction(onsecondaryconfirm);
   }
 
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const items = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), [href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (items.length === 0) {
+  function onkeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    const scroll = ["Home", "End", "PageUp", "PageDown", "ArrowUp", "ArrowDown"].includes(event.key);
+    if (!scroll && event.key !== "Escape" && event.key !== "Tab") return;
+    if (event.key === "Escape" && event.repeat) return;
+    if (!box || overlayAboveDrawerOpen(box.parentElement)) return;
+    if (scroll) {
+      if (!body || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      if (event.target instanceof HTMLElement && event.target.closest("h2")) return;
+      const max = body.scrollHeight - body.clientHeight;
+      if (max <= 0) return;
       event.preventDefault();
-      box.focus();
+      event.stopImmediatePropagation();
+      const step = event.key.startsWith("Page") ? Math.max(30, body.clientHeight - 36) : 36;
+      if (event.key === "Home") body.scrollTop = 0;
+      else if (event.key === "End") body.scrollTop = max;
+      else body.scrollTop += event.key.endsWith("Up") ? -step : step;
       return;
     }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    const outside = active === box || !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
-  function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       cancel();
     } else if (event.key === "Tab") {
-      trapTab(event);
+      trapFocusInContainer(event, box);
     }
   }
 </script>
@@ -131,12 +128,13 @@
     role="alertdialog"
     aria-modal="true"
     aria-label={title}
+    aria-describedby={text ? descriptionId : undefined}
     tabindex="-1"
     bind:this={box}
     use:floatingWindow={{ key: "confirm", minWidth: 300, minHeight: 160 }}
   >
     <header class="confirm-head">
-      <h2>{title}</h2>
+      <h2 {title}>{title}</h2>
       <button
         type="button"
         class="sheet-close-btn"
@@ -149,20 +147,24 @@
         <Icon name="close" size={16} />
       </button>
     </header>
-    {#if text}<p>{text}</p>{/if}
-    {#if checkbox}
-      <label class="check">
-        <span class="check-label">{checkbox}</span>
-        <input type="checkbox" class="sr-only-input" bind:checked disabled={busy} />
-        <span class="os-switch compact" class:on={checked} aria-hidden="true"></span>
-      </label>
-    {/if}
-    {#if secondCheckbox}
-      <label class="check">
-        <span class="check-label">{secondCheckbox}</span>
-        <input type="checkbox" class="sr-only-input" bind:checked={secondState} disabled={busy} />
-        <span class="os-switch compact" class:on={secondState} aria-hidden="true"></span>
-      </label>
+    {#if text || checkbox || secondCheckbox}
+      <div class="confirm-body" bind:this={body}>
+        {#if text}<p id={descriptionId}>{text}</p>{/if}
+        {#if checkbox}
+          <label class="check">
+            <span class="check-label">{checkbox}</span>
+            <input type="checkbox" class="sr-only-input" bind:checked disabled={busy} />
+            <span class="os-switch compact" class:on={checked} aria-hidden="true"></span>
+          </label>
+        {/if}
+        {#if secondCheckbox}
+          <label class="check">
+            <span class="check-label">{secondCheckbox}</span>
+            <input type="checkbox" class="sr-only-input" bind:checked={secondState} disabled={busy} />
+            <span class="os-switch compact" class:on={secondState} aria-hidden="true"></span>
+          </label>
+        {/if}
+      </div>
     {/if}
     <div class="actions">
       <button
@@ -219,6 +221,9 @@
 
   .box {
     position: relative;
+    container: confirm / inline-size;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
     width: min(400px, 100%);
     max-height: calc(100dvh - 32px);
     overflow-y: auto;
@@ -248,6 +253,7 @@
 
   .confirm-head {
     display: flex;
+    flex: none;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -257,8 +263,24 @@
     border-radius: var(--radius-control, 12px);
   }
 
+  .confirm-body {
+    flex: 0 1 auto;
+    min-height: min(44px, 12dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    scroll-padding-block: 6px;
+  }
+  .confirm-body > * { flex: none; }
   h2 {
     margin: 0;
+    min-width: 0;
+    /* A peer or plugin name can take up the entire window at 200%. */
+    max-height: min(4lh, 31dvh);
+    overflow-y: auto;
+    line-height: 1.22;
     font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
   }
@@ -287,20 +309,40 @@
   .check-label {
     flex: 1;
     min-width: 0;
+    min-width: 0;
   }
 
   .check .os-switch {
     flex: none;
   }
 
+  .check:has(:focus-visible) {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: -2px;
+  }
   .actions {
     display: flex;
+    flex: none;
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
     margin-top: 4px;
   }
 
+  .actions button {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.22;
+  }
+  @container confirm (max-width: 23em) {
+    h2 { font-size: var(--fs-md); }
+    .confirm-body { gap: 8px; font-size: var(--fs-xs); }
+    .actions button { font-size: var(--fs-xs); padding: 9px 10px; }
+  }
+  @media (max-height: 520px) {
+    .box { padding: 14px; gap: 10px; }
+  }
   .secondary-action {
     border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--contour-edge));
     background: color-mix(in srgb, var(--danger) 12%, var(--bg-input));

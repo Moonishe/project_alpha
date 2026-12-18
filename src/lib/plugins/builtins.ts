@@ -144,20 +144,30 @@ return {
 };
 `.trim();
 
-const TEXT_TOOLS_SOURCE = `
+// Preserve the exact previous factory for matching persisted built-ins. Custom
+// plugins with the same id keep their own source, settings and grants.
+function textToolsSource(legacy: boolean): string {
+  return `
 // @id text-tools
 // @name Текстовые команды и каомодзи
-// @version 1.0.0
+// @version ${legacy ? "1.0.0" : "1.1.0"}
 // @author project_alpha
-// @description Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и копирование текста без разметки.
+// @description Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и копирование текста ${legacy ? "без разметки" : "в одну строку"}.
 // @permissions ui, messages.send, menus
 
 sdk.registerMenu({
   id: "copy-plain",
   location: "message",
-  label: "Копировать без пробелов",
+  ${legacy ? 'label: "Копировать без пробелов",' : 'label: "Копировать в одну строку", hostAction: "copySingleLine",'}
   icon: "copy",
-});
+});${legacy ? "" : `
+if (sdk.hasPermission("messages.send")) {
+  sdk.registerMenu({ id: "help", location: "chat_header", label: "Текстовые команды", icon: "info" });
+}
+function graphemes(text) {
+  if (typeof Intl.Segmenter !== "function") return [...text];
+  return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
+}`}
 
 return {
   createSettings() {
@@ -174,7 +184,7 @@ return {
     if (t === ".lenny") return { action: "modify", text: "( ͡° ͜ʖ ͡°)" };
     if (t.startsWith(".flip ")) {
       const arg = t.slice(6);
-      return { action: "modify", text: [...arg].reverse().join("") };
+      return { action: "modify", text: ${legacy ? "[...arg]" : "graphemes(arg)"}.reverse().join("") };
     }
     if (t.startsWith(".mock ")) {
       const arg = t.slice(6);
@@ -183,7 +193,7 @@ return {
     }
     if (t.startsWith(".wide ")) {
       const arg = t.slice(6);
-      return { action: "modify", text: [...arg].join(" ") };
+      return { action: "modify", text: ${legacy ? "[...arg]" : "graphemes(arg)"}.join(" ") };
     }
     if (t.startsWith(".spoiler ")) {
       return { action: "modify", text: "||" + t.slice(9) + "||" };
@@ -191,13 +201,15 @@ return {
     return { action: "default" };
   },
   onMenuAction(menuId, ctx) {
-    if (menuId !== "copy-plain") return null;
+    ${legacy ? `if (menuId !== "copy-plain") return null;
     const cleaned = String(ctx.text || "").replace(/\\s+/g, " ").trim();
     if (!cleaned) return { toast: "Нет текста для копирования" };
-    return { copyText: cleaned, toast: "Очищенный текст скопирован" };
+    return { copyText: cleaned, toast: "Очищенный текст скопирован" };` : `if (menuId === "help") return { toast: ".shrug · .lenny · .flip · .mock · .wide · .spoiler" };
+    return null;`}
   },
 };
 `.trim();
+}
 
 const LEGACY_REGEX_FILTER_SOURCE = `
 // @id regex-filter
@@ -274,18 +286,19 @@ export function isBuiltinAyuFilter(plugin: { id: string; source: string }): bool
   return plugin.id === "regex-filter" && (plugin.source === REGEX_FILTER_SOURCE || plugin.source === LEGACY_REGEX_FILTER_SOURCE);
 }
 
-const MSG_STATS_SOURCE = `
+function messageStatsSource(legacy: boolean): string {
+  return `
 // @id msg-stats
 // @name Статистика сообщения
-// @version 1.0.0
+// @version ${legacy ? "1.0.0" : "1.1.0"}
 // @author project_alpha
 // @description Показывает количество символов, слов, строк, UTF-16 единиц и ссылок через контекстное меню.
 // @permissions ui, messages.read, menus
 
-sdk.registerMenu({
+${legacy ? "" : 'if (sdk.hasPermission("messages.read")) '}sdk.registerMenu({
   id: "inspect-stats",
   location: "message",
-  label: "Статистика текста",
+  label: "Статистика текста",${legacy ? "" : '\n  when: { hasText: true },'}
   icon: "info",
 });
 
@@ -310,6 +323,16 @@ return {
 };
 `.trim();
 
+}
+
+const LEGACY_TEXT_TOOLS = textToolsSource(true);
+const LEGACY_MSG_STATS = messageStatsSource(true);
+
+export function isLegacyBuiltin(plugin: { id: string; source: string }): boolean {
+  return (plugin.id === "text-tools" && plugin.source === LEGACY_TEXT_TOOLS) ||
+    (plugin.id === "msg-stats" && plugin.source === LEGACY_MSG_STATS);
+}
+
 export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
   {
     id: "inline-calc",
@@ -323,11 +346,11 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
   {
     id: "text-tools",
     name: "Текстовые команды и каомодзи",
-    version: "1.0.0",
+    version: "1.1.0",
     author: "project_alpha",
     description: "Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и пункт меню очистки текста.",
     permissions: ["ui", "messages.send", "menus"],
-    source: TEXT_TOOLS_SOURCE,
+    source: textToolsSource(false),
   },
   {
     id: "regex-filter",
@@ -341,10 +364,10 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
   {
     id: "msg-stats",
     name: "Статистика сообщения",
-    version: "1.0.0",
+    version: "1.1.0",
     author: "project_alpha",
     description: "Подсчёт символов, UTF-16 единиц, слов, строк и ссылок через меню сообщения.",
     permissions: ["ui", "messages.read", "menus"],
-    source: MSG_STATS_SOURCE,
+    source: messageStatsSource(false),
   },
 ];

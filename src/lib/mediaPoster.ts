@@ -4,6 +4,10 @@ import type { Message } from "./ipc";
  * mp4 documents, and round/voice notes are media files too. */
 const VIDEO_EXT = /\.(mp4|webm|mov|mkv|m4v|avi|flv|3gp|3g2|ogv|mpg|mpeg|wmv)$/i;
 
+export function isVideoContainer(path: string): boolean {
+  return VIDEO_EXT.test(path);
+}
+
 /** Kinds whose bubble is a playable media card rather than a still picture.
  * Stickers are deliberately excluded: their branch has no viewer, so skipping
  * the poster would leave a blank bubble when autoplay is off. */
@@ -27,5 +31,5 @@ export function skipsPosterFetch(
 ): boolean {
   if (!message.deleted || !message.mediaPath) return false;
   if (!PLAYABLE_KINDS.has(message.kind)) return false;
-  return VIDEO_EXT.test(message.mediaPath);
+  return isVideoContainer(message.mediaPath);
 }

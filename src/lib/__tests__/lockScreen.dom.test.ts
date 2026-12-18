@@ -45,4 +45,38 @@ describe("LockScreen focus trap and keyboard isolation", () => {
 
     window.removeEventListener("keydown", underlyingSpy);
   });
+
+  it("shows dedicated Russian recovery guidance without jargon when passcode store is corrupt (R26-2)", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const { _resetPasscodeBackendCacheForTest } = await import("../passcode");
+    const { api } = await import("../ipc");
+    _resetPasscodeBackendCacheForTest();
+    const lockSpy = vi.spyOn(api, "appPasscodeLock").mockResolvedValue(undefined);
+    const statusSpy = vi.spyOn(api, "appPasscodeStatus").mockResolvedValue({
+      enabled: true,
+      hasPanicCode: false,
+      autoLockMinutes: 0,
+      failedAttempts: 0,
+      cooldownRemainingSec: 0,
+      corrupt: true,
+    });
+    const onunlock = vi.fn();
+    try {
+      render(LockScreen, { props: { onunlock, onpanic: vi.fn() } });
+      await waitFor(() => expect(screen.getByRole("region", { name: "Восстановление доступа" })).toBeTruthy());
+      expect(screen.getByRole("alert").textContent).toContain("повреждён");
+      expect(document.body.textContent).not.toContain("fail-closed");
+      expect(screen.queryByPlaceholderText("Код-пароль")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Разблокировать" })).toBeNull();
+      const retryBtn = screen.getByRole("button", { name: "Повторить проверку" });
+      await fireEvent.click(retryBtn);
+      await waitFor(() => expect(statusSpy).toHaveBeenCalledTimes(2));
+      expect(onunlock).not.toHaveBeenCalled();
+    } finally {
+      statusSpy.mockRestore();
+      lockSpy.mockRestore();
+      _resetPasscodeBackendCacheForTest();
+      vi.unstubAllGlobals();
+    }
+  });
 });

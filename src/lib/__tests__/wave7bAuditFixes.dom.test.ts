@@ -20,8 +20,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => path,
 }));
 
-vi.mock("@tauri-apps/plugin-http", () => ({
-  fetch: (...args: unknown[]) => httpFetchMock(...args),
+vi.mock("../publicAssets", () => ({
+  fetchTrackingFilterText: (...args: unknown[]) => httpFetchMock(...args),
+  fetchExteraProfilesText: vi.fn(),
 }));
 
 function makeDialog(overrides: Partial<Dialog> = {}): Dialog {
@@ -183,23 +184,16 @@ describe("Wave 7B audit regression tests", () => {
     });
   });
 
-  it("#097 & #098: urlCleaner aborts oversize streaming responses and detects same-day updates", async () => {
-    const bigChunk = new Uint8Array(2 * 1024 * 1024 + 256).fill(97);
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(bigChunk);
-        controller.close();
-      },
-    });
-    httpFetchMock.mockResolvedValueOnce(new Response(stream, { status: 200 }));
+  it("#097 & #098: urlCleaner propagates Rust's streamed size cap and detects same-day updates", async () => {
+    httpFetchMock.mockRejectedValueOnce(new Error("filter too large"));
     await expect(updateTrackingFilter()).rejects.toThrow(/filter too large/i);
 
     const filterV1 = "! TimeUpdated: 2026-12-06T01:00:00+00:00\n||example.com^$removeparam=utm_source\n";
     const filterV2 = "! TimeUpdated: 2026-12-06T09:30:00+00:00\n||example.com^$removeparam=utm_source\n||example.com^$removeparam=fbclid\n";
 
     httpFetchMock
-      .mockResolvedValueOnce(new Response(filterV1, { status: 200 }))
-      .mockResolvedValueOnce(new Response(filterV2, { status: 200 }));
+      .mockResolvedValueOnce(filterV1)
+      .mockResolvedValueOnce(filterV2);
 
     const r1 = await updateTrackingFilter();
     expect(r1.updated).toBe(true);

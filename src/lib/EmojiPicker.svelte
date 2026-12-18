@@ -1,299 +1,5 @@
-<script lang="ts">
-  import Icon, { type IconName } from "./Icon.svelte";
-  import { onMount, tick, untrack } from "svelte";
-  import {
-    api,
-    describeError,
-    pickerMediaThumbUrl,
-    type SavedGifItem,
-    type StickerItem,
-    type StickerSetSummary,
-  } from "./ipc";
-  import { createPillSpring } from "./liquidGlass";
-  import { saveSettings, settings } from "./settings.svelte";
-
-  /**
-   * Unified Emoji, Sticker & GIF picker. Emoji glyphs come from the system
-   * font (0 IPC); Stickers & GIFs load lazily only when their tab is opened.
-   */
-  let {
-    onpick,
-    onclose,
-    slot = undefined,
-    onpicksticker = undefined,
-    onpickgif = undefined,
-  }: {
-    onpick: (emoji: string) => void;
-    onclose: () => void;
-    slot?: string;
-    onpicksticker?: (docId: string) => void;
-    onpickgif?: (docId: string) => void;
-  } = $props();
-
-  type PickerTab = "emoji" | "stickers" | "gifs";
-  let pickerTab = $state<PickerTab>("emoji");
-  const hasMediaTabs = $derived(Boolean(onpicksticker || onpickgif));
-
-  const STICKER_PAGE = 32;
-  const GIF_PAGE = 24;
-
-  let stickerSets = $state<StickerSetSummary[]>([]);
-  let activeSetId = $state<string | null>(null);
-  let stickerItems = $state<StickerItem[]>([]);
-  let stickerLimit = $state(STICKER_PAGE);
-  let stickerLoading = $state(false);
-  let stickerError = $state("");
-  const setItemsCache = new Map<string, StickerItem[]>();
-  const visibleStickerItems = $derived(stickerItems.slice(0, stickerLimit));
-
-  let savedGifs = $state<SavedGifItem[]>([]);
-  let gifLimit = $state(GIF_PAGE);
-  let gifsLoaded = false;
-  let gifsLoading = $state(false);
-  let gifsError = $state("");
-  const visibleSavedGifs = $derived(savedGifs.slice(0, gifLimit));
-
-  const THUMB_MAP_LIMIT = 96;
-  const THUMB_CONCURRENCY = 4;
-  let thumbMap = $state<Record<string, string>>({});
-  let thumbGen = 0;
-  let pickerDestroyed = false;
-  let thumbQueue: string[] = [];
-  let thumbKeepIds = new Set<string>();
-  const thumbQueuedSet = new Set<string>();
-  let thumbActiveWorkers = 0;
-
-  $effect(() => {
-    void slot;
-    thumbGen += 1;
-    setLoadSeq += 1;
-    thumbQueue = [];
-    thumbQueuedSet.clear();
-    thumbKeepIds.clear();
-    setItemsCache.clear();
-    thumbMap = {};
-    stickerSets = [];
-    activeSetId = null;
-    stickerItems = [];
-    stickerLimit = STICKER_PAGE;
-    stickerLoading = false;
-    stickerError = "";
-    savedGifs = [];
-    gifLimit = GIF_PAGE;
-    gifsLoaded = false;
-    gifsLoading = false;
-    gifsError = "";
-    accountGen += 1;
-    setLoadSeq += 1;
-    untrack(() => {
-      if (pickerTab === "stickers") void openStickersTab();
-      else if (pickerTab === "gifs") void openGifsTab();
-    });
-  });
-
-  function pruneThumbMap(keepIds: ReadonlySet<string>) {
-    const keys = Object.keys(thumbMap);
-    if (keys.length <= THUMB_MAP_LIMIT) return;
-    const next: Record<string, string> = {};
-    let kept = 0;
-    // Always preserve every currently visible/requested tile so scrolled-back tiles never go blank.
-    for (let i = keys.length - 1; i >= 0; i--) {
-      const k = keys[i];
-      if (keepIds.has(k)) {
-        next[k] = thumbMap[k];
-        kept += 1;
-      }
-    }
-    for (let i = keys.length - 1; i >= 0 && kept < THUMB_MAP_LIMIT; i--) {
-      const k = keys[i];
-      if (!(k in next)) {
-        next[k] = thumbMap[k];
-        kept += 1;
-      }
-    }
-    thumbMap = next;
-  }
-
-  async function runThumbWorker() {
-    try {
-      while (!pickerDestroyed && thumbQueue.length > 0) {
-        const gen = thumbGen;
-        const loadSlot = slot;
-        const docId = thumbQueue.shift()!;
-        thumbQueuedSet.delete(docId);
-        if (thumbMap[docId]) continue;
-        const url = await pickerMediaThumbUrl(docId, loadSlot);
-        if (pickerDestroyed || gen !== thumbGen || slot !== loadSlot || !url) continue;
-        thumbMap = { ...thumbMap, [docId]: url };
-        if (Object.keys(thumbMap).length > THUMB_MAP_LIMIT) {
-          pruneThumbMap(thumbKeepIds);
-        }
-      }
-    } finally {
-      thumbActiveWorkers -= 1;
-      if (!pickerDestroyed && thumbQueue.length > 0 && thumbActiveWorkers < THUMB_CONCURRENCY) {
-        thumbActiveWorkers += 1;
-        void runThumbWorker();
-      }
-    }
-  }
-
-  function queuePickerThumbs(docIds: string[]) {
-    thumbGen += 1;
-    thumbQueue = [];
-    thumbQueuedSet.clear();
-    thumbKeepIds = new Set(docIds);
-    pruneThumbMap(thumbKeepIds);
-    for (const id of docIds) {
-      if (!thumbMap[id] && !thumbQueuedSet.has(id)) {
-        thumbQueuedSet.add(id);
-        thumbQueue.push(id);
-      }
-    }
-    const needed = Math.min(THUMB_CONCURRENCY - thumbActiveWorkers, thumbQueue.length);
-    for (let i = 0; i < needed; i++) {
-      thumbActiveWorkers += 1;
-      void runThumbWorker();
-    }
-  }
-
-  function loadMoreStickers() {
-    if (stickerLimit >= stickerItems.length) return;
-    stickerLimit = Math.min(stickerItems.length, stickerLimit + STICKER_PAGE);
-    if (pickerTab === "stickers") {
-      void queuePickerThumbs(stickerItems.slice(0, stickerLimit).map((s) => s.docId));
-    }
-  }
-
-  function loadMoreGifs() {
-    if (gifLimit >= savedGifs.length) return;
-    gifLimit = Math.min(savedGifs.length, gifLimit + GIF_PAGE);
-    if (pickerTab === "gifs") {
-      void queuePickerThumbs(savedGifs.slice(0, gifLimit).map((g) => g.docId));
-    }
-  }
-
-  function handleMediaScroll(kind: "stickers" | "gifs", event: Event) {
-    const el = event.currentTarget as HTMLElement | null;
-    if (!el) return;
-    if (el.scrollTop + el.clientHeight < el.scrollHeight - 160) return;
-    if (kind === "stickers") loadMoreStickers();
-    else loadMoreGifs();
-  }
-
-  async function openStickersTab() {
-    pickerTab = "stickers";
-    if (stickerSets.length > 0) {
-      if (stickerItems.length > 0) {
-        void queuePickerThumbs(stickerItems.slice(0, stickerLimit).map((s) => s.docId));
-        return;
-      }
-      if (!stickerLoading) {
-        const target = stickerSets.find((s) => s.id === activeSetId) ?? stickerSets[0];
-        if (target) await selectStickerSet(target);
-      }
-      return;
-    }
-    if (stickerLoading) return;
-    const loadSlot = slot;
-    const loadGen = accountGen;
-    const listSeq = setLoadSeq;
-    stickerLoading = true;
-    stickerError = "";
-    try {
-      const sets = await api.stickerSetsList(loadSlot);
-      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
-      stickerSets = sets;
-      if (sets.length > 0) {
-        await selectStickerSet(sets[0]);
-      }
-    } catch (err) {
-      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) stickerError = describeError(err);
-    } finally {
-      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && listSeq === setLoadSeq) {
-        stickerLoading = false;
-      }
-    }
-  }
-
-  let accountGen = 0;
-  let setLoadSeq = 0;
-
-  async function selectStickerSet(set: StickerSetSummary) {
-    const seq = ++setLoadSeq;
-    const loadSlot = slot;
-    const loadGen = accountGen;
-    activeSetId = set.id;
-    stickerError = "";
-    stickerLimit = STICKER_PAGE;
-    const cached = setItemsCache.get(set.id);
-    if (cached !== undefined) {
-      stickerItems = cached;
-      stickerLoading = false;
-      if (pickerTab === "stickers") {
-        void queuePickerThumbs(cached.slice(0, stickerLimit).map((s) => s.docId));
-      }
-      return;
-    }
-    stickerItems = [];
-    stickerLoading = true;
-    try {
-      const items = await api.stickerSetItems(set.id, set.accessHash, loadSlot);
-      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
-      setItemsCache.set(set.id, items);
-      if (seq === setLoadSeq && activeSetId === set.id) {
-        stickerItems = items;
-        if (pickerTab === "stickers") {
-          void queuePickerThumbs(items.slice(0, stickerLimit).map((s) => s.docId));
-        }
-      }
-    } catch (err) {
-      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && seq === setLoadSeq && activeSetId === set.id) {
-        stickerError = describeError(err);
-      }
-    } finally {
-      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && seq === setLoadSeq && activeSetId === set.id) {
-        stickerLoading = false;
-      }
-    }
-  }
-
-  async function openGifsTab() {
-    pickerTab = "gifs";
-    if (gifsLoaded) {
-      void queuePickerThumbs(savedGifs.slice(0, gifLimit).map((g) => g.docId));
-      return;
-    }
-    if (gifsLoading) return;
-    const loadSlot = slot;
-    const loadGen = accountGen;
-    gifsLoading = true;
-    gifsError = "";
-    try {
-      const items = await api.savedGifsList(loadSlot);
-      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
-      savedGifs = items;
-      gifsLoaded = true;
-      gifLimit = GIF_PAGE;
-      if (pickerTab === "gifs") {
-        void queuePickerThumbs(items.slice(0, gifLimit).map((g) => g.docId));
-      }
-    } catch (err) {
-      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) gifsError = describeError(err);
-    } finally {
-      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) gifsLoading = false;
-    }
-  }
-
-  function pickSticker(docId: string) {
-    onpicksticker?.(docId);
-    if (!settings.emojiKeepOpen) onclose();
-  }
-
-  function pickGif(docId: string) {
-    onpickgif?.(docId);
-    if (!settings.emojiKeepOpen) onclose();
-  }
+<script module lang="ts">
+  import type { IconName } from "./Icon.svelte";
 
   const RECENT_KEY = "project_alpha.recentEmoji";
   const RECENT_MAX = 24;
@@ -304,7 +10,6 @@
     icon: IconName;
     list: string;
   };
-
 
   const GROUPS: EmojiGroup[] = [
     {
@@ -352,133 +57,795 @@
   ];
 
   const KEYWORDS: Record<string, string> = {
+    // Smileys
     "😀": "улыбка радость веселье смех smile grin happy",
-    "😃": "улыбка радость smile happy",
-    "😄": "смех радость улыбка laugh smile",
-    "😁": "оскал улыбка радость grin",
-    "😂": "слезы смех ржач lol laugh tears",
-    "🤣": "смех рофл катаюсь lol rofl",
-    "😊": "смущение улыбка мило blush smile",
-    "😇": "нимб ангел святой angel",
-    "😉": "подмигивание wink",
-    "😍": "влюблен сердце глаза love heart eyes",
-    "🥰": "любовь нежность сердца love",
-    "😘": "поцелуй kiss",
-    "😎": "крутой очки cool sunglasses",
-    "🥳": "праздник день рождения вечеринка party",
-    "🤔": "думаю мысль размышление think",
-    "😢": "грусть слеза плач sad cry",
-    "😭": "рыдание плач слезы cry sob",
-    "😡": "злость гнев сердитый angry",
-    "🤯": "взрыв мозга шок mind blown",
-    "😱": "ужас страх крик scream shock",
-    "😴": "сон спать устал sleep",
-    "💀": "череп смерть смешно skull",
-    "👻": "призрак привидение ghost",
-    "🤖": "робот бот ии robot ai",
-    "💩": "какашка poop",
-    "👍": "лайк класс да хорошо палец вверх like thumbs up ok",
-    "👎": "дизлайк плохо нет thumbs down",
-    "👌": "ок хорошо отлично ok",
-    "✌️": "мир победа привет peace victory",
-    "🤞": "удача скрещенные пальцы luck",
-    "👋": "привет пока рука wave hello bye",
-    "🤝": "рукопожатие сделка handshake",
-    "🙏": "пожалуйста спасибо молитва please thanks pray",
-    "👏": "аплодисменты браво хлопать clap",
-    "🙌": "ура руки вверх celebrate",
-    "🫶": "сердце руки любовь heart hands",
-    "💪": "сила мышцы мощь strong muscle",
-    "👀": "глаза смотрю взгляд eyes look",
-    "❤️": "сердце любовь красный heart love red",
-    "🧡": "оранжевое сердце heart orange",
-    "💛": "желтое сердце heart yellow",
-    "💚": "зеленое сердце heart green",
-    "💙": "синее сердце heart blue",
-    "💜": "фиолетовое сердце heart purple",
-    "🖤": "черное сердце heart black",
-    "🤍": "белое сердце heart white",
-    "💔": "разбитое сердце боль broken heart",
-    "💕": "два сердца любовь hearts",
-    "💖": "искра сердце любовь sparkle heart",
-    "🔥": "огонь пламя круто пожар fire flame hot",
-    "✨": "искры блеск магия звезды sparkles",
-    "🌟": "звезда блеск star",
-    "⭐": "звезда рейтинг star",
-    "💥": "взрыв бум boom",
-    "💯": "сто процентов идеально 100",
+    "😃": "широкая улыбка радость smile happy grin",
+    "😄": "смех радость улыбка laugh smile happy",
+    "😁": "оскал улыбка радость зубы grin beam",
+    "😆": "хохот смех жмурюсь laugh squinting xd",
+    "😅": "неловкий смех пот улыбка sweat smile relief",
+    "😂": "слезы смех ржач lol laugh tears joy",
+    "🤣": "смех рофл катаюсь lol rofl floor",
+    "😊": "смущение улыбка мило румянец blush smile warm",
+    "😇": "нимб ангел святой добрый angel halo innocent",
+    "🙂": "легкая улыбка приветливо slightly smiling",
+    "🙃": "перевернутая улыбка ирония сарказм upside down",
+    "😉": "подмигивание флирт wink",
+    "😌": "облегчение спокойствие умиротворение relieved calm",
+    "😍": "влюблен сердце глаза обожаю love heart eyes",
+    "🥰": "любовь нежность сердца милота smiling hearts love",
+    "😘": "поцелуй воздушный сердце kiss love",
+    "😗": "поцелуй свист kiss",
+    "😙": "поцелуй улыбка kiss smiling",
+    "😚": "поцелуй смущение kiss closed eyes",
+    "😋": "вкусно облизываюсь еда yum delicious tongue",
+    "😛": "язык дразнюсь шутка tongue playful",
+    "😝": "язык прикол смешно squinting tongue",
+    "😜": "подмигивание язык дурачусь wink tongue crazy",
+    "🤪": "безумие сумасшедший дурачусь zany wacky crazy",
+    "🤨": "подозрение бровь сомнение raised eyebrow skeptic",
+    "🧐": "монокль проверка анализ monocle inspect",
+    "🤓": "ботаник умник очки nerd geek glasses",
+    "😎": "крутой очки стиль cool sunglasses",
+    "🥳": "праздник день рождения вечеринка party celebrate",
+    "😏": "ухмылка хитро флирт smirk sly",
+    "😒": "недовольство скука равнодушие unamused meh",
+    "😞": "разочарование грусть уныние disappointed sad",
+    "😔": "задумчивость печаль грусть pensive sad",
+    "😟": "тревога волнение беспокойство worried anxious",
+    "😕": "недоумение растерянность confused puzzled",
+    "🙁": "грусть хмурый печаль slightly frowning sad",
+    "😣": "мучение усилие страдание persevere struggle",
+    "😖": "смятение досада кривляюсь confounded frustrated",
+    "😫": "усталость изнеможение tired exhausted",
+    "😩": "усталость стон отчаяние weary exhausted",
+    "🥺": "умоляю жалобно милые глаза pleading puppy eyes",
+    "😢": "грусть слеза плач sad cry tear",
+    "😭": "рыдание плач слезы громко cry sob tears",
+    "😤": "пар из носа злость триумф triumph steam huff",
+    "😠": "злость гнев сердитый angry mad",
+    "😡": "ярость гнев красный сердитый enraged angry furious",
+    "🤬": "ругань мат ярость цензура swearing cursing angry",
+    "🤯": "взрыв мозга шок поражен mind blown exploding",
+    "😳": "смущение шок румянец flushed embarrassed",
+    "🥵": "жара жарко пот горячо hot heat sweat",
+    "🥶": "холод мороз замерз лед cold freezing frozen",
+    "😱": "ужас страх крик шок scream fear shock",
+    "😨": "испуг страх боязнь fearful scared",
+    "😰": "тревога холодный пот паника anxious sweat nervous",
+    "😥": "печаль облегчение слеза sad relieved sweat",
+    "😓": "усталость неловко пот downcast sweat",
+    "🤗": "объятия обнимаю тепло hug hugging",
+    "🤔": "думаю мысль размышление think thinking hmm",
+    "🫡": "честь салют есть сэр salute respect",
+    "🤭": "хихикаю прикрыл рот ой hand over mouth giggle oops",
+    "🤫": "тихо секрет тсс shush quiet secret",
+    "🤥": "ложь вранье пиноккио нос lying pinocchio lie",
+    "😶": "без рта молчание тишина no mouth silent",
+    "😐": "нейтрально без эмоций покерфейс neutral poker face",
+    "😑": "безразличие скука выражение expressionless blank",
+    "😬": "гримаса неловкость зубы grimace awkward",
+    "🙄": "закатил глаза скепсис eye roll whatever",
+    "😯": "удивление ой тихо hushed surprised",
+    "😦": "удивление тревога открытый рот frowning open mouth",
+    "😧": "страдание тревога ужас anguished worried",
+    "😮": "удивление ого о open mouth wow surprised",
+    "😲": "изумление шок ах astonished shocked",
+    "🥱": "зевота скука спать хочу yawn sleepy bored",
+    "😴": "сон спать устал храп sleep sleeping zzz",
+    "🤤": "слюнки вкусно мечтаю drool drooling",
+    "😪": "сонливость усталость sleepy tired",
+    "😵": "головокружение нокаут шок dizzy knocked out",
+    "🤐": "молния на рту секрет молчу zipper mouth secret",
+    "🥴": "опьянение головокружение кривой woozy dizzy drunk",
+    "🤢": "тошнота фу плохо nauseated sick green",
+    "🤮": "рвота тошнит фу vomit puke sick",
+    "🤧": "чих простуда платок sneeze cold sick",
+    "😷": "маска болезнь врач mask sick medical",
+    "🤒": "температура градусник болезнь thermometer fever sick",
+    "🤕": "бинт травма повязка bandage hurt injured",
+    "🤑": "деньги богач доллары money mouth rich",
+    "🤠": "ковбой шляпа вестерн cowboy hat western",
+    "😈": "чертик дьявол хитрый улыбка smiling devil imp",
+    "👿": "бес злой дьявол angry devil imp",
+    "💀": "череп смерть смешно скелет skull dead skeleton",
+    "👻": "призрак привидение бу ghost boo halloween",
+    "👽": "пришелец инопланетянин нло alien ufo space",
+    "🤖": "робот бот ии машина robot bot ai",
+    "💩": "какашка кучка poop pile",
+    "😺": "улыбающийся кот кошка grin cat smiling",
+    "😸": "радостный кот смех grinning cat happy",
+    "😹": "кот смеется до слез joy cat tears laugh",
+    "😻": "влюбленный кот сердца heart eyes cat love",
+    "😼": "хитрый кот ухмылка wry cat smirk",
+    "😽": "кот поцелуй kissing cat",
+    "🙀": "испуганный кот шок weary cat scream",
+    "😿": "плачущий кот грусть crying cat sad",
+    "😾": "сердитый кот злость pouting cat angry",
+
+    // Gestures
+    "👍": "лайк класс да хорошо палец вверх thumbs up like ok",
+    "👎": "дизлайк плохо нет палец вниз thumbs down dislike",
+    "👌": "ок хорошо отлично о кей ok hand perfect",
+    "🤌": "щепотка жест италия вопрос pinched fingers italian",
+    "🤏": "чуть чуть немного мало pinching hand tiny small",
+    "✌️": "мир победа привет виктория victory peace two",
+    "🤞": "удача скрещенные пальцы надежда crossed fingers luck",
+    "🫰": "щелчок сердце деньги пальцы snap finger heart money",
+    "🤟": "люблю тебя жест рок love you gesture",
+    "🤘": "рок коза металл круто rock on horns metal",
+    "🤙": "позвони мне шака круто call me shaka",
+    "👈": "влево указатель палец point left",
+    "👉": "вправо указатель палец point right",
+    "👆": "вверх указатель палец point up",
+    "👇": "вниз указатель палец point down",
+    "☝️": "внимание вверх один палец index up one",
+    "✋": "стоп ладонь рука привет raised hand stop high five",
+    "🤚": "тыльная сторона ладони стоп raised back hand",
+    "🖐": "раскрытая ладонь пять пальцев splayed hand five",
+    "🖖": "вулканский салют спок vulcan salute spock",
+    "👋": "привет пока рука машу wave hello bye",
+    "🤝": "рукопожатие сделка договор handshake deal agree",
+    "🙏": "пожалуйста спасибо молитва просьба pray please thanks",
+    "👏": "аплодисменты браво хлопать clap applause bravo",
+    "🙌": "ура руки вверх праздник raising hands celebrate",
+    "🫶": "сердце из рук любовь heart hands love",
+    "👐": "открытые ладони объятия open hands hug",
+    "🤲": "ладони вместе прошу palms up together",
+    "💪": "сила мышцы бицепс мощь muscle strong flexed",
+    "🦾": "киберрука протез сила робот mechanical arm bionic",
+    "✍️": "пишу рука ручка заметка writing hand write",
+    "💅": "маникюр ногти уход стиль nail polish manicure",
+    "🤳": "селфи телефон фото selfie phone",
+    "👀": "глаза смотрю взгляд слежу eyes look watch",
+    "👁": "глаз око наблюдение eye look",
+    "🧠": "мозг ум интеллект идея brain smart mind",
+    "🫀": "анатомическое сердце пульс жизнь anatomical heart organ",
+    "👂": "ухо слушаю слышу ear listen hear",
+    "👃": "нос запах нюх nose smell",
+    "👅": "язык вкус дразнюсь tongue taste",
+    "👄": "губы рот поцелуй mouth lips",
+    "💋": "след поцелуя губы помада kiss mark lips",
+
+    // Hearts & Energy
+    "❤️": "красное сердце любовь люблю red heart love",
+    "🧡": "оранжевое сердце тепло orange heart love",
+    "💛": "желтое сердце дружба yellow heart love",
+    "💚": "зеленое сердце природа green heart love",
+    "💙": "синее сердце доверие blue heart love",
+    "💜": "фиолетовое сердце purple heart love",
+    "🖤": "черное сердце стиль black heart love",
+    "🤍": "белое сердце чистота white heart love",
+    "🤎": "коричневое сердце уют brown heart love",
+    "💔": "разбитое сердце боль печаль broken heart",
+    "❣️": "сердце восклицание любовь heart exclamation",
+    "💕": "два сердца любовь two hearts love",
+    "💞": "кружащиеся сердца любовь revolving hearts",
+    "💓": "бьющееся сердце пульс beating heart",
+    "💗": "растущее сердце любовь growing heart",
+    "💖": "сияющее сердце искра любовь sparkling heart",
+    "💘": "сердце со стрелой купидон амур heart arrow cupid",
+    "💝": "сердце с лентой подарок heart ribbon gift",
+    "💟": "украшение сердце рамка heart decoration",
+    "❤️‍🔥": "горящее сердце страсть огонь heart on fire passion",
+    "❤️‍🩹": "заживающее сердце бинт восстановление mending heart heal",
+    "🔥": "огонь пламя круто пожар жара fire flame hot lit",
+    "✨": "искры блеск магия сияние sparkles magic shine",
+    "🌟": "сияющая звезда блеск glowing star",
+    "⭐": "звезда рейтинг избранное star favorite",
+    "💫": "головокружение звезда комета dizzy star sparkle",
+    "💥": "взрыв бум столкновение collision boom bang",
+    "💯": "сто процентов идеально точно hundred 100 perfect",
+
+    // Nature & Animals
     "🐶": "собака пес щенок dog puppy",
-    "🐱": "кот кошка котик cat kitty",
-    "🦊": "лиса fox",
-    "🐻": "медведь bear",
-    "🐼": "панда panda",
-    "🐸": "лягушка frog",
-    "🌸": "цветок сакура весна flower",
-    "🌹": "роза цветок rose",
-    "🌞": "солнце лето sun",
-    "🌙": "луна ночь moon",
-    "🌈": "радуга rainbow",
-    "❄️": "снег снежинка зима холод snow",
-    "🍎": "яблоко фрукт apple",
-    "🍌": "банан banana",
-    "🍓": "клубника ягода strawberry",
-    "🍔": "бургер еда фастфуд burger",
-    "🍟": "картошка фри fries",
-    "🍕": "пицца еда pizza",
-    "🍰": "торт сладкое десерт cake",
-    "🎂": "торт день рождения birthday cake",
-    "☕": "кофе чай напиток утро coffee tea",
-    "🍺": "пиво кружка beer",
-    "🥂": "шампанское бокалы тост cheers",
-    "⚽": "футбол мяч спорт soccer",
-    "🎮": "игры геймпад консоль game",
-    "🏆": "кубок победа трофей trophy win",
-    "🎁": "подарок коробка gift present",
-    "🎉": "праздник хлопушка ура party celebrate",
-    "💻": "ноутбук компьютер код работа laptop",
-    "📱": "телефон смартфон phone",
-    "💡": "идея лампочка свет idea",
-    "🔑": "ключ пароль доступ key",
-    "🔒": "замок безопасность защита lock",
-    "💰": "деньги мешок финансы money",
-    "⏰": "будильник время часы alarm time",
-    "🚀": "ракета космос запуск поехали rocket launch",
-    "🏠": "дом жилье home house",
-    "✅": "галочка готово верно да check done yes",
-    "❌": "крест ошибка нет отмена cross no error",
-    "❗": "внимание восклицание важно alert",
-    "❓": "вопрос непонятно question",
-    "💤": "сон тихо sleep zzz",
-    "🔄": "обновить повтор sync refresh",
+    "🐱": "кот кошка котик мяу cat kitty",
+    "🐭": "мышь мышка грызун mouse",
+    "🐹": "хомяк хомячок hamster",
+    "🐰": "кролик заяц зайчик rabbit bunny",
+    "🦊": "лиса лисица хитрая fox",
+    "🐻": "медведь мишка bear",
+    "🐼": "панда медведь бамбук panda",
+    "🐨": "коала австралия koala",
+    "🐯": "тигр хищник полосы tiger",
+    "🦁": "лев царь зверей грива lion",
+    "🐮": "корова бык молоко cow",
+    "🐷": "свинья поросенок хрю pig",
+    "🐸": "лягушка жаба ква frog",
+    "🐵": "обезьяна мартышка monkey",
+    "🙈": "не вижу обезьяна стыд see no evil monkey",
+    "🙉": "не слышу обезьяна hear no evil monkey",
+    "🙊": "не говорю обезьяна секрет speak no evil monkey",
+    "🐔": "курица петух птица chicken",
+    "🐧": "пингвин птица линукс penguin linux",
+    "🐦": "птица птичка чирик bird",
+    "🦆": "утка кря птица duck",
+    "🦅": "орел птица свобода eagle",
+    "🦉": "сова филин мудрость ночь owl",
+    "🐺": "волк зверь стая wolf",
+    "🐗": "кабан вепрь boar",
+    "🐴": "лошадь конь скакун horse",
+    "🦄": "единорог магия сказка лошадь unicorn magic",
+    "🐝": "пчела мед насекомое bee honey",
+    "🦋": "бабочка крылья лето butterfly",
+    "🐌": "улитка медленно раковина snail slow",
+    "🐞": "божья коровка жук удача ladybug bug",
+    "🐢": "черепаха медленно панцирь turtle slow",
+    "🐍": "змея питон гадюка snake python",
+    "🐙": "осьминог море щупальца octopus",
+    "🦀": "краб рак море раст crab rust",
+    "🐠": "рыба рыбка тропическая море fish tropical",
+    "🐬": "дельфин море океан dolphin",
+    "🐳": "кит фонтан океан whale ocean",
+    "🦈": "акула океан хищник shark",
+    "🌵": "кактус пустыня колючка cactus desert",
+    "🌲": "елка ель сосна дерево лес evergreen tree pine",
+    "🌴": "пальма пляж отпуск тропики palm tree beach",
+    "🌱": "росток всходы весна растение seedling sprout",
+    "🍀": "клевер четыре листа удача clover luck",
+    "🍁": "кленовый лист осень канада maple leaf autumn",
+    "🌸": "сакура цветок весна вишня cherry blossom flower",
+    "🌹": "роза цветок букет любовь rose flower",
+    "🌻": "подсолнух цветок лето солнце sunflower",
+    "🌞": "солнце лицо лето тепло sun face",
+    "🌙": "луна полумесяц ночь сон moon crescent night",
+    "⛅": "солнце за облаком погода partly cloudy weather",
+    "🌈": "радуга цвета небо rainbow",
+    "❄️": "снежинка снег зима холод snowflake snow winter",
+    "☔": "зонт дождь погода капли umbrella rain",
+    "🌊": "волна море океан вода wave ocean sea",
+
+    // Food & Drink
+    "🍏": "зеленое яблоко фрукт green apple fruit",
+    "🍎": "красное яблоко фрукт red apple fruit",
+    "🍐": "груша фрукт pear fruit",
+    "🍊": "мандарин апельсин цитрус tangerine orange citrus",
+    "🍋": "лимон кислый цитрус lemon citrus",
+    "🍌": "банан фрукт banana fruit",
+    "🍉": "арбуз лето ягода watermelon summer",
+    "🍇": "виноград фрукт гроздь grapes",
+    "🍓": "клубника ягода лето strawberry berry",
+    "🫐": "черника голубика ягода blueberry berry",
+    "🍒": "вишня черешня ягоды cherries",
+    "🍑": "персик фрукт peach fruit",
+    "🥭": "манго тропический фрукт mango fruit",
+    "🍍": "ананас тропический фрукт pineapple fruit",
+    "🥥": "кокос орех тропики coconut",
+    "🥝": "киви фрукт зеленый kiwi fruit",
+    "🍅": "помидор томат овощ tomato",
+    "🥑": "авокадо зеленый овощ avocado",
+    "🥦": "брокколи капуста овощ broccoli",
+    "🌽": "кукуруза початок овощ corn",
+    "🥕": "морковь морковка овощ carrot",
+    "🥔": "картошка картофель овощ potato",
+    "🍞": "хлеб батон выпечка bread",
+    "🧀": "сыр кусок еда cheese",
+    "🥚": "яйцо завтрак egg",
+    "🍳": "яичница сковорода завтрак cooking fried egg",
+    "🥓": "бекон мясо завтрак bacon",
+    "🍗": "куриная ножка мясо еда poultry leg chicken",
+    "🍔": "бургер гамбургер фастфуд еда burger hamburger",
+    "🍟": "картошка фри фастфуд fries french",
+    "🍕": "пицца еда италия pizza",
+    "🌭": "хот дог сосиска булка hot dog",
+    "🌮": "тако мексика еда taco",
+    "🍣": "суши роллы япония рыба sushi",
+    "🍜": "лапша рамен суп азия ramen noodles",
+    "🍝": "паста спагетти макароны spaghetti pasta",
+    "🍰": "кусок торта пирожное десерт shortcake cake dessert",
+    "🎂": "торт со свечами день рождения birthday cake",
+    "🍩": "пончик донат сладкое donut doughnut",
+    "🍪": "печенье куки сладкое cookie",
+    "🍫": "шоколад плитка сладкое chocolate",
+    "🍬": "конфета сладость candy sweet",
+    "🍿": "попкорн кино закуска popcorn movie",
+    "☕": "кофе чай кружка утро горячий coffee tea hot",
+    "🍵": "зеленый чай матча чашка tea matcha cup",
+    "🧃": "сок коробка трубочка напиток juice box",
+    "🥤": "стакан с трубочкой напиток газировка cup straw soda",
+    "🍺": "пиво кружка бар beer mug",
+    "🍷": "вино бокал красный wine glass",
+    "🥂": "шампанское бокалы тост праздник clinking glasses cheers",
+
+    // Activities & Objects
+    "⚽": "футбол мяч спорт soccer football ball",
+    "🏀": "баскетбол мяч спорт basketball ball",
+    "🏈": "американский футбол мяч спорт american football",
+    "🎾": "теннис мяч спорт tennis ball",
+    "🏐": "волейбол мяч спорт volleyball ball",
+    "🎮": "геймпад игры консоль приставка video game controller",
+    "🕹": "джойстик аркада ретро игры joystick arcade",
+    "🎲": "кубик кости настольная игра удача dice game",
+    "🎯": "мишень цель дартс попадание target bullseye dart",
+    "🎳": "боулинг кегли шар игра bowling",
+    "🎸": "гитара музыка рок инструмент guitar music",
+    "🎧": "наушники музыка аудио звук headphones music",
+    "🎤": "микрофон песня караоке голос microphone sing",
+    "🎬": "хлопушка кино фильм съемка clapper movie film",
+    "🎨": "палитра краски искусство рисование palette art paint",
+    "🏆": "кубок победа трофей награда trophy win award",
+    "🥇": "золотая медаль первое место победа gold medal first",
+    "🎁": "подарок коробка сюрприз праздник gift present",
+    "🎉": "хлопушка праздник ура вечеринка party popper celebrate",
+    "🎊": "конфетти шар праздник confetti ball celebrate",
+    "🎈": "воздушный шарик праздник balloon party",
+    "💻": "ноутбук компьютер код работа laptop computer code",
+    "⌨️": "клавиатура печать компьютер keyboard typing",
+    "🖥": "монитор компьютер экран рабочий стол desktop computer monitor",
+    "📱": "телефон смартфон мобильный phone smartphone mobile",
+    "📷": "фотоаппарат камера снимок фото camera photo",
+    "💡": "лампочка идея свет озарение light bulb idea",
+    "🔦": "фонарик свет поиск flashlight torch",
+    "📚": "книги учеба чтение библиотека books study read",
+    "📝": "заметка блокнот запись письмо memo note write",
+    "✏️": "карандаш писать рисовать правка pencil write edit",
+    "📌": "кнопка закрепить булавка пин pushpin pin",
+    "📎": "скрепка файл вложение paperclip attach",
+    "🔑": "ключ пароль доступ секрет key password access",
+    "🔒": "замок безопасность защита закрыто lock security private",
+    "💰": "мешок денег финансы богатство money bag cash",
+    "💳": "банковская карта оплата покупка credit card pay",
+    "⏰": "будильник время часы утро alarm clock time",
+    "🚗": "машина автомобиль авто поездка car auto drive",
+    "✈️": "самолет полет путешествие отпуск airplane flight travel",
+    "🚀": "ракета космос запуск поехали старт rocket launch space",
+    "🏠": "дом жилье уют семья home house",
+    "⛺": "палатка поход кемпинг природа tent camping",
+
+    // Symbols
+    "✅": "галочка готово верно да подтверждено check done yes",
+    "❌": "крестик ошибка нет отмена удалить cross no error cancel",
+    "⭕": "красный круг кольцо верно ноль hollow circle ring",
+    "❗": "восклицательный знак внимание важно alert exclamation",
+    "❓": "вопросительный знак вопрос непонятно question mark",
+    "‼️": "двойной восклицательный знак срочно double exclamation",
+    "⁉️": "восклицание и вопрос удивление exclamation question",
+    "💤": "сон тихо сплю zzz sleep",
+    "🆗": "кнопка ок хорошо согласен ok button",
+    "🆒": "круто стиль класс cool button",
+    "🆕": "новое новинка свежее new button",
+    "🔝": "топ вверх лучший top arrow",
+    "➕": "плюс сложение добавить plus add",
+    "➖": "минус вычитание убрать minus subtract",
+    "✖️": "умножение крест закрыть multiply cross",
+    "➗": "деление разделить divide",
+    "♾": "бесконечность вечность цикл infinity forever",
+    "💲": "доллар цена деньги валюта dollar money currency",
+    "©️": "копирайт авторское право copyright",
+    "®️": "зарегистрированный знак бренд registered trademark",
+    "™️": "торговая марка бренд trademark tm",
+    "🔴": "красный круг точка статус red circle dot",
+    "🟠": "оранжевый круг точка orange circle dot",
+    "🟡": "желтый круг точка yellow circle dot",
+    "🟢": "зеленый круг онлайн статус green circle online",
+    "🔵": "синий круг точка blue circle dot",
+    "🟣": "фиолетовый круг точка purple circle dot",
+    "⚫": "черный круг точка black circle dot",
+    "⚪": "белый круг точка white circle dot",
+    "⬆️": "стрелка вверх up arrow",
+    "⬇️": "стрелка вниз down arrow",
+    "⬅️": "стрелка влево left arrow",
+    "➡️": "стрелка вправо right arrow",
+    "🔄": "обновить повтор синхронизация цикл refresh sync reload",
+    "🔁": "повтор по кругу цикл repeat loop",
+    "▶️": "воспроизвести старт плей play button",
+    "⏸": "пауза приостановить pause button",
+    "⏹": "стоп остановить stop button",
   };
+
+  function emojiAriaLabel(emoji: string): string {
+    const kw = KEYWORDS[emoji];
+    if (!kw) return `Эмодзи ${emoji}`;
+    const primary = kw.split(" ")[0];
+    return primary ? `Эмодзи ${emoji}, ${primary}` : `Эмодзи ${emoji}`;
+  }
+
+  function gifAccessibleLabel(
+    gif: { width?: number; height?: number },
+    index: number,
+    total: number,
+  ): string {
+    const dims = gif.width && gif.height ? `, ${gif.width}×${gif.height}` : "";
+    return `Отправить GIF ${index + 1} из ${total}${dims}`;
+  }
 
   const FAVORITES_KEY = "project_alpha.favoriteEmojis";
   const FAVORITES_MAX = 36;
 
-  function loadRecent(): string[] {
+  const PARSED_GROUPS = GROUPS.map((g) => ({
+    id: g.id,
+    title: g.title,
+    emojis: g.list.split(" "),
+  }));
+</script>
+
+<script lang="ts">
+  import Icon from "./Icon.svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
+  import { pageVisible } from "./viewport.svelte";
+  import {
+    api,
+    describeError,
+    pickerMediaThumbsCached,
+    pickerMediaThumbUrl,
+    pickerMediaAnimation,
+    type SavedGifItem,
+    type StickerItem,
+    type StickerSetSummary,
+  } from "./ipc";
+  import { createPillSpring } from "./liquidGlass";
+  import { startPanelMedia } from "./panelMediaPlayer";
+  import { saveSettings, settings } from "./settings.svelte";
+  import { overlayAboveDrawerOpen } from "./overlay";
+  import {
+    acquirePanelPlayerPool,
+    PanelPlayerPool,
+    releasePanelPlayerPool,
+  } from "./panelPlayerPool.svelte";
+
+  /**
+   * Unified Emoji, Sticker & GIF picker. Emoji glyphs come from the system
+   * font (0 IPC); Stickers & GIFs load lazily only when their tab is opened.
+   */
+  let {
+    onpick,
+    onclose,
+    slot = undefined,
+    onpicksticker = undefined,
+    onpickgif = undefined,
+  }: {
+    onpick: (emoji: string) => void;
+    onclose: () => void;
+    slot?: string;
+    onpicksticker?: (docId: string) => void;
+    onpickgif?: (docId: string) => void;
+  } = $props();
+
+  type PickerTab = "emoji" | "stickers" | "gifs";
+  let pickerTab = $state<PickerTab>("emoji");
+  const hasMediaTabs = $derived(Boolean(onpicksticker || onpickgif));
+
+  const STICKER_PAGE = 32;
+  const GIF_PAGE = 24;
+
+  let stickerSets = $state.raw<StickerSetSummary[]>([]);
+  let activeSetId = $state<string | null>(null);
+  let stickerItems = $state.raw<StickerItem[]>([]);
+  let stickerLimit = $state(STICKER_PAGE);
+  let stickerLoading = $state(false);
+  let stickerError = $state("");
+  const PACK_CACHE_LIMIT = 12;
+  const setItemsCache = new Map<string, StickerItem[] | Promise<StickerItem[]>>();
+
+  let savedGifs = $state.raw<SavedGifItem[]>([]);
+  let gifLimit = $state(GIF_PAGE);
+  let gifsLoaded = false;
+  let gifsLoading = $state(false);
+  let gifsError = $state("");
+  // Keep only the active page. Separate lazy slices can pin another
+  // account's metadata until the inactive tab is opened again.
+  const visibleMedia: readonly { docId: string; alt?: string; animated?: boolean; video?: boolean; width?: number; height?: number }[] = $derived(
+    pickerTab === "stickers" ? stickerItems.slice(0, stickerLimit) :
+    pickerTab === "gifs" ? savedGifs.slice(0, gifLimit) : [],
+  );
+
+  const THUMB_MAP_LIMIT = 96;
+  const THUMB_CONCURRENCY = 4;
+  const thumbMap = new SvelteMap<string, string | null>();
+  const thumbQueue: string[] = [];
+  let pendingThumbs = new Set<string>();
+  let pickerDestroyed = false;
+
+  // Static rasters survive quick reopens; only visible pool leases own decoders.
+  let playerPool: PanelPlayerPool | null = null;
+  let playerPoolSlot: string | undefined;
+  let playerSyncQueued = false;
+  const playerCleanup = new Map<string, () => void>();
+  const playerNodes = new Map<string, HTMLElement>();
+
+  function queuePanelPlayerSync() {
+    if (playerSyncQueued || pickerDestroyed) return;
+    playerSyncQueued = true;
+    void tick().then(() => {
+      playerSyncQueued = false;
+      if (!pickerDestroyed) syncPanelPlayers();
+    });
+  }
+
+  function syncPanelPlayers() {
+    if (!playerPool || !panel) return;
+    const next = new Map<string, HTMLElement>();
+    for (const node of panel.querySelectorAll<HTMLElement>("[data-panel-player-id]")) {
+      const id = node.dataset.panelPlayerId;
+      if (id && node.dataset.panelAnimated === "true") next.set(id, node);
+    }
+    for (const [id, cleanup] of playerCleanup) {
+      if (next.get(id) === playerNodes.get(id)) continue;
+      cleanup();
+      playerCleanup.delete(id);
+      playerNodes.delete(id);
+    }
+    for (const [id, node] of next) {
+      if (playerNodes.get(id) === node) continue;
+      const cleanup = playerPool.register(id, node, {
+        frameSize: node.classList.contains("gif-cell") ? 96 : 64,
+        start: (signal) => {
+          const pool = playerPool!;
+          const loadSlot = slot;
+          const docId = id.slice(id.indexOf(":") + 1);
+          return startPanelMedia(node, signal, () => pickerMediaAnimation(docId, loadSlot),
+            pool.frames, id, node.classList.contains("gif-cell") ? 96 : 64);
+        },
+        showStatic: (frame) => {
+          const image = node.querySelector<HTMLImageElement>(".picker-thumb");
+          const original = image?.dataset.panelOriginalSrc;
+          if (!image || !original) return;
+          const source = frame?.kind === "url" ? frame.url : original;
+          if (image.getAttribute("src") !== source) image.src = source;
+        },
+      });
+      playerCleanup.set(id, cleanup);
+      playerNodes.set(id, node);
+      const image = node.querySelector<HTMLImageElement>(".picker-thumb");
+      if (image) capturePickerThumb(id, image);
+    }
+  }
+
+  function capturePickerThumb(id: string, image: HTMLImageElement) {
+    const pool = playerPool;
+    if (!pool || !image.complete || !image.naturalWidth) return;
+    const size = image.closest(".gif-cell") ? 96 : 64;
+    if (pool.frames.get(id, size)) return;
+    void pool.frames.capture(id, image, size).then((frame) => {
+      if (frame && playerPool === pool) pool.refresh(id);
+    });
+  }
+
+  function closePicker() {
+    if (playerPool) releasePanelPlayerPool(playerPool);
+    onclose();
+  }
+
+  function clearMediaCache() {
+    pendingThumbs = new Set();
+    thumbQueue.length = 0;
+    thumbMap.clear();
+    setItemsCache.clear();
+  }
+
+  $effect(() => {
+    void slot;
+    if (playerPool && playerPoolSlot !== slot) {
+      for (const cleanup of playerCleanup.values()) cleanup();
+      playerCleanup.clear();
+      playerNodes.clear();
+      releasePanelPlayerPool(playerPool);
+      playerPool = acquirePanelPlayerPool(slot ?? "default");
+      playerPoolSlot = slot;
+    }
+    clearMediaCache();
+    stickerSets = [];
+    activeSetId = null;
+    stickerItems = [];
+    stickerLimit = STICKER_PAGE;
+    stickerLoading = false;
+    stickerError = "";
+    savedGifs = [];
+    gifLimit = GIF_PAGE;
+    gifsLoaded = false;
+    gifsLoading = false;
+    gifsError = "";
+    accountGen += 1;
+    setLoadSeq += 1;
+    untrack(() => {
+      if (pickerTab === "stickers") void openStickersTab();
+      else if (pickerTab === "gifs") void openGifsTab();
+    });
+  });
+
+  // A response only updates its own tile. In-flight requests can finish
+  // across a page or tab change, but never write into another account.
+  async function runThumbWorker() {
+    const pending = pendingThumbs;
+    const loadSlot = slot;
+    while (thumbQueue.length) {
+      const id = thumbQueue.pop()!;
+      pending.add(id);
+      const url = await pickerMediaThumbUrl(id, loadSlot);
+      pending.delete(id);
+      if (pickerDestroyed || pending !== pendingThumbs || loadSlot !== slot) return;
+      if (url && thumbMap.has(id)) thumbMap.set(id, url);
+    }
+  }
+
+  let thumbBatchSeq = 0;
+
+  function queuePickerThumbs(items: readonly { docId: string }[]) {
+    thumbQueue.length = 0;
+    const seq = ++thumbBatchSeq;
+    const wanted = new Set(items.map((item) => item.docId));
+    const missing: string[] = [];
+    for (const id of wanted) {
+      if (thumbMap.get(id)) continue;
+      // Reserve a per-key subscription before the first image resolves.
+      thumbMap.set(id, null);
+      if (!pendingThumbs.has(id)) missing.push(id);
+    }
+    // Keep every tile on the active page, even when it exceeds the cache budget.
+    if (thumbMap.size > THUMB_MAP_LIMIT) {
+      for (const id of thumbMap.keys()) {
+        if (!wanted.has(id)) thumbMap.delete(id);
+        if (thumbMap.size <= THUMB_MAP_LIMIT) break;
+      }
+    }
+    const enqueueRemaining = (ids: string[]) => {
+      if (pickerDestroyed || seq !== thumbBatchSeq || !pageVisible()) return;
+      for (let i = ids.length - 1; i >= 0; i--) {
+        const id = ids[i];
+        if (!thumbMap.get(id) && !pendingThumbs.has(id)) thumbQueue.push(id);
+      }
+      const needed = Math.min(THUMB_CONCURRENCY - pendingThumbs.size, thumbQueue.length);
+      for (let i = 0; i < needed; i++) void runThumbWorker();
+    };
+    const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (inTauri && missing.length > 1) {
+      const loadSlot = slot;
+      const pending = pendingThumbs;
+      void pickerMediaThumbsCached(missing, loadSlot).then((hits) => {
+        if (pickerDestroyed || seq !== thumbBatchSeq || pending !== pendingThumbs || loadSlot !== slot) return;
+        const stillMissing: string[] = [];
+        for (const id of missing) {
+          const url = hits[id];
+          if (url && thumbMap.has(id)) thumbMap.set(id, url);
+          else stillMissing.push(id);
+        }
+        enqueueRemaining(stillMissing);
+      });
+      return;
+    }
+    enqueueRemaining(missing);
+  }
+
+  $effect(() => {
+    const items = visibleMedia;
+    if (!pageVisible()) { thumbQueue.length = 0; queuePanelPlayerSync(); return; }
+    untrack(() => {
+      queuePickerThumbs(items);
+      queuePanelPlayerSync();
+    });
+  });
+
+  function loadMoreStickers() {
+    stickerLimit = Math.min(stickerItems.length, stickerLimit + STICKER_PAGE);
+  }
+
+  function loadMoreGifs() {
+    gifLimit = Math.min(savedGifs.length, gifLimit + GIF_PAGE);
+  }
+
+  function handleMediaScroll(kind: "stickers" | "gifs", event: Event) {
+    const el = event.currentTarget as HTMLElement | null;
+    if (!el) return;
+    if (el.scrollTop + el.clientHeight < el.scrollHeight - 160) return;
+    if (kind === "stickers") loadMoreStickers();
+    else loadMoreGifs();
+  }
+
+  async function openStickersTab() {
+    pickerTab = "stickers";
+    if (stickerSets.length > 0) {
+      if (stickerItems.length) return;
+      if (!stickerLoading) {
+        const target = stickerSets.find((s) => s.id === activeSetId) ?? stickerSets[0];
+        if (target) await selectStickerSet(target);
+      }
+      return;
+    }
+    if (stickerLoading) return;
+    const loadSlot = slot;
+    const loadGen = accountGen;
+    const listSeq = setLoadSeq;
+    stickerLoading = true;
+    stickerError = "";
     try {
-      const parsed: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
+      const sets = await api.stickerSetsList(loadSlot);
+      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
+      stickerSets = sets;
+      if (sets.length > 0) {
+        await selectStickerSet(sets[0]);
+      }
+    } catch (err) {
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) stickerError = describeError(err);
+    } finally {
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen && listSeq === setLoadSeq) {
+        stickerLoading = false;
+      }
+    }
+  }
+
+  let accountGen = 0;
+  let setLoadSeq = 0;
+
+  async function selectStickerSet(set: StickerSetSummary) {
+    const seq = ++setLoadSeq;
+    const loadSlot = slot;
+    const loadGen = accountGen;
+    activeSetId = set.id;
+    stickerError = "";
+    stickerLimit = STICKER_PAGE;
+    const current = () => !pickerDestroyed && slot === loadSlot && accountGen === loadGen && seq === setLoadSeq;
+    let cached = setItemsCache.get(set.id);
+    try {
+      // Keep the most recently visited packs and share in-flight requests
+      // when the user switches away from a slow pack and comes back.
+      if (cached) setItemsCache.delete(set.id);
+      else cached = api.stickerSetItems(set.id, set.accessHash, loadSlot);
+      setItemsCache.set(set.id, cached);
+      if (setItemsCache.size > PACK_CACHE_LIMIT) {
+        setItemsCache.delete(setItemsCache.keys().next().value!);
+      }
+      if (Array.isArray(cached)) {
+        stickerItems = cached;
+        return;
+      }
+      stickerItems = [];
+      stickerLoading = true;
+      const items = await cached;
+      if (setItemsCache.get(set.id) === cached) setItemsCache.set(set.id, items);
+      if (current()) stickerItems = items;
+    } catch (err) {
+      if (setItemsCache.get(set.id) === cached) setItemsCache.delete(set.id);
+      if (current()) stickerError = describeError(err);
+    } finally {
+      if (current()) stickerLoading = false;
+    }
+  }
+
+  async function openGifsTab() {
+    pickerTab = "gifs";
+    if (gifsLoaded || gifsLoading) return;
+    const loadSlot = slot;
+    const loadGen = accountGen;
+    gifsLoading = true;
+    gifsError = "";
+    try {
+      const items = await api.savedGifsList(loadSlot);
+      if (pickerDestroyed || slot !== loadSlot || accountGen !== loadGen) return;
+      savedGifs = items;
+      gifsLoaded = true;
+      gifLimit = GIF_PAGE;
+    } catch (err) {
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) gifsError = describeError(err);
+    } finally {
+      if (!pickerDestroyed && slot === loadSlot && accountGen === loadGen) gifsLoading = false;
+    }
+  }
+
+  function pickSticker(docId: string) {
+    onpicksticker?.(docId);
+    if (!settings.emojiKeepOpen) closePicker();
+  }
+
+  function pickGif(docId: string) {
+    onpickgif?.(docId);
+    if (!settings.emojiKeepOpen) closePicker();
+  }
+
+  function loadEmojiList(key: string, limit: number): string[] {
+    try {
+      const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
       if (!Array.isArray(parsed)) return [];
-      return [...new Set(parsed.filter((emoji): emoji is string => typeof emoji === "string" && emoji.length > 0))].slice(0, RECENT_MAX);
+      return [...new Set(parsed.filter((emoji): emoji is string => typeof emoji === "string" && emoji.length > 0))].slice(0, limit);
     } catch {
       return [];
     }
   }
 
-  function loadFavorites(): string[] {
-    try {
-      const parsed: unknown = JSON.parse(localStorage.getItem(FAVORITES_KEY) ?? "[]");
-      if (!Array.isArray(parsed)) return [];
-      return [...new Set(parsed.filter((emoji): emoji is string => typeof emoji === "string" && emoji.length > 0))].slice(0, FAVORITES_MAX);
-    } catch {
-      return [];
-    }
-  }
-
-  const initialRecent = loadRecent();
-  const initialFavorites = loadFavorites();
-  let recent = $state<string[]>(initialRecent);
-  let favorites = $state<string[]>(initialFavorites);
+  const initialRecent = loadEmojiList(RECENT_KEY, RECENT_MAX);
+  const initialFavorites = loadEmojiList(FAVORITES_KEY, FAVORITES_MAX);
+  let recent = $state.raw(initialRecent);
+  let favorites = $state.raw(initialFavorites);
   let query = $state("");
   let activeCat = $state<string>(
     initialFavorites.length > 0 ? "favorites" : initialRecent.length > 0 ? "recent" : GROUPS[0].id,
@@ -509,33 +876,31 @@
   let lastPillCat: string | null = null;
   let suppressScrollUntil = 0;
 
-  const PARSED_GROUPS = GROUPS.map((g) => ({
-    id: g.id,
-    title: g.title,
-    emojis: g.list.split(" "),
-  }));
-
   const trimmedQuery = $derived(query.trim().toLowerCase());
 
+  const hasFavorites = $derived(favorites.length > 0);
+  const hasRecent = $derived(recent.length > 0);
   const categories = $derived.by(() => {
-    const base = GROUPS.map((g) => ({ id: g.id, title: g.title, icon: g.icon }));
     const head: { id: string; title: string; icon: IconName }[] = [];
-    if (favorites.length > 0) {
+    if (hasFavorites) {
       head.push({ id: "favorites", title: "Избранные", icon: "star" });
     }
-    if (recent.length > 0) {
+    if (hasRecent) {
       head.push({ id: "recent", title: "Недавние", icon: "clock" });
     }
-    return [...head, ...base];
+    return [...head, ...GROUPS];
   });
 
   const filteredGroups = $derived.by(() => {
     if (!trimmedQuery) return PARSED_GROUPS;
     const results: { id: string; title: string; emojis: string[] }[] = [];
     for (const g of PARSED_GROUPS) {
-      const titleMatch = g.title.toLowerCase().includes(trimmedQuery);
+      if (g.title.toLowerCase().includes(trimmedQuery)) {
+        results.push(g);
+        continue;
+      }
       const emojis = g.emojis.filter((emoji) => {
-        if (titleMatch || emoji.includes(trimmedQuery)) return true;
+        if (emoji.includes(trimmedQuery)) return true;
         return (KEYWORDS[emoji] ?? "").includes(trimmedQuery);
       });
       if (emojis.length > 0) results.push({ id: g.id, title: g.title, emojis });
@@ -543,45 +908,39 @@
     return results;
   });
 
-  const defaultActiveKey = $derived.by(() => {
-    if (!trimmedQuery && favorites.length > 0) return `favorites:${favorites[0]}`;
-    if (!trimmedQuery && recent.length > 0) return `recent:${recent[0]}`;
-    const firstGroup = filteredGroups[0];
-    return firstGroup && firstGroup.emojis.length > 0 ? `${firstGroup.id}:0` : null;
-  });
-
   const favoriteSet = $derived(new Set(favorites));
-  let allGroupsMounted = $state(false);
+  let mountedGroupCount = $state(1);
+  const allGroupsMounted = $derived(mountedGroupCount >= PARSED_GROUPS.length);
   const visibleGroups = $derived(
-    allGroupsMounted || trimmedQuery.length > 0 ? filteredGroups : filteredGroups.slice(0, 1),
+    allGroupsMounted || trimmedQuery.length > 0 ? filteredGroups : filteredGroups.slice(0, mountedGroupCount),
   );
 
-  const renderedKeySet = $derived.by(() => {
-    const set = new Set<string>();
-    if (!trimmedQuery) {
-      for (const e of favorites) set.add(`favorites:${e}`);
-      for (const e of recent) set.add(`recent:${e}`);
-    }
-    for (const g of visibleGroups) {
-      for (let i = 0; i < g.emojis.length; i += 1) {
-        set.add(`${g.id}:${i}`);
-      }
-    }
-    return set;
-  });
-
-  let activeEmojiKey = $state<string | null>(null);
-  const effectiveActiveKey = $derived(
-    activeEmojiKey && renderedKeySet.has(activeEmojiKey) ? activeEmojiKey : defaultActiveKey,
-  );
-
+  // Only the old and new focus targets need a tabIndex update. Rebuild the
+  // keyboard order lazily after a structural change, never on each arrow.
+  let buttonCache: HTMLButtonElement[] | null = null;
+  let headingOffsetsCache: { id: string; top: number }[] | null = null;
+  let activeEmojiKey: string | null = null;
   let activeEmojiEl: HTMLButtonElement | null = null;
   let scrollGroupRaf = 0;
 
   $effect(() => {
     void trimmedQuery;
     activeEmojiKey = null;
-    activeEmojiEl = null;
+  });
+
+  $effect(() => {
+    void visibleGroups;
+    void favorites;
+    void recent;
+    void trimmedQuery;
+    buttonCache = null;
+    headingOffsetsCache = null;
+    if (activeEmojiKey && activeEmojiEl?.isConnected && scrollEl?.contains(activeEmojiEl)) return;
+    const restored = scrollEl && activeEmojiKey && emojiButtons().find((b) => b.dataset.emojiKey === activeEmojiKey);
+    const first = restored || scrollEl?.querySelector<HTMLButtonElement>(".grid button[data-emoji]");
+    if (activeEmojiEl && activeEmojiEl !== first) activeEmojiEl.tabIndex = -1;
+    activeEmojiEl = first ?? null;
+    if (first) first.tabIndex = 0;
   });
 
   $effect(() => {
@@ -591,11 +950,7 @@
   });
 
   function emojiButtons(): HTMLButtonElement[] {
-    return panel ? [...panel.querySelectorAll<HTMLButtonElement>(".grid button[data-emoji]")] : [];
-  }
-
-  function catButtons(): HTMLButtonElement[] {
-    return catsEl ? [...catsEl.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)')] : [];
+    return buttonCache ??= scrollEl ? [...scrollEl.querySelectorAll<HTMLButtonElement>(".grid button[data-emoji]")] : [];
   }
 
   function makeCurrent(target: HTMLButtonElement) {
@@ -684,6 +1039,9 @@
   });
 
   onMount(() => {
+    playerPoolSlot = slot;
+    playerPool = acquirePanelPlayerPool(slot ?? "default");
+    queuePanelPlayerSync();
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (searchInput) {
       searchInput.focus({ preventScroll: true });
@@ -696,18 +1054,24 @@
         panel?.focus({ preventScroll: true });
       }
     }
-    const mountRestRaf = requestAnimationFrame(() => {
-      allGroupsMounted = true;
-    });
+    let mountRestRaf = 0;
+    const mountNextBatch = () => {
+      if (pickerDestroyed || mountedGroupCount >= PARSED_GROUPS.length) return;
+      mountedGroupCount = Math.min(PARSED_GROUPS.length, mountedGroupCount + 2);
+      if (mountedGroupCount < PARSED_GROUPS.length) {
+        mountRestRaf = requestAnimationFrame(mountNextBatch);
+      }
+    };
+    mountRestRaf = requestAnimationFrame(mountNextBatch);
     return () => {
       pickerDestroyed = true;
       setLoadSeq += 1;
-      thumbGen += 1;
-      thumbQueue = [];
-      thumbQueuedSet.clear();
-      thumbKeepIds.clear();
-      thumbMap = {};
-      setItemsCache.clear();
+      clearMediaCache();
+      for (const cleanup of playerCleanup.values()) cleanup();
+      playerCleanup.clear();
+      playerNodes.clear();
+      if (playerPool) releasePanelPlayerPool(playerPool);
+      playerPool = null;
       cancelAnimationFrame(mountRestRaf);
       if (scrollGroupRaf) cancelAnimationFrame(scrollGroupRaf);
       if (invoker?.isConnected) invoker.focus();
@@ -736,8 +1100,7 @@
     if (pickerTab === "emoji") {
       const activeTab = catsEl?.querySelector<HTMLButtonElement>('button[role="tab"][tabindex="0"]:not(:disabled)');
       if (isStopAvailable(activeTab)) stops.push(activeTab);
-      const activeEmoji = emojiButtons().find((button) => button.tabIndex === 0 && isStopAvailable(button));
-      if (activeEmoji) stops.push(activeEmoji);
+      if (isStopAvailable(activeEmojiEl)) stops.push(activeEmojiEl);
     } else if (pickerTab === "stickers") {
       stops.push(...visiblePanelControls(".sticker-packs button.sticker-pack-pill"));
       stops.push(...visiblePanelControls(".sticker-grid button.sticker-cell"));
@@ -769,8 +1132,9 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || (event.key === "Escape" && event.repeat)) return;
+    if (event.key !== "Escape" && event.key !== "Tab") return;
+    if (overlayAboveDrawerOpen(panel ?? undefined)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -779,13 +1143,16 @@
         searchInput?.focus({ preventScroll: true });
         return;
       }
-      onclose();
+      closePicker();
     } else if (event.key === "Tab") {
       trapTab(event);
     }
   }
 
+  let categorySelectSeq = 0;
+
   async function selectCategory(catId: string) {
+    const seq = ++categorySelectSeq;
     activeCat = catId;
     suppressScrollUntil = performance.now() + 240;
     if (query) {
@@ -793,11 +1160,31 @@
       await tick();
     }
     if (!allGroupsMounted) {
-      allGroupsMounted = true;
+      mountedGroupCount = PARSED_GROUPS.length;
       await tick();
     }
+    if (pickerDestroyed || seq !== categorySelectSeq || activeCat !== catId) return;
     const target = scrollEl?.querySelector<HTMLElement>(`[data-group="${catId}"]`);
     target?.scrollIntoView({ block: "start" });
+    const firstInGroup = target
+      ?.closest(".emoji-group-block")
+      ?.querySelector<HTMLButtonElement>(".grid button[data-emoji]");
+    if (firstInGroup) {
+      makeCurrent(firstInGroup);
+    }
+  }
+
+  function getHeadingOffsets(): { id: string; top: number }[] {
+    if (headingOffsetsCache) return headingOffsetsCache;
+    if (!scrollEl) return [];
+    const baseTop = scrollEl.getBoundingClientRect().top - scrollEl.scrollTop;
+    headingOffsetsCache = [...scrollEl.querySelectorAll<HTMLElement>("[data-group]")]
+      .map((el) => ({
+        id: el.dataset.group ?? "",
+        top: el.getBoundingClientRect().top - baseTop,
+      }))
+      .filter((entry) => entry.id.length > 0);
+    return headingOffsetsCache;
   }
 
   function onScrollGroups() {
@@ -808,17 +1195,17 @@
       scrollGroupRaf = 0;
       if (!scrollEl || trimmedQuery) return;
       if (performance.now() < suppressScrollUntil) return;
-      const headings = [...scrollEl.querySelectorAll<HTMLElement>("[data-group]")];
+      const headings = getHeadingOffsets();
       if (headings.length === 0) return;
-      const scrollTopEdge = scrollEl.getBoundingClientRect().top;
-      if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 4) {
-        const currentTarget = scrollEl.querySelector<HTMLElement>(`[data-group="${activeCat}"]`);
-        if (currentTarget && currentTarget.getBoundingClientRect().top >= scrollTopEdge - 4) return;
+      const top = scrollEl.scrollTop;
+      if (top + scrollEl.clientHeight >= scrollEl.scrollHeight - 4) {
+        const currentHeading = headings.find((h) => h.id === activeCat);
+        if (currentHeading && currentHeading.top >= top - 4) return;
       }
-      let current = headings[0].dataset.group ?? activeCat;
+      let current = headings[0].id;
       for (const heading of headings) {
-        if (heading.getBoundingClientRect().top <= scrollTopEdge + 12) {
-          current = heading.dataset.group ?? current;
+        if (heading.top <= top + 12) {
+          current = heading.id;
         } else {
           break;
         }
@@ -831,8 +1218,7 @@
     const target = event.target as HTMLElement | null;
     if (target === searchInput) {
       if (event.key === "ArrowDown") {
-        const buttons = emojiButtons();
-        const current = buttons.find((b) => b.tabIndex === 0) ?? buttons[0];
+        const current = activeEmojiEl ?? emojiButtons()[0];
         if (current) {
           event.preventDefault();
           event.stopPropagation();
@@ -843,10 +1229,10 @@
       return;
     }
 
-    if (target?.closest(".picker-mode-bar")) {
-      const modeKeys = ["ArrowLeft", "ArrowRight", "Home", "End"];
-      if (!modeKeys.includes(event.key)) return;
-      const tabs = visiblePanelControls(".picker-mode-bar button[role='tab']:not(:disabled)");
+    const tabBar = target?.closest(".picker-mode-bar, .emoji-cats");
+    if (tabBar) {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      const tabs = [...tabBar.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)')].filter(isStopAvailable);
       if (tabs.length === 0) return;
       const idx = Math.max(0, tabs.indexOf(target as HTMLButtonElement));
       let next = idx;
@@ -861,32 +1247,13 @@
       return;
     }
 
-    if (target?.closest(".emoji-cats")) {
-      const catKeys = ["ArrowLeft", "ArrowRight", "Home", "End"];
-      if (!catKeys.includes(event.key)) return;
-      const tabs = catButtons();
-      if (tabs.length === 0) return;
-      const idx = Math.max(0, tabs.indexOf(target as HTMLButtonElement));
-      let next = idx;
-      if (event.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
-      else if (event.key === "ArrowRight") next = (idx + 1) % tabs.length;
-      else if (event.key === "Home") next = 0;
-      else if (event.key === "End") next = tabs.length - 1;
-      event.preventDefault();
-      event.stopPropagation();
-      const cat = categories[next];
-      if (cat) void selectCategory(cat.id);
-      tabs[next].focus();
-      return;
-    }
-
     const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
     if (!keys.includes(event.key)) return;
     const buttons = emojiButtons();
     if (buttons.length === 0) return;
     const active = document.activeElement as HTMLButtonElement;
     const at = Math.max(0, buttons.indexOf(active));
-    const gridEl = active?.closest<HTMLElement>(".grid");
+    const gridEl = event.key === "ArrowUp" || event.key === "ArrowDown" ? active?.closest<HTMLElement>(".grid") : null;
     const rawCols = gridEl ? getComputedStyle(gridEl).gridTemplateColumns.trim() : "";
     const parsedCols = rawCols && rawCols !== "none" ? rawCols.split(/\s+/).length : 0;
     const cols = parsedCols > 0 ? parsedCols : 8;
@@ -927,13 +1294,13 @@
     onpick(emoji);
     // The panel is modal: after a pick both the composer focus and Tab must
     // return to the chat, not stay trapped in the grid unless pinned open.
-    if (!settings.emojiKeepOpen) onclose();
+    if (!settings.emojiKeepOpen) closePicker();
   }
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="emoji-backdrop" onclick={onclose} role="presentation"></div>
+<div class="emoji-backdrop" onclick={closePicker} role="presentation"></div>
 <div
   class="emoji-panel glass-panel-static"
   role="dialog"
@@ -966,7 +1333,7 @@
             saveSettings();
           }}
         >
-          📌
+          <Icon name="pin" size={16} />
         </button>
       </div>
     {/if}
@@ -989,6 +1356,7 @@
             class:on={pickerTab === "stickers"}
             onclick={() => void openStickersTab()}
           >
+            <Icon name="sticker" size={15} />
             Стикеры
           </button>
         {/if}
@@ -1038,33 +1406,53 @@
           type="button"
           class="sticker-pack-pill"
           class:on={activeSetId === set.id}
-          title={set.title}
+          title={`${set.title} (${set.count})`}
           onclick={() => void selectStickerSet(set)}
         >
-          {set.title}
+          <span class="pack-title">{set.title}</span>
+          {#if set.count > 0}<span class="pack-count">{set.count}</span>{/if}
         </button>
       {/each}
     </div>
     <div class="emoji-scroll" onscroll={(event) => handleMediaScroll("stickers", event)}>
       {#if stickerLoading && stickerItems.length === 0}
-        <p class="empty">Загрузка стикеров…</p>
+        <div class="sticker-grid" aria-busy="true" aria-label="Загрузка стикеров">
+          {#each Array(12) as _, i (i)}
+            <div class="sticker-cell loading" aria-hidden="true"></div>
+          {/each}
+        </div>
       {:else if stickerError}
         <p class="empty">{stickerError}</p>
       {:else if stickerItems.length === 0}
         <p class="empty">Нет сохранённых стикерпаков</p>
       {:else}
         <div class="sticker-grid">
-          {#each visibleStickerItems as st (st.docId)}
+          {#each visibleMedia as st (st.docId)}
+            {@const thumb = thumbMap.get(st.docId)}
             <button
               type="button"
               class="sticker-cell"
+              data-panel-player-id={`sticker:${st.docId}`}
+              data-panel-animated={Boolean(st.animated || st.video)}
+              class:loading={!thumb}
               title={st.alt || "Отправить стикер"}
               onclick={() => pickSticker(st.docId)}
             >
-              {#if thumbMap[st.docId]}
-                <img src={thumbMap[st.docId]} alt={st.alt || "Стикер"} loading="lazy" decoding="async" />
+              {#if thumb}
+                <img
+                  class="picker-thumb"
+                  src={thumb}
+                  data-panel-original-src={thumb}
+                  alt={st.alt || "Стикер"}
+                  loading="lazy"
+                  decoding="async"
+                  onload={(event) => capturePickerThumb(`sticker:${st.docId}`, event.currentTarget as HTMLImageElement)}
+                />
               {:else}
-                <span>{st.alt || "✨"}</span>
+                <span class="sticker-fallback">{st.alt || "✨"}</span>
+              {/if}
+              {#if st.animated || st.video}
+                <span class="sticker-motion-dot" aria-hidden="true"></span>
               {/if}
             </button>
           {/each}
@@ -1079,24 +1467,42 @@
   {:else if pickerTab === "gifs"}
     <div class="emoji-scroll" onscroll={(event) => handleMediaScroll("gifs", event)}>
       {#if gifsLoading && savedGifs.length === 0}
-        <p class="empty">Загрузка GIF…</p>
+        <div class="gif-grid" aria-busy="true" aria-label="Загрузка GIF">
+          {#each Array(6) as _, i (i)}
+            <div class="gif-cell loading" aria-hidden="true"></div>
+          {/each}
+        </div>
       {:else if gifsError}
         <p class="empty">{gifsError}</p>
       {:else if savedGifs.length === 0}
         <p class="empty">Нет сохранённых GIF</p>
       {:else}
         <div class="gif-grid">
-          {#each visibleSavedGifs as gif (gif.docId)}
+          {#each visibleMedia as gif, gifIndex (gif.docId)}
+            {@const thumb = thumbMap.get(gif.docId)}
+            {@const gifLabel = gifAccessibleLabel(gif, gifIndex, savedGifs.length)}
             <button
               type="button"
               class="gif-cell"
-              title="Отправить GIF"
+              data-panel-player-id={`gif:${gif.docId}`}
+              data-panel-animated="true"
+              class:loading={!thumb}
+              aria-label={gifLabel}
+              title={gifLabel}
               onclick={() => pickGif(gif.docId)}
             >
-              {#if thumbMap[gif.docId]}
-                <img src={thumbMap[gif.docId]} alt="GIF" loading="lazy" decoding="async" />
+              {#if thumb}
+                <img
+                  class="picker-thumb"
+                  src={thumb}
+                  data-panel-original-src={thumb}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  onload={(event) => capturePickerThumb(`gif:${gif.docId}`, event.currentTarget as HTMLImageElement)}
+                />
               {:else}
-                <span class="gif-badge">GIF</span>
+                <span class="gif-badge" aria-hidden="true">GIF</span>
               {/if}
             </button>
           {/each}
@@ -1128,9 +1534,9 @@
               data-emoji={emoji}
               data-emoji-key={key}
               class="fav-emoji"
-              aria-label={`Эмодзи ${emoji}`}
+              aria-label={emojiAriaLabel(emoji)}
               title={`Вставить ${emoji} (ПКМ — убрать из избранного)`}
-              tabindex={key === effectiveActiveKey ? 0 : -1}
+              tabindex="-1"
             >{emoji}</button>
           {/each}
         </div>
@@ -1146,9 +1552,9 @@
               data-emoji={emoji}
               data-emoji-key={key}
               class:fav-emoji={favoriteSet.has(emoji)}
-              aria-label={`Эмодзи ${emoji}`}
+              aria-label={emojiAriaLabel(emoji)}
               title={`Вставить ${emoji} (ПКМ — ★ избранное)`}
-              tabindex={key === effectiveActiveKey ? 0 : -1}
+              tabindex="-1"
             >{emoji}</button>
           {/each}
         </div>
@@ -1164,9 +1570,9 @@
               data-emoji={emoji}
               data-emoji-key={key}
               class:fav-emoji={favoriteSet.has(emoji)}
-              aria-label={`Эмодзи ${emoji}`}
+              aria-label={emojiAriaLabel(emoji)}
               title={`Вставить ${emoji} (ПКМ — ★ избранное)`}
-              tabindex={key === effectiveActiveKey ? 0 : -1}
+              tabindex="-1"
             >{emoji}</button>
           {/each}
         </div>
@@ -1190,8 +1596,8 @@
     bottom: calc(var(--chat-bottom-inset, 68px) + 8px);
     left: max(12px, calc((100% - 820px) / 2 + 16px));
     z-index: var(--z-picker, 35);
-    width: min(340px, calc(100% - 24px));
-    max-height: min(320px, max(0px, calc(100dvh - var(--chat-bottom-inset, 68px) - 24px)));
+    width: min(372px, calc(100% - 24px));
+    max-height: min(376px, max(0px, calc(100dvh - var(--chat-bottom-inset, 68px) - 24px)));
     display: flex;
     flex-direction: column;
     padding: 8px;
@@ -1223,6 +1629,7 @@
 
   .emoji-search-row {
     flex: 1 0 100%;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1243,6 +1650,10 @@
   }
 
   .emoji-pin-btn {
+    display: grid;
+    place-items: center;
+    padding: 0;
+    color: var(--text);
     flex: none;
     width: 30px;
     height: 30px;
@@ -1367,23 +1778,29 @@
     display: grid;
     grid-template-columns: repeat(
       auto-fill,
-      minmax(min(max(36px, calc(26px * var(--text-scale, var(--scale, 1)))), 100%), 1fr)
+      minmax(min(max(36px, calc(31px * var(--text-scale, var(--scale, 1)))), 100%), 1fr)
     );
     contain: layout style;
   }
 
   .grid button {
-    height: max(36px, calc(28px * var(--text-scale, var(--scale, 1))));
+    height: max(36px, calc(31px * var(--text-scale, var(--scale, 1))));
     padding: 0;
     border: none;
     border-radius: 10px;
     background: transparent;
     font-size: calc(22px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
+    transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease;
   }
 
   .grid button:hover {
     background: color-mix(in srgb, var(--text) 10%, transparent);
+    transform: scale(1.12);
+  }
+
+  .grid button:active {
+    transform: scale(0.95);
   }
 
   .grid button:focus-visible {
@@ -1408,7 +1825,7 @@
   .picker-mode-bar {
     flex: 0 1 auto;
     min-width: 0;
-    max-width: 55%;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -1427,7 +1844,7 @@
   .picker-mode-bar button {
     flex: 0 0 auto;
     min-height: 30px;
-    padding: 3px 10px;
+    padding: 3px 6px;
     border: none;
     border-radius: var(--radius-pill, 9999px);
     background: transparent;
@@ -1450,7 +1867,20 @@
   }
 
   .picker-mode-bar.solo button {
-    flex: 1 1 0;
+    flex: 1 1 auto;
+  }
+
+  .picker-mode-bar + .emoji-cats {
+    flex-basis: 100%;
+    justify-content: safe center;
+  }
+
+  .picker-mode-bar:has(+ .emoji-cats) {
+    flex-basis: 100%;
+  }
+
+  .picker-mode-bar:has(+ .emoji-cats) button {
+    flex: 1 1 auto;
   }
 
   .sticker-packs {
@@ -1468,17 +1898,31 @@
 
   .sticker-pack-pill {
     flex: none;
-    max-width: 110px;
-    padding: 4px 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 136px;
+    padding: 4px 10px;
     border: none;
     border-radius: 999px;
     background: color-mix(in srgb, var(--bg-input) 75%, transparent);
     color: var(--text-dim);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .pack-title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    cursor: pointer;
+  }
+
+  .pack-count {
+    flex: none;
+    font-size: 10px;
+    opacity: 0.65;
+    font-variant-numeric: tabular-nums;
   }
 
   .sticker-pack-pill.on {
@@ -1488,25 +1932,55 @@
 
   .sticker-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(64px, 100%), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(68px, 100%), 1fr));
     gap: 6px;
     padding: 4px 0;
   }
 
   .sticker-cell {
+    position: relative;
     aspect-ratio: 1;
-    padding: 4px;
+    padding: 5px;
     border: none;
-    border-radius: 10px;
+    border-radius: 12px;
     background: transparent;
     display: grid;
     place-items: center;
     font-size: calc(24px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+    content-visibility: auto;
+    contain: layout style paint;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease;
+  }
+
+  .sticker-cell.loading {
+    background: color-mix(in srgb, var(--text) 7%, var(--bg-input));
+    animation: picker-pulse 1.25s ease-in-out infinite;
+  }
+
+  .sticker-fallback {
+    opacity: 0.72;
+  }
+
+  .sticker-motion-dot {
+    position: absolute;
+    right: 5px;
+    bottom: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--accent) 82%, #fff);
+    opacity: 0.75;
+    pointer-events: none;
   }
 
   .sticker-cell:hover {
     background: color-mix(in srgb, var(--text) 10%, transparent);
+    transform: scale(1.06);
+  }
+
+  .sticker-cell:active {
+    transform: scale(0.96);
   }
 
   .sticker-cell img {
@@ -1517,21 +1991,38 @@
 
   .gif-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(108px, 100%), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(110px, 100%), 1fr));
     gap: 6px;
     padding: 6px 0;
   }
 
   .gif-cell {
+    position: relative;
     aspect-ratio: 4 / 3;
     padding: 0;
     border: none;
-    border-radius: 10px;
+    border-radius: 12px;
     overflow: hidden;
     background: color-mix(in srgb, var(--bg-input) 78%, transparent);
     display: grid;
     place-items: center;
     cursor: pointer;
+    content-visibility: auto;
+    contain: layout style paint;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms ease;
+  }
+
+  .gif-cell.loading {
+    animation: picker-pulse 1.25s ease-in-out infinite;
+  }
+
+  .gif-cell:hover {
+    transform: scale(1.03);
+    box-shadow: 0 4px 14px rgb(0 0 0 / 22%);
+  }
+
+  .gif-cell:active {
+    transform: scale(0.98);
   }
 
   .gif-cell img {
@@ -1540,9 +2031,34 @@
     object-fit: cover;
   }
 
+  .picker-thumb {
+    animation: picker-thumb-in 140ms ease-out both;
+  }
+
+  @keyframes picker-thumb-in {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes picker-pulse {
+    0%, 100% {
+      opacity: 0.48;
+    }
+    50% {
+      opacity: 0.85;
+    }
+  }
+
   .gif-badge {
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
+    letter-spacing: 0.04em;
     color: var(--text-dim);
   }
 
@@ -1563,18 +2079,24 @@
     background: color-mix(in srgb, var(--text) 10%, transparent);
   }
 
-  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) .emoji-panel {
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"], [data-hq="false"], [data-reduced-motion="true"])) :is(.emoji-panel, .sticker-cell.loading, .gif-cell.loading, .picker-thumb) {
     animation: none;
   }
 
-  :global(:root[data-reduced-motion="true"]) :is(.grid button, .emoji-cats button[role="tab"]) {
+  :global(:root[data-reduced-motion="true"]) :is(.grid button, .emoji-cats button[role="tab"], .sticker-cell, .gif-cell, .sticker-pack-pill) {
     transition: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .emoji-panel,
+    .sticker-cell.loading,
+    .gif-cell.loading,
+    .picker-thumb,
     .grid button,
-    .emoji-cats button[role="tab"] {
+    .emoji-cats button[role="tab"],
+    .sticker-cell,
+    .gif-cell,
+    .sticker-pack-pill {
       animation: none;
       transition: none;
     }

@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import {
     api,
     describeError,
+    effectivePrivacy,
     type AccountInfo,
     type AccountPrivacyProfile,
     type AppSettings,
@@ -18,6 +19,7 @@
     securityStatus = null,
     section = "all",
     embedded = false,
+    searchOnly = false,
     onprivacyUpdated,
     onsecurityUpdated,
   }: {
@@ -27,6 +29,7 @@
     securityStatus?: SecurityStatus | null;
     section?: "all" | "ghost" | "security";
     embedded?: boolean;
+    searchOnly?: boolean;
     onprivacyUpdated?: (next: AppSettings) => void;
     onsecurityUpdated?: (status: SecurityStatus, meta?: { wipedSlots?: string[] }) => void;
   } = $props();
@@ -65,7 +68,7 @@
     const key = securityStatusKey(securityStatus);
     if (key !== lastSyncedSecKey) {
       lastSyncedSecKey = key;
-      applySecurityDrafts(securityStatus, false);
+      untrack(() => applySecurityDrafts(securityStatus, false));
     }
   });
   let secBusy = $state(false);
@@ -180,38 +183,37 @@
     }
   }
 
-  onMount(() => {
-    void loadSecurity();
+  $effect(() => {
+    if (!searchOnly) {
+      untrack(() => {
+        void loadSecurity();
+      });
+    }
   });
 
   let profileSeq = 0;
 
-  async function saveProfile(nextProfile: AccountPrivacyProfile, rollback?: AccountPrivacyProfile) {
+  async function updateField(key: Exclude<keyof AccountPrivacyProfile, "spoilerChatIds">, value: boolean) {
     if (!selectedSlot || profileBusy) return;
     const reqSlot = selectedSlot;
     const seq = ++profileSeq;
+    const nextProfile = { ...profileDraft, [key]: value };
+    profileDraft = nextProfile;
     profileBusy = true;
     profileError = "";
     try {
-      const updated = await api.setAccountPrivacy(reqSlot, nextProfile);
+      const updated = await api.setAccountPrivacy(reqSlot, nextProfile, key);
       if (seq !== profileSeq) return;
       onprivacyUpdated?.(updated);
     } catch (err) {
       if (selectedSlot === reqSlot && seq === profileSeq) {
-        if (rollback) profileDraft = rollback;
+        // A newer snapshot can arrive while this write is pending.
+        profileDraft = effectivePrivacy(privacy, reqSlot) ?? globalDefaults(privacy);
         profileError = describeError(err);
       }
     } finally {
       if (seq === profileSeq) profileBusy = false;
     }
-  }
-
-  function updateField<K extends keyof AccountPrivacyProfile>(key: K, value: AccountPrivacyProfile[K]) {
-    if (profileBusy) return;
-    const prev = profileDraft;
-    const next = { ...profileDraft, [key]: value };
-    profileDraft = next;
-    void saveProfile(next, prev);
   }
 
   async function resetProfile() {

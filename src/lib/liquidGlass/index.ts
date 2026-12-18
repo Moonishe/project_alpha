@@ -25,3 +25,13 @@ export {
 } from "./overscroll";
 export { initPerfEco } from "./perfEco.svelte";
 export { glassShine } from "./shine";
+export {
+  getMotionPolicySnapshot,
+  getMotionPolicySubscriberCount,
+  isEcoOrIdle,
+  isMotionRestricted,
+  isReducedMotion,
+  notifyMotionPolicyChange,
+  subscribeMotionPolicy,
+  type MotionPolicySnapshot,
+} from "./motionPolicy";

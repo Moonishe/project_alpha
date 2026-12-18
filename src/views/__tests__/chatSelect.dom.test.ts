@@ -87,6 +87,10 @@ describe("Chat row selection", () => {
     // Rows 2 (the menu entry) and 3 (the checkbox) are selected now.
     expect(document.querySelector(".sb-count")?.textContent).toBe("Выбрано: 2");
 
+    const between = document.querySelector<HTMLButtonElement>(".select-bar .sb-action");
+    expect(between?.getAttribute("aria-label")).toBe("Выделить сообщения между выбранными");
+    expect(between?.title).toBe(between?.getAttribute("aria-label"));
+
     // The selected row's checkbox is "on" and pressing it again clears.
     const check = document.querySelector<HTMLElement>('.row[data-row-key="3"] .row-check');
     expect(check?.classList.contains("on")).toBe(true);

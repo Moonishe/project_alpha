@@ -7,35 +7,15 @@
  * - Automatically inert when disabled, under `data-reduced-motion="true"`,
  *   `data-eco="true"`, `data-bg-idle="true"`, or OS `prefers-reduced-motion`.
  */
+import { isUiMotionAllowed, uiMotionDuration } from "./uiMotion";
 
 const MAX_ACTIVE_RIPPLES = 6;
-
-function motionBlocked(): boolean {
-  if (typeof document === "undefined") return true;
-  const root = document.documentElement;
-  if (
-    root.dataset.reducedMotion === "true" ||
-    root.dataset.eco === "true" ||
-    root.dataset.bgIdle === "true"
-  ) {
-    return true;
-  }
-  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-}
 
 type RippleRecord = {
   el: HTMLSpanElement;
   timer: number;
   onDone: () => void;
 };
-
-function readAnimSpeedScale(): number {
-  if (typeof document === "undefined") return 1;
-  const parsed = parseFloat(
-    getComputedStyle(document.documentElement).getPropertyValue("--anim-speed-scale"),
-  );
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(4, parsed) : 1;
-}
 
 export function touchRippleFx(node: HTMLElement, enabled: boolean) {
   let isEnabled = enabled;
@@ -60,7 +40,7 @@ export function touchRippleFx(node: HTMLElement, enabled: boolean) {
   };
 
   const onPointerDown = (event: PointerEvent) => {
-    if (!isEnabled || event.button !== 0 || motionBlocked()) return;
+    if (!isEnabled || event.button !== 0 || !isUiMotionAllowed()) return;
     if (active.length >= MAX_ACTIVE_RIPPLES) {
       const oldest = active[0];
       if (oldest) cleanupRecord(oldest);
@@ -72,7 +52,7 @@ export function touchRippleFx(node: HTMLElement, enabled: boolean) {
     ripple.style.top = `${event.clientY}px`;
     document.body.appendChild(ripple);
 
-    const fallbackMs = Math.round(520 * readAnimSpeedScale()) + 80;
+    const fallbackMs = uiMotionDuration(520) + 80;
     const rec: RippleRecord = {
       el: ripple,
       timer: 0,

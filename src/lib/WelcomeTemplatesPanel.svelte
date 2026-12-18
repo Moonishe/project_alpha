@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import Icon from "./Icon.svelte";
   import { accountJobIsCurrent, describeError, errorCode, startAccountJob } from "./ipc";
@@ -13,8 +14,35 @@
   let editor = $state<{ id: number | null; text: string; slot: string; peerId: number } | null>(null);
   let confirming = $state<number | null>(null);
   let generation = 0;
+  let toggleButton = $state<HTMLButtonElement>();
+  let editorField = $state<HTMLTextAreaElement>();
+  let cancelButton = $state<HTMLButtonElement>();
+  let editButton: HTMLButtonElement | null = null;
+
   $effect(() => {
-    void slot;
+    if (editorField) editorField.focus();
+    else if (cancelButton) cancelButton.focus();
+  });
+
+  export function cancelAction(): boolean {
+    if (!expanded || (!editor && confirming === null)) return false;
+    if (busy || loading) return true;
+    confirming = null;
+    editor = null;
+    const anchor = editButton;
+    editButton = null;
+    const gen = generation;
+    void tick().then(() => {
+      if (gen !== generation) return;
+      if (anchor?.isConnected) anchor.focus();
+      else toggleButton?.focus();
+    });
+    return true;
+  }
+  let visit: ReturnType<typeof startAccountJob>;
+  $effect(() => {
+    editButton = null;
+    visit = startAccountJob(slot);
     void peerId;
     ++generation;
     expanded = false;
@@ -30,7 +58,7 @@
   });
 
   function operation() {
-    const account = startAccountJob(slot);
+    const account = visit;
     const peer = peerId;
     const gen = generation;
     return {
@@ -51,6 +79,7 @@
 
   async function load() {
     const request = operation();
+    if (!request.current()) return;
     loading = true;
     error = "";
     try {
@@ -65,6 +94,8 @@
 
   function toggle() {
     expanded = !expanded;
+    // Folding a section is reversible. A draft stays scoped to this visit.
+    if (editor) return;
     ++generation;
     rows = null;
     loading = false;
@@ -99,7 +130,7 @@
 </script>
 
 <section class="templates">
-  <button type="button" class="toggle" aria-expanded={expanded} onclick={toggle} disabled={busy}>
+  <button type="button" bind:this={toggleButton} class="toggle" aria-expanded={expanded} onclick={toggle} disabled={busy}>
     <Icon name="chat" size={18} />
     <span>Приветственные сообщения</span>
     <small>{expanded ? "Скрыть" : "Показать"}</small>
@@ -117,12 +148,14 @@
               <div class="actions">
                 {#if confirming === row.id}
                   <button type="button" class="danger" disabled={busy || loading} onclick={() => void mutate("welcome_template_delete", { id: row.id })}>Подтвердить удаление</button>
-                  <button type="button" disabled={busy} onclick={() => (confirming = null)}>Отмена</button>
+                  <button type="button" bind:this={cancelButton} disabled={busy} onclick={cancelAction}>Отмена</button>
                 {:else}
                   {#if row.editable}
-                    <button type="button" disabled={busy || loading} onclick={() => { editor = { id: row.id, text: row.text, slot, peerId }; confirming = null; }}>Изменить</button>
+                    <button type="button" disabled={busy || loading || !!editor || confirming !== null}
+                      onclick={(event) => { editButton = event.currentTarget; editor = { id: row.id, text: row.text, slot, peerId }; }}>Изменить</button>
                   {/if}
-                  <button type="button" class="danger" disabled={busy || loading} onclick={() => { confirming = row.id; editor = null; }}>Удалить</button>
+                  <button type="button" class="danger" disabled={busy || loading || !!editor || confirming !== null}
+                    onclick={() => { editButton = null; confirming = row.id; }}>Удалить</button>
                 {/if}
               </div>
             </li>
@@ -134,14 +167,14 @@
       {#if editor}
         <form onsubmit={(event) => { event.preventDefault(); if (editor) void mutate("welcome_template_save", { id: editor.id, text: editor.text }); }}>
           <label for="welcome-template-text">Текст для новых участников</label>
-          <textarea id="welcome-template-text" rows="3" maxlength="4096" bind:value={editor.text} disabled={busy} required></textarea>
+          <textarea bind:this={editorField} id="welcome-template-text" rows="3" maxlength="4096" bind:value={editor.text} disabled={busy} required></textarea>
           <div class="actions">
             <button type="submit" disabled={busy || !editor.text.trim()}>Сохранить</button>
-            <button type="button" disabled={busy} onclick={() => (editor = null)}>Отмена</button>
+            <button type="button" disabled={busy} onclick={cancelAction}>Отмена</button>
           </div>
         </form>
       {:else if rows && confirming === null}
-        <button type="button" disabled={busy || loading} onclick={() => (editor = { id: null, text: "", slot, peerId })}>Добавить сообщение</button>
+        <button type="button" disabled={busy || loading} onclick={() => { editButton = null; editor = { id: null, text: "", slot, peerId }; }}>Добавить сообщение</button>
       {/if}
       {#if error && !loading && !busy}
         <button type="button" onclick={() => void load()}>Обновить список</button>
@@ -151,7 +184,7 @@
 </section>
 
 <style>
-  .templates { background: var(--surface-1, var(--bg-hover)); border-radius: 12px; }
+  .templates { margin: 0 var(--info-gutter, 0) 12px; border: 1px solid var(--contour-edge); background: var(--bg-input); border-radius: var(--radius-control, 12px); overflow-wrap: anywhere; }
   button { border: 0; background: transparent; color: var(--accent); cursor: pointer; font: inherit; padding: 6px 10px; border-radius: 8px; }
   button:disabled { opacity: 0.6; cursor: default; }
   .toggle {
@@ -159,7 +192,12 @@
     border-radius: inherit; color: var(--text); text-align: left;
   }
   .toggle:hover { background: color-mix(in srgb, var(--text) 7%, transparent); }
+  .toggle > span { min-width: 0; overflow-wrap: anywhere; }
   small { margin-inline-start: auto; }
+  @container profile-panel (max-width: 25em) {
+    .toggle { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 2px; }
+    small { grid-column: 2; margin-inline-start: 0; color: var(--accent); }
+  }
   .body { padding: 2px 12px 12px; color: var(--text-dim); font-size: calc(13px * var(--text-scale, var(--scale, 1))); }
   p, ul { margin: 0; }
   ul { list-style: none; padding: 0; }

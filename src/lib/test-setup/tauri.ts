@@ -41,6 +41,7 @@ let defaults = new Map<string, Resolver>();
 
 /** Mirrors `AppSettings` with privacy switches off, display features on. */
 export const DEFAULT_SETTINGS: AppSettings = {
+  aiComposeEnabled: false,
   ghostRead: false,
   ghostTyping: false,
   ghostOnline: false,
@@ -58,6 +59,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hideBlockedMessages: false,
   hideBlockedReplies: false,
   lazyAccounts: false,
+  autoMuteNewChats: false,
   shredBeforeDelete: false,
   proxyUrl: "",
   deviceModel: "",
@@ -178,6 +180,12 @@ export function resetTauriMock(): void {
     ["kick_member", () => undefined],
     ["delete_user_messages", () => undefined],
     ["show_local_notification", () => undefined],
+    ["sync_custom_notifications", () => undefined],
+    ["notify_popup_bootstrap", () => ({ items: [] })],
+    ["notify_popup_resize", () => undefined],
+    ["notify_popup_focus_reply", () => undefined],
+    ["notify_popup_action", () => undefined],
+    ["notify_popup_preview", () => undefined],
     ["subscribe", () => undefined],
     ["set_typing", () => undefined],
     ["react", () => undefined],
@@ -188,12 +196,16 @@ export function resetTauriMock(): void {
     ["send_message", (args: unknown[]) => sentMessageFrom(args)],
     ["outgoing_queue", () => []],
     ["outgoing_staging_generation", () => "0"],
+    ["staging_generation", () => 0],
     ["submit_outgoing", (args: unknown[]) => {
       const payload = (args[0] ?? {}) as { peerId?: number; replyTo?: number; submission?: { body?: string; caption?: string; markdown?: string } };
       const text = payload.submission?.body ?? payload.submission?.caption ?? payload.submission?.markdown ?? "";
       return { queued: false, messages: [sentMessageFrom([{ ...payload, text }])] };
     }],
-    ["stage_file", () => undefined],
+    ["stage_file", (args: unknown[]) => {
+      const options = (args[1] ?? {}) as { headers?: Record<string, string> };
+      return Number(options.headers?.["x-generation"] ?? 0);
+    }],
     ["bot_callback_answer", () => ({ message: null, alert: false, url: null })],
     ["channel_feed", () => []],
     ["send_poll", (args: unknown[]) => {
@@ -458,6 +470,8 @@ export function handleInvoke(command: string, ...args: unknown[]): Promise<unkno
 
 /** `Channel` stand-in: the component only assigns `onmessage`. */
 export class MockChannel {
+  private static nextId = 0;
+  readonly id = ++MockChannel.nextId;
   onmessage: ((message: unknown) => void) | null = null;
 }
 

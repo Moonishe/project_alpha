@@ -98,6 +98,64 @@ describe("PluginDlpModal", () => {
 });
 
 describe("FloatingRoundWindow", () => {
+  it("does not retry blocked autoplay after the user closes the window", async () => {
+    stubCommand("round_window_command", () => undefined);
+    stubCommand("round_window_session", () => ({
+      sessionId: "a", slot: "1", peerId: 10, messageId: 42, src: "asset://localhost/round.mp4",
+      playing: true, muted: false, positionSec: 0, durationSec: 30, playbackRate: 1,
+    }));
+    const view = render(FloatingRoundWindow);
+    await vi.waitFor(() => expect(view.container.querySelector("video")).not.toBeNull());
+    const video = view.container.querySelector("video")!;
+    let rejectPlay!: (error: DOMException) => void;
+    const play = vi.spyOn(video, "play").mockResolvedValue(undefined)
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectPlay = reject; }));
+    video.dispatchEvent(new Event("loadedmetadata"));
+    view.container.querySelector<HTMLButtonElement>('button[aria-label="Закрыть"]')!.click();
+    rejectPlay(new DOMException("Autoplay blocked", "NotAllowedError"));
+    await settle();
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(video.muted).toBe(false);
+  });
+
+  it("isolates events, buffers and progress when the floating session changes", async () => {
+    stubCommand("round_window_command", () => undefined);
+    stubCommand("round_window_session", () => null);
+    const view = render(FloatingRoundWindow);
+    await vi.waitFor(() => expect(hoisted.listeners.has("round:session")).toBe(true));
+    const emit = hoisted.listeners.get("round:session")!;
+    const base = {
+      peerId: 10, messageId: 42, slot: "1", src: "asset://localhost/round.mp4",
+      playing: false, muted: false, positionSec: 0, durationSec: 30, playbackRate: 1,
+    };
+    emit({ payload: { ...base, sessionId: "a" } });
+    await settle();
+    const previous = view.container.querySelector("video")!;
+    const load = vi.spyOn(previous, "load").mockImplementation(() => {});
+    const play = vi.spyOn(previous, "play").mockResolvedValue(undefined);
+    emit({ payload: { ...base, sessionId: "b" } });
+    // A second IPC update can arrive before the keyed video is mounted.
+    emit({ payload: { ...base, sessionId: "b", playing: true, positionSec: 4 } });
+    expect.soft(play).not.toHaveBeenCalled();
+    expect.soft(previous.currentTime).toBe(0);
+    await settle();
+    const current = view.container.querySelector("video")!;
+    expect(current).not.toBe(previous);
+    const playCurrent = vi.spyOn(current, "play").mockResolvedValue(undefined);
+    current.dispatchEvent(new Event("loadedmetadata"));
+    expect(current.currentTime).toBe(4);
+    expect(playCurrent).toHaveBeenCalledTimes(1);
+    current.currentTime = 9;
+    const count = callsOf("round_window_command").length;
+    for (const event of ["timeupdate", "ended", "error"]) previous.dispatchEvent(new Event(event));
+    await settle();
+    expect.soft(current.currentTime).toBe(9);
+    expect.soft(callsOf("round_window_command")).toHaveLength(count);
+    expect.soft(view.container.querySelector("video")).toBe(current);
+    expect.soft(previous.hasAttribute("src")).toBe(false);
+    expect.soft(load).toHaveBeenCalled();
+  });
+
   it("fetches initial session, rejects unsafe src schemes, pauses old video on switch, and emits commands", async () => {
     stubCommand("round_window_command", () => undefined);
     stubCommand("round_window_session", () => ({

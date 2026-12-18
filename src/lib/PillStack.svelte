@@ -1,10 +1,17 @@
+<script module lang="ts">
+  // Main is keyed by account. Serialize the directory walks even across
+  // remounts, without sharing any cache values between account generations.
+  let scanning: (() => void) | undefined;
+  const waiting = new Set<() => void>();
+</script>
+
 <script lang="ts">
-  import { onMount } from "svelte";
   import Icon from "./Icon.svelte";
-  import { api, effectivePrivacy, formatFileSize, type AppSettings } from "./ipc";
+  import { accountJobIsCurrent, api, effectivePrivacy, formatFileSize, startAccountJob, type AppSettings } from "./ipc";
   import { liquidGlass } from "./liquidGlass";
   import { pluginEngine } from "./plugins/engine.svelte";
   import { settings as prefs } from "./settings.svelte";
+  import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
 
   let {
     privacy = null,
@@ -27,27 +34,54 @@
     ghostOn || pluginEngine.safeMode || pluginsOn > 0 || cacheBytes !== null,
   );
 
-  onMount(() => {
+  $effect(() => {
+    const account = slot;
+    cacheBytes = null;
+    if (!account || !prefs.showPillStack) return;
     let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const isPaused = () =>
-      typeof document !== "undefined" &&
-      (document.visibilityState !== "visible" || document.documentElement.dataset.eco === "true");
-    const refresh = () => {
-      if (!alive || isPaused()) return;
-      api.cacheSize().then((b) => {
-        if (alive) cacheBytes = b;
-      }).catch(() => {});
+      document.visibilityState !== "visible" || document.documentElement.dataset.eco === "true";
+    function refresh() {
+      if (!alive || isPaused() || scanning === refresh) return;
+      if (scanning) {
+        waiting.add(refresh);
+        return;
+      }
+      const job = startAccountJob(account);
+      if (!accountJobIsCurrent(job)) {
+        timer = setTimeout(refresh, 30_000);
+        return;
+      }
+      scanning = refresh;
+      void api.cacheSize().then((bytes) => {
+        if (alive && account === slot && accountJobIsCurrent(job)) cacheBytes = bytes;
+      }).catch(() => {}).finally(() => {
+        scanning = undefined;
+        if (alive && !isPaused()) timer = setTimeout(refresh, 30_000);
+        for (const next of waiting) {
+          waiting.delete(next);
+          next();
+          if (scanning) break;
+        }
+      });
+    }
+    let paused = true;
+    const syncVisibility = () => {
+      const next = isPaused();
+      if (next === paused) return;
+      paused = next;
+      clearTimeout(timer);
+      if (paused) waiting.delete(refresh);
+      else refresh();
     };
-    void refresh();
-    const timer = setInterval(refresh, 30_000);
-    const onVis = () => {
-      if (!isPaused()) void refresh();
-    };
-    document.addEventListener("visibilitychange", onVis);
+    const unsubscribeMotion = subscribeMotionPolicy(syncVisibility);
+    syncVisibility();
     return () => {
       alive = false;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVis);
+      waiting.delete(refresh);
+      clearTimeout(timer);
+      unsubscribeMotion();
     };
   });
 </script>

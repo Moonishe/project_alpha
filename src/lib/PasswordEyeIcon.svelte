@@ -1,17 +1,16 @@
-<script module lang="ts">
-  let nextMaskSeq = 0;
-</script>
-
 <script lang="ts">
+  import { ALPHA_MOTION_PARTS, ICON_PATHS } from "./iconPaths";
+  import { ALPHA_SMALL_ICONS } from "./alphaSmallIconPaths";
+  import { iconMetrics } from "./iconMetrics";
   /**
-   * Animated password visibility eye icon: organic eyelid blink, iris spring-scale,
+   * Animated password visibility eye icon: organic eyelid blink, iris scale,
    * and synced diagonal slash draw with a `userSpaceOnUse` SVG knockout mask so it
    * stays crisp on any dark, light, or Liquid Glass surface.
    */
   let {
     revealed = false,
     size = 16,
-    strokeWidth = 1.8,
+    strokeWidth,
     class: className = "",
   }: {
     revealed?: boolean;
@@ -20,7 +19,11 @@
     class?: string;
   } = $props();
 
-  const maskId = `pw-eye-cut-${++nextMaskSeq}`;
+  const maskId = $props.id();
+  const metrics = $derived(iconMetrics(size, strokeWidth, 16));
+  const compact = $derived(metrics.size <= 16 ? ALPHA_SMALL_ICONS.eye : undefined);
+  const eyeBody = $derived(compact?.path ?? ALPHA_MOTION_PARTS.eye?.body ?? ICON_PATHS.eye);
+  const eyeIris = $derived(compact ? undefined : ALPHA_MOTION_PARTS.eye?.part);
 
   let initialized = false;
   let lastRevealed = false;
@@ -48,11 +51,11 @@
   class:blink-b={blinkPhase === 2}
   data-eye-state={revealed ? "revealed" : "hidden"}
   viewBox="0 0 24 24"
-  width={size}
-  height={size}
+  width={metrics.size}
+  height={metrics.size}
   fill="none"
   stroke="currentColor"
-  stroke-width={strokeWidth}
+  stroke-width={metrics.strokeWidth}
   stroke-linecap="round"
   stroke-linejoin="round"
   aria-hidden="true"
@@ -67,7 +70,7 @@
         x2="19.8"
         y2="19.8"
         stroke="#000000"
-        stroke-width={strokeWidth + 2.5}
+        stroke-width={metrics.strokeWidth + 2.5}
         stroke-linecap="round"
       />
     </mask>
@@ -77,9 +80,11 @@
     <g class="pw-eye-body">
       <path
         class="pw-eye-contour"
-        d="M2.5 12s3.5-6.25 9.5-6.25S21.5 12 21.5 12s-3.5 6.25-9.5 6.25S2.5 12 2.5 12Z"
+        d={eyeBody}
       />
-      <circle class="pw-eye-iris" cx="12" cy="12" r="3" />
+      {#if eyeIris}
+        <path class="pw-eye-iris" d={eyeIris} />
+      {/if}
     </g>
   </g>
 
@@ -116,7 +121,7 @@
     transform: scale(1);
     opacity: 1;
     transition:
-      transform calc(240ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1.35, 0.36, 1),
+      transform calc(240ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1),
       opacity calc(170ms * var(--anim-speed-scale, 1)) ease;
   }
 

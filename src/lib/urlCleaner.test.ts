@@ -15,8 +15,11 @@ import settingsModalSource from "./SettingsModal.svelte?raw";
 
 // The download path goes through the Rust plugin; the test only needs to
 // control its response and inspect the client options it was called with.
-const http = vi.hoisted(() => ({ fetch: vi.fn() }));
-vi.mock("@tauri-apps/plugin-http", () => ({ fetch: http.fetch }));
+const http = vi.hoisted(() => ({ fetch: vi.fn(), profiles: vi.fn() }));
+vi.mock("./publicAssets", () => ({
+  fetchTrackingFilterText: http.fetch,
+  fetchExteraProfilesText: http.profiles,
+}));
 
 describe("AdGuard rule parser", () => {
   it("keeps a literal removeparam rule", () => {
@@ -296,18 +299,46 @@ describe("tracking filter download", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shares one download across concurrent refreshes and allows retry after failure", async () => {
+    http.fetch.mockRejectedValueOnce(new Error("offline"));
+    const attempts = await Promise.allSettled([updateTrackingFilter(), updateTrackingFilter()]);
+    expect(attempts.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(http.fetch).toHaveBeenCalledTimes(1);
+    http.fetch.mockResolvedValueOnce(DOWNLOADED);
+    await expect(updateTrackingFilter()).resolves.toMatchObject({ updated: true });
+    expect(http.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reinstall the downloaded list after a manual reset", async () => {
+    let finish!: (response: string) => void;
+    http.fetch.mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const pending = updateTrackingFilter();
+    resetTrackingFilter();
+    finish(DOWNLOADED);
+    await pending.catch(() => {});
+    expect(store.has(OVERRIDE_KEY)).toBe(false);
+    expect(getTrackingCleaner()?.ruleCount).toBeGreaterThan(500);
+  });
+
+  it("reports a failed reset and keeps the previous filter active", async () => {
+    http.fetch.mockResolvedValueOnce(DOWNLOADED);
+    await updateTrackingFilter();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      removeItem: () => { throw new DOMException("write blocked", "InvalidStateError"); },
+    });
+    expect(() => resetTrackingFilter()).toThrow();
+    expect(store.get(OVERRIDE_KEY)).toBe(DOWNLOADED);
+    expect(getTrackingCleaner()?.ruleCount).toBe(1);
+  });
+
   it("rejects when localStorage cannot persist the update and keeps the active filter", async () => {
     vi.stubGlobal("localStorage", {
       getItem: (key: string) => store.get(key) ?? null,
       setItem: () => { throw new DOMException("quota", "QuotaExceededError"); },
       removeItem: (key: string) => store.delete(key),
     });
-    http.fetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      text: async () => DOWNLOADED,
-    });
+    http.fetch.mockResolvedValue(DOWNLOADED);
 
     await expect(updateTrackingFilter()).rejects.toThrow(
       "Не удалось сохранить обновлённый фильтр",
@@ -319,21 +350,26 @@ describe("tracking filter download", () => {
     expect(store.has(OVERRIDE_KEY)).toBe(false);
   });
 
-  it("allows a bounded redirect chain instead of rejecting every 3xx", async () => {
-    http.fetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      text: async () => DOWNLOADED,
-    });
+  it("downloads the filter through the fixed Rust asset command", async () => {
+    http.fetch.mockResolvedValue(DOWNLOADED);
 
     await updateTrackingFilter();
 
-    const init = http.fetch.mock.calls[0][1] as { maxRedirections?: number };
-    // Zero fataled legitimate adtidy -> CDN redirects. A small positive cap
-    // keeps them working while still rejecting a redirect loop.
-    expect(init.maxRedirections).toBe(3);
+    expect(http.fetch).toHaveBeenCalledOnce();
   });
+  it("defers loading rules until a message contains a URL with query parameters", async () => {
+    vi.resetModules();
+    const fresh = await import("./urlCleaner");
+    const get = vi.spyOn(localStorage, "getItem");
+    const plain = "Что нового? https://example.com/path#about";
+    expect(fresh.cleanTextUrls(plain)).toBe(plain);
+    expect(fresh.cleanTrackingUrl("https://example.com")).toBe("https://example.com");
+    expect(get).not.toHaveBeenCalled();
+    store.set(OVERRIDE_KEY, DOWNLOADED);
+    expect(fresh.cleanTextUrls("https://example.com/?utm_source=ad&keep=x")).toBe("https://example.com/?keep=x");
+    expect(get).toHaveBeenCalledWith(OVERRIDE_KEY);
+  });
+
   it("reads trackingFilterDate without eagerly compiling the full rule filter", async () => {
     vi.resetModules();
     const fresh = await import("./urlCleaner");

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applySettingsPreset,
   buildSavedMessagesBackupPayload,
@@ -16,6 +16,117 @@ describe("settingsPresets & Saved Messages backup", () => {
     settings.groqApiKey = "gsk_super_secret_12345";
     settings.atmosphere = "aurora";
     settings.stickerSizePx = 168;
+  });
+
+  it("localizes malformed JSON and rejects array payloads", () => {
+    expect(() => importSettingsJson("{")).toThrow("Некорректный JSON настроек");
+    expect(() => parseSavedMessagesBackupPayload("{oops")).toThrow("Некорректный JSON пресета");
+    expect(() => parseSavedMessagesBackupPayload('{"schemaVersion":1,"settings":[]}')).toThrow(/формат/);
+  });
+
+  it("never puts another account's quick chats into a preset or applies a foreign list", () => {
+    settings.quickChatsBarPeersBySlot = { A: [7], B: [9] };
+    const saved = saveSettingsPreset("A only", "light", "A");
+    expect(JSON.parse(saved.json).settings.quickChatsBarPeersBySlot).toEqual({ A: [7] });
+    settings.quickChatsBarPeersBySlot = { A: [10], B: [12] };
+    applySettingsPreset(saved.id, undefined, "A");
+    expect(settings.quickChatsBarPeersBySlot).toEqual({ A: [7], B: [12] });
+  });
+
+  it("omits device paths from Saved Messages while retaining them locally during restore", () => {
+    settings.quickChatsBarPeersBySlot = { A: [7], B: [9] };
+    settings.photoPickerCustomFolders = ["C:/Photos"];
+    const msg = buildSavedMessagesBackupPayload("Demo", false, undefined, "A");
+    const { json } = parseSavedMessagesBackupPayload(msg);
+    expect(msg).not.toContain("C:/Photos");
+    expect(JSON.parse(json).settings.quickChatsBarPeersBySlot).toEqual({ A: [7] });
+    settings.quickChatsBarPeersBySlot = { A: [10], B: [12] };
+    settings.photoPickerCustomFolders = ["D:/Personal"];
+    importSettingsJson(json, { slot: "A" });
+    expect(settings.photoPickerCustomFolders).toEqual(["D:/Personal"]);
+    expect(settings.quickChatsBarPeersBySlot).toEqual({ A: [7], B: [12] });
+  });
+
+  it("keeps custom wallpaper bytes out of local presets and Saved Messages while preserving the active IndexedDB asset", () => {
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1EAAAAASUVORK5CYII=";
+    const wallpaper = "data:image/png;base64," + btoa(atob(png.slice(png.indexOf(",") + 1)) + "x".repeat(120 * 1024));
+    settings.chatWallpaperPattern = "custom";
+    settings.chatWallpaperCustom = wallpaper;
+
+    const saved = saveSettingsPreset("Custom tile", "dark", "A");
+    const stored = localStorage.getItem("project_alpha.settings.presets:A") ?? "";
+    expect(JSON.parse(saved.json).settings).not.toHaveProperty("chatWallpaperCustom");
+    expect(stored.length).toBeLessThan(100 * 1024);
+    expect(stored).not.toContain(wallpaper);
+
+    const message = buildSavedMessagesBackupPayload("Custom tile", true, "dark", "A");
+    expect(message).not.toContain(wallpaper);
+
+    settings.chatWallpaperPattern = "doodles";
+    settings.chatWallpaperCustom = wallpaper;
+    applySettingsPreset(saved.id, undefined, "A");
+    expect(settings.chatWallpaperPattern).toBe("custom");
+    expect(settings.chatWallpaperCustom).toBe(wallpaper);
+  });
+
+  it("migrates legacy presets that embedded wallpaper bytes out of localStorage", () => {
+    const wallpaper = "data:image/png;base64," + "A".repeat(120 * 1024);
+    const json = JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: wallpaper } });
+    localStorage.setItem("project_alpha.settings.presets:A", JSON.stringify([{ id: "old", name: "Old", createdAt: 1, json }]));
+
+    const [preset] = listSettingsPresets("A");
+    const stored = localStorage.getItem("project_alpha.settings.presets:A") ?? "";
+    expect(JSON.parse(preset.json).settings).not.toHaveProperty("chatWallpaperCustom");
+    expect(stored.length).toBeLessThan(100 * 1024);
+    expect(stored).not.toContain(wallpaper);
+  });
+
+  it("restores an empty legacy delta from a tagged Saved Messages preset", () => {
+    const { json } = parseSavedMessagesBackupPayload(SAVED_PRESET_TAG + ' Test\n{"schemaVersion":1,"name":"Test","settings":{}}');
+    settings.stickerSizePx = 300;
+    expect(() => importSettingsJson(json)).not.toThrow();
+    expect(settings.stickerSizePx).not.toBe(300);
+  });
+
+  it("preserves all 20 named presets on overflow and permits updating an existing name", () => {
+    for (let i = 0; i < 20; i++) saveSettingsPreset("Preset " + i, "dark", "A");
+    const previous = listSettingsPresets("A");
+    expect(() => saveSettingsPreset("Extra", "light", "A")).toThrow(/20/);
+    expect(listSettingsPresets("A")).toEqual(previous);
+    saveSettingsPreset("Preset 0", "light", "A");
+    expect(listSettingsPresets("A")).toHaveLength(20);
+    expect(listSettingsPresets("A")[0].id).toBe(previous[19].id);
+  });
+
+  it("reports failed preset writes and leaves the previous list intact", () => {
+    const first = saveSettingsPreset("First", "dark", "A");
+    const storage = localStorage;
+    vi.stubGlobal("localStorage", {
+      getItem: storage.getItem.bind(storage),
+      setItem() { throw new Error("quota"); },
+    });
+    try {
+      expect(() => saveSettingsPreset("Second", "light", "A")).toThrow(/сохранить/i);
+      expect(() => deleteSettingsPreset(first.id, "A")).toThrow(/сохранить/i);
+      expect(listSettingsPresets("A")).toEqual([first]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not overwrite existing presets after a transient read failure", () => {
+    const first = saveSettingsPreset("First", "dark", "A");
+    const storage = localStorage;
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(storage.getItem.bind(storage)).mockImplementationOnce(() => { throw new Error("blocked"); }),
+      setItem: storage.setItem.bind(storage),
+    });
+    try {
+      expect(() => saveSettingsPreset("Second", "light", "A")).toThrow(/прочитать/i);
+      expect(listSettingsPresets("A")).toEqual([first]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("saves, applies, and deletes named presets while redacting secret keys", () => {

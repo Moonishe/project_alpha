@@ -18,9 +18,79 @@ import {
   typeInto,
 } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
-import { callsOf, deferredOutgoing, lastCallOf } from "../../lib/test-setup/tauri";
+import { callsOf, deferredInvoke, deferredOutgoing, lastCallOf } from "../../lib/test-setup/tauri";
 
 describe("Chat outgoing payload preservation", () => {
+  it.each(["sent", "queued", "switched", "rejected"])(
+    "keeps one retry across remounts until the outbox answers (%s)",
+    async (mode) => {
+      const first = deferredOutgoing();
+      const retry = deferredInvoke("submit_outgoing");
+      const original = mountChat({ slot: "111" });
+      await settle();
+      typeDraft("one receipt only");
+      clickSend();
+      await settle();
+      first.reject({ code: "STORAGE_BUSY", message: "busy" });
+      await settle();
+      click(".failed-job button.ghost");
+      await settle();
+      expect(callsOf("submit_outgoing")).toHaveLength(2);
+      original.unmount();
+      if (mode === "switched") {
+        const other = mountChat({ slot: "222" });
+        await settle();
+        expect(failedJobs()).toHaveLength(0);
+        other.unmount();
+      }
+      const returned = mountChat({ slot: "111" });
+      await settle();
+      const button = query(".failed-job button.ghost") as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      button.click();
+      await settle();
+      expect(callsOf("submit_outgoing")).toHaveLength(2);
+      if (mode === "rejected") retry.reject({ code: "STORAGE_BUSY", message: "still busy" });
+      else if (mode === "queued") retry.resolve({ queued: true, messages: [] });
+      else retry.resolve({ queued: false, messages: [makeMessage(101, { outgoing: true, text: "one receipt only", peerId: 7 })] });
+      await settle();
+      if (mode === "rejected") {
+        expect(failedJob().textContent).toContain("still busy");
+        expect((query(".failed-job button.ghost") as HTMLButtonElement).disabled).toBe(false);
+      } else {
+        expect(failedJobs()).toHaveLength(0);
+      }
+      expect(returned.handlers.onsent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])("isolates a late retry failure across a switch (wipe=%s)", async (wipe) => {
+    const first = deferredOutgoing();
+    const retry = deferredOutgoing();
+    const original = mountChat({ slot: "111" });
+    await settle();
+    typeDraft("original account");
+    clickSend();
+    await settle();
+    first.reject({ code: "STORAGE_BUSY", message: "first error" });
+    await settle();
+    click(".failed-job button.ghost");
+    await settle();
+    original.unmount();
+    const other = mountChat({ slot: "222" });
+    await settle();
+    if (wipe) (await import("../../lib/failedOutgoing.svelte")).clearFailedOutgoing("111");
+    retry.reject({ code: "STORAGE_BUSY", message: "second error" });
+    await settle();
+    expect(failedJobs()).toHaveLength(0);
+    expect(other.target.textContent).not.toContain("second error");
+    other.unmount();
+    mountChat({ slot: "111" });
+    await settle();
+    if (wipe) expect(failedJobs()).toHaveLength(0);
+    else expect(failedJob().textContent).toContain("second error");
+  });
+
   it("keeps a failed text payload and retries it unchanged", async () => {
     const first = deferredOutgoing();
     const second = deferredOutgoing();
@@ -204,5 +274,82 @@ describe("Chat outgoing payload preservation", () => {
     expect(view.handlers.onsent).toHaveBeenCalledWith(
       expect.objectContaining({ id: 103, fileName: "note.txt" }),
     );
+  });
+
+  it("hides an attachment failure from a switched chat/account scope and does not cross-contaminate peer retries", async () => {
+    const pending = deferredOutgoing();
+    const view = mountChat({ slot: "111", dialog: { id: 7 } });
+    await settle();
+
+    const file = new File(["payload"], "report.pdf", { type: "application/pdf" });
+    const input = query('input[type="file"]') as HTMLInputElement;
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    click(".sendbox .primary");
+    await settle();
+
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
+    expect(lastCallOf("submit_outgoing")?.args[0]).toMatchObject({ slot: "111", peerId: 7 });
+
+    // Switch account before the failure rejects: the old account's failure must not appear in slot 222.
+    const { activateAccount } = await import("../../lib/ipc");
+    activateAccount("222");
+    pending.reject({ code: "OFFLINE", message: "disconnected" });
+    await settle();
+    expect(failedJobs()).toHaveLength(0);
+    view.unmount();
+  });
+
+  it("preserves a failed attachment across Chat unmount/remount for the same scope and clears it on slot wipe", async () => {
+    const first = deferredOutgoing();
+    const second = deferredOutgoing();
+    const view = mountChat({ slot: "111", dialog: { id: 7 } });
+    await settle();
+
+    const file = new File(["persist-me"], "brief.pdf", { type: "application/pdf" });
+    const input = query('input[type="file"]') as HTMLInputElement;
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    click(".sendbox .primary");
+    await settle();
+    expect(callsOf("submit_outgoing")).toHaveLength(1);
+
+    // User leaves chat 7 (Chat unmounts) before outbox rejects.
+    view.unmount();
+    first.reject({ code: "STORAGE_BUSY", message: "disk busy" });
+    await settle();
+
+    // Opening another peer in the same slot must NOT show chat 7's failed upload.
+    const otherPeer = mountChat({ slot: "111", dialog: { id: 8 } });
+    await settle();
+    expect(failedJobs()).toHaveLength(0);
+    otherPeer.unmount();
+
+    // Returning to chat 7 restores the retry banner with original file & scope.
+    const returned = mountChat({ slot: "111", dialog: { id: 7 } });
+    await settle();
+    expect(failedJobs()).toHaveLength(1);
+    expect(failedJob().textContent).toContain("brief.pdf");
+    expect(failedJob().textContent).toContain("disk busy");
+
+    click(".failed-job button.ghost");
+    await settle();
+    expect(callsOf("submit_outgoing")).toHaveLength(2);
+    expect(lastCallOf("submit_outgoing")?.args[0]).toMatchObject({ slot: "111", peerId: 7 });
+    second.resolve(makeMessage(205, { outgoing: true, kind: "document", fileName: "brief.pdf", peerId: 7 }));
+    await settle();
+    expect(failedJobs()).toHaveLength(0);
+    returned.unmount();
+
+    // Slot wipe clears any lingering failures for that slot without touching another slot.
+    const { recordFailedOutgoing, failedOutgoingForScope } = await import("../../lib/failedOutgoing.svelte");
+    const { clearSlotWebData } = await import("../../lib/slotWipe");
+    recordFailedOutgoing({ kind: "text", text: "a", reply: null }, "err", { slot: "111", peerId: 7, topicId: null });
+    recordFailedOutgoing({ kind: "text", text: "b", reply: null }, "err", { slot: "222", peerId: 7, topicId: null });
+    clearSlotWebData("111");
+    expect(failedOutgoingForScope({ slot: "111", peerId: 7, topicId: null })).toHaveLength(0);
+    expect(failedOutgoingForScope({ slot: "222", peerId: 7, topicId: null })).toHaveLength(1);
   });
 });

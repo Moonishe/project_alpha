@@ -1,12 +1,14 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { onMount } from "svelte";
+  import { tick } from "svelte";
   import { glassShine, squish } from "./liquidGlass";
+  import { observeProxyHealth } from "./proxyHealth";
   import {
     api,
     type AppSettings,
     type NetLogEntry,
     type NetStatus,
+    type ProxyHealth,
     type ProxyEntry,
     type ProxyKind,
     type ProxySubscription,
@@ -15,23 +17,43 @@
   let {
     privacy = null,
     onupdated,
+    searchOnly = false,
   }: {
     privacy: AppSettings | null;
     onupdated?: (next: AppSettings) => void;
+    searchOnly?: boolean;
   } = $props();
 
   let local = $state<AppSettings | null>(null);
   let status = $state<NetStatus | null>(null);
+  let proxyHealth = $state<ProxyHealth | null>(null);
+  let healthRevision = 0;
   let busy = $state(false);
   let errorMsg = $state("");
   let mediaProxyHint = $state("");
+  let proxySetupHint = $state("");
   let wsPingMs = $state<number | null | undefined>(undefined);
 
   let dcMapDraft = $state("");
   let dcMapDirty = $state(false);
+  let dohProviderDraft = $state(0);
+  let customDohUrlDraft = $state("");
+  let dohDraftActive = $state(false);
+  let dohValidationError = $state("");
+  let customDohInputEl = $state<HTMLInputElement | null>(null);
+  let addHostInputEl = $state<HTMLInputElement | null>(null);
+  let importAreaEl = $state<HTMLTextAreaElement | null>(null);
 
   // Add-proxy form
+  const proxyFields = {
+    socks5: "Логин SOCKS5 Пароль SOCKS5",
+    vless: "UUID VLESS Транспорт VLESS Шифрование VLESS SNI VLESS Путь WebSocket Заголовок Host для WebSocket ALPN",
+    hysteria2: "Пароль Hysteria2 SNI Hysteria2",
+    mtproto: "Секрет прокси",
+  };
+  const proxySearchNotes = "Тип прокси Название прокси Хост прокси Порт прокси Самоподписанный TLS " + Object.values(proxyFields).join(" ");
   let showAddForm = $state(false);
+  let proxyRevision = 0;
   let newKind = $state<ProxyKind>("socks5");
   let newLabel = $state("");
   let newHost = $state("");
@@ -55,7 +77,8 @@
   let showSubForm = $state(false);
   let subName = $state("");
   let subUrl = $state("");
-  let subUa = $state("project_alpha/0.1 (v2rayN-compatible)");
+  const DEFAULT_SUB_AGENT = "project_alpha/0.1 (v2rayN-compatible)";
+  let subUa = $state(DEFAULT_SUB_AGENT);
   let subSendHwid = $state(false);
   let subAutoHours = $state(12);
 
@@ -73,8 +96,14 @@
     if (privacy && privacy !== lastPrivacyProp) {
       lastPrivacyProp = privacy;
       local = privacy;
+      proxyHealth = null;
+      if (!searchOnly) void refreshHealth();
       if (!dcMapDirty) {
         dcMapDraft = privacy.tgWsProxyDcMap ?? "";
+      }
+      if (!dohDraftActive) {
+        dohProviderDraft = privacy.dohProvider ?? 0;
+        customDohUrlDraft = privacy.customDohUrl ?? "";
       }
     }
   });
@@ -83,15 +112,24 @@
 
   let statusFollowupTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function applyUpdated(next: AppSettings, resetDcMap = false) {
+  function applyUpdated(next: AppSettings, resetDcMap = false, resetDoh = false) {
     local = next;
+    proxyHealth = null;
     if (resetDcMap || !dcMapDirty) {
       dcMapDirty = false;
       dcMapDraft = next.tgWsProxyDcMap ?? "";
     }
+    if (resetDoh || !dohDraftActive) {
+      dohDraftActive = false;
+      dohProviderDraft = next.dohProvider ?? 0;
+      customDohUrlDraft = next.customDohUrl ?? "";
+      dohValidationError = "";
+    }
     errorMsg = "";
     onupdated?.(next);
+    if (netDestroyed) return;
     void refreshStatus();
+    void refreshHealth();
     if (statusFollowupTimer !== null) clearTimeout(statusFollowupTimer);
     statusFollowupTimer = setTimeout(() => {
       statusFollowupTimer = null;
@@ -100,6 +138,13 @@
   }
 
   let statusChecked = $state(false);
+  async function refreshHealth() {
+    const revision = ++healthRevision;
+    try {
+      const next = await api.netProxyHealth();
+      if (!netDestroyed && healthRevision === revision) proxyHealth = next ?? null;
+    } catch { /* Network settings remain usable before the first health check. */ }
+  }
   async function refreshStatus() {
     const seq = ++statusSeq;
     try {
@@ -118,16 +163,25 @@
     const q = raw.trim() || undefined;
     try {
       const next = await api.netLogsList(200, q);
-      if (seq === logSeq) logs = next;
+      if (seq === logSeq) logs = Array.isArray(next) ? next : [];
     } catch {
       if (seq === logSeq) logs = [];
     }
   }
 
-  onMount(() => {
+  $effect(() => {
+    if (searchOnly) return;
+    netDestroyed = false;
     void refreshStatus();
+    void refreshHealth();
+    const stopHealth = observeProxyHealth((next) => {
+      if (netDestroyed) return;
+      healthRevision += 1;
+      proxyHealth = next;
+    });
     return () => {
       netDestroyed = true;
+      stopHealth();
       if (statusFollowupTimer !== null) {
         clearTimeout(statusFollowupTimer);
         statusFollowupTimer = null;
@@ -135,7 +189,9 @@
     };
   });
 
-  async function runAction(fn: () => Promise<void>) {
+  type NetworkControl = HTMLInputElement | HTMLSelectElement;
+
+  async function runAction(fn: () => Promise<void>, field?: [NetworkControl, keyof AppSettings]) {
     if (busy) return;
     busy = true;
     errorMsg = "";
@@ -145,6 +201,16 @@
       errorMsg = err instanceof Error ? err.message : String((err as { message?: string })?.message ?? err);
     } finally {
       busy = false;
+      // Native changes update the control even if Svelte sees no state change
+      // (rejection, server normalization or a no-op). Reconcile with the result.
+      if (field && effective && field[0].isConnected) {
+        const [control, key] = field;
+        if (control instanceof HTMLInputElement && control.type === "checkbox") {
+          control.checked = Boolean(effective[key]);
+        } else {
+          control.value = String(effective[key] ?? "");
+        }
+      }
     }
   }
 
@@ -153,12 +219,13 @@
     const prevLocal = local;
     const submittedMap = dcMapDraft;
     if (effective) local = { ...effective, tgWsProxyEnabled: enabled };
+    const optimistic = local;
     void runAction(async () => {
       try {
         wsPingMs = undefined;
         applyUpdated(await api.netSetTgWsProxy(enabled, submittedMap), dcMapDraft === submittedMap);
       } catch (err) {
-        local = prevLocal;
+        if (local === optimistic) local = prevLocal;
         throw err;
       }
     });
@@ -186,11 +253,12 @@
     if (busy) return;
     const prevLocal = local;
     if (effective) local = { ...effective, proxyEnabled: enabled };
+    const optimistic = local;
     void runAction(async () => {
       try {
         applyUpdated(await api.netSetProxyEnabled(enabled));
       } catch (err) {
-        local = prevLocal;
+        if (local === optimistic) local = prevLocal;
         throw err;
       }
     });
@@ -235,16 +303,17 @@
       errorMsg = "Укажите корректный порт (1–65535)";
       return;
     }
+    const revision = proxyRevision;
     const entry: ProxyEntry = {
       id: "",
       label: newLabel.trim(),
       kind: newKind,
       host: newHost.trim(),
       port: parsedPort,
-      username: newKind === "vless" ? newUser.trim() : newUser,
-      password: newPass,
-      secret: newSecret.trim(),
-      sni: newSni.trim(),
+      username: newKind === "vless" ? newUser.trim() : newKind === "socks5" ? newUser : "",
+      password: newKind === "socks5" || newKind === "hysteria2" ? newPass : "",
+      secret: newKind === "mtproto" || newKind === "webProxy" ? newSecret.trim() : "",
+      sni: newKind === "vless" || newKind === "hysteria2" ? newSni.trim() : "",
       transport: newKind === "vless" ? newTransport : "",
       path: newKind === "vless" && newTransport === "ws" ? newPath.trim() : "",
       wsHost: newKind === "vless" && newTransport === "ws" ? newWsHost.trim() : "",
@@ -259,6 +328,8 @@
     };
     void runAction(async () => {
       applyUpdated(await api.netSaveProxy(entry));
+      proxySetupHint = "";
+      if (revision !== proxyRevision) return;
       showAddForm = false;
       newLabel = "";
       newHost = "";
@@ -287,6 +358,7 @@
   function submitAddSubscription() {
     if (!subUrl.trim()) return;
     const prevIds = new Set((effective?.proxySubscriptions ?? []).map((s) => s.id));
+    const initialDraft = [subUrl, subName, subUa, subAutoHours, subSendHwid];
     const sub: ProxySubscription = {
       id: "",
       name: subName.trim(),
@@ -306,16 +378,19 @@
     void runAction(async () => {
       const saved = await api.netSaveSubscription(sub);
       applyUpdated(saved);
-      showSubForm = false;
-      subName = "";
-      subUrl = "";
-      const added =
-        saved.proxySubscriptions.find((s) => canonicalSubUrl(s.url) === targetUrl) ??
-        saved.proxySubscriptions.find((s) => !prevIds.has(s.id)) ??
-        saved.proxySubscriptions[saved.proxySubscriptions.length - 1];
-      if (added) {
-        applyUpdated(await api.netRefreshSubscription(added.id));
+      const newEntries = saved.proxySubscriptions.filter((s) => !prevIds.has(s.id));
+      const added = saved.proxySubscriptions.find((s) => canonicalSubUrl(s.url) === targetUrl) ??
+        (newEntries.length === 1 ? newEntries[0] : null);
+      if (!added) throw new Error("Не удалось найти добавленную подписку. Проверьте список.");
+      if ([subUrl, subName, subUa, subAutoHours, subSendHwid].every((v, i) => v === initialDraft[i])) {
+        showSubForm = false;
+        subName = "";
+        subUrl = "";
+        subUa = DEFAULT_SUB_AGENT;
+        subSendHwid = false;
+        subAutoHours = 12;
       }
+      applyUpdated(await api.netRefreshSubscription(added.id));
     });
   }
 
@@ -337,10 +412,10 @@
     });
   }
 
-  function setMediaRoute(mode: string, proxyId: string | null) {
+  function setMediaRoute(mode: string, proxyId: string | null, control: HTMLSelectElement, key: "mediaRouteMode" | "mediaProxyId") {
     void runAction(async () => {
       applyUpdated(await api.netSetMediaRoute(mode, proxyId));
-    });
+    }, [control, key]);
   }
 
   function formatBytes(bytes: number | null): string {
@@ -358,21 +433,118 @@
 
   function submitImport() {
     if (!importDraft.trim()) return;
+    const submitted = importDraft;
     void runAction(async () => {
-      applyUpdated(await api.netImportProxies(importDraft));
+      applyUpdated(await api.netImportProxies(submitted));
+      proxySetupHint = "";
+      if (submitted !== importDraft) return;
       importDraft = "";
       showImport = false;
     });
   }
 
-  function updateAdvanced(patch: Partial<{
-    dohProvider: number;
-    customDohUrl: string;
-    ipStrategy: number;
-    bypassProxyOnVpn: boolean;
-    proxyRotationEnabled: boolean;
-    proxyRotationTimeoutSec: number;
-  }>) {
+  type AdvancedOptions = Pick<AppSettings,
+    "dohProvider" | "customDohUrl" | "ipStrategy" | "bypassProxyOnVpn" | "proxyRotationEnabled" | "proxyRotationTimeoutSec">;
+
+  function validateCustomDohUrl(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return "Укажите HTTPS-адрес DoH-сервера (например, https://dns.example.com/dns-query).";
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return "Для своего DoH нужен корректный HTTPS-адрес с доменом.";
+    }
+    if (parsed.protocol !== "https:" || !parsed.hostname) {
+      return "Для своего DoH нужен корректный HTTPS-адрес с доменом.";
+    }
+    if (parsed.hash) {
+      return "Адрес DoH не должен содержать фрагмент (#...).";
+    }
+    if (parsed.username || parsed.password) {
+      return "Адрес DoH не должен содержать логин или пароль.";
+    }
+    return null;
+  }
+
+  function onDohProviderChange(event: Event) {
+    const control = event.currentTarget as HTMLSelectElement;
+    const nextProvider = Number(control.value);
+    if (!effective) return;
+    if (nextProvider === 6) {
+      dohProviderDraft = 6;
+      dohDraftActive = true;
+      dohValidationError = "";
+      if (!customDohUrlDraft && effective.customDohUrl) {
+        customDohUrlDraft = effective.customDohUrl;
+      }
+      void tick().then(() => customDohInputEl?.focus());
+      return;
+    }
+    dohProviderDraft = nextProvider;
+    dohDraftActive = false;
+    dohValidationError = "";
+    void runAction(async () => {
+      wsPingMs = undefined;
+      try {
+        applyUpdated(
+          await api.netSetAdvanced({
+            dohProvider: nextProvider,
+            customDohUrl: effective.customDohUrl,
+            ipStrategy: effective.ipStrategy,
+            bypassProxyOnVpn: effective.bypassProxyOnVpn,
+            proxyRotationEnabled: effective.proxyRotationEnabled,
+            proxyRotationTimeoutSec: effective.proxyRotationTimeoutSec,
+          }),
+          false,
+          true,
+        );
+      } catch (err) {
+        dohProviderDraft = effective.dohProvider ?? 0;
+        customDohUrlDraft = effective.customDohUrl ?? "";
+        throw err;
+      }
+    }, [control, "dohProvider"]);
+  }
+
+  function saveCustomDoh() {
+    if (busy || !effective) return;
+    const validationErr = validateCustomDohUrl(customDohUrlDraft);
+    if (validationErr) {
+      dohValidationError = validationErr;
+      customDohInputEl?.focus();
+      return;
+    }
+    const submittedUrl = customDohUrlDraft.trim();
+    dohValidationError = "";
+    void runAction(async () => {
+      wsPingMs = undefined;
+      applyUpdated(
+        await api.netSetAdvanced({
+          dohProvider: 6,
+          customDohUrl: submittedUrl,
+          ipStrategy: effective.ipStrategy,
+          bypassProxyOnVpn: effective.bypassProxyOnVpn,
+          proxyRotationEnabled: effective.proxyRotationEnabled,
+          proxyRotationTimeoutSec: effective.proxyRotationTimeoutSec,
+        }),
+        false,
+        true,
+      );
+    });
+  }
+
+  function cancelCustomDoh() {
+    dohProviderDraft = effective?.dohProvider ?? 0;
+    customDohUrlDraft = effective?.customDohUrl ?? "";
+    dohDraftActive = false;
+    dohValidationError = "";
+  }
+
+  function updateAdvanced<K extends keyof AdvancedOptions>(control: NetworkControl, key: K, value: AdvancedOptions[K]) {
+    const patch: Partial<AdvancedOptions> = { [key]: value };
     if (!effective) return;
     void runAction(async () => {
       wsPingMs = undefined;
@@ -386,13 +558,13 @@
           proxyRotationTimeoutSec: patch.proxyRotationTimeoutSec ?? effective.proxyRotationTimeoutSec,
         }),
       );
-    });
+    }, [control, key]);
   }
 
-  function toggleAutoDownloadSetting(key: "blockDangerousAutoDownload" | "blockArchiveAutoDownload", value: boolean) {
+  function toggleAutoDownloadSetting(key: "blockDangerousAutoDownload" | "blockArchiveAutoDownload", control: HTMLInputElement) {
     void runAction(async () => {
-      applyUpdated(await api.setSetting(key, value));
-    });
+      applyUpdated(await api.setSetting(key, control.checked));
+    }, [control, key]);
   }
 
   function routeLabel(route: string | undefined): string {
@@ -417,6 +589,10 @@
   const activeProxyEntry = $derived(
     effective?.proxies?.find((p) => p.id === effective.activeProxyId) ?? null,
   );
+  const activeHealth = $derived(
+    !status?.vpnBypassed && proxyHealth?.proxyId === (wsEnabled ? "tg-ws-proxy" : proxyEnabled ? effective?.activeProxyId : "legacy-proxy")
+      ? proxyHealth : null,
+  );
   const connectionMode = $derived<"direct" | "ws" | "proxy" | "mixed">(
     wsEnabled && proxyEnabled
       ? "mixed"
@@ -426,21 +602,30 @@
           ? "proxy"
           : "direct",
   );
-  const hasWsError = $derived(wsEnabled && Boolean(status?.wsStats?.lastError));
+  const hasWsError = $derived(wsEnabled && (activeHealth ? activeHealth.status === "offline" : Boolean(status?.wsStats?.lastError)));
   const wsLiveRoute = $derived(
     wsEnabled && (status?.effectiveRoute === "tg-ws-proxy" || status?.effectiveRoute === "ws"),
   );
   const wsVerified = $derived(
-    wsEnabled && !hasWsError && wsLiveRoute && (status?.wsStats?.activeTunnels ?? 0) > 0,
+    wsEnabled && !hasWsError && wsLiveRoute && (activeHealth?.status === "online" || (status?.wsStats?.activeTunnels ?? 0) > 0),
   );
   const wsPingOk = $derived(typeof wsPingMs === "number" && Number.isFinite(wsPingMs));
   const activeProxyPingMs = $derived(
-    typeof activeProxyEntry?.lastPingMs === "number" && Number.isFinite(activeProxyEntry.lastPingMs)
+    activeHealth ? activeHealth.latencyMs : typeof activeProxyEntry?.lastPingMs === "number" && Number.isFinite(activeProxyEntry.lastPingMs)
       ? activeProxyEntry.lastPingMs
       : null,
   );
-  const proxyActiveRoute = $derived(
+  const proxyConfiguredRoute = $derived(
     !wsEnabled && proxyEnabled && Boolean(activeProxyEntry) && status?.effectiveRoute === "proxy",
+  );
+  const proxyCheckFailed = $derived(
+    proxyConfiguredRoute && (activeHealth?.status === "offline" || (activeProxyEntry?.lastCheckedAt != null && activeProxyPingMs === null)),
+  );
+  const proxyVerified = $derived(
+    proxyConfiguredRoute && activeProxyPingMs !== null,
+  );
+  const proxyUnverified = $derived(
+    proxyConfiguredRoute && !proxyVerified && !proxyCheckFailed,
   );
   const advancedActiveCount = $derived.by(() => {
     if (!effective) return 0;
@@ -460,8 +645,14 @@
     if (status?.vpnBypassed) return "Обход через системный VPN";
     if (wsVerified) return "Встроенный WS-обход активен";
     if (wsEnabled) return "WS-обход включён";
-    if (proxyEnabled && activeProxyEntry) {
+    if (proxyCheckFailed && activeProxyEntry) {
+      return `Прокси не отвечает: ${activeProxyEntry.label || `${activeProxyEntry.host}:${activeProxyEntry.port}`}`;
+    }
+    if (proxyVerified && activeProxyEntry) {
       return `Прокси: ${activeProxyEntry.label || `${activeProxyEntry.host}:${activeProxyEntry.port}`}`;
+    }
+    if (proxyEnabled && activeProxyEntry) {
+      return `Прокси настроен: ${activeProxyEntry.label || `${activeProxyEntry.host}:${activeProxyEntry.port}`}`;
     }
     if (proxyEnabled) return "Прокси включён — выберите сервер";
     return "Обычное подключение";
@@ -473,9 +664,15 @@
     if (wsEnabled && proxyEnabled) return "WS-обход работает в приоритете; выбранный прокси из списка остаётся в резерве.";
     if (wsVerified) return "Есть активный WebSocket-туннель к серверам Telegram.";
     if (wsEnabled && wsPingOk) return `Последний тест WS успешен (${wsPingMs} мс). Активный WS-маршрут сейчас не подтверждён.`;
-    if (wsEnabled) return "WS-обход включён — нажмите «Тест WS» для проверки.";
+    if (wsEnabled) return "WS-обход включён — нажмите «Проверить сейчас» для проверки.";
+    if (proxyCheckFailed && activeProxyEntry) {
+      return `${kindLabel(activeProxyEntry.kind)} (${activeProxyEntry.host}:${activeProxyEntry.port}) · последняя проверка не удалась, нажмите «Проверить сейчас» или выберите другой сервер`;
+    }
+    if (proxyVerified && activeProxyEntry) {
+      return `${kindLabel(activeProxyEntry.kind)} (${activeProxyEntry.host}:${activeProxyEntry.port}) · проверка успешна (${activeProxyPingMs} мс)`;
+    }
     if (proxyEnabled && activeProxyEntry) {
-      const ping = activeProxyPingMs !== null ? ` · последний пинг ${activeProxyPingMs} мс` : " · нажмите «Обновить» для проверки";
+      const ping = activeProxyPingMs !== null ? ` · последний пинг ${activeProxyPingMs} мс` : " · маршрут настроен, доступность не проверена — нажмите «Проверить сейчас»";
       return `${kindLabel(activeProxyEntry.kind)} (${activeProxyEntry.host}:${activeProxyEntry.port})${ping}`;
     }
     if (proxyEnabled) return "Добавьте сервер или импортируйте ссылку vless://, hy2://, tg://proxy ниже.";
@@ -489,6 +686,8 @@
   let modeTileEls = $state<Partial<Record<"direct" | "ws" | "proxy", HTMLButtonElement>>>({});
 
   function onModeKeydown(event: KeyboardEvent, current: "direct" | "ws" | "proxy") {
+    if (busy || !effective || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const idx = MODE_ORDER.indexOf(current);
     let nextIdx = -1;
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
@@ -509,6 +708,21 @@
 
   function chooseMode(target: "direct" | "ws" | "proxy") {
     if (busy || !effective) return;
+    if (target === "proxy") {
+      const hasEnabledProxy = Boolean(effective.proxies?.some((p) => p.enabled));
+      if (!hasEnabledProxy && (effective.tgWsProxyEnabled || !effective.proxyEnabled)) {
+        proxySetupHint = "Добавьте или импортируйте хотя бы один включённый прокси-сервер ниже — текущее подключение сохранено.";
+        if (!showAddForm && !showImport) {
+          showAddForm = true;
+        }
+        void tick().then(() => {
+          if (showAddForm) addHostInputEl?.focus();
+          else if (showImport) importAreaEl?.focus();
+        });
+        return;
+      }
+    }
+    proxySetupHint = "";
     // Pass persisted DC map so switching high-level modes never saves unsaved advanced edits.
     const persistedDcMap = effective.tgWsProxyDcMap ?? "";
     void runAction(async () => {
@@ -547,8 +761,17 @@
 
   function runQuickCheck() {
     if (busy) return;
-    if (wsEnabled) testTgWs();
-    else if (proxyEnabled && (effective?.proxies?.length ?? 0) > 0) pingAllProxies();
+    if (wsEnabled || (proxyEnabled && activeProxyEntry)) {
+      void runAction(async () => {
+        const next = await api.netCheckActiveProxy();
+        if (!netDestroyed) {
+          healthRevision += 1;
+          proxyHealth = next;
+          if (wsEnabled) wsPingMs = next.latencyMs;
+          await refreshStatus();
+        }
+      });
+    }
     else void refreshStatus();
   }
 </script>
@@ -564,28 +787,37 @@
   <!-- 1. Hero Connection Status -->
   <section
     class="net-hero"
-    class:is-ok={wsVerified || proxyActiveRoute}
-    class:is-err={hasWsError}
+    class:is-ok={wsVerified || proxyVerified}
+    class:is-err={hasWsError || proxyCheckFailed}
     aria-label="Статус подключения"
   >
     <div class="net-hero-main">
       <span
         class="net-cat-ico lg"
-        class:tone-emerald={wsVerified || proxyActiveRoute}
-        class:tone-cyan={wsEnabled && !wsVerified && !hasWsError}
-        class:tone-rose={hasWsError}
+        class:tone-emerald={wsVerified || proxyVerified}
+        class:tone-cyan={(wsEnabled && !wsVerified && !hasWsError) || proxyUnverified}
+        class:tone-rose={hasWsError || proxyCheckFailed}
         class:tone-blue={!wsEnabled && !proxyEnabled && !hasWsError}
-        class:tone-amber={proxyEnabled && !proxyActiveRoute && !wsEnabled && !hasWsError}
+        class:tone-amber={proxyEnabled && !proxyConfiguredRoute && !wsEnabled && !hasWsError}
         aria-hidden="true"
       >
-        <Icon name={hasWsError ? "alert-triangle" : wsEnabled ? "wifi" : proxyEnabled ? "server" : "globe"} size={20} />
+        <Icon name={hasWsError || proxyCheckFailed ? "alert-triangle" : wsEnabled ? "wifi" : proxyEnabled ? "server" : "globe"} size={20} />
       </span>
       <div class="net-hero-copy">
         <div class="net-hero-title-row">
           <span class="net-hero-title">{heroTitle}</span>
-          <span class="net-route-pill" class:ok={wsVerified || proxyActiveRoute} class:err={hasWsError}>
+          <span class="net-route-pill" class:ok={wsVerified || proxyVerified} class:err={hasWsError || proxyCheckFailed}>
             {routeLabel(status?.effectiveRoute)}
           </span>
+          {#if proxyConfiguredRoute}
+            {#if proxyVerified}
+              <span class="net-route-pill ok">проверен · {activeProxyPingMs} мс</span>
+            {:else if proxyCheckFailed}
+              <span class="net-route-pill err">не отвечает</span>
+            {:else}
+              <span class="net-route-pill">не проверен</span>
+            {/if}
+          {/if}
           {#if wsPingMs !== undefined}
             <span class="net-route-pill" class:ok={wsPingMs !== null} class:err={wsPingMs === null}>
               {wsPingMs === null ? "нет ответа" : `${wsPingMs} мс`}
@@ -596,6 +828,13 @@
           {/if}
         </div>
         <p class="net-hero-desc">{heroDesc}</p>
+        {#if activeHealth}
+          <p class="net-health-status" role="status" aria-live="polite">
+            Проверено {new Date(activeHealth.checkedAt * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}
+            {#if wsEnabled && activeHealth.latencyMs !== null} · {activeHealth.latencyMs} мс{/if}
+            · автопроверка, пока окно активно
+          </p>
+        {/if}
       </div>
       <button
         type="button"
@@ -608,14 +847,14 @@
         <span class="net-btn-ico" class:spinning={busy} aria-hidden="true">
           <Icon name={busy ? "loading-ring" : "activity"} size={14} />
         </span>
-        <span>{wsEnabled ? "Тест WS" : "Обновить"}</span>
+        <span>{wsEnabled || (proxyEnabled && activeProxyEntry) ? "Проверить сейчас" : "Обновить"}</span>
       </button>
     </div>
 
     {#if hasWsError}
       <div class="net-inline-alert" role="alert">
         <Icon name="alert-triangle" size={14} tone="danger" />
-        <span>WS: {status?.wsStats?.lastError}</span>
+        <span>WS: {activeHealth?.status === "offline" ? "сервер не ответил на последнюю проверку" : status?.wsStats?.lastError}</span>
       </div>
     {/if}
 
@@ -780,6 +1019,8 @@
         type="button"
         class="ghost net-icon-btn"
         aria-expanded={showAddForm}
+        data-search-notes={showAddForm ? undefined : proxySearchNotes}
+        data-search-hint="Откройте «Добавить» и выберите нужный тип прокси."
         use:squish={{ scale: 0.96 }}
         use:glassShine
         onclick={() => (showAddForm = !showAddForm)}
@@ -794,6 +1035,8 @@
         type="button"
         class="ghost net-icon-btn"
         aria-expanded={showImport}
+        data-search-notes={showImport ? undefined : "Список прокси для импорта"}
+        data-search-hint="Кнопка «Импорт» открывает поле списка прокси."
         use:squish={{ scale: 0.96 }}
         use:glassShine
         onclick={() => (showImport = !showImport)}
@@ -827,17 +1070,33 @@
       {/if}
     </div>
 
+    {#if proxySetupHint}
+      <p class="net-sub-err net-pad-row" role="status">{proxySetupHint}</p>
+    {/if}
+
     {#if showAddForm}
-      <div class="net-subform">
+      <div class="net-subform" oninput={() => proxyRevision++} onchange={() => proxyRevision++}>
         <div class="net-row-inline">
           <select
             class="os-select"
             bind:value={newKind}
             aria-label="Тип прокси"
+            data-search-notes={[
+              newKind !== "socks5" && proxyFields.socks5,
+              newKind !== "vless" && proxyFields.vless,
+              newKind !== "hysteria2" && proxyFields.hysteria2,
+              newKind !== "mtproto" && newKind !== "webProxy" && proxyFields.mtproto,
+              newKind !== "vless" && newKind !== "hysteria2" && "Самоподписанный TLS",
+            ].filter(Boolean).join(" ")}
+            data-search-hint="Доступные поля зависят от типа прокси."
             onchange={(e) => {
               const kind = e.currentTarget.value as ProxyKind;
-              if (kind === "vless" || kind === "hysteria2" || kind === "webProxy") newPort = "443";
-              else if (kind === "socks5") newPort = "1080";
+              newPort = kind === "socks5" ? "1080" : "443";
+              newUser = "";
+              newPass = "";
+              newSecret = "";
+              newSni = "";
+              newInsecure = false;
             }}
           >
             <option value="socks5">SOCKS5</option>
@@ -849,7 +1108,7 @@
           <input class="os-input net-flex-input" bind:value={newLabel} placeholder="Название" aria-label="Название прокси" />
         </div>
         <div class="net-row-inline">
-          <input class="os-input net-flex-input" bind:value={newHost} placeholder="Хост" aria-label="Хост прокси" />
+          <input bind:this={addHostInputEl} class="os-input net-flex-input" bind:value={newHost} placeholder="Хост" aria-label="Хост прокси" />
           <input class="os-input net-port" bind:value={newPort} placeholder="Порт" aria-label="Порт прокси" inputmode="numeric" />
         </div>
         {#if newKind === "socks5"}
@@ -860,7 +1119,9 @@
         {:else if newKind === "vless"}
           <input class="os-input" bind:value={newUser} placeholder="UUID" aria-label="UUID VLESS" />
           <div class="net-row-inline">
-            <select class="os-select" bind:value={newTransport} aria-label="Транспорт VLESS">
+            <select class="os-select" bind:value={newTransport} aria-label="Транспорт VLESS"
+              data-search-notes={newTransport === "ws" ? undefined : "Путь WebSocket Заголовок Host для WebSocket"}
+              data-search-hint="Выберите WebSocket в поле транспорта VLESS.">
               <option value="tcp">TCP</option>
               <option value="ws">WebSocket</option>
             </select>
@@ -897,6 +1158,8 @@
         {:else}
           <input
             class="os-input"
+            type="password"
+            autocomplete="off"
             bind:value={newSecret}
             placeholder={newKind === "mtproto" ? "Секрет (dd… или ee…)" : "Секрет (hex или base64)"}
             aria-label="Секрет прокси"
@@ -911,8 +1174,10 @@
     {#if showImport}
       <div class="net-subform">
         <textarea
+          bind:this={importAreaEl}
           class="os-input net-textarea"
           rows="3"
+          aria-label="Список прокси для импорта"
           bind:value={importDraft}
           placeholder="Вставьте vless://, hysteria2://, hy2://, tg://socks, tg://proxy, socks5:// или Base64 список"
         ></textarea>
@@ -930,7 +1195,7 @@
         </p>
       {/if}
       <div class="net-list">
-        {#each effective.proxies as p (p.id)}
+        {#each effective.proxies ?? [] as p (p.id)}
           {@const selected = effective.activeProxyId === p.id}
           {@const active = !wsOverridesPool && effective.proxyEnabled && selected}
           <div class="net-proxy-item" class:active>
@@ -983,6 +1248,8 @@
           type="button"
           class="ghost net-icon-btn"
           aria-expanded={showSubForm}
+          data-search-notes={showSubForm ? undefined : "Название подписки URL подписки Интервал автообновления подписки User-Agent подписки Передавать HWID"}
+          data-search-hint="Нажмите «Подписка», чтобы открыть поля новой подписки."
           use:squish={{ scale: 0.96 }}
           use:glassShine
           onclick={() => (showSubForm = !showSubForm)}
@@ -1019,7 +1286,7 @@
           spellcheck="false"
         />
         <div class="net-row-inline">
-          <input class="os-input net-flex-input" bind:value={subName} placeholder="Название (необяз.)" />
+          <input class="os-input net-flex-input" bind:value={subName} aria-label="Название подписки" placeholder="Название (необяз.)" />
           <select class="os-select" bind:value={subAutoHours} aria-label="Интервал автообновления подписки">
             <option value={0}>Вручную</option>
             <option value={6}>Каждые 6ч</option>
@@ -1143,7 +1410,7 @@
               value={effective?.proxyRotationTimeoutSec ?? 10}
               aria-label="Таймаут авто-ротации"
               disabled={busy || !effective}
-              onchange={(e) => updateAdvanced({ proxyRotationTimeoutSec: Number(e.currentTarget.value) })}
+              onchange={(e) => updateAdvanced(e.currentTarget, "proxyRotationTimeoutSec", Number(e.currentTarget.value))}
             >
               {#each [5, 10, 15, 30, 60] as sec (sec)}
                 <option value={sec}>{sec}с</option>
@@ -1155,7 +1422,7 @@
                 class="sr-only-input"
                 checked={Boolean(effective?.proxyRotationEnabled)}
                 disabled={busy || !effective}
-                onchange={(e) => updateAdvanced({ proxyRotationEnabled: e.currentTarget.checked })}
+                onchange={(e) => updateAdvanced(e.currentTarget, "proxyRotationEnabled", e.currentTarget.checked)}
               />
               <span class="os-switch" class:on={Boolean(effective?.proxyRotationEnabled)} aria-hidden="true"></span>
             </label>
@@ -1176,13 +1443,15 @@
             class="os-select"
             value={effective?.mediaRouteMode ?? "same"}
             aria-label="Маршрут для файлов и медиа"
+            data-search-notes={effective?.mediaRouteMode === "proxy" ? undefined : "Прокси для файлов и медиа"}
+            data-search-hint="Выбор прокси для медиа доступен при отдельном маршруте через прокси."
             disabled={busy || !effective}
             onchange={(e) => {
               const mode = e.currentTarget.value;
               if (mode === "proxy") {
                 const chosen =
-                  effective?.proxies.find((p) => p.id === effective.mediaProxyId && p.enabled)?.id ||
-                  effective?.proxies.find((p) => p.enabled)?.id ||
+                  effective?.proxies?.find((p) => p.id === effective.mediaProxyId && p.enabled)?.id ||
+                  effective?.proxies?.find((p) => p.enabled)?.id ||
                   null;
                 if (!chosen) {
                   mediaProxyHint = "Сначала добавьте прокси в пул выше.";
@@ -1190,11 +1459,11 @@
                   return;
                 }
                 mediaProxyHint = "";
-                setMediaRoute("proxy", chosen);
+                setMediaRoute("proxy", chosen, e.currentTarget, "mediaRouteMode");
                 return;
               }
               mediaProxyHint = "";
-              setMediaRoute(mode, effective?.mediaProxyId ?? null);
+              setMediaRoute(mode, effective?.mediaProxyId ?? null, e.currentTarget, "mediaRouteMode");
             }}
           >
             <option value="same">Как основной трафик</option>
@@ -1212,10 +1481,10 @@
               value={effective.mediaProxyId ?? ""}
               aria-label="Прокси для файлов и медиа"
               disabled={busy}
-              onchange={(e) => setMediaRoute("proxy", e.currentTarget.value || null)}
+              onchange={(e) => setMediaRoute("proxy", e.currentTarget.value || null, e.currentTarget, "mediaProxyId")}
             >
               <option value="">Выберите прокси из пула…</option>
-              {#each effective.proxies as p (p.id)}
+              {#each effective.proxies ?? [] as p (p.id)}
                 <option value={p.id} disabled={!p.enabled}>
                   [{kindLabel(p.kind)}] {p.label || `${p.host}:${p.port}`}{p.enabled ? "" : " (выключен)"}
                 </option>
@@ -1237,10 +1506,12 @@
           <div class="net-row-inline">
             <select
               class="os-select"
-              value={effective?.dohProvider ?? 0}
+              value={dohProviderDraft}
               aria-label="Провайдер DoH"
+              data-search-notes={dohProviderDraft === 6 ? undefined : "Свой DoH URL"}
+              data-search-hint="Поле адреса доступно у провайдера «DoH: Свой URL»."
               disabled={busy || !effective}
-              onchange={(e) => updateAdvanced({ dohProvider: Number(e.currentTarget.value) })}
+              onchange={onDohProviderChange}
             >
               <option value={0}>Системный DNS</option>
               <option value={1}>DoH: Авто (гонка)</option>
@@ -1255,22 +1526,46 @@
               value={effective?.ipStrategy ?? 0}
               aria-label="Стратегия IP"
               disabled={busy || !effective}
-              onchange={(e) => updateAdvanced({ ipStrategy: Number(e.currentTarget.value) })}
+              onchange={(e) => updateAdvanced(e.currentTarget, "ipStrategy", Number(e.currentTarget.value))}
             >
               <option value={0}>IP: Авто (v4 приоритет)</option>
               <option value={1}>Только IPv4</option>
               <option value={2}>Только IPv6</option>
             </select>
           </div>
-          {#if effective?.dohProvider === 6}
-            <input
-              class="os-input"
-              value={effective.customDohUrl}
-              placeholder="https://dns.example.com/dns-query"
-              aria-label="Свой DoH URL"
-              disabled={busy || !effective}
-              onchange={(e) => updateAdvanced({ customDohUrl: e.currentTarget.value })}
-            />
+          {#if dohProviderDraft === 6}
+            <div class="net-row-inline">
+              <input
+                bind:this={customDohInputEl}
+                class="os-input net-flex-input"
+                bind:value={customDohUrlDraft}
+                oninput={() => {
+                  dohDraftActive = true;
+                  dohValidationError = "";
+                }}
+                onkeydown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    saveCustomDoh();
+                  }
+                }}
+                placeholder="https://dns.example.com/dns-query"
+                aria-label="Свой DoH URL"
+                spellcheck="false"
+                disabled={busy || !effective}
+              />
+              <button type="button" class="ghost" onclick={saveCustomDoh} disabled={busy || !effective}>
+                Сохранить
+              </button>
+              {#if (effective?.dohProvider ?? 0) !== 6 || customDohUrlDraft !== (effective?.customDohUrl ?? "")}
+                <button type="button" class="ghost" onclick={cancelCustomDoh} disabled={busy}>
+                  Отмена
+                </button>
+              {/if}
+            </div>
+            {#if dohValidationError}
+              <p class="net-sub-err" role="alert">{dohValidationError}</p>
+            {/if}
           {/if}
         </div>
 
@@ -1287,7 +1582,7 @@
             class="sr-only-input"
             checked={Boolean(effective?.bypassProxyOnVpn)}
             disabled={busy || !effective}
-            onchange={(e) => updateAdvanced({ bypassProxyOnVpn: e.currentTarget.checked })}
+            onchange={(e) => updateAdvanced(e.currentTarget, "bypassProxyOnVpn", e.currentTarget.checked)}
           />
           <span class="os-switch" class:on={Boolean(effective?.bypassProxyOnVpn)} aria-hidden="true"></span>
         </label>
@@ -1313,7 +1608,7 @@
             class="sr-only-input"
             checked={effective?.blockDangerousAutoDownload ?? true}
             disabled={busy || !effective}
-            onchange={(e) => toggleAutoDownloadSetting("blockDangerousAutoDownload", e.currentTarget.checked)}
+            onchange={(e) => toggleAutoDownloadSetting("blockDangerousAutoDownload", e.currentTarget)}
           />
           <span class="os-switch" class:on={effective?.blockDangerousAutoDownload ?? true} aria-hidden="true"></span>
         </label>
@@ -1328,7 +1623,7 @@
               class="sr-only-input"
               checked={Boolean(effective?.blockArchiveAutoDownload)}
               disabled={busy || !effective}
-              onchange={(e) => toggleAutoDownloadSetting("blockArchiveAutoDownload", e.currentTarget.checked)}
+              onchange={(e) => toggleAutoDownloadSetting("blockArchiveAutoDownload", e.currentTarget)}
             />
             <span class="os-switch" class:on={Boolean(effective?.blockArchiveAutoDownload)} aria-hidden="true"></span>
           </label>
@@ -1348,6 +1643,8 @@
             type="button"
             class="ghost"
             aria-expanded={showInspector}
+            data-search-notes={showInspector ? undefined : "Фильтр (http, ws, doh, 200...) Фильтр событий инспектора"}
+            data-search-hint="Для фильтрации событий откройте инспектор сети."
             use:squish={{ scale: 0.96 }}
             onclick={() => {
               showInspector = !showInspector;
@@ -1363,6 +1660,7 @@
             <input
               class="os-input net-flex-input"
               bind:value={logQuery}
+              aria-label="Фильтр событий инспектора"
               placeholder="Фильтр (http, ws, doh, 200...)"
               oninput={(e) => void refreshLogs((e.currentTarget as HTMLInputElement).value)}
             />
@@ -1407,6 +1705,8 @@
 
 <style>
   .net-group {
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -1442,12 +1742,14 @@
 
   .net-hero-main {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 12px;
   }
 
   .net-hero-copy {
-    flex: 1;
+    /* Leave a readable column and let the action wrap below at large text sizes. */
+    flex: 1 1 min(15em, calc(100% - 56px));
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -1468,6 +1770,13 @@
     color: var(--text);
   }
 
+  .net-health-status {
+    margin: 6px 0 0;
+    color: var(--text-secondary, var(--text));
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
   .net-hero-desc {
     margin: 0;
     font-size: calc(12.2px * var(--text-scale, var(--scale, 1)));
@@ -1667,21 +1976,15 @@
     gap: 10px;
   }
 
-  @container settings-stage (max-width: 540px) {
+  @container settings-stage (max-width: 540px) or (max-width: 38em) {
     .net-mode-grid {
       grid-template-columns: 1fr;
-    }
-    .net-hero-main {
-      flex-wrap: wrap;
     }
   }
 
   @media (max-width: 540px) {
     .net-mode-grid {
       grid-template-columns: 1fr;
-    }
-    .net-hero-main {
-      flex-wrap: wrap;
     }
   }
 
@@ -1884,6 +2187,7 @@
   }
 
   .net-head {
+    flex-wrap: wrap;
     cursor: default;
   }
 
@@ -1892,6 +2196,14 @@
     align-items: center;
     cursor: pointer;
     flex: none;
+  }
+
+  .net-head > .net-row-title-wrap {
+    flex: 1 1 min(14em, 100%);
+  }
+  .net-head > .net-row-inline { margin-inline-start: auto; }
+  .net-row-title-wrap .pref-title {
+    overflow-wrap: anywhere;
   }
 
   .net-pad {
@@ -1924,7 +2236,9 @@
   }
 
   .net-row-inline > button {
-    white-space: nowrap;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
     flex-shrink: 0;
   }
 

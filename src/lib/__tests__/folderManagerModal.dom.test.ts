@@ -12,8 +12,8 @@ import folderManagerModalSource from "../FolderManagerModal.svelte?raw";
 import { folderOrderKey } from "../folderOrder";
 import type { Dialog, Folder } from "../ipc";
 import { makeDialog } from "../test-setup/fixtures";
-import { componentCss, declaration, ruleBodies, ruleBody } from "../test-setup/styleCheck";
-import { lastCallOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
+import { componentCss, declaration, ruleBody } from "../test-setup/styleCheck";
+import { deferredInvoke, lastCallOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 4; i += 1) {
@@ -81,6 +81,211 @@ afterEach(() => {
 });
 
 describe("FolderManagerModal", () => {
+  it("opens the folder from its row and keeps deletion inside the editor", async () => {
+    const view = mountModal();
+    expect(view.queryByRole("button", { name: "Удалить папку «Работа»" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Переместить папку «Работа» вниз" })).toBeNull();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    const title = view.getByPlaceholderText("Название папки") as HTMLInputElement;
+    expect(title.value).toBe("Работа");
+    await fireEvent.input(title, { target: { value: "Проекты" } });
+    await fireEvent.click(view.getByRole("button", { name: "Удалить папку «Работа»" }));
+    expect(view.getByText("Чаты и сообщения останутся на месте.")).toBeTruthy();
+    expect(lastCallOf("delete_folder")).toBeUndefined();
+    await fireEvent.submit(view.container.querySelector("form")!);
+    expect(lastCallOf("save_folder")).toBeUndefined();
+    await fireEvent.click(view.getByRole("button", { name: "Отмена" }));
+    expect(title.value).toBe("Проекты");
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Удалить папку «Работа»" }));
+  });
+
+  it("reorders with Alt + arrows, announces the result and preserves focus", async () => {
+    stubCommand("reorder_folders", [makeFolder(3), makeFolder(2)]);
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+    const handle = view.getByRole("button", { name: "Порядок папки «Друзья»" });
+    handle.focus();
+    await fireEvent.keyDown(handle, { key: "ArrowUp", altKey: true, isComposing: true });
+    expect(lastCallOf("reorder_folders")).toBeUndefined();
+    await fireEvent.keyDown(handle, { key: "ArrowUp", altKey: true });
+    await settle();
+    expect(lastCallOf("reorder_folders")?.args[0]).toMatchObject({ order: [3, 2] });
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("Позиция 1 из 2");
+    expect(document.activeElement).toBe(handle);
+    await fireEvent.keyDown(handle, { key: "Escape" });
+    await settle();
+    expect(view.queryByRole("button", { name: "Порядок папки «Друзья»" })).toBeNull();
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Изменить порядок папок" }));
+    expect(view.onclose).not.toHaveBeenCalled();
+  });
+
+  it("keeps a row focused after its move button reaches the first position", async () => {
+    stubCommand("reorder_folders", [makeFolder(3), makeFolder(2)]);
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+    const move = view.getByRole("button", { name: "Переместить папку «Друзья» вверх" });
+    move.focus();
+    await fireEvent.click(move);
+    await settle();
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Порядок папки «Друзья»" }));
+  });
+
+  it("keeps the edit when Escape clears chat search, then restores focus to its trigger", async () => {
+    const view = mountModal();
+    const edit = () => view.getByRole("button", { name: "Изменить папку «Друзья»" });
+    await fireEvent.click(edit());
+    const input = view.getByRole("searchbox") as HTMLInputElement;
+    input.focus();
+    await fireEvent.input(input, { target: { value: "ал" } });
+    await fireEvent.keyDown(input, { key: "Escape", keyCode: 229 });
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe("ал");
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+    await fireEvent.keyDown(input, { key: "Escape" });
+    await settle();
+    expect(document.activeElement).toBe(edit());
+    expect(view.onclose).not.toHaveBeenCalled();
+  });
+
+  it("includes pinned-only peers and lets a single click remove the inclusion and pin", async () => {
+    const initial = makeFolder(2, { title: "Работа", pinnedPeers: [101] });
+    stubCommand("save_folder", [makeFolder(2)]);
+    const view = mountModal({ folders: [initial] });
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    const include = view.getByRole("button", { name: "Включить чат «Алиса»" });
+    expect(include.getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(include);
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await settle();
+    expect(lastCallOf("save_folder")?.args[0]).toMatchObject({ input: { include: [], pinnedPeers: [] } });
+  });
+
+  it("limits mounted avatars while all peers stay searchable and keyboard accessible", async () => {
+    const dialogs = Array.from({ length: 200 }, (_, i) => makeDialog({
+      id: i + 1000, title: i === 199 ? "Алёна    Рябова" : "Любой " + i,
+    }));
+    const view = mountModal({ dialogs });
+    await fireEvent.click(view.getByText("+ Новая папка"));
+    const search = view.getByRole("searchbox");
+    expect(view.container.querySelectorAll(".picker-row").length).toBeLessThan(25);
+    search.focus();
+    await fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Включить чат «Любой 0»" }));
+    await fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Исключить чат «Любой 0»" }));
+    await fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Исключить чат «Любой 1»" }));
+    await fireEvent.input(search, { target: { value: "алена р" } });
+    await fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Включить чат «Алёна Рябова»" }));
+    await fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("rolls back a failed move and keeps keyboard focus while the buttons are disabled", async () => {
+    const pending = deferredInvoke("reorder_folders");
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+    const up = view.getByRole("button", { name: "Переместить папку «Друзья» вверх" });
+    up.focus();
+    await fireEvent.click(up);
+    const focusedWhilePending = document.activeElement === view.getByRole("dialog");
+    pending.reject(new Error("offline"));
+    await settle();
+    expect(view.getByRole("alert")).toBeTruthy();
+    expect(view.container.querySelector(".folder-card")?.textContent).toContain("Работа");
+    expect(localStorage.getItem(folderOrderKey("acc1"))).toBeNull();
+    expect(view.onupdated).not.toHaveBeenCalled();
+    expect(focusedWhilePending).toBe(true);
+    expect(document.activeElement === up).toBe(true);
+  });
+
+  it("does not discard an edit when Escape cancels IME composition", async () => {
+    const view = mountModal();
+    await fireEvent.click(view.getByText("+ Новая папка"));
+    const title = view.getByPlaceholderText("Название папки");
+    await fireEvent.keyDown(title, { key: "Escape", isComposing: true });
+    expect(document.activeElement === title).toBe(true);
+    await fireEvent.keyDown(title, { key: "Escape" });
+    expect(view.queryByPlaceholderText("Название папки")).toBeNull();
+    expect(view.onclose).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus inside the dialog through a delayed rename", async () => {
+    const pending = deferredInvoke("save_folder");
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    const title = view.getByPlaceholderText("Название папки");
+    await fireEvent.input(title, { target: { value: "Проекты" } });
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(view.onclose).not.toHaveBeenCalled();
+    pending.resolve([makeFolder(2, { title: "Проекты" })]);
+    await settle();
+    expect(view.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    expect(view.getByRole("dialog").getAttribute("aria-label")).toBe("Папки чатов");
+  });
+
+  it("keeps delete confirmation on Escape during IPC so a failed request can be retried", async () => {
+    const pending = deferredInvoke("delete_folder");
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    await fireEvent.click(view.getByRole("button", { name: "Удалить папку «Работа»" }));
+    const confirm = view.getByRole("button", { name: "Подтвердить удаление папки «Работа»" });
+    const cancel = view.getByRole("button", { name: "Отмена" });
+    expect(document.activeElement === cancel).toBe(true);
+    confirm.focus();
+    await fireEvent.click(confirm);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    pending.reject(new Error("offline"));
+    await settle();
+    expect(view.getByRole("alert")).toBeTruthy();
+    expect(confirm.isConnected).toBe(true);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(confirm.isConnected).toBe(false);
+    expect(document.activeElement === view.getByRole("button", { name: "Удалить папку «Работа»" })).toBe(true);
+    expect(view.onclose).not.toHaveBeenCalled();
+  });
+
+  it("counts pins and explicit inclusions once and honors exclusions across updates", async () => {
+    const folder = makeFolder(2, { groups: true, include: [101, 102], exclude: [102], pinnedPeers: [101, 103] });
+    const view = mountModal({ folders: [folder] });
+    const count = () => view.container.querySelector(".folder-count")?.textContent?.trim();
+    expect(count()).toBe("2 чата");
+    await view.rerender({ dialogs: sampleDialogs().slice(0, 2) });
+    expect(count()).toBe("1 чат");
+  });
+
+  it.each([false, true])("isolates outstanding reorders across slot changes (return = %s)", async (back) => {
+    const first = deferredInvoke("reorder_folders");
+    const view = mountModal();
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+    const up = () => view.getByRole("button", { name: "Переместить папку «Друзья» вверх" }) as HTMLButtonElement;
+    await fireEvent.click(up());
+    await view.rerender({ slot: "acc2" });
+    await settle();
+    if (back) {
+      await view.rerender({ slot: "acc1" });
+      await settle();
+    }
+    const second = deferredInvoke("reorder_folders");
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+    await fireEvent.click(up());
+    expect(up().disabled).toBe(true);
+    first.resolve([]);
+    await settle();
+    expect(view.onupdated).not.toHaveBeenCalled();
+    const down = view.getByRole("button", { name: "Переместить папку «Друзья» вниз" }) as HTMLButtonElement;
+    expect(down.disabled).toBe(true);
+    second.resolve([]);
+    await settle();
+    expect(view.onupdated).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(folderOrderKey(back ? "acc1" : "acc2"))).toBe("[3,2]");
+  });
+
   it("creates a new folder with emoji, filter chips, and manual include/exclude peers", async () => {
     const createdFolder = makeFolder(4, {
       title: "Проект",
@@ -148,6 +353,23 @@ describe("FolderManagerModal", () => {
     expect(onupdated).toHaveBeenCalledTimes(1);
     expect(onupdated.mock.calls[0][0]).toHaveLength(3);
     expect(document.body.textContent).toContain("Папки чатов");
+  });
+
+  it("keeps Enter in chat search from submitting and locks pending edits until retry", async () => {
+    const pending = deferredInvoke("save_folder");
+    const view = mountModal();
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    const search = view.getByRole("searchbox");
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    search.dispatchEvent(enter);
+    expect(enter.defaultPrevented).toBe(true);
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    expect(search.closest("[inert]")).not.toBeNull();
+    pending.reject(new Error("offline"));
+    await settle();
+    expect(search.closest("[inert]")).toBeNull();
+    expect(view.onupdated).not.toHaveBeenCalled();
   });
 
   it("edits an existing folder and preserves pinnedPeers still included", async () => {
@@ -219,6 +441,7 @@ describe("FolderManagerModal", () => {
     const { getByRole, onupdated } = mountModal();
     await settle();
 
+    await fireEvent.click(getByRole("button", { name: "Изменить папку «Работа»" }));
     await fireEvent.click(getByRole("button", { name: "Удалить папку «Работа»" }));
     await settle();
     expect(lastCallOf("delete_folder")).toBeUndefined();
@@ -244,6 +467,7 @@ describe("FolderManagerModal", () => {
     const { getByRole, onupdated } = mountModal();
     await settle();
 
+    await fireEvent.click(getByRole("button", { name: "Изменить порядок папок" }));
     const moveUpSecond = getByRole("button", { name: "Переместить папку «Друзья» вверх" });
     await fireEvent.click(moveUpSecond);
     await settle();
@@ -257,6 +481,36 @@ describe("FolderManagerModal", () => {
     expect(onupdated).toHaveBeenCalledWith(reordered);
   });
 
+  it("keeps live folder metadata and ignores dismissal until its own write settles", async () => {
+    const pending = deferredInvoke("reorder_folders");
+    const view = mountModal();
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+    await fireEvent.click(view.getByRole("button", { name: "Переместить папку «Друзья» вверх" }));
+    await fireEvent.click(view.container.querySelector(".modal-backdrop")!);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(view.onclose).not.toHaveBeenCalled();
+    expect(view.getByRole("status").textContent).toContain("Сохраняем");
+    const fresh = [makeFolder(2, { title: "Личное" }), makeFolder(3), makeFolder(4)];
+    await view.rerender({ folders: fresh });
+    pending.resolve([makeFolder(3), makeFolder(2)]);
+    await settle();
+    expect(view.onupdated).toHaveBeenCalledWith([fresh[1], fresh[0], fresh[2]]);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(view.onclose).not.toHaveBeenCalled();
+    expect(view.getByRole("button", { name: "Изменить порядок папок" }).getAttribute("aria-pressed")).toBe("false");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(view.onclose).toHaveBeenCalledOnce();
+  });
+
+  it("allows dismissing a manager that is waiting for an earlier sidebar operation", async () => {
+    const view = mountModal({ waitingForWrite: true });
+    await settle();
+    expect((view.getByRole("button", { name: "Изменить папку «Работа»" }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(view.onclose).toHaveBeenCalledOnce();
+  });
+
   it("reorders folders smoothly via mouse pointer drag-and-drop", async () => {
     const reordered = [
       makeFolder(3, { title: "Друзья", emoticon: "💬", contacts: true }),
@@ -264,18 +518,20 @@ describe("FolderManagerModal", () => {
     ];
     stubCommand("reorder_folders", reordered);
 
-    const { onupdated } = mountModal();
+    const view = mountModal();
+    const { onupdated } = view;
     await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
 
     const firstCard = document.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
     expect(firstCard).not.toBeNull();
 
-    await fireEvent.pointerDown(firstCard, { button: 0, clientY: 100 });
-    await fireEvent.pointerMove(window, { clientY: 162 });
+    await fireEvent.pointerDown(firstCard.querySelector(".drag-handle")!, { button: 0, clientY: 100, pointerId: 1, isPrimary: true });
+    await fireEvent.pointerMove(window, { clientY: 162, pointerId: 1 });
     await settle();
     expect(firstCard.classList.contains("dragging")).toBe(true);
 
-    await fireEvent.pointerUp(window, { clientY: 162 });
+    await fireEvent.pointerUp(window, { clientY: 162, pointerId: 1 });
     await settle();
 
     expect(lastCallOf("reorder_folders")?.args[0]).toEqual({
@@ -288,14 +544,16 @@ describe("FolderManagerModal", () => {
   });
 
   it("cancels folder drag cleanly on window blur without saving order", async () => {
-    const { onupdated } = mountModal();
+    const view = mountModal();
+    const { onupdated } = view;
     await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
 
     const firstCard = document.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
     expect(firstCard).not.toBeNull();
 
-    await fireEvent.pointerDown(firstCard, { button: 0, clientY: 100 });
-    await fireEvent.pointerMove(window, { clientY: 162 });
+    await fireEvent.pointerDown(firstCard.querySelector(".drag-handle")!, { button: 0, clientY: 100, pointerId: 1, isPrimary: true });
+    await fireEvent.pointerMove(window, { clientY: 162, pointerId: 1 });
     await settle();
     expect(firstCard.classList.contains("dragging")).toBe(true);
     expect(document.body.style.userSelect).toBe("none");
@@ -312,6 +570,40 @@ describe("FolderManagerModal", () => {
         el.getAttribute("data-folder-id"),
       ),
     ).toEqual(["2", "3"]);
+  });
+
+  it("ignores another pointer and restores the previous text-selection style after drag", async () => {
+    const previousStyle = document.body.style.userSelect;
+    document.body.style.userSelect = "text";
+    try {
+      const view = mountModal();
+      await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
+      const firstCard = view.container.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
+      await fireEvent.pointerDown(firstCard.querySelector(".drag-handle")!, { button: 0, clientY: 100, pointerId: 1, isPrimary: true });
+      await fireEvent.pointerMove(window, { clientY: 162, pointerId: 2 });
+      expect(firstCard.classList.contains("dragging")).toBe(false);
+      await fireEvent.pointerMove(window, { clientY: 162, pointerId: 1 });
+      await fireEvent.pointerUp(window, { clientY: 162, pointerId: 2 });
+      expect(firstCard.classList.contains("dragging")).toBe(true);
+      expect(lastCallOf("reorder_folders")).toBeUndefined();
+      await view.unmount();
+      expect(document.body.style.userSelect).toBe("text");
+    } finally {
+      document.body.style.userSelect = previousStyle;
+    }
+  });
+
+  it("keeps existing text-selection styles when no drag has started", async () => {
+    const previousStyle = document.body.style.userSelect;
+    document.body.style.userSelect = "text";
+    try {
+      const view = mountModal();
+      await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+      await view.unmount();
+      expect(document.body.style.userSelect).toBe("text");
+    } finally {
+      document.body.style.userSelect = previousStyle;
+    }
   });
 
   it("closes on Escape and backdrop click", async () => {
@@ -346,7 +638,7 @@ describe("FolderManagerModal", () => {
     const footCss = ruleBody(css, ".modal-foot");
     expect(declaration(footCss, "flex")).toBe("none");
 
-    const cardCss = ruleBodies(css, ".folder-card").at(-1)!;
+    const cardCss = ruleBody(css, ".folder-card");
     expect(declaration(cardCss, "flex-wrap")).toBe("nowrap");
 
     const actionsCss = ruleBody(css, ".folder-actions");
@@ -368,15 +660,15 @@ describe("FolderManagerModal", () => {
     expect(listEl).not.toBeNull();
     expect(listFoot).not.toBeNull();
     expect(listEl.contains(listFoot)).toBe(false);
-    expect(document.querySelector(".list-toolbar")).toBeNull();
+    expect(document.querySelector(".list-toolbar")).not.toBeNull();
 
+    await fireEvent.click(getByRole("button", { name: "Изменить папку «Работа»" }));
     await fireEvent.click(getByRole("button", { name: "Удалить папку «Работа»" }));
     await settle();
     const confirmBtn = getByRole("button", { name: "Подтвердить удаление папки «Работа»" });
     expect(confirmBtn.classList.contains("danger")).toBe(true);
 
     await fireEvent.click(getByRole("button", { name: "Отмена" }));
-    await fireEvent.click(getByRole("button", { name: "Изменить папку «Работа»" }));
     await settle();
 
     const editorScroll = document.querySelector(".editor-scroll") as HTMLElement;
@@ -399,6 +691,10 @@ describe("FolderManagerModal", () => {
     expect(document.querySelector(".error-banner")).toBeNull();
 
     await fireEvent.keyDown(window, { key: "Escape" });
+    await settle();
+    expect(onclose).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await fireEvent.click(getByRole("button", { name: "Не сохранять" }));
     await settle();
     expect(onclose).not.toHaveBeenCalled();
     expect(document.querySelector(".folder-list")).not.toBeNull();

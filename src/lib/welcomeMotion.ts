@@ -9,11 +9,8 @@
 
 import { stepScalar } from "./liquidGlass/spring";
 
-export const WELCOME_SEEN_KEY = "project_alpha.welcome.seen.v1";
 export const HERO_ICON_SIZE = 116;
 export const DEFAULT_SLOT_SIZE = 26;
-/** Shared duration (ms, at `durationScale = 1`) for the coordinated Login card entrance. */
-export const WELCOME_REVEAL_TOTAL_MS = 1280;
 
 /** Exact single-stroke Bezier path of `icon.svg` (dark, 64×64 viewBox). */
 export const ALPHA_PATH_D =
@@ -23,7 +20,6 @@ export const ALPHA_PATH_D =
 export const ALPHA_LIGHT_PATH_D =
   "M44 21.5c-2 8.6-6.9 23.7-17.2 23.7-6.4 0-10.1-4.5-8.7-11.3 1.5-7.2 6.5-12.1 12-11.2 5.3.8 7.6 6.3 10 12.7 1.9 5.1 4.3 8.3 8.1 6.4";
 
-export type WelcomeRunMode = "full" | "fade" | "skip";
 export type WelcomeGreetingPhase = "hidden" | "greek" | "morph" | "local" | "out";
 
 export type RectBox = {
@@ -361,60 +357,6 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
   const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
   return t * t * (3 - 2 * t);
-}
-
-let memorySeenFallback = false;
-let seenWriteFailed = false;
-
-/** Returns whether the one-time first-launch welcome intro was already finished or skipped. */
-export function hasSeenWelcome(): boolean {
-  try {
-    return localStorage.getItem(WELCOME_SEEN_KEY) === "1" || (seenWriteFailed && memorySeenFallback);
-  } catch {
-    return memorySeenFallback;
-  }
-}
-
-/** Persists completion/skip (never called on mount). Safe when storage is blocked. */
-export function markWelcomeSeen(): void {
-  memorySeenFallback = true;
-  try {
-    localStorage.setItem(WELCOME_SEEN_KEY, "1");
-    seenWriteFailed = false;
-  } catch {
-    seenWriteFailed = true;
-    // Storage unavailable (e.g. QuotaExceededError); memory fallback prevents repeat within this session.
-  }
-}
-
-/** Determines whether the intro should run in full physics mode, eco fade, or instant skip. */
-export function resolveWelcomeMode(): WelcomeRunMode {
-  if (typeof document !== "undefined") {
-    if (document.hidden) return "skip";
-    const ds = document.documentElement.dataset;
-    if (ds.reducedMotion === "true" || ds.bgIdle === "true") return "skip";
-  }
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    try {
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return "skip";
-    } catch {
-      // Ignore matchMedia errors in synthetic environments.
-    }
-  }
-  if (typeof document !== "undefined") {
-    const ds = document.documentElement.dataset;
-    if (ds.eco === "true" || ds.hq === "false") return "fade";
-  }
-  return "full";
-}
-
-/** Reads the validated positive duration scale (`< 1` faster, `> 1` slower) once per tick. */
-export function readAnimDurationScale(): number {
-  if (typeof document === "undefined") return 1;
-  const speed = document.documentElement.dataset.animSpeed;
-  if (speed === "fast") return 0.74;
-  if (speed === "smooth") return 1.3;
-  return 1;
 }
 
 /** Computes safe, exact area-preserving (`sx * sy === 1`) stretch aligned to velocity `(vx, vy)`. */

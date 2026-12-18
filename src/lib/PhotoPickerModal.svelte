@@ -29,6 +29,22 @@
     "Декабрь",
   ] as const;
 
+  // The picker returns canonical paths. Windows settings may use a different
+  // case, separator or dot segments for that same folder.
+  function pathKey(path: string): string {
+    if (/^[A-Za-z]:[\\/]/.test(path)) {
+      const parts: string[] = [];
+      // Keep the drive separate so even repeated ".." stops at its root.
+      for (const part of path.slice(3).split(/[\\/]+/)) {
+        if (!part || part === ".") continue;
+        if (part === "..") parts.pop();
+        else parts.push(part);
+      }
+      return [path.slice(0, 2), ...parts].join("/").toLowerCase();
+    }
+    return path.replace(/\/+$/, "");
+  }
+
   /** Formats a media timestamp for the floating scroll date pill in Russian. */
   export function formatRussianDatePill(modifiedMs: number, nowMs = Date.now()): string {
     if (!Number.isFinite(modifiedMs) || modifiedMs <= 0) return "";
@@ -53,7 +69,9 @@
   import { onMount, tick } from "svelte";
   import { api, formatFileSize, type LocalMediaFolder, type LocalMediaItem } from "./ipc";
   import { saveSettings, settings } from "./settings.svelte";
-  import Icon from "./Icon.svelte";
+  import Icon, { type IconName } from "./Icon.svelte";
+  import { trapFocusInContainer } from "./overlay";
+  import { mediaKeyBlocked } from "./mediaOverlay";
   import { floatingWindow } from "./floatingWindow";
   import { overscroll, squish } from "./liquidGlass";
 
@@ -68,10 +86,10 @@
   } = $props();
 
   type MediaFilter = "all" | "images" | "videos";
-  const FILTER_OPTIONS: readonly { id: MediaFilter; label: string }[] = [
-    { id: "all", label: "Все" },
-    { id: "images", label: "Фото" },
-    { id: "videos", label: "Видео" },
+  const FILTER_OPTIONS: readonly { id: MediaFilter; label: string; icon: IconName }[] = [
+    { id: "all", label: "Все", icon: "camera" },
+    { id: "images", label: "Фото", icon: "image" },
+    { id: "videos", label: "Видео", icon: "video" },
   ];
 
   const MAX_THUMB_CONCURRENCY = 2;
@@ -248,8 +266,10 @@
     }
 
     const byPath = new Map(currentItems.map((item) => [item.path, item]));
+    const generation = thumbGen;
     observer = new IntersectionObserver(
       (entries) => {
+        if (unmounted || generation !== thumbGen) return;
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           const path = (entry.target as HTMLElement).dataset.thumbPath;
@@ -332,6 +352,10 @@
 
   async function reloadFolders(preferPath?: string) {
     const fGen = ++folderGen;
+    // Retire the previous folder immediately, before the new list resolves.
+    loadGen += 1;
+    disconnectObserver();
+    clearThumbs();
     loading = true;
     errorMsg = "";
     try {
@@ -340,7 +364,8 @@
       folders = nextFolders;
 
       if (preferPath) {
-        const matched = nextFolders.find((f) => f.path === preferPath);
+        const key = pathKey(preferPath);
+        const matched = nextFolders.find((f) => pathKey(f.path) === key);
         if (matched) activeFolderId = matched.id;
       } else if (activeFolderId !== "all" && !nextFolders.some((f) => f.id === activeFolderId)) {
         activeFolderId = "all";
@@ -374,7 +399,8 @@
     event?.preventDefault();
     const trimmed = customFolderDraft.trim();
     if (!trimmed) return;
-    const duplicate = settings.photoPickerCustomFolders.some((p) => p.trim() === trimmed);
+    const key = pathKey(trimmed);
+    const duplicate = settings.photoPickerCustomFolders.some((p) => pathKey(p) === key);
     if (!duplicate) {
       settings.photoPickerCustomFolders = [...settings.photoPickerCustomFolders, trimmed];
       saveSettings();
@@ -386,11 +412,22 @@
 
   async function removeCustomFolder(folderPath: string) {
     const active = folders.find((f) => f.id === activeFolderId);
+    const key = pathKey(folderPath);
     settings.photoPickerCustomFolders = settings.photoPickerCustomFolders.filter(
-      (p) => p.trim() !== folderPath.trim(),
+      (p) => pathKey(p) !== key,
     );
+    // The scanner reads one directory level. Remove only that folder's files
+    // and invalidate any confirmation that is still reading those bytes.
+    const kept = selectedPaths.filter((path) => {
+      const file = pathKey(path);
+      return file.slice(0, file.lastIndexOf("/")) !== key;
+    });
+    if (kept.length !== selectedPaths.length) {
+      selectedPaths = kept;
+      submitError = "";
+    }
     saveSettings();
-    if (active && active.path === folderPath) {
+    if (active && pathKey(active.path) === key) {
       activeFolderId = "all";
     }
     await reloadFolders();
@@ -421,6 +458,10 @@
   }
 
   async function submitSelection() {
+    // Every change replaces selectedPaths. Even a clear followed by the same
+    // selection must invalidate bytes read for the previous confirmation.
+    const selection = selectedPaths;
+    const current = () => !unmounted && selectedPaths === selection;
     const targets = [...selectedItems];
     if (targets.length === 0 || submitting) return;
     const estimatedBytes = targets.reduce((sum, item) => sum + Math.max(0, item.size || 0), 0);
@@ -437,12 +478,12 @@
       let hasFailed = false;
       let failed: unknown = undefined;
       const worker = async () => {
-        while (!unmounted && !hasFailed && cursor < targets.length) {
+        while (current() && !hasFailed && cursor < targets.length) {
           const idx = cursor++;
           const item = targets[idx];
           try {
             const buf = await api.readLocalMediaBytes(item.path);
-            if (unmounted || hasFailed) return;
+            if (!current() || hasFailed) return;
             totalBytes += buf.byteLength;
             if (totalBytes > MAX_SUBMIT_BATCH_BYTES) {
               hasFailed = true;
@@ -464,11 +505,11 @@
       };
       const workerCount = Math.min(MAX_SUBMIT_CONCURRENCY, targets.length);
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
-      if (unmounted) return;
+      if (!current()) return;
       if (hasFailed) throw failed ?? new Error("Не удалось прочитать выбранные файлы");
       onpick(files);
     } catch (err) {
-      if (unmounted) return;
+      if (!current()) return;
       submitError = err instanceof Error ? err.message : "Не удалось прочитать выбранные файлы";
     } finally {
       if (!unmounted) submitting = false;
@@ -533,39 +574,14 @@
     }
   }
 
-  function trapTab(event: KeyboardEvent) {
-    if (!box) return;
-    const focusables = [
-      ...box.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (focusables.length === 0) {
-      event.preventDefault();
-      box.focus();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement;
-    const outside = active === box || !box.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
-
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if ((event.key !== "Escape" && event.key !== "Tab") || mediaKeyBlocked(event, box)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
       onclose();
     } else if (event.key === "Tab") {
-      trapTab(event);
+      trapFocusInContainer(event, box);
     }
   }
 
@@ -584,7 +600,8 @@
       disconnectObserver();
       clearThumbs();
       knownItems.clear();
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) invoker.focus();
     };
   });
 </script>
@@ -618,7 +635,7 @@
               class:active={mediaFilter === opt.id}
               onclick={() => setFilter(opt.id)}
               use:squish={{ dragPull: true, scale: 0.94 }}
-            >{opt.label}</button>
+            ><Icon name={opt.icon} size={14} />{opt.label}</button>
           {/each}
         </div>
         <button
@@ -952,6 +969,10 @@
   }
 
   .pp-seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     border: none;
     border-radius: 8px;
     background: transparent;

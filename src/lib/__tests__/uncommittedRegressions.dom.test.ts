@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { api, type Folder, type PeerStoryGroup } from "../ipc";
+import { activateAccount, api, type Folder, type PeerStoryGroup } from "../ipc";
 import {
   _resetPasscodeBackendCacheForTest,
   syncPasscodeWithBackend,
@@ -19,12 +19,15 @@ import {
   _flushSettingsSecretsForTest,
   _resetSettingsSecretsForTest,
   hydrateSettingsSecretsFromVault,
+  editGroqKey,
+  groqKeyVaultState,
+  retryGroqKeyVaultSave,
   saveSettings,
   settings,
 } from "../settings.svelte";
 import { overlayAboveDrawerOpen } from "../overlay";
 import { FOLDER_ICON_PRESETS, folderIcon } from "../folderIcons";
-import { hasSeenWelcome, markWelcomeSeen } from "../welcomeMotion";
+import { hasSeenWelcome, markWelcomeSeen } from "../welcome";
 import { applyTheme, savedTheme } from "../theme";
 import { makeSettings } from "../test-setup/fixtures";
 import ThemeGlyph from "../ThemeGlyph.svelte";
@@ -141,6 +144,51 @@ describe("uncommitted audit regression & coverage suite", () => {
     expect(st.corrupt).toBe(true);
   });
 
+  it("preserves an explicit edit made during the initial vault read", async () => {
+    setTauriRuntime(true);
+    let resolve!: (value: string) => void;
+    const pending = new Promise<string>((done) => { resolve = done; });
+    const read = vi.spyOn(api, "secretGet").mockReturnValue(pending);
+    const set = vi.spyOn(api, "secretSet").mockResolvedValue(undefined);
+    const hydration = hydrateSettingsSecretsFromVault();
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    editGroqKey("fixture-new");
+    resolve("fixture-stale");
+    await hydration;
+    await _flushSettingsSecretsForTest();
+    expect(settings.groqApiKey).toBe("fixture-new");
+    expect(set).toHaveBeenCalledExactlyOnceWith("groq_api_key", "fixture-new");
+    expect(localStorage.getItem("project_alpha.settings")).not.toContain("fixture-");
+  });
+
+  it("keeps the existing legacy record until migration succeeds", async () => {
+    setTauriRuntime(true);
+    settings.groqApiKey = "fixture-legacy";
+    const original = JSON.stringify({ groqApiKey: settings.groqApiKey });
+    localStorage.setItem("project_alpha.settings", original);
+    vi.spyOn(api, "secretGet").mockResolvedValue(null);
+    const set = vi.spyOn(api, "secretSet").mockRejectedValueOnce(new Error("vault unavailable")).mockResolvedValue(undefined);
+    await hydrateSettingsSecretsFromVault();
+    saveSettings();
+    expect(localStorage.getItem("project_alpha.settings")).toBe(original);
+    await hydrateSettingsSecretsFromVault();
+    expect(set).toHaveBeenCalledWith("groq_api_key", "fixture-legacy");
+    expect(localStorage.getItem("project_alpha.settings")).not.toContain("fixture-legacy");
+  });
+
+  it("prefers an existing vault value even if a preference is saved during startup", async () => {
+    setTauriRuntime(true);
+    settings.groqApiKey = "fixture-old";
+    localStorage.setItem("project_alpha.settings", JSON.stringify({ groqApiKey: settings.groqApiKey }));
+    const set = vi.spyOn(api, "secretSet").mockResolvedValue(undefined);
+    vi.spyOn(api, "secretGet").mockResolvedValue("fixture-current");
+    saveSettings();
+    await hydrateSettingsSecretsFromVault();
+    expect(set).not.toHaveBeenCalled();
+    expect(settings.groqApiKey).toBe("fixture-current");
+    expect(localStorage.getItem("project_alpha.settings")).not.toContain("fixture-");
+  });
+
   it("settings: pre-hydration saveSettings never wipes groq_api_key from DPAPI vault", async () => {
     setTauriRuntime(true);
     settings.groqApiKey = "";
@@ -183,6 +231,19 @@ describe("uncommitted audit regression & coverage suite", () => {
     await _flushSettingsSecretsForTest();
     expect(setSpy).toHaveBeenCalledTimes(2);
     expect(setSpy).toHaveBeenLastCalledWith("groq_api_key", "gsk_retry_ok");
+
+    // Explicit editGroqKey surfaces vault failure in groqKeyVaultState and supports explicit retry.
+    setSpy.mockRejectedValueOnce(new Error("dpapi locked"));
+    expect(await editGroqKey("gsk_explicit_new")).toBe(false);
+    expect(groqKeyVaultState.error).toContain("dpapi locked");
+    expect(await retryGroqKeyVaultSave()).toBe(true);
+    expect(groqKeyVaultState.error).toBeNull();
+
+    delSpy.mockRejectedValueOnce(new Error("dpapi busy"));
+    expect(await editGroqKey("")).toBe(false);
+    expect(groqKeyVaultState.error).toContain("dpapi busy");
+    expect(await retryGroqKeyVaultSave()).toBe(true);
+    expect(groqKeyVaultState.error).toBeNull();
   });
 
   it("p2pCrypto: back-to-back slot wipes both delete from vault, stale hydration does not resurrect keys, and read error still deletes", async () => {
@@ -573,6 +634,7 @@ describe("uncommitted audit regression & coverage suite", () => {
   });
 
   it("PillStack: respects showPillStack, displays ghost & cache pills, and skips polling in eco mode", async () => {
+    activateAccount("1");
     const cacheSpy = vi.spyOn(api, "cacheSize").mockResolvedValue(2048);
     settings.showPillStack = true;
     const priv = makeSettings({ ghostRead: true });
@@ -595,7 +657,55 @@ describe("uncommitted audit regression & coverage suite", () => {
     settings.showPillStack = false;
     const hiddenView = render(PillStack, { props: { privacy: priv, slot: "1" } });
     expect(hiddenView.container.querySelector(".pill-stack")).toBeNull();
+    expect(cacheSpy).not.toHaveBeenCalled();
     settings.showPillStack = true;
+  });
+
+  it("PillStack: serializes scans across visibility and account changes and stops on unmount", async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const show = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const pending: ((bytes: number) => void)[] = [];
+    const scan = vi.spyOn(api, "cacheSize").mockImplementation(() => new Promise<number>(resolve => pending.push(resolve)));
+    const enabled = settings.showPillStack;
+    try {
+      activateAccount("1");
+      settings.showPillStack = true;
+      const first = render(PillStack, { props: { slot: "1" } });
+      for (let i = 0; i < 5; i++) { show("hidden"); show("visible"); }
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(scan).toHaveBeenCalledTimes(1);
+      activateAccount("2");
+      await first.unmount();
+      const view = render(PillStack, { props: { slot: "2" } });
+      expect(scan).toHaveBeenCalledTimes(1);
+      pending[0](1024);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(view.queryByText(/Кэш:/i)).toBeNull();
+      expect(scan).toHaveBeenCalledTimes(2);
+      pending[1](2048);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(view.getByText("Кэш: 2 КБ")).toBeTruthy();
+      show("hidden");
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(scan).toHaveBeenCalledTimes(2);
+      show("visible");
+      expect(scan).toHaveBeenCalledTimes(3);
+      activateAccount("3");
+      await view.rerender({ slot: "3" });
+      expect(view.queryByText(/Кэш:/i)).toBeNull();
+      await view.unmount();
+      pending[2](4096);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(scan).toHaveBeenCalledTimes(3);
+    } finally {
+      settings.showPillStack = enabled;
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("welcomeMotion & theme: keep in-memory fallback when localStorage.setItem throws QuotaExceededError", () => {

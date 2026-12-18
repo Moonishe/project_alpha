@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import packed from "../assets/adguard_url_tracking.txt?rules";
 // Read the SOURCE asset directly: a `?raw` import is already stripped by the
 // build plugin under vitest, so only the raw file can prove byte-identity.
 const bundled = readFileSync(
@@ -69,6 +70,8 @@ describe("stripFilterComments", () => {
     expect(split(stripped).every((line) => line.trim() !== "")).toBe(true);
     const comments = split(stripped).filter((line) => line.trim().startsWith("!"));
     expect(comments).toHaveLength(1);
+    expect(packed.text()).toBe(stripped);
+    expect(packed.header).toBe(comments[0]);
     expect(comments[0]).toMatch(/^!\s*TimeUpdated:/);
     // Byte-for-byte: the header is unchanged and rules join with "\n".
     expect(stripped).toBe(`${comments[0]}\n${rules.join("\n")}`);

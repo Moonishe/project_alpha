@@ -19,4 +19,11 @@ describe("recent chat visits", () => {
     const chats = [{ id: 7 }, { id: 3 }, { id: 8 }, { id: 2 }];
     expect(prioritizeRecentChats(chats, [8, 99, 8, 2]).map((chat) => chat.id)).toEqual([8, 2, 7, 3]);
   });
+
+  it("limits the page without losing late visits or updates to early rows", () => {
+    const chats = [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 1, updated: true }];
+    expect(prioritizeRecentChats(chats, [99, 4, 4], 3)).toEqual([chats[3], chats[4], chats[1]]);
+    expect(prioritizeRecentChats(chats, [4, 3, 2], 2)).toEqual([chats[3], chats[2]]);
+    expect(prioritizeRecentChats(chats, [], 2)).toEqual(chats.slice(0, 2));
+  });
 });

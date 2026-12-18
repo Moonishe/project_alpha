@@ -7,6 +7,33 @@ import { activateAccount } from "../ipc";
 import SignedGiftModal from "../SignedGiftModal.svelte";
 import { callsOf, stubCommand } from "../test-setup/tauri";
 
+it("invalidates the quote if a different account was activated and switched back", async () => {
+  const slot = "signed-gift-switch";
+  activateAccount(slot);
+  stubCommand("quote_signed_gift", { token: "quote", slug: "ExampleGift-25", stars: "750", expiresInSeconds: 30 });
+  const view = render(SignedGiftModal, { slot, recipientId: 123, recipientName: "Ира", onclose: vi.fn() });
+  await fireEvent.input(view.getByLabelText("Ссылка на подарок"), { target: { value: "https://t.me/nft/ExampleGift-25" } });
+  await fireEvent.click(view.getByRole("button", { name: "Узнать цену" }));
+  const pay = await view.findByRole("button", { name: "Подтвердить оплату 750 ★" });
+  activateAccount("other-account");
+  activateAccount(slot);
+  await fireEvent.click(pay);
+  expect(callsOf("confirm_signed_gift")).toHaveLength(0);
+  expect(view.queryByRole("button", { name: /Подтвердить оплату/ })).toBeNull();
+  expect(view.getByRole("alert").textContent).toContain("Аккаунт");
+});
+
+it("clears the draft for a different recipient", async () => {
+  const slot = "signed-gift-recipient";
+  activateAccount(slot);
+  const view = render(SignedGiftModal, { slot, recipientId: 123, recipientName: "Ира", onclose: vi.fn() });
+  await fireEvent.input(view.getByLabelText("Ссылка на подарок"), { target: { value: "https://t.me/nft/ExampleGift-25" } });
+  await fireEvent.input(view.getByLabelText("Комментарий к подарку"), { target: { value: "Для Иры" } });
+  await view.rerender({ recipientId: 124, recipientName: "Даша" });
+  expect((view.getByLabelText("Ссылка на подарок") as HTMLInputElement).value).toBe("");
+  expect((view.getByLabelText("Комментарий к подарку") as HTMLTextAreaElement).value).toBe("");
+});
+
 it("only requests a price until the buyer explicitly confirms the displayed Stars amount", async () => {
   const slot = "signed-gift-test";
   const recipientId = 123;

@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { contrastRatio } from "../test-setup/styleCheck";
+import { componentCss, contrastRatio, ruleBody } from "../test-setup/styleCheck";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const SRC_DIR = join(ROOT, "src");
@@ -26,6 +26,13 @@ describe("Visual hygiene invariants (Sprints 1-4)", () => {
   it("forbids undefined CSS custom properties without fallback across all Svelte components", () => {
     const appCss = readFileSync(join(SRC_DIR, "app.css"), "utf8");
     const defined = new Set([...appCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map((m) => m[1]));
+    // Chat's message CSS styles descendants of MessageBubble, so layout vars
+    // declared on its .msg-bubble-col wrapper inherit across the component split.
+    const bubbleSource = readFileSync(join(SRC_DIR, "views/chat/MessageBubble.svelte"), "utf8");
+    const bubbleVars = new Set(
+      [...ruleBody(componentCss(bubbleSource), ".msg-bubble-col").matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)]
+        .map((m) => m[1]),
+    );
     const broken: string[] = [];
 
     for (const file of walkSvelte(SRC_DIR)) {
@@ -37,6 +44,7 @@ describe("Visual hygiene invariants (Sprints 1-4)", () => {
       for (const m of css.matchAll(/var\((--[a-zA-Z0-9_-]+)\s*\)/g)) {
         const name = m[1];
         if (defined.has(name)) continue;
+        if (rel === "src/views/Chat.svelte" && bubbleVars.has(name)) continue;
         // Allow component-local variables bound via style:--foo= or --foo: inside the same file.
         const localRe = new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:=]`);
         if (localRe.test(txt)) continue;

@@ -146,11 +146,20 @@ export function savedTheme(): Theme {
 }
 
 let themeSwitchRevision = 0;
+let themeSwitchFrame: number | null = null;
+
+function cancelThemeSwitchFrame(): void {
+  if (themeSwitchFrame === null) return;
+  if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(themeSwitchFrame);
+  themeSwitchFrame = null;
+}
 
 function finishThemeSwitch(root: HTMLElement): void {
   const revision = ++themeSwitchRevision;
+  cancelThemeSwitchFrame();
   const clear = () => {
     if (revision === themeSwitchRevision) {
+      themeSwitchFrame = null;
       delete root.dataset.themeSwitch;
     }
   };
@@ -160,9 +169,9 @@ function finishThemeSwitch(root: HTMLElement): void {
       clear();
       return;
     }
-    requestAnimationFrame(() => {
+    themeSwitchFrame = requestAnimationFrame(() => {
       if (revision !== themeSwitchRevision) return;
-      requestAnimationFrame(clear);
+      themeSwitchFrame = requestAnimationFrame(clear);
     });
   });
 }

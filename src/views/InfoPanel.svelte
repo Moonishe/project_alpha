@@ -1,16 +1,17 @@
 <script lang="ts">
+  import InfoPanel from "./InfoPanel.svelte";
   import { tick, untrack } from "svelte";
-  import { cleanUrlForOpen } from "../lib/urlCleaner";
+  import { getUrlCleanerForOpen } from "../lib/urlCleanerLazy";
   import {
     accountJobIsCurrent,
     acquireMessageFileUrl,
     api,
-    avatarUrl,
     deletedMediaUrl,
     describeError,
     formatDay,
     formatCount,
     formatFileSize,
+    formatTime,
     messageImageUrl,
     presenceText,
     startAccountJob,
@@ -24,28 +25,44 @@
   } from "../lib/ipc";
   import type { ScamRegistryMatch, TelegramPeerWarnings } from "../lib/generated-types";
   import {
-    assessWebLink,
+    assessLinkForOpen,
     describeLinkReasons,
     extractUrlsFromTextAndEntities,
     openCheckedLink,
     type LinkDecision,
     type LinkOpenRequest,
   } from "../lib/linkGuard";
+  import { INFO_MIN_W, INFO_MAX_W } from "../lib/paneLayout";
   import { settings } from "../lib/settings.svelte";
   import { showToast } from "../lib/notify.svelte";
   import { formatMaskedPhone } from "../lib/phoneMask";
   import { resolvePhoneRegion } from "../lib/phoneRegion";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
+  import { allowedLinkHref } from "../lib/richText";
   import { fallbackPeerTint } from "../lib/peerTint";
   import { getLookerHistory, formatLookerStatus } from "../lib/theLooker.svelte";
   import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
+  import ProfileMusic from "../lib/ProfileMusic.svelte";
+  import ProfileGifts from "../lib/ProfileGifts.svelte";
+  import ProfileActivity from "../lib/ProfileActivity.svelte";
+  import ProfileNavigation from "../lib/ProfileNavigation.svelte";
+  import { isUiMotionAllowed } from "../lib/uiMotion";
+  import { profileBackdropTransition, profileSheetTransition, startSheetIntro, startSheetOutro, watchSheetMotion } from "./profileMotion";
+  import SharedAudio from "../lib/SharedAudio.svelte";
+  import ProfileCommonGroups from "../lib/ProfileCommonGroups.svelte";
+  import { screenMask } from "../lib/streamer";
+  import { stopVideo } from "../lib/mediaOverlay";
+  import { stopChatPlayback } from "../lib/chatPlayback";
+  import { pageVisible } from "../lib/viewport.svelte";
+
   import ClientBadges from "../lib/ClientBadges.svelte";
+  import { lazyComponent } from "../lib/lazy.svelte";
   import Icon, { type IconName } from "../lib/Icon.svelte";
   import Progress from "../lib/Progress.svelte";
   import MessageImage from "../lib/MessageImage.svelte";
-  import { createPillSpring, squish } from "../lib/liquidGlass";
-  import { overlayAboveDrawerOpen, trapFocusInContainer } from "../lib/overlay";
+  import { squish } from "../lib/liquidGlass";
+  import { notifyOverlayMutationSubscribers, overlayAboveDrawerOpen, trapFocusInContainer } from "../lib/overlay";
   import {
     portalToOverlays,
     viewerBackdropTransition,
@@ -53,40 +70,247 @@
     viewerMediaTransition,
   } from "../lib/portal";
   import { pluginEngine } from "../lib/plugins/engine.svelte";
+  import { isChatFilterExcluded } from "../lib/adBlock";
   import type { ProfileRenderRow } from "../lib/plugins/types";
-  import RestrictionsPanel from "../lib/RestrictionsPanel.svelte";
-  import WelcomeTemplatesPanel from "../lib/WelcomeTemplatesPanel.svelte";
-  import SignedGiftModal from "../lib/SignedGiftModal.svelte";
+  import type WelcomeTemplatesPanelComponent from "../lib/WelcomeTemplatesPanel.svelte";
   import QrProfileModal from "../lib/QrProfileModal.svelte";
+  import { hasProfileQr, type GiftQr } from "../lib/giftQr";
+
+  const ProfilePhotoViewerLazy = lazyComponent(() => import("../lib/ProfilePhotoViewer.svelte"));
+  const RestrictionsPanelLazy = lazyComponent(() => import("../lib/RestrictionsPanel.svelte"));
+  const WelcomeTemplatesPanelLazy = lazyComponent(() => import("../lib/WelcomeTemplatesPanel.svelte"));
+  const SignedGiftModalLazy = lazyComponent(() => import("../lib/SignedGiftModal.svelte"));
+  import { filterSharedContent, type QuoteAuthor, type SharedPrivacy } from "../lib/sharedMediaPrivacy";
   import { blockedPeersFor, blockedPeersReady, refreshBlockedPeers, setPeerBlocked } from "../lib/moderation.svelte";
 
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
   const AVATAR_TINTS = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7", "#ee7aae", "#6ec9cb"];
-  let qrModalOpen = $state(false);
+  let profileQr = $state.raw<GiftQr | "plain" | null>(null);
+  let giftsPanel = $state<ReturnType<typeof ProfileGifts>>();
+  let welcomePanel = $state<ReturnType<typeof WelcomeTemplatesPanelComponent>>();
+
+  $effect(() => {
+    if (signedGiftOpen && accountSlot && info?.id === peerId && info.kind === "user") {
+      void SignedGiftModalLazy.load();
+    }
+  });
+  $effect(() => {
+    if (avatarViewerOpen && displayed?.photoId) {
+      void ProfilePhotoViewerLazy.load();
+    }
+  });
+
+  $effect(() => {
+    if (info?.technical?.peerType === "channel" && info.technical.flags.some((flag) => flag === "creator" || flag === "restrictMembers")) {
+      void RestrictionsPanelLazy.load();
+    }
+  });
+  $effect(() => {
+    if (isGroupLike && info?.technical?.flags.includes("manageWelcomeMessages")) {
+      void WelcomeTemplatesPanelLazy.load();
+    }
+  });
+
+  type BioSegment = { kind: "text"; text: string } | { kind: "link"; label: string; href: string };
+
+  const BIO_LINK_RE =
+    /(?<=(?:^|\s)[(\[{"']*)(?:[Hh][Tt][Tt][Pp][Ss]?:\/\/|[Tt]\.[Mm][Ee]\/|[Ww]{3}\.)[^\s<>"']+|(?<=(?:^|\s)[(\[{"']*)(@[a-zA-Z0-9_]{3,32})\b/gu;
+
+  function trimBioToken(raw: string): { core: string; trailing: string } {
+    let end = raw.length;
+    let opens = 0;
+    let closes = 0;
+    let openBr = 0;
+    let closeBr = 0;
+    let openBrace = 0;
+    let closeBrace = 0;
+    for (let i = 0; i < end; i++) {
+      const ch = raw.charCodeAt(i);
+      if (ch === 40) opens += 1;
+      else if (ch === 41) closes += 1;
+      else if (ch === 91) openBr += 1;
+      else if (ch === 93) closeBr += 1;
+      else if (ch === 123) openBrace += 1;
+      else if (ch === 125) closeBrace += 1;
+    }
+    while (end > 0) {
+      const ch = raw.charCodeAt(end - 1);
+      if (ch === 46 || ch === 44 || ch === 59 || ch === 58 || ch === 33 || ch === 63) {
+        end -= 1;
+        continue;
+      }
+      if (ch === 41 && closes > opens) {
+        closes -= 1;
+        end -= 1;
+        continue;
+      }
+      if (ch === 93 && closeBr > openBr) {
+        closeBr -= 1;
+        end -= 1;
+        continue;
+      }
+      if (ch === 125 && closeBrace > openBrace) {
+        closeBrace -= 1;
+        end -= 1;
+        continue;
+      }
+      break;
+    }
+    return { core: raw.slice(0, end), trailing: raw.slice(end) };
+  }
+
+  function parseBioSegments(raw: string): BioSegment[] {
+    const clean = stripZalgo(raw);
+    if (!clean) return [];
+    const out: BioSegment[] = [];
+    let cursor = 0;
+    BIO_LINK_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = BIO_LINK_RE.exec(clean)) !== null) {
+      const mention = match[1];
+      const fullMatch = match[0];
+      const tokenStart = mention ? match.index + (fullMatch.length - mention.length) : match.index;
+      if (tokenStart > cursor) {
+        out.push({ kind: "text", text: clean.slice(cursor, tokenStart) });
+      }
+      if (mention) {
+        const href = allowedLinkHref(`https://t.me/${mention.slice(1)}`);
+        if (href) {
+          out.push({ kind: "link", label: mention, href });
+        } else {
+          out.push({ kind: "text", text: mention });
+        }
+        cursor = tokenStart + mention.length;
+      } else {
+        const { core, trailing } = trimBioToken(fullMatch);
+        const href = core ? allowedLinkHref(core) : null;
+        if (href) {
+          out.push({ kind: "link", label: core, href });
+          if (trailing) out.push({ kind: "text", text: trailing });
+        } else {
+          out.push({ kind: "text", text: fullMatch });
+        }
+        cursor = match.index + fullMatch.length;
+      }
+    }
+    if (cursor < clean.length) {
+      out.push({ kind: "text", text: clean.slice(cursor) });
+    }
+    return out;
+  }
 
   let {
     peerId,
+    summary,
     slot,
+    privacy,
     profile = false,
     docked = false,
+    horizontal = false,
+    panelWidth,
     now = Math.floor(Date.now() / 1000),
     onclose,
+    ontogglehorizontal,
+    onresizewidth,
     onmuted,
     onopenchat,
+    onopensender,
+    onback,
+    onpeermuted,
   }: {
     peerId: number;
+    /** The active dialog can render immediately while peerInfo loads. */
+    summary?: Pick<PeerInfo, "id" | "kind" | "title" | "photoId">;
     /** Account captured by Main when this panel was mounted. */
     slot: string;
+    /** Main passes null while the first privacy snapshot is pending. */
+    privacy?: SharedPrivacy | null;
     /** Show the own account as a profile rather than as "Saved Messages". */
     profile?: boolean;
     /** A fixed column beside the chat (wide windows) instead of an overlay. */
     docked?: boolean;
+    /** Wide horizontal 2-column layout mode. */
+    horizontal?: boolean;
+    /** User-chosen panel width in pixels (used for overlay sizing). */
+    panelWidth?: number;
     /** Main's ticking clock, so "last seen" does not freeze while open. */
     now?: number;
     onclose: () => void;
+    ontogglehorizontal?: () => void;
+    onresizewidth?: (nextWidth: number) => void;
     /** Notifications for the chat were switched on or off here. */
     onmuted?: (muted: boolean) => void;
-    onopenchat?: (target: { id: number; kind?: "group"; title?: string; photoId?: string | null }) => void;
+    onopenchat?: (target: { id: number; kind?: PeerInfo["kind"]; messageId?: number; topicId?: number; title?: string; photoId?: string | null }) => void;
+    /** Nested senders share the original panel's navigation, limiting live profiles to two. */
+    onopensender?: (id: number) => void;
+    onback?: () => void;
+    onpeermuted?: (peer: number, muted: boolean) => void;
   } = $props();
+
+  let overlayResizing = $state(false);
+  let overlayMaxW = $state(INFO_MAX_W);
+  let overlayDragStartX = 0;
+  let overlayDragStartW = 360;
+  const requestedW = $derived(Math.max(INFO_MIN_W, Math.min(INFO_MAX_W, Math.round(panelWidth ?? (horizontal ? 600 : 360)))));
+  const currentW = $derived(Math.min(requestedW, overlayMaxW));
+  const overlayMinW = $derived(Math.min(INFO_MIN_W, overlayMaxW));
+
+  // Match the actual containing pane, including side bars and split views.
+  $effect(() => {
+    const host = panelEl?.parentElement;
+    if (docked || !host || !onresizewidth) return;
+    function measure() {
+      const available = (host?.clientWidth || window.innerWidth) - 32;
+      overlayMaxW = Math.max(0, Math.min(INFO_MAX_W, available));
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  });
+
+  function resizeOverlay(width: number) {
+    const next = Math.max(overlayMinW, Math.min(overlayMaxW, Math.round(width)));
+    if (next !== currentW) onresizewidth?.(next);
+  }
+
+  function overlayResizeKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const width = event.key === "Home" ? overlayMinW : event.key === "End" ? overlayMaxW :
+      event.key === "ArrowLeft" ? currentW + 24 : event.key === "ArrowRight" ? currentW - 24 : null;
+    if (width === null) return;
+    event.preventDefault();
+    resizeOverlay(width);
+  }
+
+  function overlayResizeStart(event: PointerEvent) {
+    if (docked || event.button !== 0 || !onresizewidth) return;
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    overlayResizing = true;
+    overlayDragStartX = event.clientX;
+    overlayDragStartW = currentW;
+  }
+
+  function overlayResizeMove(event: PointerEvent) {
+    if (!overlayResizing || !onresizewidth) return;
+    // A centered window grows equally on both sides, so its leading edge
+    // moves by half of the width change.
+    resizeOverlay(overlayDragStartW + (overlayDragStartX - event.clientX) * 2);
+  }
+
+  function overlayResizeEnd(event: PointerEvent) {
+    if (!overlayResizing) return;
+    overlayResizing = false;
+    try {
+      (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
+    } catch {
+      // ignore
+    }
+  }
 
   // Props can outlive an async continuation by one microtask; this immutable
   // copy is the account every RPC from this mounted panel must keep using.
@@ -112,23 +336,28 @@
   ];
 
   let info = $state<PeerInfo | null>(null);
+  // Keep one hero/avatar mounted across the cache → network handoff. Only
+  // the calendar and photo viewer can use the partial dialog snapshot.
+  const displayed = $derived(masked || slot !== accountSlot ? null :
+    info?.id === peerId ? info : !profile && summary?.id === peerId ? summary : null);
   /** AyuMode last-seen: the last recorded online status of this peer. */
   let seen = $state<LastSeen | null>(null);
   let error = $state("");
   let active = $state<SharedKind | null>(null);
+  let activityOpen = $state(false);
+  const home = $derived(!active && !activityOpen);
   let pages = $state.raw<Partial<Record<SharedKind, Page>>>({});
   let saved = $state.raw<Record<number, string>>({});
   let panelEl = $state<HTMLElement>();
-  let overlayOpened = false;
-  let overlayReturn: HTMLElement | null = null;
   let phoneRevealed = $state(false);
   $effect(() => {
-    if (settings.streamerMode) {
+    if (masked) {
       phoneRevealed = false;
     }
   });
   let membersOpen = $state(false);
   let members = $state.raw<GroupMemberRow[]>([]);
+  let membersLoaded = $state(false);
   let membersLoading = $state(false);
   let membersError = $state("");
   let technicalOpen = $state(false);
@@ -137,14 +366,39 @@
   let pluginProfileRows = $state.raw<ProfileRenderRow[]>([]);
   let blockBusy = $state(false);
   let blockError = $state("");
+  let checkedPrivacy = $state.raw<SharedPrivacy | null>(null);
+  let checkingPrivacy = $state(false);
+  let privacyError = $state(false);
+  let quoteAuthors = $state.raw(new Map<number, QuoteAuthor | null>());
+  let quoteError = $state(false);
+  const sharedPrivacy = $derived(privacy === null ? checkedPrivacy : privacy);
   const canBlock = $derived(!profile && info?.kind === "user");
   const blockReady = $derived(blockedPeersReady(accountSlot));
   const blocked = $derived(Boolean(info && blockedPeersFor(accountSlot).has(info.id)));
+
+  const sharedReady = $derived(sharedPrivacy !== null && (!sharedPrivacy?.hideBlockedMessages || blockReady));
+
+  async function retryPrivacy() {
+    if (checkingPrivacy || !profileIsCurrent()) return;
+    const gen = generation;
+    checkingPrivacy = true;
+    privacyError = false;
+    try {
+      const { hideBlockedMessages, hideBlockedReplies } = await api.getSettings();
+      if (profileIsCurrent(gen)) checkedPrivacy = { hideBlockedMessages, hideBlockedReplies };
+    } catch {
+      if (profileIsCurrent(gen)) privacyError = true;
+    } finally {
+      if (profileIsCurrent(gen)) checkingPrivacy = false;
+    }
+  }
 
   async function checkBlockedStatus() {
     const job = startAccountJob(accountSlot);
     const id = peerId;
     const gen = generation;
+    if (!profileIsCurrent()) return;
+    blockError = "";
     const ready = await refreshBlockedPeers(accountSlot);
     if (gen === generation && peerId === id && accountJobIsCurrent(job)) {
       blockError = ready ? "" : "Не удалось загрузить список блокировок.";
@@ -152,11 +406,11 @@
   }
 
   $effect(() => {
-    if (canBlock && !blockReady) void checkBlockedStatus();
+    if ((canBlock || (!home && sharedPrivacy?.hideBlockedMessages)) && !blockReady) void checkBlockedStatus();
   });
 
   async function toggleBlocked() {
-    if (!canBlock || blockBusy) return;
+    if (!canBlock || blockBusy || !profileIsCurrent()) return;
     if (!blockReady) {
       await checkBlockedStatus();
       return;
@@ -180,7 +434,7 @@
   function videoLifecycle(node: HTMLVideoElement) {
     return {
       destroy() {
-        node.pause();
+        stopVideo(node);
         node.removeAttribute("src");
         node.load();
       },
@@ -188,44 +442,68 @@
   }
 
   $effect(() => {
-    if (!docked && panelEl && !overlayOpened) {
-      overlayOpened = true;
-      overlayReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      void tick().then(() => {
-        if (!docked && panelEl && !panelEl.contains(document.activeElement)) {
-          panelEl.focus();
+    if (docked || !panelEl) return;
+    const panel = panelEl;
+    // A resize can expose the overlay under an already open photo or sender.
+    // Keep the current focus in that layer, including when docking again.
+    const invoker = document.activeElement;
+    const restore = invoker instanceof HTMLElement && !panel.contains(invoker) ? invoker : null;
+    void tick().then(() => {
+      if (!docked && panel.isConnected && !panel.contains(document.activeElement) &&
+          !overlayAboveDrawerOpen(panel) && !document.querySelector(".drawer, .settings-hub, .fm-modal")) {
+        panel.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      if (restore) void tick().then(() => {
+        if (!panel.isConnected && restore.isConnected && !overlayAboveDrawerOpen() &&
+            (document.activeElement === document.body || !document.activeElement)) {
+          restore.focus({ preventScroll: true });
         }
       });
-    } else if (docked && overlayOpened) {
-      overlayOpened = false;
-      overlayReturn = null;
-    }
-    return () => {
-      if (overlayOpened) {
-        overlayOpened = false;
-        const ret = overlayReturn;
-        overlayReturn = null;
-        if (ret?.isConnected) void tick().then(() => ret.focus());
-      }
     };
   });
-  let copied = $state(false);
-  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let muteError = $state("");
   let muteBusy = $state(false);
   let infoRetry = $state(0);
   let visibilityVersion = $state(0);
   let viewer = $state<Message | null>(null);
-  let avatarViewerUrl = $state<string | null>(null);
-  let avatarViewerTitle = $state("");
-  let avatarOpening = $state(false);
-  let avatarViewerSeq = 0;
-  let avatarViewerEl = $state<HTMLDivElement>();
-  let avatarViewerOpened = false;
-  let avatarViewerReturn: HTMLElement | null = null;
+  let senderHistory = $state.raw<number[]>([]);
+  const sender = $derived(senderHistory.at(-1));
+  let senderReturn: HTMLElement | null = null;
+  let senderBackEl = $state<HTMLButtonElement>();
+
+  function visitSender(id: number) {
+    if (masked || !profileIsCurrent() || !Number.isSafeInteger(id) || !id) return;
+    if (onopensender) return onopensender(id);
+    if (id === peerId) return leaveSender(true);
+    if (sender === id) return;
+    if (sender === undefined) senderReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const index = senderHistory.indexOf(id);
+    senderHistory = index >= 0 ? senderHistory.slice(0, index + 1) : [...senderHistory.slice(-19), id];
+  }
+
+  function leaveSender(all = false) {
+    senderHistory = all ? [] : senderHistory.slice(0, -1);
+    if (!senderHistory.length) {
+      const previous = senderReturn;
+      senderReturn = null;
+      void tick().then(() => {
+        if (!masked && profileIsCurrent() && previous?.isConnected && !overlayAboveDrawerOpen(panelEl)) {
+          previous.focus({ preventScroll: true });
+        }
+      });
+    }
+  }
+
+  $effect(() => {
+    if (onback && senderBackEl && !masked) senderBackEl.focus({ preventScroll: true });
+  });
+  let avatarViewerOpen = $state(false);
   let scamMatch = $state<ScamRegistryMatch | null>(null);
   type PendingLinkConfirm = {
     decision: Extract<LinkDecision, { kind: "confirm" }>;
+    source?: Message;
     resolve: (allow: boolean) => void;
   };
   let pendingLinkConfirm = $state.raw<PendingLinkConfirm | null>(null);
@@ -236,71 +514,24 @@
   let linkConfirmReturn: HTMLElement | null = null;
   let linkOpenSeq = 0;
   let sentinel = $state<HTMLElement>();
-  let tabsEl = $state<HTMLElement>();
-  let tabsDragging = $state(false);
-  let tabsFadeLeft = $state(false);
-  let tabsFadeRight = $state(false);
-  let pillEl = $state<HTMLElement>();
-  let pillSpring: ReturnType<typeof createPillSpring> | null = null;
-  let lastPillActive: SharedKind | null = null;
-  let programmaticScrollUntil = 0;
-  let scrollSyncTimer: ReturnType<typeof setTimeout> | null = null;
-  let scrollEndCleanup: (() => void) | null = null;
-
-  function clearProgrammaticScrollSync() {
-    if (scrollSyncTimer !== null) {
-      clearTimeout(scrollSyncTimer);
-      scrollSyncTimer = null;
-    }
-    if (scrollEndCleanup) {
-      scrollEndCleanup();
-      scrollEndCleanup = null;
-    }
+  let navigation = $state<ReturnType<typeof ProfileNavigation>>();
+  let contentEl = $state<HTMLElement>();
+  const tabId = $props.id();
+  // A passive, automatically opened column may disappear on small screens.
+  // Keep an in-progress profile interaction alive across the breakpoint.
+  export function hasOpenContent() {
+    return !home || sender !== undefined || avatarViewerOpen || !!viewer || !!pendingLinkConfirm ||
+      signedGiftOpen || !!panelEl?.contains(document.activeElement) || !!panelEl?.querySelector(".profile-gifts[data-detail]");
   }
 
-  function scrollTabIntoView(button: HTMLElement) {
-    clearProgrammaticScrollSync();
-    const strip = tabsEl;
-    if (!strip) return;
-    programmaticScrollUntil = performance.now() + 360;
-    const reduceMotion =
-      document.documentElement.dataset.reducedMotion === "true" ||
-      (typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-    const pad = 12;
-    const left = button.offsetLeft;
-    const right = left + button.offsetWidth;
-    let targetLeft = strip.scrollLeft;
-    if (left - pad < strip.scrollLeft) {
-      targetLeft = Math.max(0, left - pad);
-    } else if (right + pad > strip.scrollLeft + strip.clientWidth) {
-      targetLeft = Math.min(
-        Math.max(0, strip.scrollWidth - strip.clientWidth),
-        right + pad - strip.clientWidth,
-      );
-    }
-    if (Math.abs(targetLeft - strip.scrollLeft) >= 1) {
-      strip.scrollTo({
-        left: targetLeft,
-        behavior: reduceMotion ? "instant" : "smooth",
-      });
-    }
+  let scrollPositions: Partial<Record<SharedKind, number>> = {};
 
-    const finish = () => {
-      clearProgrammaticScrollSync();
-      programmaticScrollUntil = 0;
-      pillSpring?.sync(
-        active ? strip.querySelector<HTMLElement>('[role="tab"].on') : null,
-        true,
-      );
-    };
-
-    const onScrollEnd = () => finish();
-    strip.addEventListener("scrollend", onScrollEnd, { once: true });
-    scrollEndCleanup = () => strip.removeEventListener("scrollend", onScrollEnd);
-    scrollSyncTimer = setTimeout(finish, 380);
+  function restoreSharedFocus(invoker: HTMLElement | null) {
+    if (overlayAboveDrawerOpen(panelEl)) return;
+    if (invoker?.isConnected) invoker.focus();
+    else navigation?.focusSelection();
   }
+
   /** Bumped when the peer changes or unmounts so stale responses are ignored. */
   let generation = 0;
 
@@ -312,21 +543,53 @@
     currentConfirm.resolve(allow);
   }
 
-  async function toggleGroupMembers() {
+  // A visible panel belongs to the visit that loaded the profile. Starting a
+  // new job on a stale panel would accept a switch away and back to this slot.
+  function profileIsCurrent(gen = generation): boolean {
+    return infoAlive && gen === generation && slot === accountSlot &&
+      info?.id === peerId && accountJobIsCurrent(profileJob);
+  }
+
+  function displayedIsCurrent() {
+    return infoAlive && displayed?.id === peerId && !!profileJob && accountJobIsCurrent(profileJob);
+  }
+
+  function groupProfileCurrent() {
+    return profileIsCurrent() && info?.kind === "group";
+  }
+
+  function memberTitle(member: GroupMemberRow) {
+    const name = sanitizeDisplayLabel(`${member.firstName} ${member.lastName}`).trim();
+    return name || (member.username && `@${sanitizeDisplayLabel(member.username)}`) || `ID ${member.id}`;
+  }
+
+  function openMember(member: GroupMemberRow) {
+    if (membersOpen && groupProfileCurrent() && members.includes(member)) {
+      onopenchat?.({ id: member.id, title: memberTitle(member) });
+    }
+  }
+
+  function toggleGroupMembers() {
+    if (!groupProfileCurrent()) return;
     if (membersOpen) {
       membersOpen = false;
       return;
     }
     membersOpen = true;
-    if (members.length > 0 || membersLoading) return;
+    if (!membersLoaded || membersError) void loadGroupMembers();
+  }
+
+  async function loadGroupMembers() {
+    if (membersLoading || !membersOpen || !groupProfileCurrent()) return;
     const gen = generation;
-    const job = startAccountJob(accountSlot);
+    const job = profileJob;
     membersLoading = true;
     membersError = "";
     try {
       const result = await api.groupMembers(peerId, 200, accountSlot);
       if (gen !== generation || !accountJobIsCurrent(job)) return;
-      members = result;
+      members = result ?? [];
+      membersLoaded = true;
     } catch (err) {
       if (gen === generation && accountJobIsCurrent(job)) {
         membersError = describeError(err);
@@ -341,38 +604,43 @@
     void slot;
     void infoRetry;
     const gen = ++generation;
-    profileJob = startAccountJob(accountSlot);
+    const request = startAccountJob(accountSlot);
+    profileJob = request;
     let current = true;
+    const profileCurrent = () => current && gen === generation &&
+      slot === accountSlot && accountJobIsCurrent(request);
     info = null;
     seen = null;
     scamMatch = null;
     error = "";
     active = null;
-    mediaLimit = MEDIA_GRID_CAP;
+    activityOpen = false;
+    pageLimits = {};
     pages = {};
     saved = {};
     viewer = null;
-    avatarViewerSeq += 1;
-    avatarViewerUrl = null;
-    avatarViewerTitle = "";
-    avatarOpening = false;
+    senderHistory = [];
+    senderReturn = null;
+    scrollPositions = {};
+    avatarViewerOpen = false;
     muteError = "";
     muteBusy = false;
     blockBusy = false;
     blockError = "";
+    checkedPrivacy = null;
+    checkingPrivacy = false;
+    privacyError = false;
+    quoteAuthors = new Map();
+    quoteError = false;
     phoneRevealed = false;
     membersOpen = false;
     members = [];
+    membersLoaded = false;
     membersLoading = false;
     membersError = "";
     technicalOpen = false;
     signedGiftOpen = false;
-    qrModalOpen = false;
-    copied = false;
-    if (copiedTimer) {
-      clearTimeout(copiedTimer);
-      copiedTimer = null;
-    }
+    profileQr = null;
     copiedField = null;
     if (copiedFieldTimer) {
       clearTimeout(copiedFieldTimer);
@@ -381,13 +649,22 @@
     linkOpenSeq += 1;
     linkConfirmReturn = null;
     resolvePendingLinkConfirm(false);
+    if (masked || !profileCurrent()) return;
     api.peerInfo(id, accountSlot).then(
       (result) => {
-        if (!current || gen !== generation) return;
+        if (!profileCurrent()) return;
+        if (!result || result.id !== id) {
+          error = "Не удалось получить данные профиля.";
+          return;
+        }
         info = result;
+        if (result.kind === "user") {
+          scheduleSeen();
+          document.addEventListener("visibilitychange", scheduleSeen);
+        }
       },
       (err) => {
-        if (current && gen === generation) error = describeError(err);
+        if (profileCurrent()) error = describeError(err);
       },
     );
 
@@ -399,17 +676,17 @@
     const loadSeen = () => {
       idleHandle = null;
       fallbackHandle = null;
-      if (!current || requested || document.visibilityState !== "visible") return;
+      if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
       requested = true;
       api.contactLastSeen(id, accountSlot).then(
         (result) => {
-          if (current && gen === generation) seen = result;
+          if (profileCurrent()) seen = result;
         },
         () => {},
       );
     };
     const scheduleSeen = () => {
-      if (!current || requested || document.visibilityState !== "visible") return;
+      if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
       if (idleHandle !== null || fallbackHandle !== null) return;
       if (typeof window.requestIdleCallback === "function") {
         idleHandle = window.requestIdleCallback(loadSeen, { timeout: 1000 });
@@ -417,8 +694,6 @@
         fallbackHandle = setTimeout(loadSeen, 0);
       }
     };
-    scheduleSeen();
-    document.addEventListener("visibilitychange", scheduleSeen);
     return () => {
       current = false;
       if (generation === gen) generation++;
@@ -439,7 +714,7 @@
     void infoRetry;
     const enabled = settings.scamRegistryEnabled;
     scamMatch = null;
-    if (!enabled) return;
+    if (masked || !enabled) return;
     let current = true;
     const gen = generation;
     const job = startAccountJob(currentSlot);
@@ -474,13 +749,17 @@
   });
 
   const title = $derived(
-    !info
+    !displayed
       ? ""
-      : info.kind === "saved" && !profile
+      : displayed.kind === "saved" && !profile
         ? "Избранное"
-        : sanitizeDisplayLabel(info.title) || "Без названия",
+        : sanitizeDisplayLabel(displayed.title) || "Без названия",
   );
-  const profileTint = $derived(info ? fallbackPeerTint(info.id) : undefined);
+  const person = $derived(displayed?.kind === "user" || (profile && displayed?.kind === "saved"));
+  const showcase = $derived(person ? info?.showcase : undefined);
+  const profileTint = $derived(info ? (showcase?.accent ?? fallbackPeerTint(info.id)) : undefined);
+  const showcaseCurrent = () => !masked && profileIsCurrent();
+  const online = $derived(!profile && person && seen?.kind === "online" && seen.at > now);
 
   $effect(() => {
     const cur = info;
@@ -498,7 +777,7 @@
         username: cur.username ?? null,
       })
       .then((rows) => {
-        if (alive && gen === generation) {
+        if (alive && profileIsCurrent(gen)) {
           pluginProfileRows = rows;
         }
       })
@@ -520,7 +799,11 @@
   const subtitle = $derived.by(() => {
     if (!info) return "";
     if (profile) return "Мой профиль";
-    if (info.kind === "user") return "Личный чат";
+    if (info.kind === "user") {
+      if (info.technical?.flags.includes("bot")) return "Бот";
+      if (seen) return presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, now);
+      return info.username ? "@" + sanitizeDisplayLabel(info.username) : "Личный чат";
+    }
     if (info.kind === "saved") return "Избранное";
     if (info.members == null) return info.kind === "channel" ? "Канал" : "Группа";
     const n = info.members;
@@ -530,7 +813,10 @@
     return info.online ? `${text}, ${formatCount(info.online)} в сети` : text;
   });
 
-  const isGroupLike = $derived(info?.kind === "group" || info?.kind === "channel");
+  // Changing the title or loading details must not restart a calendar query.
+  const displayedKind = $derived(displayed?.kind ?? "user");
+  const isGroupLike = $derived(displayedKind === "group" || displayedKind === "channel");
+  const activityFiltered = $derived(pluginEngine.hasMessageFilters && !isChatFilterExcluded(displayedKind, settings));
   const canMute = $derived(!!info && !profile && info.kind !== "saved");
   const shareLink = $derived(
     info?.username ? `https://t.me/${info.username}` : (info?.inviteLink ?? null),
@@ -555,45 +841,100 @@
     return TAB_ORDER.filter((kind) => counts[kind] > 0).map((kind) => ({
       kind,
       label: TAB_LABELS[kind],
+      icon: TAB_ICONS[kind],
       count: counts[kind],
     }));
   });
 
-  // Shared media is fetched only after an explicit tab selection. The tab
-  // strip itself comes from the profile summary and costs no media request.
-  function select(kind: SharedKind) {
+  // Each section owns a scroll offset. Mount only the visible media grid, even
+  // after the user has visited all five categories in a long conversation.
+  function select(kind: SharedKind | null, activity = false) {
+    if (active === kind && activityOpen === activity) {
+      const target = panelEl?.querySelector<HTMLElement>(home ? ".profile-scroll" : ".content.showing");
+      if (target?.scrollTop) {
+        if (isUiMotionAllowed()) target.scrollTo({ top: 0, behavior: "smooth" });
+        else target.scrollTop = 0;
+      }
+      return;
+    }
+    const previous = active;
+    if (previous && contentEl) scrollPositions[previous] = contentEl.scrollTop;
     active = kind;
-    mediaLimit = MEDIA_GRID_CAP;
-    if (!pages[kind]) void loadMore(kind);
+    activityOpen = activity;
+    quoteError = false;
+    void tick().then(() => {
+      if (active !== kind || activityOpen !== activity || !displayedIsCurrent()) return;
+      if (kind && contentEl) contentEl.scrollTop = scrollPositions[kind] ?? 0;
+      if (home) panelEl?.querySelector<HTMLElement>(".profile-home")?.focus();
+    });
   }
 
-  /** Bound the media grid so a huge channel cannot mount thousands of cells.
-   * Only the media grid is capped (it mounts a MessageImage per cell); the
-   * link/file/voice/audio lists stay unbounded. When the cap is hit an explicit
-   * "load more" button continues in bounded increments, so older items stay reachable. */
-  const MEDIA_GRID_CAP = 240;
-  let mediaLimit = $state(MEDIA_GRID_CAP);
+  function openActivity(event: MouseEvent) {
+    if (!displayedIsCurrent()) return;
+    const entering = !activityOpen;
+    select(null, true);
+    if (entering && event.detail === 0) void tick().then(() => {
+      if (activityOpen && displayedIsCurrent()) panelEl?.querySelector<HTMLElement>('.activity [aria-pressed="true"]')?.focus();
+    });
+  }
+
+  function jumpToMessage(messageId: number, topicId?: number) {
+    if (!displayed || !displayedIsCurrent() || !Number.isSafeInteger(messageId) || messageId <= 0) return;
+    const topic = displayed.kind === "group" && topicId != null && Number.isSafeInteger(topicId) && topicId > 0 ? { topicId } : {};
+    onopenchat?.({ id: displayed.id, kind: displayed.kind, title, photoId: displayed.photoId, messageId, ...topic });
+  }
+
+  $effect(() => {
+    const kind = active;
+    void visibilityVersion;
+    if (kind && sharedReady && !pages[kind]) untrack(() => void loadMore(kind));
+  });
+
+  // Limit automatic paging per category. Audio players and rich links cost
+  // more per item than a thumbnail. Keep older messages one action away.
+  const batchCaps: Record<SharedKind, number> = { media: 240, audio: 60, voice: 60, file: 120, link: 120 };
+  let pageLimits = $state.raw<Partial<Record<SharedKind, number>>>({});
+  function pageLimit(kind: SharedKind) {
+    return pageLimits[kind] ?? batchCaps[kind];
+  }
+  function showMore() {
+    if (!active || !showcaseCurrent() || current.loading || current.done) return;
+    if (current.items.length >= pageLimit(active)) {
+      pageLimits = { ...pageLimits, [active]: pageLimit(active) + batchCaps[active] };
+    }
+    void loadMore(active);
+  }
 
   async function loadMore(kind: SharedKind) {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible" || active !== kind || !sharedReady) return;
+    const job = profileJob;
+    if (slot !== accountSlot || !accountJobIsCurrent(job)) return;
     const page = pages[kind] ?? EMPTY;
     if (page.loading || page.done) return;
-    if (kind === "media" && page.items.length >= mediaLimit) return;
+    if (page.items.length >= pageLimit(kind)) return;
     const gen = generation;
     const id = peerId;
     pages = { ...pages, [kind]: { ...page, loading: true, error: "" } };
     const last = page.items.length ? page.items[page.items.length - 1].id : null;
     try {
       const batch = await api.sharedMedia(id, kind, last, 60, accountSlot);
-      if (gen !== generation || id !== peerId) return;
+      if (gen !== generation || id !== peerId || !accountJobIsCurrent(job)) return;
       const old = pages[kind] ?? EMPTY;
-      const cleaned = kind === "media" ? batch : batch.map((m) => (m.stripped ? { ...m, stripped: null } : m));
+      // Telegram search pages run from newer to older. Keep the cursor
+      // exclusive even if a boundary message is repeated. De-duplicate only
+      // this batch so long histories never need a second full-size index.
+      const unique = new Map<number, Message>();
+      for (const message of batch) {
+        if (message.peerId !== id || (last !== null && message.id >= last)) continue;
+        unique.set(message.id, message);
+      }
+      const added = [...unique.values()].sort((a, b) => b.id - a.id);
       pages = {
         ...pages,
-        [kind]: { items: [...old.items, ...cleaned], done: batch.length === 0, loading: false, error: "" },
+        [kind]: { items: added.length ? [...old.items, ...added] : old.items, done: !added.length, loading: false, error: "" },
       };
     } catch (err) {
-      if (gen !== generation || id !== peerId) return;
+      if (gen !== generation || id !== peerId || !accountJobIsCurrent(job)) return;
       const old = pages[kind] ?? EMPTY;
       pages = { ...pages, [kind]: { ...old, loading: false, done: false, error: describeError(err) } };
     }
@@ -608,15 +949,58 @@
 
   const current = $derived(active ? (pages[active] ?? EMPTY) : EMPTY);
 
+  // Keep the unfiltered cursor and page cache. Changing a block or a setting
+  // must never re-download earlier pages, skip a page or flash a hidden row.
+  const shared = $derived.by(() => {
+    if (!sharedReady) return { visible: [], missing: [] };
+    const peers = sharedPrivacy?.hideBlockedMessages ? blockedPeersFor(accountSlot) : null;
+    if (!peers?.size) return { visible: current.items, missing: [] };
+    const loaded = new Map<number, QuoteAuthor>();
+    if (sharedPrivacy?.hideBlockedReplies) {
+      for (const page of Object.values(pages)) {
+        for (const item of page.items) loaded.set(item.id, item);
+      }
+    }
+    return filterSharedContent(current.items, peers, !!sharedPrivacy?.hideBlockedReplies, loaded, quoteAuthors);
+  });
+
+  function isSharedVisible(message: Message) {
+    return shared.visible.some((row) => row.id === message.id && row.peerId === message.peerId);
+  }
+
+  $effect(() => {
+    if (viewer && !isSharedVisible(viewer)) closeViewer();
+    if (pendingLinkConfirm?.source && !isSharedVisible(pendingLinkConfirm.source)) resolvePendingLinkConfirm(false);
+  });
+
+  $effect(() => {
+    void visibilityVersion;
+    if (quoteError || !shared.missing.length || document.visibilityState !== "visible") return;
+    const gen = generation;
+    if (!profileIsCurrent(gen)) return;
+    // The local quote cache accepts at most 64 ids per call. No network fetch.
+    const ids = shared.missing.slice(0, 64);
+    let live = true;
+    void api.quotePreviews(peerId, ids, accountSlot).then((rows) => {
+      if (!live || !profileIsCurrent(gen)) return;
+      const next = new Map(quoteAuthors);
+      for (const id of ids) next.set(id, null);
+      for (const { id, senderId, outgoing } of rows) next.set(id, { senderId, outgoing });
+      quoteAuthors = next;
+    }, () => {
+      if (live && profileIsCurrent(gen)) quoteError = true;
+    });
+    return () => { live = false; };
+  });
+
   // Infinite scroll: re-armed after every page so a still-visible sentinel loads on.
   $effect(() => {
     const kind = active;
-    void current.items.length;
     void visibilityVersion;
-    if (!sentinel || !kind || document.visibilityState !== "visible" || current.error) return;
+    if (!sentinel || !kind || !sharedReady || shared.missing.length || document.visibilityState !== "visible" || current.loading || current.done || current.error) return;
     const observer = new IntersectionObserver(
       (entries) => entries.some((entry) => entry.isIntersecting) && void loadMore(kind),
-      { rootMargin: "300px" },
+      { root: contentEl, rootMargin: "300px" },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -625,11 +1009,10 @@
   function onvisibilitychange() {
     if (document.visibilityState !== "visible") return;
     visibilityVersion += 1;
-    if (active && !pages[active]) void loadMore(active);
   }
 
   async function toggleMute() {
-    if (!info || muteBusy) return;
+    if (!info || !canMute || muteBusy || !profileIsCurrent()) return;
     const id = peerId;
     const gen = generation;
     const next = !info.muted;
@@ -638,10 +1021,11 @@
     info = { ...info, muted: next };
     try {
       await api.setMuted(id, next, accountSlot);
-      if (gen !== generation || id !== peerId) return;
+      if (!profileIsCurrent(gen)) return;
       onmuted?.(next);
+      onpeermuted?.(peerId, next);
     } catch (err) {
-      if (gen !== generation || id !== peerId) return;
+      if (!profileIsCurrent(gen)) return;
       if (info) info = { ...info, muted: !next };
       muteError = describeError(err);
     } finally {
@@ -656,27 +1040,8 @@
   // A cleared timer must not fire after the panel closes (or the peer changes).
   $effect(() => () => {
     infoAlive = false;
-    if (copiedTimer) clearTimeout(copiedTimer);
     if (copiedFieldTimer) clearTimeout(copiedFieldTimer);
   });
-
-  async function copyLink() {
-    if (!shareLink) return;
-    const gen = generation;
-    const id = peerId;
-    try {
-      await navigator.clipboard.writeText(shareLink);
-      if (!infoAlive || gen !== generation || id !== peerId) return;
-      copied = true;
-      if (copiedTimer) clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => {
-        copied = false;
-        copiedTimer = null;
-      }, 1500);
-    } catch {
-      /* clipboard unavailable */
-    }
-  }
 
   const heroRawId = $derived.by(() => {
     if (!info) return "";
@@ -687,15 +1052,15 @@
   });
 
   async function copyInfoValue(value: string, label: string) {
+    if (!profileIsCurrent()) return;
     const gen = generation;
-    const id = peerId;
     if (!navigator.clipboard?.writeText) {
       showToast("Буфер обмена недоступен", "error");
       return;
     }
     try {
       await navigator.clipboard.writeText(value);
-      if (!infoAlive || gen !== generation || id !== peerId) return;
+      if (!profileIsCurrent(gen)) return;
       copiedField = label;
       if (copiedFieldTimer) clearTimeout(copiedFieldTimer);
       copiedFieldTimer = setTimeout(() => {
@@ -703,13 +1068,13 @@
         copiedFieldTimer = null;
       }, 1400);
     } catch {
-      if (!infoAlive || gen !== generation || id !== peerId) return;
+      if (!profileIsCurrent(gen)) return;
       showToast("Не удалось скопировать", "error");
     }
   }
 
   function openDiscussion() {
-    if (slot !== accountSlot || !accountJobIsCurrent(profileJob) || info?.id !== peerId || info.kind !== "channel") return;
+    if (!profileIsCurrent() || info?.kind !== "channel") return;
     const discussion = info.linkedDiscussion;
     if (discussion) onopenchat?.({ ...discussion, kind: "group" });
   }
@@ -722,7 +1087,7 @@
     const discussion = profile.linkedDiscussion;
     // List each field explicitly because profile responses also contain private data.
     return JSON.stringify({
-      id: { raw: technical.rawId, botApi: String(profile.id), type: technical.peerType },
+      id: { raw: heroRawId || null, botApi: String(profile.id), type: technical.peerType },
       kind: profile.kind,
       title: profile.title,
       username: profile.username,
@@ -734,35 +1099,34 @@
     }, null, 2);
   }
 
+  const shortDate = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
+  function attachmentDate(seconds: number) {
+    return Number.isFinite(seconds) ? shortDate.format(seconds * 1000) : "";
+  }
+
+  // The link itself and the unmodified target are rendered above the excerpt.
+  function linkExcerpt(text: string, links: readonly LinkOpenRequest[]) {
+    if (links.length !== 1) return text;
+    const { href, label } = links[0];
+    return text.replace(label || href, "").trim();
+  }
+
+  function canSave(message: Message) {
+    return !(message.exportProtected || message.ephemeral || message.deleted);
+  }
+
   async function save(message: Message) {
-    if (message.exportProtected || saved[message.id] === "Сохранение…") return;
+    if (!profileIsCurrent() || message.peerId !== peerId || !isSharedVisible(message) || !canSave(message) ||
+        saved[message.id] === "Сохранение…") return;
     const gen = generation;
-    const id = peerId;
     saved = { ...saved, [message.id]: "Сохранение…" };
     try {
       const path = await api.saveFile(message.peerId, message.id, accountSlot);
-      if (gen !== generation || id !== peerId) return;
+      if (!profileIsCurrent(gen)) return;
       saved = { ...saved, [message.id]: `Сохранено: ${path}` };
     } catch (err) {
-      if (gen !== generation || id !== peerId) return;
+      if (!profileIsCurrent(gen)) return;
       saved = { ...saved, [message.id]: describeError(err) };
-    }
-  }
-
-  function preservesCanonicalTarget(originalHref: string, cleanedHref: string): boolean {
-    try {
-      const original = new URL(originalHref);
-      const cleaned = new URL(cleanedHref);
-      return (
-        original.protocol === cleaned.protocol &&
-        original.hostname === cleaned.hostname &&
-        original.port === cleaned.port &&
-        original.pathname === cleaned.pathname &&
-        original.username === cleaned.username &&
-        original.password === cleaned.password
-      );
-    } catch {
-      return false;
     }
   }
 
@@ -776,9 +1140,10 @@
       linkConfirmCancelBtn.focus();
     } else if (!pendingLinkConfirm && linkConfirmOpened) {
       linkConfirmOpened = false;
-      if (linkConfirmReturn?.isConnected) linkConfirmReturn.focus();
+      restoreSharedFocus(linkConfirmReturn);
       linkConfirmReturn = null;
     }
+    notifyOverlayMutationSubscribers();
   });
 
   function trapLinkConfirmTab(event: KeyboardEvent) {
@@ -787,34 +1152,24 @@
 
   function confirmLinkNavigation(
     decision: Extract<LinkDecision, { kind: "confirm" }>,
+    source?: Message,
   ): Promise<boolean> {
     resolvePendingLinkConfirm(false);
     linkConfirmReturn =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return new Promise<boolean>((resolve) => {
-      const entry = { decision, resolve };
+      const entry = { decision, resolve, source };
       activeLinkConfirm = entry;
       pendingLinkConfirm = entry;
     });
   }
 
-  async function openExternalLink(request: LinkOpenRequest) {
+  async function openExternalLink(request: LinkOpenRequest, source?: Message) {
+    if (!profileIsCurrent() || (source && !isSharedVisible(source))) return;
     const linkOpts = {
       mode: settings.linkGuardMode,
       allowlist: settings.linkGuardAllowlist,
     };
-    const initialDecision = assessWebLink(request, linkOpts);
-    if (initialDecision.kind === "reject") return;
-
-    const cleaned = cleanUrlForOpen(initialDecision.href);
-    const candidateHref = preservesCanonicalTarget(initialDecision.href, cleaned)
-      ? cleaned
-      : initialDecision.href;
-    const decision = assessWebLink(
-      { href: candidateHref, label: request.label },
-      linkOpts,
-    );
-
     const gen = generation;
     const id = peerId;
     const currentSlot = slot;
@@ -825,9 +1180,19 @@
       id === peerId &&
       currentSlot === slot &&
       accountJobIsCurrent(job) &&
-      seq === linkOpenSeq;
+      seq === linkOpenSeq && (!source || isSharedVisible(source));
 
-    await openCheckedLink(decision, confirmLinkNavigation, isCurrent, async (href) => {
+    let clean = getUrlCleanerForOpen(request.href);
+    try {
+      if (typeof clean !== "function") clean = await clean;
+    } catch {
+      return;
+    }
+    if (!isCurrent()) return;
+    const decision = assessLinkForOpen(request, linkOpts, clean);
+    if (decision.kind === "reject") return;
+
+    await openCheckedLink(decision, (next) => confirmLinkNavigation(next, source), isCurrent, async (href) => {
       try {
         await api.openCheckedExternalUrl(href);
       } catch {
@@ -837,7 +1202,8 @@
   }
 
   function fileTitle(message: Message): string {
-    return message.fileName || (message.kind === "voice" ? "Голосовое сообщение" : "Файл");
+    if (message.kind === "voice") return [attachmentDate(message.date), formatTime(message.date)].filter(Boolean).join(" · ") || "Голосовое сообщение";
+    return sanitizeDisplayLabel(message.fileName) || (message.kind === "audio" ? "Аудиозапись" : "Файл");
   }
 
   // Full-screen viewer for media.
@@ -853,6 +1219,26 @@
   let viewerEl = $state<HTMLDivElement>();
   let viewerOpened = false;
   let viewerReturn: HTMLElement | null = null;
+  let viewerAutoplay = $state(false);
+  $effect(() => {
+    const message = viewer;
+    // A page restore alone must never re-arm a pending or paused video.
+    viewerAutoplay = !!message && untrack(pageVisible);
+  });
+  $effect(() => {
+    if (masked) {
+      untrack(() => {
+        senderHistory = [];
+        senderReturn = null;
+        closeAvatarViewer();
+        closeViewer();
+      });
+    } else if (!pageVisible()) {
+      viewerAutoplay = false;
+      const node = viewerEl?.querySelector("video");
+      if (node && document.pictureInPictureElement !== node) node.pause();
+    }
+  });
 
   $effect(() => {
     if (viewer && viewerEl && !viewerOpened) {
@@ -862,35 +1248,18 @@
       viewerEl.focus();
     } else if (!viewer && viewerOpened) {
       viewerOpened = false;
-      if (viewerReturn?.isConnected) viewerReturn.focus();
+      restoreSharedFocus(viewerReturn);
       viewerReturn = null;
     }
   });
 
   function trapViewerTab(event: KeyboardEvent) {
-    if (event.key !== "Tab" || !viewerEl) return;
-    const focusable = [
-      ...viewerEl.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), [href], video[controls], [tabindex]:not([tabindex="-1"])',
-      ),
-    ];
-    if (focusable.length === 0) {
-      event.preventDefault();
-      viewerEl.focus();
-      return;
-    }
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    const active = document.activeElement;
-    // The container itself is the starting point: Tab must enter the modal.
-    const outside = active === viewerEl || !viewerEl.contains(active);
-    if (event.shiftKey && (active === first || outside)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || outside)) {
-      event.preventDefault();
-      first.focus();
-    }
+    trapFocusInContainer(event, viewerEl);
+  }
+
+  function closeViewer() {
+    stopVideo(viewerEl?.querySelector("video"));
+    viewer = null;
   }
 
   $effect(() => {
@@ -947,70 +1316,19 @@
     };
   });
 
-  function closeAvatarViewer() {
-    avatarViewerSeq += 1;
-    avatarViewerUrl = null;
-    avatarViewerTitle = "";
-    avatarOpening = false;
-  }
+  function closeAvatarViewer() { avatarViewerOpen = false; }
 
-  async function openHeroAvatar() {
-    if (!info || !info.photoId || avatarOpening) return;
-    if (info.kind === "saved" && !profile) return;
-    const reqPeerId = info.id;
-    const reqPhotoId = info.photoId;
-    const reqSlot = accountSlot;
-    const reqTitle = title;
-    const reqGen = generation;
-    const reqSeq = ++avatarViewerSeq;
-    const job = startAccountJob(reqSlot);
-    avatarOpening = true;
-    try {
-      const url = await avatarUrl(reqPeerId, reqPhotoId, reqSlot);
-      if (
-        !infoAlive ||
-        reqSeq !== avatarViewerSeq ||
-        reqGen !== generation ||
-        !accountJobIsCurrent(job) ||
-        info?.id !== reqPeerId ||
-        info?.photoId !== reqPhotoId
-      ) {
-        return;
-      }
-      avatarViewerTitle = reqTitle;
-      avatarViewerUrl = url;
-    } catch (err) {
-      if (infoAlive && reqSeq === avatarViewerSeq && reqGen === generation) {
-        showToast(describeError(err), "error");
-      }
-    } finally {
-      if (reqSeq === avatarViewerSeq) {
-        avatarOpening = false;
-      }
-    }
-  }
-
-  $effect(() => {
-    if (avatarViewerUrl && avatarViewerEl && !avatarViewerOpened) {
-      avatarViewerOpened = true;
-      avatarViewerReturn =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      avatarViewerEl.focus();
-    } else if (!avatarViewerUrl && avatarViewerOpened) {
-      avatarViewerOpened = false;
-      if (avatarViewerReturn?.isConnected) avatarViewerReturn.focus();
-      avatarViewerReturn = null;
-    }
-  });
-
-  function trapAvatarViewerTab(event: KeyboardEvent) {
-    trapFocusInContainer(event, avatarViewerEl);
+  function openHeroAvatar() {
+    if (!displayed?.photoId || !displayedIsCurrent() || (displayed.kind === "saved" && !profile)) return;
+    avatarViewerOpen = true;
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (panelEl?.inert || panelEl?.hasAttribute("data-sheet-exiting")) return;
+    if (avatarViewerOpen || sender !== undefined || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (document.querySelector(".lock-overlay, .security-curtain")) return;
     if (event.key === "Tab") {
-      if (!docked && !viewer && !avatarViewerUrl && !pendingLinkConfirm && !overlayAboveDrawerOpen()) {
+      if (!docked && !viewer && !pendingLinkConfirm && !overlayAboveDrawerOpen()) {
         trapFocusInContainer(event, panelEl);
       }
       return;
@@ -1020,20 +1338,35 @@
     // window bubble phase; closing the panel must peel ONE layer, not also
     // cancel the recording (review finding 9). The docked panel owns no layer
     // and must let the key through.
+    const owner = pendingLinkConfirm
+      ? linkConfirmCancelBtn?.closest<HTMLElement>(".confirm")
+      : viewer ? viewerEl : panelEl;
+    if (overlayAboveDrawerOpen(owner)) return;
     if (pendingLinkConfirm) {
       event.preventDefault();
       event.stopImmediatePropagation();
       resolvePendingLinkConfirm(false);
-    } else if (avatarViewerUrl) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      closeAvatarViewer();
     } else if (viewer) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      viewer = null;
-    } else if (overlayAboveDrawerOpen(panelEl)) {
-      return;
+      closeViewer();
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && navigation?.closeChooser()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if (!home && (!docked || panelEl?.contains(document.activeElement))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      select(null);
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && giftsPanel?.closeDetail()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && welcomePanel?.cancelAction()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if (onback && (!docked || panelEl?.contains(document.activeElement))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onback();
     } else if (!docked) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1041,266 +1374,159 @@
     }
   }
 
-  /**
-   * A vertical mouse wheel scrolls the tab strip sideways. Added by hand:
-   * Svelte's own wheel handlers are passive and cannot stop the page scroll.
-   */
-  function sidewaysWheel(strip: HTMLElement) {
-    const onwheel = (event: WheelEvent) => {
-      if (event.ctrlKey || strip.scrollWidth <= strip.clientWidth || event.deltaX !== 0) return;
-      const lineScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
-      const delta = event.deltaY * lineScale;
-      const max = strip.scrollWidth - strip.clientWidth;
-      const next = Math.max(0, Math.min(max, strip.scrollLeft + delta));
-      if (Math.abs(next - strip.scrollLeft) < 0.5) return;
-      event.preventDefault();
-      strip.scrollLeft = next;
-    };
-    strip.addEventListener("wheel", onwheel, { passive: false });
-    return () => strip.removeEventListener("wheel", onwheel);
-  }
-
-  /**
-   * LMB click-and-drag scrolling for the horizontal shared-media tab strip.
-   * Captures the pointer only after a 6px horizontal threshold so normal tab
-   * clicks and keyboard navigation remain immediate and unblocked.
-   */
-  function dragTabs(node: HTMLElement) {
-    const controller = new AbortController();
-    const listen = { signal: controller.signal };
-    let gesture: { id: number; x: number; y: number; left: number; dragging: boolean } | null = null;
-    let suppressClick = false;
-    let clickReset = 0;
-
-    function finish() {
-      const current = gesture;
-      if (!current) return;
-      gesture = null;
-      tabsDragging = false;
-      if (current.dragging) {
-        suppressClick = true;
-        window.clearTimeout(clickReset);
-        clickReset = window.setTimeout(() => {
-          suppressClick = false;
-        }, 0);
-      }
-      if (node.hasPointerCapture?.(current.id)) {
-        node.releasePointerCapture(current.id);
-      }
-    }
-
-    node.addEventListener(
-      "pointerdown",
-      (event) => {
-        if (
-          event.pointerType !== "mouse" ||
-          !event.isPrimary ||
-          event.button !== 0 ||
-          gesture ||
-          node.scrollWidth <= node.clientWidth
-        ) {
-          return;
-        }
-        suppressClick = false;
-        window.clearTimeout(clickReset);
-        gesture = {
-          id: event.pointerId,
-          x: event.clientX,
-          y: event.clientY,
-          left: node.scrollLeft,
-          dragging: false,
-        };
-      },
-      listen,
-    );
-
-    window.addEventListener(
-      "pointermove",
-      (event) => {
-        const current = gesture;
-        if (!current || event.pointerId !== current.id) return;
-        const dx = event.clientX - current.x;
-        const dy = event.clientY - current.y;
-        if (!current.dragging) {
-          if (Math.abs(dx) < 6 || Math.abs(dx) < Math.abs(dy)) return;
-          current.dragging = true;
-          tabsDragging = true;
-          node.setPointerCapture?.(current.id);
-        }
-        event.preventDefault();
-        node.scrollLeft = current.left - dx;
-      },
-      { ...listen, passive: false },
-    );
-
-    const finishPointer = (event: PointerEvent) => {
-      if (gesture?.id === event.pointerId) finish();
-    };
-    window.addEventListener("pointerup", finishPointer, listen);
-    window.addEventListener("pointercancel", finishPointer, listen);
-    node.addEventListener("lostpointercapture", finishPointer, listen);
-    window.addEventListener("blur", finish, listen);
-
-    node.addEventListener(
-      "click",
-      (event) => {
-        if (!suppressClick || (event.isTrusted && event.detail === 0)) return;
-        suppressClick = false;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      },
-      { ...listen, capture: true },
-    );
-
-    return () => {
-      controller.abort();
-      finish();
-      window.clearTimeout(clickReset);
-    };
-  }
-
-  $effect(() => {
-    const strip = tabsEl;
-    const pill = pillEl;
-    void tabs;
-    if (!strip || !pill) {
-      pillSpring = null;
-      lastPillActive = null;
-      return;
-    }
-    const spring = createPillSpring(strip, pill, "x");
-    pillSpring = spring;
-    const initialActive = untrack(() => active);
-    lastPillActive = initialActive;
-
-    const updateEdgeFades = () => {
-      const overflow = strip.scrollWidth - strip.clientWidth > 2;
-      tabsFadeLeft = overflow && strip.scrollLeft > 4;
-      tabsFadeRight = overflow && strip.scrollLeft < strip.scrollWidth - strip.clientWidth - 4;
-    };
-
-    const syncImmediate = (currentActive = untrack(() => active)) => {
-      updateEdgeFades();
-      spring.sync(currentActive ? strip.querySelector<HTMLElement>('[role="tab"].on') : null, true);
-    };
-
-    let roRaf = 0;
-    const scheduleSync = () => {
-      if (roRaf) return;
-      roRaf = requestAnimationFrame(() => {
-        roRaf = 0;
-        syncImmediate();
-      });
-    };
-
-    const onScroll = () => {
-      updateEdgeFades();
-    };
-
-    syncImmediate(initialActive);
-
-    const observer = new ResizeObserver(scheduleSync);
-    observer.observe(strip);
-    for (const tab of strip.querySelectorAll<HTMLElement>('[role="tab"]')) observer.observe(tab);
-    strip.addEventListener("scroll", onScroll, { passive: true });
-
-    return () => {
-      if (roRaf) cancelAnimationFrame(roRaf);
-      clearProgrammaticScrollSync();
-      programmaticScrollUntil = 0;
-      strip.removeEventListener("scroll", onScroll);
-      observer.disconnect();
-      spring.destroy();
-      if (pillSpring === spring) pillSpring = null;
-    };
-  });
-
-  $effect(() => {
-    const currentActive = active;
-    void tabs;
-    const strip = tabsEl;
-    const spring = pillSpring;
-    if (!strip || !spring) return;
-    const immediate = lastPillActive === null || lastPillActive === currentActive;
-    lastPillActive = currentActive;
-    spring.sync(
-      currentActive ? strip.querySelector<HTMLElement>('[role="tab"].on') : null,
-      immediate,
-    );
-  });
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} {onvisibilitychange} />
 
-{#if !docked}
-  <div class="backdrop" onclick={onclose} role="presentation"></div>
+{#if !docked && sender === undefined}
+  <div class="backdrop" onclick={onclose} role="presentation"
+    transition:profileBackdropTransition|global use:watchSheetMotion></div>
 {/if}
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <aside
   class="panel"
+  hidden={sender !== undefined}
+  inert={sender !== undefined}
+  data-has-back={!home || onback ? "" : undefined}
   class:docked
+  class:horizontal
   class:accent-bg={settings.profileAccentBackground && Boolean(profileTint)}
   style:--profile-tint={settings.profileAccentBackground ? profileTint : undefined}
-  class:glass-panel={!docked}
+  style:--info-panel-w={!docked ? `${requestedW}px` : undefined}
+  class:glass-panel-static={!docked}
+  class:glass-sheet={!docked}
   role={docked ? undefined : "dialog"}
   aria-modal={docked ? undefined : "true"}
   aria-label="Информация о чате"
   tabindex={docked ? undefined : -1}
   bind:this={panelEl}
+  transition:profileSheetTransition|global={{ enabled: !docked }}
+  use:watchSheetMotion
+  onintrostart={startSheetIntro}
+  onoutrostart={startSheetOutro}
 >
+  {#if !docked && onresizewidth}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+    <div
+      class="panel-resize-grip"
+      class:active={overlayResizing}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Ширина окна информации"
+      aria-valuemin={overlayMinW}
+      aria-valuemax={overlayMaxW}
+      aria-valuenow={currentW}
+      aria-valuetext={`${currentW} px`}
+      title="Потяните, чтобы изменить ширину"
+      tabindex="0"
+      onpointerdown={overlayResizeStart}
+      onpointermove={overlayResizeMove}
+      onpointerup={overlayResizeEnd}
+      onpointercancel={overlayResizeEnd}
+      onlostpointercapture={() => (overlayResizing = false)}
+      onkeydown={overlayResizeKey}
+    ></div>
+  {/if}
   <header>
-    <span>{profile ? "Мой профиль" : "Информация"}</span>
-    <button type="button" class="sheet-close-btn" onclick={onclose} aria-label="Закрыть">
-      <Icon name="close" size={16} />
-    </button>
+    <div class="panel-heading">
+      {#if !home}
+        <button type="button" class="sheet-layout-btn" onclick={() => select(null)} aria-label="Вернуться в профиль" title="Вернуться в профиль">
+          <Icon name="chevron-left" size={19} />
+        </button>
+        {#if active}
+          <span>{TAB_LABELS[active]}</span>
+          <small>{formatCount(tabs.find(t => t.kind === active)?.count ?? 0)}</small>
+        {:else}
+          <span>Активность</span>
+        {/if}
+      {:else}
+        {#if onback}
+          <button type="button" class="sheet-layout-btn" bind:this={senderBackEl} onclick={onback} aria-label="Назад к подарку" title="Назад к подарку">
+            <Icon name="chevron-left" size={19} />
+          </button>
+        {/if}
+        <span>{profile ? "Мой профиль" : person || onback ? "Профиль" : "Информация"}</span>
+      {/if}
+    </div>
+    <div class="header-actions">
+      {#if ontogglehorizontal}
+        <button
+          type="button"
+          class="sheet-layout-btn"
+          class:active={horizontal}
+          onclick={ontogglehorizontal}
+          title={horizontal ? "Компактный вертикальный вид" : "Широкий горизонтальный вид"}
+          aria-label={horizontal ? "Компактный вертикальный вид" : "Широкий горизонтальный вид"}
+          aria-pressed={horizontal}
+        >
+          <Icon name="layers" size={15} />
+        </button>
+      {/if}
+      <button type="button" class="sheet-close-btn" onclick={onclose} aria-label="Закрыть">
+        <Icon name="close" size={16} />
+      </button>
+    </div>
   </header>
 
-  {#if error}
+  {#if masked}
+    <p class="dim center">Профиль скрыт в режиме стримера</p>
+  {:else if error && !displayed}
     <div class="error" role="alert">
       <p>{error}</p>
       <button class="retry" onclick={() => (infoRetry += 1)}>Повторить</button>
     </div>
-  {:else if !info}
+  {:else if !displayed}
     <p class="dim loading">Загрузка…</p>
   {:else}
-    <div class="hero" style:--hero-tint={AVATAR_TINTS[Math.abs(info.id) % AVATAR_TINTS.length]}>
-      {#if info.photoId && !(info.kind === "saved" && !profile)}
+    <div class="profile-workspace" class:home class:person class:no-media={!tabs.length && !!(info || error)}
+      style:--hero-tint={AVATAR_TINTS[Math.abs(displayed.id) % AVATAR_TINTS.length]}
+      style:--collectible={settings.profileAccentBackground ? showcase?.accent : undefined}
+      style:--collectible-dark={settings.profileAccentBackground ? showcase?.darkAccent : undefined}>
+    {#key peerId}
+      <ProfileNavigation bind:this={navigation} {tabs} {active} {activityOpen} loading={!info && !error}
+        kind={displayedKind} prefix={tabId} onselect={select} onactivity={openActivity} />
+    {/key}
+    <div class="profile-scroll" hidden={!home} inert={!home}>
+    <div class="hero">
+      {#if displayed.photoId && !(displayed.kind === "saved" && !profile)}
         <button
           type="button"
           class="hero-avatar-bloom hero-avatar-trigger"
           aria-label="Открыть фотографию профиля"
           title="Открыть фотографию профиля"
-          aria-busy={avatarOpening}
-          disabled={avatarOpening}
-          onclick={() => void openHeroAvatar()}
+          onclick={openHeroAvatar}
         >
           <Avatar
-            peerId={info.id}
-            photoId={info.photoId}
+            peerId={displayed.id}
+            photoId={displayed.photoId}
             {title}
             saved={false}
-            size={120}
+            size={108}
             slot={accountSlot}
           />
         </button>
       {:else}
         <div class="hero-avatar-bloom">
           <Avatar
-            peerId={info.id}
-            photoId={info.photoId}
+            peerId={displayed.id}
+            photoId={displayed.photoId}
             {title}
-            saved={info.kind === "saved" && !profile}
-            size={120}
+            saved={displayed.kind === "saved" && !profile}
+            size={108}
             slot={accountSlot}
           />
         </div>
       {/if}
       <div class="profile-name">
-        <h2>{title}</h2>
-        {#if info.kind === "user" || info.kind === "saved"}
+        <div class="name-line">
+        <h2 dir="auto">{title}</h2>
+        {#if info && (info.kind === "user" || info.kind === "saved")}
           <ClientBadges peerId={info.id} localProjectAlpha={profile || info.kind === "saved"} />
         {/if}
+        </div>
+        <p class="dim" class:online>{info ? subtitle : error ? "Данные из списка чатов" : "Загружаем профиль…"}</p>
         {#if heroRawId}
+          <div class="id-chips">
           <button
             type="button"
             class="hero-id-pill"
@@ -1308,11 +1534,16 @@
             aria-label={`Скопировать ID ${heroRawId}`}
             onclick={() => void copyInfoValue(heroRawId, "heroId")}
           >{heroRawId}<Icon name={copiedField === "heroId" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
+          </div>
         {/if}
       </div>
-      <p class="dim">{subtitle}</p>
     </div>
 
+    {#if info}
+    {@const canDiscuss = info.kind === "channel" && info.linkedDiscussion && onopenchat}
+    {@const canSendGift = Boolean(accountSlot) && !profile && info.kind === "user" && !info.technical?.flags.includes("bot")}
+    {@const canMessage = !profile && onopenchat && info.kind !== "saved"}
+    {@const hasQuickActions = (isGroupLike && shareLink) || canDiscuss || canSendGift || canMessage}
     {#if telegramWarnings?.scam || telegramWarnings?.fake || scamMatch}
       <div class="warnings" role="status">
         {#if telegramWarnings?.scam}
@@ -1342,9 +1573,29 @@
       </div>
     {/if}
 
-    {@const canDiscuss = info.kind === "channel" && info.linkedDiscussion && onopenchat}
-    {@const canSendGift = Boolean(accountSlot) && !profile && info.kind === "user" && !info.technical?.flags.includes("bot")}
-    {@const hasQuickActions = (isGroupLike && shareLink) || canDiscuss || canSendGift || (canBlock && (blockReady || blockError))}
+    {#if showcase && accountSlot && !masked}
+      {#key `${accountSlot}:${info.id}`}
+        {#if showcase.music}
+          <ProfileMusic first={showcase.music} peerId={info.id} slot={accountSlot} current={showcaseCurrent} />
+        {/if}
+        {#if showcase.giftCount > 0}
+          <ProfileGifts bind:this={giftsPanel} count={showcase.giftCount} peerId={info.id} slot={accountSlot}
+            current={showcaseCurrent} oncopy={copyInfoValue} copied={copiedField} onopensender={visitSender}
+            onprofileqr={hasProfileQr(info.username) ? art => { if (showcaseCurrent()) profileQr = art; } : undefined} />
+        {/if}
+        {#if showcase.channel && onopenchat}
+          {@const channel = showcase.channel}
+          {@const channelTitle = sanitizeDisplayLabel(channel.title) || "Канал"}
+          <button type="button" class="profile-channel"
+            onclick={() => { if (showcaseCurrent()) onopenchat?.({ ...channel, title: channelTitle, kind: "channel" }); }}>
+            <Avatar peerId={channel.id} photoId={channel.photoId} title={channelTitle} size={36} slot={accountSlot} />
+            <span class="channel-copy"><small>Личный канал</small><strong dir="auto">{channelTitle}</strong></span>
+            <Icon name="chevron-right" size={16} tone="muted" />
+          </button>
+        {/if}
+      {/key}
+    {/if}
+
     {#if canMute}
       <div class="mute-card">
         <button
@@ -1361,7 +1612,7 @@
             <Icon name={info.muted ? "bell-off" : "bell"} size={18} />
           </span>
           <span class="mute-switch-copy">
-            <span class="mute-switch-title">Уведомления: <span class="mute-switch-sub">{info.muted ? "Выкл." : "Вкл."}</span></span>
+            <span class="mute-switch-title">Уведомления<span class="mute-switch-sub">: {info.muted ? "Выкл." : "Вкл."}</span></span>
           </span>
           <span class="mute-pill-track" class:on={!info.muted} aria-hidden="true">
             <span class="mute-pill-thumb"></span>
@@ -1372,10 +1623,19 @@
     {/if}
     {#if hasQuickActions}
       <div class="actions">
+        {#if canMessage}
+          <button type="button" class="tile message-sender" onclick={() => {
+            if (info && showcaseCurrent()) onopenchat?.({ id: info.id, title, photoId: info.photoId,
+              kind: info.kind === "group" || info.kind === "channel" ? info.kind : undefined });
+          }}>
+            <Icon name="chat" size={17} />
+            <span>{isGroupLike ? "Открыть чат" : "Написать"}</span>
+          </button>
+        {/if}
         {#if isGroupLike && shareLink}
-          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={copyLink}>
-            <Icon name={copied ? "check-circle" : "link"} size={18} />
-            <span>{copied ? "Скопировано" : "Ссылка"}</span>
+          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={() => void copyInfoValue(shareLink!, "share")}>
+            <Icon name={copiedField === "share" ? "check-circle" : "link"} size={18} />
+            <span>{copiedField === "share" ? "Скопировано" : "Ссылка"}</span>
           </button>
         {/if}
         {#if canDiscuss}
@@ -1390,34 +1650,25 @@
             <span>Подписанный подарок</span>
           </button>
         {/if}
-        {#if canBlock && (blockReady || blockError)}
-          {@const blockIcon = !blockReady ? "refresh" : blocked ? "user" : "ban"}
-          <button type="button" class="tile" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
-            <Icon name={blockBusy ? "loading-ring" : blockIcon} size={18} />
-            <span>{!blockReady ? "Проверить блокировку" : blocked ? "Разблокировать" : "Заблокировать"}</span>
-          </button>
-        {/if}
       </div>
-      {#if blockError}<p class="error small" role="alert">{blockError}</p>{/if}
     {/if}
 
     {#if info.id || info.phone || info.username || info.birthday || info.about || info.commonChats || info.inviteLink || seen}
       {@const regEstimate = !isGroupLike ? estimateAccountRegistration(info.id) : null}
       {@const idPair = extractPeerIdPair(info.id, info.kind)}
-      {@const rawId = info.technical?.rawId ?? idPair.rawId}
       <dl class="card">
         {#if info.phone}
-          {@const phoneMasked = settings.streamerMode || (settings.hidePhoneMode !== "off" && !phoneRevealed)}
+          {@const phoneMasked = masked || (settings.hidePhoneMode !== "off" && !phoneRevealed)}
           {@const phoneRegion = resolvePhoneRegion(info.phone, {
             masked: phoneMasked,
-            streamerMode: settings.streamerMode,
+            streamerMode: masked,
             assumeE164: true,
           })}
           <div class="row">
             <span class="ico"><Icon name="phone" size={18} /></span>
             <div>
-              <dd class="phone-dd">
-                {#if settings.streamerMode}
+              <dd>
+                {#if masked}
                   <span class="phone-masked-static">{formatMaskedPhone(info.phone, "hidden", false)}</span>
                 {:else if settings.hidePhoneMode === "off"}
                   <span>+{info.phone}</span>
@@ -1431,14 +1682,16 @@
                     onclick={() => (phoneRevealed = !phoneRevealed)}
                   >{formatMaskedPhone(info.phone, settings.hidePhoneMode, phoneRevealed)}</button>
                 {/if}
+              </dd>
+              <dt class="phone-caption">
+                Телефон
                 {#if phoneRegion}
                   <span
                     class="phone-region-pill"
                     title="Приблизительный регион по коду страны (E.164)"
                   >{phoneRegion.flag} {phoneRegion.country} · ~{phoneRegion.callingCode}</span>
                 {/if}
-              </dd>
-              <dt>Телефон</dt>
+              </dt>
             </div>
           </div>
         {/if}
@@ -1463,11 +1716,10 @@
                   class="qr-inline-btn"
                   title="QR-код профиля"
                   aria-label="Показать QR-код профиля"
-                  onclick={() => (qrModalOpen = true)}
+                  onclick={() => (profileQr = "plain")}
                   use:squish
                 >
-                  <Icon name="command" size={14} />
-                  QR
+                  <Icon name="qr-code" size={16} />
                 </button>
               </dd>
               <dt>{isGroupLike ? "Ссылка" : "Имя пользователя"}</dt>
@@ -1476,26 +1728,36 @@
         {/if}
         {#if info.birthday}
           <div class="row">
-            <span class="ico"><Icon name="gift" size={18} /></span>
+            <span class="ico"><Icon name="cake" size={18} /></span>
             <div><dd>{birthdayText(info.birthday)}</dd><dt>День рождения</dt></div>
           </div>
         {/if}
         {#if info.about}
-          <div class="row">
+          <div class="row about-row">
             <span class="ico"><Icon name="info" size={18} /></span>
-            <div><dd class="about">{stripZalgo(info.about)}</dd><dt>{isGroupLike ? "Описание" : "О себе"}</dt></div>
-          </div>
-        {/if}
-        {#if seen && !isGroupLike}
-          <div class="row">
-            <span class="ico"><Icon name="clock" size={18} /></span>
             <div>
-              <dd>{presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, now)}</dd>
-              <dt>Был(а) в сети</dt>
+              <dd class="about">
+                {#each parseBioSegments(info.about) as seg, idx (idx)}
+                  {#if seg.kind === "link"}
+                    <button
+                      type="button"
+                      class="link bio-link"
+                      onclick={() => void openExternalLink({ href: seg.href, label: seg.label })}
+                    >{seg.label}</button>
+                  {:else}
+                    {seg.text}
+                  {/if}
+                {/each}
+              </dd>
+              <dt>{isGroupLike ? "Описание" : "О себе"}</dt>
             </div>
           </div>
         {/if}
-        {#if info.commonChats}
+        {#if info.commonChats && accountSlot && !masked && onopenchat && info.kind === "user"}
+          {#key `${accountSlot}:${info.id}`}
+            <ProfileCommonGroups count={info.commonChats} peerId={info.id} slot={accountSlot} current={showcaseCurrent} {onopenchat} />
+          {/key}
+        {:else if info.commonChats && !masked}
           <div class="row">
             <span class="ico"><Icon name="users" size={18} /></span>
             <div>
@@ -1516,7 +1778,7 @@
                       <button
                         type="button"
                         class="link looker-jump"
-                        onclick={() => onopenchat({ id: item.peerId })}
+                        onclick={() => { if (profileIsCurrent()) onopenchat({ id: item.peerId }); }}
                       >{formatLookerStatus(item, now * 1000)}</button>
                     {:else}
                       <span class="looker-item">{formatLookerStatus(item, now * 1000)}</span>
@@ -1549,27 +1811,18 @@
             </div>
           </div>
         {/if}
-        <div class="row">
-          <span class="ico"><Icon name="info" size={18} /></span>
-          <div>
-            <dd class="id-chips">
-              <button
-                type="button"
-                class="link copy-field"
-                onclick={() => void copyInfoValue(rawId, "id")}
-              >{rawId}<Icon name={copiedField === "id" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
-              {#if idPair.botApiId}
-                <button
-                  type="button"
-                  class="link copy-field"
-                  title="Bot API ID"
-                  onclick={() => void copyInfoValue(idPair.botApiId!, "botId")}
+        {#if idPair.botApiId}
+          <div class="row">
+            <span class="ico"><Icon name="code" size={18} /></span>
+            <div>
+              <dd class="id-chips">
+                <button type="button" class="link copy-field" title="Bot API ID" onclick={() => void copyInfoValue(idPair.botApiId!, "botId")}
                 >{idPair.botApiId}<Icon name={copiedField === "botId" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
-              {/if}
-            </dd>
-            <dt>{idPair.botApiId ? "Telegram ID / Bot API ID" : "Telegram ID"}</dt>
+              </dd>
+              <dt>Bot API ID</dt>
+            </div>
           </div>
-        </div>
+        {/if}
         {#if regEstimate}
           <div class="row">
             <span class="ico"><Icon name="calendar" size={18} /></span>
@@ -1618,7 +1871,7 @@
         <button type="button" class="members-toggle" aria-expanded={technicalOpen} onclick={() => (technicalOpen = !technicalOpen)}>
           <span class="ico"><Icon name="code" size={18} /></span>
           <span class="members-title">Технические данные</span>
-          <span class="members-chev">{technicalOpen ? "Скрыть" : "Показать"}</span>
+          <span class="members-chev" aria-hidden="true"><Icon name="chevron-right" size={16} /></span>
         </button>
         {#if technicalOpen}
           {@const json = technicalJson(info, info.technical)}
@@ -1626,7 +1879,7 @@
           {@const summaryText = [
             `Имя: ${info.title}`,
             `Тип: ${info.technical.peerType}`,
-            `ID: ${info.technical.rawId ?? idPairSummary.rawId}`,
+            `ID: ${heroRawId || idPairSummary.rawId}`,
             idPairSummary.botApiId ? `Bot API ID: ${idPairSummary.botApiId}` : "",
             info.username ? `Username: @${info.username}` : "",
             info.members ? `Участников: ${info.members}${info.online ? ` (онлайн: ${info.online})` : ""}` : "",
@@ -1648,15 +1901,17 @@
       </div>
     {/if}
 
-    {#if info.technical?.peerType === "channel" && info.technical.flags.some((flag) => flag === "creator" || flag === "restrictMembers")}
+    {#if info.technical?.peerType === "channel" && info.technical.flags.some((flag) => flag === "creator" || flag === "restrictMembers") && RestrictionsPanelLazy.current}
+      {@const RestrictionsPanel = RestrictionsPanelLazy.current}
       {#key `${accountSlot}:${info.id}`}
         <RestrictionsPanel slot={accountSlot} peerId={info.id} />
       {/key}
     {/if}
 
-    {#if isGroupLike && info.technical?.flags.includes("manageWelcomeMessages")}
+    {#if isGroupLike && info.technical?.flags.includes("manageWelcomeMessages") && WelcomeTemplatesPanelLazy.current}
+      {@const WelcomeTemplatesPanel = WelcomeTemplatesPanelLazy.current}
       {#key `${accountSlot}:${info.id}`}
-        <WelcomeTemplatesPanel slot={accountSlot} peerId={info.id} />
+        <WelcomeTemplatesPanel bind:this={welcomePanel} slot={accountSlot} peerId={info.id} />
       {/key}
     {/if}
 
@@ -1678,90 +1933,76 @@
           <div class="members-body">
             {#if membersLoading}
               <p class="dim small">Загрузка…</p>
-            {:else if membersError}
+            {/if}
+            {#if membersError}
               <p class="error small" role="alert">{membersError}</p>
-            {:else if members.length === 0}
+            {/if}
+            {#if members.length === 0 && !membersLoading && !membersError}
               <p class="dim small">Список участников скрыт или пуст</p>
-            {:else}
+            {:else if members.length > 0}
+              <p class="dim small">До 200 участников. Если список скрыт, здесь могут быть авторы прошлых сообщений.</p>
               <ul class="members-list">
                 {#each members as member (member.id)}
-                  {@const rawName = `${member.firstName} ${member.lastName}`.trim() || (member.username ? `@${member.username}` : `ID ${member.id}`)}
-                  {@const displayName = sanitizeDisplayLabel(rawName)}
+                  {@const displayName = memberTitle(member)}
                   {@const cleanHandle = member.username ? sanitizeDisplayLabel(member.username) : ""}
                   <li>
                     <button
                       type="button"
                       class="member-row-btn"
-                      onclick={() => onopenchat?.({ id: member.id })}
+                      onclick={() => openMember(member)}
                     >
-                      <span class="member-name">{displayName}</span>
+                      <span class="member-name" title={displayName}>{displayName}</span>
                       {#if cleanHandle}
-                        <span class="member-handle">@{cleanHandle}</span>
+                        <span class="member-handle" title={`@${cleanHandle}`}>@{cleanHandle}</span>
                       {/if}
                     </button>
                   </li>
                 {/each}
               </ul>
             {/if}
+            <button type="button" class="retry" disabled={membersLoading} onclick={() => void loadGroupMembers()}>
+              Обновить список
+            </button>
           </div>
         {/if}
       </div>
     {/if}
 
-    {#if tabs.length}
-      <div
-        class="tabs"
-        class:dragging={tabsDragging}
-        class:fade-left={tabsFadeLeft}
-        class:fade-right={tabsFadeRight}
-        role="tablist"
-        aria-label="Вложения чата"
-        tabindex="-1"
-        bind:this={tabsEl}
-        {@attach sidewaysWheel}
-        {@attach dragTabs}
-      >
-        <div class="tab-pill" bind:this={pillEl} aria-hidden="true"></div>
-        {#each tabs as tab, idx (tab.kind)}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={active === tab.kind}
-            tabindex={active === tab.kind || (!active && idx === 0) ? 0 : -1}
-            class:on={active === tab.kind}
-            onclick={(event) => {
-              select(tab.kind);
-              scrollTabIntoView(event.currentTarget);
-            }}
-            onkeydown={(event) => {
-              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-              event.preventDefault();
-              const nextIdx =
-                event.key === "Home"
-                  ? 0
-                  : event.key === "End"
-                    ? tabs.length - 1
-                    : (idx + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-              const nextTab = tabs[nextIdx];
-              if (!nextTab) return;
-              select(nextTab.kind);
-              const btn = tabsEl?.querySelectorAll<HTMLElement>('[role="tab"]')[nextIdx];
-              if (btn) {
-                btn.focus();
-                scrollTabIntoView(btn);
-              }
-            }}
-          >
-            <Icon name={TAB_ICONS[tab.kind]} size={15} tone="solid" />
-            {tab.label} <span class="count">{formatCount(tab.count)}</span>
-          </button>
-        {/each}
+    {#if canBlock && (blockReady || blockError)}
+      {@const blockIcon = !blockReady ? "refresh" : blocked ? "user" : "ban"}
+      <button type="button" class="tile block-action" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
+        <Icon name={blockBusy ? "loading-ring" : blockIcon} size={17} />
+        <span>{!blockReady ? "Проверить блокировку" : blocked ? "Разблокировать" : "Заблокировать"}</span>
+      </button>
+      {#if blockError}<p class="error small" role="alert">{blockError}</p>{/if}
+    {/if}
+    {:else if error}
+      <div class="error" role="alert">
+        <p>{error}</p>
+        <button class="retry" onclick={() => (infoRetry += 1)}>Повторить</button>
       </div>
-
-      <div class="content">
+    {:else}
+      <div class="preview-lines" aria-hidden="true"><span></span><span></span><span></span></div>
+    {/if}
+    </div>
+    {#if activityOpen}
+      <div class="content showing activity-scroll">
+        <ProfileActivity {peerId} slot={accountSlot} kind={displayedKind} current={displayedIsCurrent}
+          filtered={activityFiltered} privacy={sharedPrivacy}
+          onjump={onopenchat ? jumpToMessage : undefined} />
+      </div>
+    {:else if tabs.length}
+      {#key active}
+      <div class="content" class:showing={!!active} hidden={!active}
+        id={`${tabId}-content`}
+        bind:this={contentEl}
+        role={active ? "tabpanel" : undefined}
+        aria-labelledby={active ? `${tabId}-${active}` : undefined}
+        aria-busy={active && (current.loading || (!sharedReady && !blockError && !privacyError) || (!!shared.missing.length && !quoteError)) ? "true" : undefined}
+      >
         {#if active === "media"}
           <div class="grid">
-            {#each current.items as message (message.id)}
+            {#each shared.visible as message (message.id)}
               <div class="cell">
                 <MessageImage {message} slot={accountSlot} cover targetWidth={128} onopen={() => (viewer = message)} />
               </div>
@@ -1769,8 +2010,9 @@
           </div>
         {:else if active === "link"}
           <ul class="list">
-            {#each current.items as message (message.id)}
+            {#each shared.visible as message (message.id)}
               {@const links = extractUrlsFromTextAndEntities(message.text, message.entities)}
+              {@const excerpt = linkExcerpt(message.text, links)}
               <li class="item">
                 <span class="ico small"><Icon name="link" size={18} /></span>
                 <div class="grow">
@@ -1779,7 +2021,7 @@
                       <button
                         type="button"
                         class="link url"
-                        onclick={() => void openExternalLink(item)}
+                        onclick={() => void openExternalLink(item, message)}
                       >
                         {item.label || item.href}
                       </button>
@@ -1788,36 +2030,49 @@
                       {/if}
                     </div>
                   {/each}
-                  <p class="snippet">{message.text}</p>
-                  <p class="dim meta">{formatDay(message.date)}</p>
+                  {#if excerpt}<p class="snippet" dir="auto">{excerpt}</p>{/if}
+                  <p class="dim meta" title={formatDay(message.date)}>{attachmentDate(message.date)}</p>
                 </div>
+                {@render gotoSource(message)}
               </li>
             {/each}
           </ul>
         {:else if active}
           <ul class="list">
-            {#each current.items as message (message.id)}
-              <li>
-                <button
+            {#each shared.visible as message (message.id)}
+              {@const sound = active === "voice" || active === "audio"}
+              {@const label = fileTitle(message)}
+              {@const extension = message.kind === "voice" ? "" : label.match(/[.][a-z0-9]{1,10}$/i)?.[0] ?? ""}
+              <li class="file-item" class:sound>
+                <button type="button" title={canSave(message) ? "Сохранить «" + label + "»" : "Сохранение недоступно"}
                   class="item file"
                   onclick={() => save(message)}
-                  disabled={message.exportProtected || saved[message.id] === "Сохранение…"}
+                  disabled={!canSave(message) || saved[message.id] === "Сохранение…"}
                   aria-busy={saved[message.id] === "Сохранение…"}
                 >
-                  <span class="ico small">
-                    {#if active === "file"}
-                      <Icon name="file" size={18} />
+                  {#if !sound}
+                    <span class="ico small">
+                      <Icon name={TAB_ICONS[active]} size={18} />
+                    </span>
+                  {/if}
+                  <span class="grow">
+                    <span class="name" class:voice-stamp={message.kind === "voice"} title={label} dir="auto"><span>{label.slice(0, label.length - extension.length)}</span>{extension}</span>
+                    {#if !canSave(message) || saved[message.id]}
+                      <span class="dim meta">{!canSave(message) ? "Сохранение недоступно" : saved[message.id]}</span>
                     {:else}
-                      <Icon name="music" size={18} />
+                      <span class="dim meta file-meta" title={formatDay(message.date)}>
+                        {#if message.kind === "voice"}<span>Голосовое</span>{/if}
+                        <span>{formatFileSize(message.fileSize)}</span>
+                        {#if message.kind !== "voice"}<span>{attachmentDate(message.date)}</span>{/if}
+                      </span>
                     {/if}
                   </span>
-                  <span class="grow">
-                    <span class="name">{fileTitle(message)}</span>
-                    <span class="dim meta">
-                      {message.exportProtected ? "Файл защищён от сохранения" : saved[message.id] ?? `${formatFileSize(message.fileSize)} · ${formatDay(message.date)}`}
-                    </span>
-                  </span>
+                  {#if canSave(message)}<Icon name="download" size={16} tone="muted" />{/if}
                 </button>
+                {@render gotoSource(message)}
+                {#if sound}
+                  <SharedAudio {message} slot={accountSlot} current={showcaseCurrent} />
+                {/if}
               </li>
             {/each}
           </ul>
@@ -1830,79 +2085,72 @@
           </div>
         {/if}
         {#if current.loading}<p class="dim center">Загрузка…</p>{/if}
-        {#if !current.items.length && current.done && !current.error}
-          <p class="dim center">Пусто</p>
+        {#if active && sharedPrivacy === null}
+          <p class="dim center" role="status">{privacyError ? "Не удалось получить настройки приватности." : "Загружаем настройки приватности…"}</p>
+          <button class="retry" disabled={checkingPrivacy} onclick={() => void retryPrivacy()}>Проверить настройки</button>
+        {:else if active && !sharedReady}
+          {#if blockError}
+            <p class="error small" role="alert">{blockError}</p>
+            <button class="retry" onclick={() => void checkBlockedStatus()}>Повторить</button>
+          {:else}
+            <p class="dim center" role="status">Проверяем список блокировок…</p>
+          {/if}
+        {:else if shared.missing.length}
+          {#if quoteError}
+            <p class="error small" role="alert">Не удалось проверить авторов цитат.</p>
+            <button class="retry" onclick={() => (quoteError = false)}>Повторить</button>
+          {:else}
+            <p class="dim center" role="status">Проверяем авторов цитат…</p>
+          {/if}
+        {:else if !shared.visible.length && current.done && !current.error}
+          <div class="category-empty" role="status">
+            {#if active}<Icon name={TAB_ICONS[active]} size={30} tone="muted" />{/if}
+            <span>Здесь пока ничего нет</span>
+          </div>
         {/if}
-        {#if active === "media" && current.items.length >= mediaLimit && !current.done}
-          <button class="retry" onclick={() => { mediaLimit += MEDIA_GRID_CAP; void loadMore("media"); }}>Показать ещё</button>
-        {:else if !current.done && !current.error}
+        {#if sharedReady && !shared.missing.length && !current.done && !current.error && !current.loading && current.items.length && !shared.visible.length}
+          <p class="dim center">Вложения скрыты настройками приватности</p>
+          <button class="retry" onclick={showMore}>Показать ещё</button>
+        {:else if sharedReady && active && !current.done && !current.loading && !current.error && current.items.length >= pageLimit(active)}
+          <button class="retry" onclick={showMore}>Показать ещё</button>
+        {:else if sharedReady && !current.done && !current.error}
           <div class="sentinel" bind:this={sentinel}></div>
         {/if}
       </div>
+      {/key}
     {/if}
+    </div>
   {/if}
 </aside>
 
-<div class="info-overlays-anchor"><div class="info-overlays-portal" use:portalToOverlays>
-{#if signedGiftOpen && accountSlot && info?.id === peerId && info.kind === "user"}
+{#snippet gotoSource(message: Message)}
+  {#if onopenchat && message.id > 0}
+    <button type="button" class="goto-source" aria-label="К сообщению" title="К сообщению"
+      onclick={() => { if (isSharedVisible(message)) jumpToMessage(message.id, message.topicId ?? undefined); }}>
+      <Icon name="chat" size={16} />
+    </button>
+  {/if}
+{/snippet}
+
+{#if sender !== undefined && !masked}
+  {#key sender}
+    <InfoPanel peerId={sender} slot={accountSlot} {privacy} {docked} {horizontal} {panelWidth} {now}
+      {ontogglehorizontal} {onresizewidth} {onclose} {onopenchat} {onpeermuted}
+      onback={() => leaveSender()} onopensender={visitSender} />
+  {/key}
+{/if}
+
+<div class="info-overlays-anchor"><div class="info-overlays-portal" inert={masked} use:portalToOverlays {@attach masked ? mask.coverPortal : undefined}>
+{#if signedGiftOpen && accountSlot && info?.id === peerId && info.kind === "user" && SignedGiftModalLazy.current}
+  {@const SignedGiftModal = SignedGiftModalLazy.current}
   {#key `${accountSlot}:${peerId}`}
     <SignedGiftModal slot={accountSlot} recipientId={peerId} recipientName={info.title} onclose={() => (signedGiftOpen = false)} />
   {/key}
 {/if}
 
-{#if avatarViewerUrl}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div
-    class="viewer"
-    bind:this={avatarViewerEl}
-    onkeydown={trapAvatarViewerTab}
-    onclick={closeAvatarViewer}
-    role="dialog"
-    aria-modal="true"
-    aria-label={`Фотография профиля: ${avatarViewerTitle}`}
-    tabindex="-1"
-  >
-    <button
-      type="button"
-      class="viewer-backdrop"
-      tabindex="-1"
-      aria-hidden="true"
-      in:viewerBackdropTransition|global
-      out:viewerBackdropTransition|global={{ exit: true }}
-      onintrostart={() => {
-        avatarViewerEl?.classList.remove("closing");
-        avatarViewerEl?.removeAttribute("inert");
-      }}
-      onoutrostart={() => {
-        avatarViewerEl?.classList.add("closing");
-        avatarViewerEl?.setAttribute("inert", "");
-      }}
-    ></button>
-    <div
-      class="viewer-bar"
-      in:viewerChromeTransition|global={{ y: -8 }}
-      out:viewerChromeTransition|global={{ y: -6, exit: true }}
-    >
-      <button
-        type="button"
-        class="viewer-close"
-        onclick={(event) => {
-          event.stopPropagation();
-          closeAvatarViewer();
-        }}
-        aria-label="Закрыть"
-      ><Icon name="close" size={18} tone="solid" /></button>
-    </div>
-    <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-    <div
-      class="stage"
-      onclick={(event) => event.stopPropagation()}
-      in:viewerMediaTransition|global
-      out:viewerMediaTransition|global={{ exit: true }}
-    >
-      <img src={avatarViewerUrl} alt={avatarViewerTitle} class="avatar-full-img" />
-    </div>
-  </div>
+{#if avatarViewerOpen && displayed?.photoId && ProfilePhotoViewerLazy.current}
+  {@const ProfilePhotoViewer = ProfilePhotoViewerLazy.current}
+  <ProfilePhotoViewer peerId={displayed.id} photoId={displayed.photoId} {title} slot={accountSlot} onclose={closeAvatarViewer} />
 {/if}
 
 {#if viewer}
@@ -1911,10 +2159,7 @@
     class="viewer"
     bind:this={viewerEl}
     onkeydown={trapViewerTab}
-    onclick={() => {
-      viewerEl?.querySelector("video")?.pause();
-      viewer = null;
-    }}
+    onclick={closeViewer}
     role="dialog"
     aria-modal="true"
     aria-label="Просмотр"
@@ -1932,7 +2177,7 @@
         viewerEl?.removeAttribute("inert");
       }}
       onoutrostart={() => {
-        viewerEl?.querySelector("video")?.pause();
+        stopVideo(viewerEl?.querySelector("video"));
         viewerEl?.classList.add("closing");
         viewerEl?.setAttribute("inert", "");
       }}
@@ -1947,12 +2192,22 @@
         class="viewer-close"
         onclick={(event) => {
           event.stopPropagation();
-          viewerEl?.querySelector("video")?.pause();
-          viewer = null;
+          closeViewer();
         }}
         aria-label="Закрыть"
       ><Icon name="close" size={18} tone="solid" /></button>
-      {#if viewer.playable && !viewer.exportProtected}
+      {#if onopenchat && viewer.id > 0}
+        {@const message = viewer}
+        <button type="button" class="viewer-source" title={formatDay(message.date)}
+          onclick={(event) => {
+            event.stopPropagation();
+            if (!message || !isSharedVisible(message) || !showcaseCurrent()) return;
+            const { id, topicId } = message;
+            closeViewer();
+            jumpToMessage(id, topicId ?? undefined);
+          }}><Icon name="chat" size={17} tone="solid" />К сообщению</button>
+      {/if}
+      {#if viewer.playable && canSave(viewer)}
         {@const message = viewer}
         <button
           class="save"
@@ -1967,7 +2222,7 @@
     <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
     <div
       class="stage"
-      onclick={(event) => event.stopPropagation()}
+      onclick={(event) => { if (event.target !== event.currentTarget) event.stopPropagation(); }}
       in:viewerMediaTransition|global
       out:viewerMediaTransition|global={{ exit: true }}
     >
@@ -1978,7 +2233,11 @@
           controls
           controlsList={viewer.exportProtected ? "nodownload" : undefined}
           disablePictureInPicture={viewer.exportProtected ? true : undefined}
-          autoplay
+          autoplay={viewerAutoplay && !masked}
+          onplay={(e) => {
+            if (masked || (!pageVisible() && document.pictureInPictureElement !== e.currentTarget)) e.currentTarget.pause();
+            else if (!e.currentTarget.paused) stopChatPlayback();
+          }}
           use:videoLifecycle
           oncontextmenu={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
           ondragstart={(e) => { if (viewer?.exportProtected) e.preventDefault(); }}
@@ -2033,7 +2292,7 @@
       <h2>Перейти по ссылке?</h2>
       <p class="confirm-host">Домен: <strong>{decision.host}</strong></p>
       <ul class="confirm-reasons">
-        {#each describeLinkReasons(decision.reasons) as reason}
+        {#each describeLinkReasons(decision.reasons) as reason, i (i)}
           <li>{reason}</li>
         {/each}
       </ul>
@@ -2059,11 +2318,12 @@
   </div>
 {/if}
 
-{#if qrModalOpen && info?.username}
+{#if profileQr && info?.username && (profileQr === "plain" || !masked)}
   <QrProfileModal
     username={info.username}
     displayTitle={info.title}
-    onclose={() => (qrModalOpen = false)}
+    gift={profileQr === "plain" ? null : profileQr}
+    onclose={() => (profileQr = null)}
   />
 {/if}
 </div></div>
@@ -2079,56 +2339,164 @@
     inset: 0;
     z-index: calc(var(--z-panel, 25) - 1);
     background: var(--scrim);
-    animation: info-backdrop-in 180ms ease both;
+    animation: none;
   }
 
   .panel {
-    --info-gutter: 12px;
+    --info-gutter: 14px;
+    --profile-card: color-mix(in srgb, var(--bg-input) 66%, transparent);
+    container: profile-panel / size;
     position: absolute;
     inset: 0 0 0 auto;
     z-index: var(--z-panel, 25);
-    width: min(360px, 100%);
+    width: min(var(--info-panel-w, 560px), calc(100% - 32px));
     display: flex;
     flex-direction: column;
-    overflow-y: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
   }
 
-  .panel > * {
-    flex: none;
+  .panel-resize-grip {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 10px;
+    z-index: 6;
+    cursor: col-resize;
+    touch-action: none;
   }
 
+  .panel-resize-grip::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 28px;
+    bottom: 28px;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
+  .panel-resize-grip:hover::after,
+  .panel-resize-grip.active::after,
+  .panel-resize-grip:focus-visible::after {
+    opacity: 0.72;
+  }
+
+  .panel-resize-grip:focus-visible {
+    outline: none;
+  }
+
+  header .header-actions {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .sheet-layout-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .sheet-layout-btn:hover {
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+    color: var(--text);
+  }
+
+  .sheet-layout-btn.active {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+    color: var(--text);
+  }
+
+  @container profile-panel (min-width: 540px) and (min-width: 35em) {
+    .panel.horizontal dl.card {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 2px 6px;
+      padding: 6px;
+    }
+
+    .panel.horizontal .card .about-row {
+      grid-column: 1 / -1;
+    }
+  }
+
+  .bio-link {
+    display: inline;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    color: var(--link, var(--accent));
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    word-break: break-word;
+    text-align: left;
+  }
+
+  .bio-link:hover {
+    opacity: 0.85;
+  }
+
+  .panel[hidden], .profile-scroll[hidden], .content[hidden] { display: none; }
+  .panel:focus-visible { outline: none; }
+  .profile-workspace {
+    position: relative;
+    display: flex;
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .profile-scroll, .content {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    padding-bottom: var(--info-gutter);
+    scroll-padding-block: var(--info-gutter);
+  }
+  /* Keep the automatic cell scale stable when changing periods adds a scrollbar. */
+  .activity-scroll { scrollbar-gutter: stable; }
+  .profile-scroll { display: flex; flex-direction: column; container: profile-body / inline-size; }
+  .profile-scroll > :global(*) { flex-shrink: 0; }
+
   .panel:not(.docked) {
-    margin: 8px 8px 8px 0;
-    max-width: calc(100% - 16px);
+    inset: 0;
+    margin: auto;
+    height: min(820px, calc(100% - 32px));
+    max-width: calc(100% - 32px);
     background: var(--glass-bg-elevated);
     border: 1px solid var(--contour-edge);
     border-radius: var(--radius-sheet, 22px);
     box-shadow: var(--glass-shadow);
-    animation: info-panel-in 240ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: none;
+    transform-origin: center;
   }
-
-  @keyframes info-backdrop-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-
-  @keyframes info-panel-in {
-    from {
-      opacity: 0;
-      transform: translateX(18px) scale(0.985);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
+  .panel:global([data-sheet-exiting]) { pointer-events: none; }
 
   :global(:root[data-eco="true"]) .panel:not(.docked),
   :global(:root[data-hq="false"]) .panel:not(.docked) {
     background: var(--glass-panel-solid);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .panel.docked {
@@ -2136,95 +2504,105 @@
     width: 100%;
     height: 100%;
     margin: 0;
-    background: linear-gradient(165deg, var(--glass-bg-panel) 0%, var(--glass-panel-solid) 100%);
-    backdrop-filter: none;
+    background: transparent;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     border: none;
     border-radius: 0;
     box-shadow: none;
   }
 
   header {
-    position: sticky;
-    top: 0;
-    z-index: 4;
-    isolation: isolate;
     display: flex;
     align-items: center;
+    flex: none;
     gap: 8px;
-    min-height: 52px;
-    padding: 8px 8px 8px 16px;
+    padding: 6px 10px 6px 16px;
+    min-height: 48px;
+    border-bottom: 1px solid var(--contour-edge);
+    font-size: var(--fs-lg);
     font-weight: 600;
-    background: var(--glass-bg-elevated, var(--bg-raised));
-    border-bottom: 1px solid var(--hairline);
-    backdrop-filter: var(--glass-blur);
-    -webkit-backdrop-filter: var(--glass-blur);
   }
-
-  :global(:root[data-theme="light"]) header {
-    background: color-mix(in srgb, var(--glass-panel-solid, #f6f8fb) 92%, transparent);
-  }
-
-  .panel.docked header,
-  :global(:root[data-eco="true"]) header,
-  :global(:root[data-hq="false"]) header {
-    background: var(--glass-panel-solid, var(--bg-raised));
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-
-  header .sheet-close-btn {
-    margin-left: auto;
-  }
-
-  .hero {
+  .panel-heading, header .sheet-close-btn {
     display: flex;
-    flex-direction: column;
     align-items: center;
-    gap: 4px;
+    min-width: 0;
+    gap: 7px;
+  }
+  .panel-heading > span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .panel-heading > small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .panel-heading .sheet-layout-btn { flex: none; margin-left: -8px; }
+  header .sheet-close-btn { justify-content: center; }
+  .hero {
+    position: relative;
+    isolation: isolate;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 18px;
+    padding: 24px var(--info-gutter);
     min-width: 0;
     overflow: hidden;
-    margin: 4px var(--info-gutter) 10px;
-    padding: 14px 12px 16px;
-    border-radius: var(--radius-card, 22px);
-    background:
-      radial-gradient(190px 120px at 50% 28%, color-mix(in srgb, var(--profile-tint, var(--hero-tint, var(--accent))) 18%, transparent), transparent 72%),
-      var(--bg-input);
-    border: 1px solid var(--contour-edge);
-    text-align: center;
   }
-
+  .profile-workspace.home {
+    background: radial-gradient(ellipse 80% 145px at 0 0, color-mix(in srgb, var(--collectible, var(--hero-tint)) 20%, transparent), transparent 80%);
+  }
+  .profile-workspace.home.person {
+    background: radial-gradient(ellipse 80% 145px at 0 0, color-mix(in srgb, var(--collectible, var(--hero-tint)) 20%, transparent), transparent 80%),
+      radial-gradient(ellipse 65% 175px at 100% -40px, color-mix(in srgb, var(--collectible-dark, var(--hero-tint)) 16%, transparent), transparent 80%);
+  }
+  .hero-avatar-bloom { box-shadow: 0 0 0 2px var(--contour-edge), 0 4px 14px #0002; }
+  .hero h2 { font-size: calc(var(--fs-xl) * 1.12); font-weight: 650; line-height: 1.2; letter-spacing: -.018em; }
+  .hero .dim { font-size: var(--fs-sm); color: var(--text-dim); }
+  .hero p.online { color: var(--accent); font-weight: 550; }
+  .profile-channel {
+    display: flex; align-items: center; gap: 10px; min-width: 0;
+    margin: 0 var(--info-gutter) 6px; padding: 7px 10px;
+    border: 0; border-radius: var(--radius-card);
+    background: var(--profile-card); font: inherit; text-align: left;
+    color: var(--text); cursor: pointer;
+  }
+  .profile-channel:hover { background: var(--bg-hover); }
+  .profile-channel:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+  .channel-copy { display: grid; min-width: 0; flex: 1; gap: 2px; }
+  .channel-copy small { font-size: var(--fs-xs); color: var(--text-dim); }
+  .channel-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); font-weight: 600; }
   .hero-avatar-bloom {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    width: 108px;
+    height: 108px;
+    flex: none;
     border-radius: 50%;
-    animation: profile-avatar-bloom 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
-  @keyframes profile-avatar-bloom {
-    from {
-      opacity: 0;
-      transform: scale(0.9) translateY(6px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
+  .profile-name { display: grid; gap: 4px; min-width: 0; }
+  .name-line { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: 4px; }
+  .name-line:has(:global(.client-badges:empty)) { gap: 0; }
 
-  :global(:root[data-eco="true"]) .hero-avatar-bloom {
-    animation: none;
+  @container profile-body (max-width: 320px) {
+    .hero { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; gap: 12px; }
+    .profile-name { max-width: 100%; }
+    .name-line, .id-chips { justify-content: center; }
   }
-
-  .profile-name {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    max-width: 100%;
-    margin-top: 10px;
+  @container profile-body (max-width: 220px) {
+    .hero { padding-block: 18px; }
+    .hero-avatar-bloom { width: 88px; height: 88px; }
+    .hero-avatar-bloom :global(.avatar) { width: 100% !important; height: 100% !important; }
+    .hero h2 { font-size: var(--fs-lg); }
   }
 
   .hero-id-pill,
@@ -2244,7 +2622,8 @@
   }
 
   .hero-id-pill {
-    flex-shrink: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     padding: 2px 7px;
     border-radius: 999px;
     border: 1px solid color-mix(in srgb, var(--contour-edge) 75%, transparent);
@@ -2256,7 +2635,6 @@
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.01em;
     line-height: 1.3;
-    white-space: nowrap;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
@@ -2292,8 +2670,14 @@
     unicode-bidi: isolate;
   }
 
+  .preview-lines { display: grid; gap: 20px; margin: 18px var(--info-gutter); }
+  .preview-lines span { height: 10px; width: 74%; background: color-mix(in srgb, var(--text-dim) 13%, transparent); border-radius: 8px; }
+  .preview-lines span:nth-child(2) { width: 53%; }
+  .preview-lines span:last-child { width: 63%; }
+
   .loading,
   .error {
+    overflow-wrap: anywhere;
     padding: 16px;
   }
 
@@ -2329,10 +2713,10 @@
   }
 
   .mute-card {
-    margin: 0 var(--info-gutter) 10px;
+    container: mute-card / inline-size;
+    margin: 0 var(--info-gutter) 4px;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    background: var(--profile-card);
     overflow: hidden;
   }
 
@@ -2340,8 +2724,8 @@
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 9px 16px;
+    gap: 10px;
+    padding: 7px 12px;
     border: 0;
     border-radius: 0;
     background: transparent;
@@ -2377,6 +2761,7 @@
   }
 
   .mute-switch-title {
+    overflow-wrap: anywhere;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     color: var(--text);
@@ -2419,98 +2804,87 @@
     transform: translateX(16px);
   }
 
-  .actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-2);
-    padding: 0 var(--info-gutter) 12px;
+  @media (forced-colors: active) {
+    .mute-pill-thumb {
+      forced-color-adjust: none;
+      background: ButtonText;
+      box-shadow: none;
+    }
   }
 
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: 0 var(--info-gutter) 6px;
+  }
   .tile {
     display: flex;
-    flex-direction: column;
     align-items: center;
-    justify-content: center;
-    gap: 5px;
+    justify-content: flex-start;
+    flex: 1 0 126px;
+    gap: 10px;
+    padding: 8px 12px;
+    min-height: 38px;
     min-width: 0;
-    padding: 9px var(--space-2);
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--field-border);
-    background: var(--field-bg);
-    box-shadow: var(--field-inset);
+    border: none;
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
     color: var(--accent);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    transition: background 150ms ease, border-color 150ms ease;
+    font-size: var(--fs-sm);
+    font-weight: 550;
+    transition: background-color 140ms ease;
+    text-align: left;
+    cursor: pointer;
   }
-
-  .tile:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
-  }
-
-  .tile:hover {
-    background: var(--bg-hover);
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--field-border));
-  }
-
-  .tile span {
-    color: var(--text);
-    text-align: center;
-  }
-
+  .tile span { min-width: 0; overflow-wrap: anywhere; }
+  .tile :global(svg) { flex: none; }
+  .block-action { flex: none; margin: 2px var(--info-gutter); background: transparent; color: var(--danger, #e7737d); }
+  .tile:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
   .card {
-    margin: 0 var(--info-gutter) 12px;
+    margin: 0 var(--info-gutter) 6px;
     padding: 4px 0;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--contour-edge);
-    background: var(--bg-input);
+    background: var(--profile-card);
   }
-
-  .panel.accent-bg {
-    background:
-      radial-gradient(280px 180px at 50% 0%, color-mix(in srgb, var(--profile-tint, var(--accent)) 22%, transparent), transparent 72%),
-      linear-gradient(180deg, color-mix(in srgb, var(--profile-tint, var(--accent)) 8%, var(--glass-bg-panel)) 0%, var(--glass-panel-solid) 68%);
-  }
-
-  .panel.accent-bg .card,
-  .panel.accent-bg .mute-card,
-  .panel.accent-bg .tile {
-    background: color-mix(in srgb, var(--profile-tint, var(--accent)) 7%, var(--bg-input));
+  .panel.accent-bg .profile-workspace {
+    background: radial-gradient(ellipse 104% 280px at 15% 0%, color-mix(in srgb, var(--profile-tint) 13%, transparent), transparent 85%);
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .panel:not(.docked),
     .panel.accent-bg {
       background: var(--glass-panel-solid);
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
 
     header,
     :global(:root[data-theme="light"]) header {
       background: var(--glass-panel-solid, var(--bg-raised));
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
   }
 
   .row {
     display: flex;
-    align-items: flex-start;
-    gap: 14px;
-    padding: 10px 16px;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
     min-width: 0;
   }
 
   .row > div {
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
-  .phone-dd {
+  .phone-caption {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 2px 6px;
   }
 
   .phone-region-pill {
@@ -2524,8 +2898,8 @@
     color: var(--text-dim);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
+    max-width: 100%;
     line-height: 1.3;
-    white-space: nowrap;
   }
 
   .tech-copy-row {
@@ -2547,8 +2921,8 @@
 
   .ico {
     flex: none;
-    width: 32px;
-    height: 32px;
+    width: 23px;
+    height: 25px;
     box-sizing: border-box;
     display: flex;
     align-items: center;
@@ -2574,6 +2948,8 @@
 
   dd {
     margin: 0;
+    font-size: var(--fs-md);
+    line-height: 1.32;
     overflow-wrap: anywhere;
     user-select: text;
     -webkit-user-select: text;
@@ -2590,9 +2966,9 @@
   }
 
   dt {
-    margin-top: 2px;
+    margin-top: 1px;
     color: var(--text-dim);
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
   }
 
   .link {
@@ -2605,6 +2981,8 @@
   }
 
   .phone-toggle-btn {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     padding: 0;
     background: none;
     border: none;
@@ -2620,17 +2998,18 @@
     filter: blur(4px);
   }
 
-  .members-card {
-    padding-top: 4px;
-    padding-bottom: 4px;
-  }
+  .members-card { padding: 0; }
+  .members-toggle:hover { background: var(--bg-hover); }
+  .members-toggle[aria-expanded="true"] .members-chev[aria-hidden="true"] { transform: rotate(90deg); }
+  .members-chev[aria-hidden="true"] { display: flex; transition: transform 160ms ease; }
 
   .members-toggle {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
     width: 100%;
-    padding: 10px 16px;
+    padding: 8px 12px;
+    border-radius: inherit;
     background: none;
     border: none;
     color: inherit;
@@ -2640,6 +3019,7 @@
   }
 
   .members-title {
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
     font-weight: 500;
@@ -2652,7 +3032,38 @@
   }
 
   .members-body {
-    padding: 4px 16px 8px 62px;
+    padding: 4px 10px 10px;
+  }
+
+  @container profile-panel (max-width: 25em) {
+    .members-body { padding-inline: 10px; }
+    .members-toggle, .row, .mute-switch-row { padding-inline: 10px; gap: 8px; }
+    .members-list .member-row-btn { flex-direction: column; gap: 2px; align-items: start; }
+    .member-row-btn .member-name, .member-row-btn .member-handle {
+      overflow-wrap: anywhere;
+      white-space: normal;
+      max-width: 100%;
+    }
+  }
+
+  @container profile-panel (max-width: 19em) {
+    .hero { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; gap: 8px; padding: 12px 8px; }
+    .profile-name { max-width: 100%; }
+    .name-line, .id-chips { justify-content: center; }
+    .hero h2 { font-size: var(--fs-lg); }
+    .mute-switch-row .ico, .mute-switch-sub { display: none; }
+    .header-actions { flex: none; }
+    header { gap: 4px; padding-left: 12px; }
+    .panel-heading { font-size: var(--fs-md); }
+    .panel-heading small { display: none; }
+  }
+  @container mute-card (max-width: 15em) {
+    .mute-switch-sub { display: none; }
+  }
+  @container mute-card (max-width: 12.5em) {
+    .mute-switch-row .ico { display: none; }
+    .mute-switch-row { flex-wrap: wrap; gap: 5px; padding: 8px; justify-content: center; text-align: center; }
+    .mute-switch-copy { flex: 1 1 max-content; align-items: center; }
   }
 
   .members-list {
@@ -2722,82 +3133,28 @@
     color: var(--text);
   }
 
-  .tabs {
-    position: relative;
-    display: flex;
-    gap: var(--space-1);
-    padding: 6px var(--space-3);
-    overflow-x: auto;
-    border-bottom: 1px solid var(--hairline);
-    background: transparent;
-    color: var(--text);
-    scrollbar-width: none;
-    user-select: none;
-    -webkit-user-select: none;
-    scroll-behavior: auto;
-    cursor: grab;
-  }
-
-  .tabs.dragging {
-    cursor: grabbing;
-  }
-
-  .tabs.fade-right:not(.fade-left) {
-    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
-  }
-
-  .tabs.fade-left:not(.fade-right) {
-    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 100%);
-    mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 100%);
-  }
-
-  .tabs.fade-left.fade-right {
-    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
-    mask-image: linear-gradient(to right, transparent 0%, #000 22px, #000 calc(100% - 22px), transparent 100%);
-  }
-
-  .tabs::-webkit-scrollbar {
-    display: none;
-  }
-
-  .tab-pill {
-    position: absolute;
-    top: 0;
-    left: 0;
-    z-index: 0;
-    box-sizing: border-box;
-    pointer-events: none;
-    opacity: 0;
-    border-radius: var(--radius-pill, 9999px);
-    background: color-mix(in srgb, var(--accent) 16%, var(--field-bg, var(--bg-input, var(--bg-raised))));
-    border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--contour-edge));
-  }
-
-  .tabs button {
-    position: relative;
-    z-index: 1;
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 7px 12px;
-    border: none;
-    border-radius: var(--radius-pill, 9999px);
-    background: transparent;
+  .category-empty {
+    display: grid;
+    place-items: center;
+    gap: 12px;
     color: var(--text-dim);
-    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
-    cursor: inherit;
-    transition: color 140ms ease;
+    font-size: var(--fs-sm);
+    text-align: center;
+    padding: 56px 16px;
   }
-
-  .tabs button:hover {
-    color: var(--text);
+  .profile-workspace.no-media { flex-direction: column; }
+  @container profile-panel (width < 308px) or (width < 19.5em) {
+    .profile-workspace { flex-direction: column; }
   }
-
-  .tabs button.on {
-    color: var(--accent);
+  @container profile-panel (max-width: 409px) {
+    .profile-workspace { --info-gutter: 8px; }
+    .hero { padding: 13px 10px; gap: 8px; }
+    .hero h2 { font-size: var(--fs-lg); }
+    .row { padding-inline: 9px; gap: 7px; }
+  }
+  @container profile-panel (max-width: 282px) {
+    .profile-workspace { --info-gutter: 7px; }
+    .row { padding-inline: 8px; gap: 6px; }
   }
 
   .hero-avatar-trigger {
@@ -2820,18 +3177,6 @@
   .hero-avatar-trigger:focus-visible {
     outline: 2px solid var(--focus-ring, var(--accent));
     outline-offset: 4px;
-  }
-
-  .avatar-full-img {
-    max-width: min(88vw, 720px);
-    max-height: 82vh;
-    border-radius: 16px;
-    object-fit: contain;
-    box-shadow: 0 24px 64px rgb(0 0 0 / 55%);
-  }
-
-  .count {
-    opacity: 0.72;
   }
 
   .grid {
@@ -2857,6 +3202,41 @@
     list-style: none;
   }
 
+  .list > li { content-visibility: auto; contain-intrinsic-block-size: auto 68px; }
+  .list > li.sound { contain-intrinsic-block-size: auto 100px; }
+  .file-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+  .file-meta span { width: max-content; max-width: 100%; }
+  .file-item { display: flex; align-items: center; }
+  .file-item.sound { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 6px var(--info-gutter); }
+  .file-item.sound + .sound { border-top: 1px solid var(--contour-edge); }
+  .file-item.sound button.file { align-items: center; padding: 4px; border-radius: 9px; }
+  .file-item.sound .goto-source { margin-right: 0; }
+  .sound .voice-stamp > span { font-size: var(--fs-sm); white-space: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .sound :global(.shared-audio) { grid-column: 1 / -1; margin: 1px 4px; }
+  .file-item .file { flex: 1; padding-inline-end: 7px; }
+  .goto-source {
+    display: grid;
+    place-items: center;
+    align-self: center;
+    flex: 0 0 32px;
+    height: 32px;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    border-radius: 10px;
+    cursor: pointer;
+  }
+  .file-item .goto-source { margin-right: 6px; }
+  .goto-source:hover, .goto-source:focus-visible { color: var(--accent); background: var(--bg-hover); }
+  @container profile-panel (max-width: 410px) or (max-width: 29em) {
+    .list .item { gap: 7px; padding-inline: 12px 8px; }
+    .item .ico { display: none; }
+  }
+  @container profile-panel (max-width: 330px) {
+    .list .item { gap: 5px; padding-inline: 7px 4px; }
+    .list .file-item.sound { padding-inline: 4px; }
+    .list .file-item .goto-source { margin-right: 2px; }
+  }
   .item {
     display: flex;
     align-items: flex-start;
@@ -2875,7 +3255,13 @@
     border-radius: 0;
   }
 
-  button.item:hover {
+  /* Disabled here means download is unavailable. The filename is still content. */
+  .item.file:disabled {
+    opacity: 1;
+    cursor: default;
+  }
+
+  button.item:hover:not(:disabled) {
     background: var(--bg-hover);
   }
 
@@ -2888,14 +3274,18 @@
   }
 
   .name {
+    display: flex;
+    unicode-bidi: isolate;
+  }
+  .name > span {
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    unicode-bidi: isolate;
   }
 
   .meta {
+    overflow-wrap: anywhere;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
   }
 
@@ -2936,8 +3326,8 @@
     border: none;
     border-radius: 0;
     background: rgb(6 10 18 / 68%);
-    backdrop-filter: blur(22px) saturate(1.26);
     -webkit-backdrop-filter: blur(22px) saturate(1.26);
+    backdrop-filter: blur(22px) saturate(1.26);
     cursor: zoom-out;
   }
 
@@ -2947,15 +3337,15 @@
 
   :global(:root[data-hq="false"]) .viewer-backdrop,
   :global(:root[data-eco="true"]) .viewer-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     background: rgb(6 10 18 / 88%);
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .viewer-backdrop {
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
       background: rgb(6 10 18 / 88%);
     }
   }
@@ -2965,7 +3355,11 @@
     z-index: 2;
     flex: none;
     display: flex;
-    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    max-height: 32vh;
+    overflow-y: auto;
     padding: 10px 12px;
   }
 
@@ -2979,7 +3373,18 @@
     color: #fff;
   }
 
+  .viewer-bar .viewer-source { gap: 6px; margin-inline-start: auto; }
+  .viewer-bar .viewer-close + .save { margin-inline-start: auto; }
+  .viewer:focus-visible { outline: none; }
+  .viewer-bar .save {
+    min-width: 0;
+    max-height: 22vh;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+  }
+
   .viewer-bar button.viewer-close {
+    flex: none;
     width: 36px;
     height: 36px;
     padding: 0;
@@ -2996,11 +3401,13 @@
     align-items: center;
     justify-content: center;
     padding: 0 16px 16px;
+    cursor: zoom-out;
   }
 
   .stage img,
   .stage video {
     max-width: 100%;
+    cursor: default;
     max-height: 100%;
     object-fit: contain;
   }
@@ -3013,6 +3420,7 @@
   }
 
   .warning-badge {
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -3135,50 +3543,11 @@
     color: var(--danger-text);
   }
 
-  :global(:root[data-reduced-motion="true"]) .backdrop,
-  :global(:root[data-reduced-motion="true"]) .panel:not(.docked),
-  :global(:root[data-reduced-motion="true"]) .hero-avatar-bloom {
-    animation: none;
-  }
-
-  :global(:root[data-reduced-motion="true"]) .retry,
-  :global(:root[data-reduced-motion="true"]) .tile,
-  :global(:root[data-reduced-motion="true"]) .ico,
-  :global(:root[data-reduced-motion="true"]) .hero-id-pill,
-  :global(:root[data-reduced-motion="true"]) .phone-toggle-btn {
-    transition: none;
-  }
-
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) :is(.backdrop, .panel, .hero-avatar-bloom) { animation: none; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) .panel :is(button, .ico, .members-chev, .mute-pill-track, .mute-pill-thumb) { transition: none; }
   @media (prefers-reduced-motion: reduce) {
-    .backdrop,
-    .panel:not(.docked),
-    .hero-avatar-bloom {
-      animation: none;
-    }
-
-    .retry,
-    .tile,
-    .ico,
-    .hero-id-pill,
-    .phone-toggle-btn {
-      transition: none;
-    }
-  }
-
-  :global(:root[data-reduced-motion="true"]) .retry,
-  :global(:root[data-reduced-motion="true"]) .tile,
-  :global(:root[data-reduced-motion="true"]) .ico,
-  :global(:root[data-reduced-motion="true"]) .hero-id-pill,
-  :global(:root[data-reduced-motion="true"]) .phone-toggle-btn,
-  :global(:root[data-reduced-motion="true"]) .mute-switch-row,
-  :global(:root[data-reduced-motion="true"]) .mute-pill-track,
-  :global(:root[data-reduced-motion="true"]) .mute-pill-thumb {
-    transition: none;
-  }
-
-  :global(:root[data-reduced-motion="true"]) .panel:not(.docked),
-  :global(:root[data-reduced-motion="true"]) .hero-avatar-bloom {
-    animation: none;
+    .backdrop, .panel:not(.docked), .hero-avatar-bloom { animation: none; }
+    .panel :is(button, .ico, .members-chev, .mute-pill-track, .mute-pill-thumb) { transition: none; }
   }
 
   .username-dd {

@@ -44,6 +44,58 @@ function makeItem(msg: Message, extraParts: Message[] = []): CollapsibleTimeline
 }
 
 describe("antiSpam", () => {
+  it("skips payload checks across senders and finds a sliding flood after the window boundary", () => {
+    let reads = 0;
+    const alternating = Array.from({ length: 800 }, (_, i) => {
+      const row = makeItem(makeMsg(i, { senderId: i % 2 }));
+      Object.defineProperty(row.first, "text", { get() { reads++; return "ok"; } });
+      return row;
+    });
+    const options = { smartFlood: true, isGroup: true };
+    expect(collapseSpamItems(alternating, true, new Set(), options)).toHaveLength(800);
+    expect(reads).toBe(0);
+    const noon = new Date(2026, 0, 1, 12).getTime() / 1000;
+    const burst = [0, 300, 301, 302, 303].map((seconds, i) =>
+      makeItem(makeMsg(i + 1, { date: noon + seconds, text: i === 0 ? "start" : "yes" })));
+    const collapse = () => collapseSpamItems(burst, true, new Set(), options);
+    expect(collapse()[1]).toMatchObject({ key: 2, spamCount: 4 });
+    expect(collapse()[1].floodCollapsed).toBeFalsy();
+    burst[3].first.text = "no";
+    expect(collapse()[1]).toMatchObject({ key: 2, spamCount: 4, floodCollapsed: true });
+    expect(collapseSpamItems(burst, true, new Set([4]), options)).toHaveLength(5);
+  });
+
+  it("preserves protected rows at both ends and normalizes Unicode whitespace", () => {
+    const rows = ["A\u00a0B", "a b", "a\tB", "a   b", "A\nb", "a b"].map((text, i) => makeItem(makeMsg(i + 1, { text })));
+    const protectedEntity = { kind: "textUrl", offset: 0, length: 1, target: "https://example.org" };
+    rows[0].first.entities = [protectedEntity];
+    rows[3].first.entities = [protectedEntity];
+    const counts = () => collapseSpamItems(rows, true, new Set()).map(row => row.spamCount);
+    expect(counts()).toEqual([1, 2, 1, 2]);
+    rows[3].first.entities.length = 0;
+    expect(counts()).toEqual([1, 5]);
+    rows[3].first.text = "edited";
+    expect(counts()).toEqual([1, 2, 1, 2]);
+    for (const text of ["@someone", "https://example.org"]) {
+      const links = [1, 2].map(id => makeItem(makeMsg(id, { text })));
+      expect(collapseSpamItems(links, true, new Set())).toHaveLength(2);
+    }
+  });
+
+  it("reads formatting entities only for possible exact matches", () => {
+    let reads = 0;
+    const rows = Array.from({ length: 800 }, (_, id) => {
+      const msg = makeMsg(id, { text: `message ${id}` });
+      Object.defineProperty(msg, "entities", { get() { reads++; return []; } });
+      return makeItem(msg);
+    });
+    expect(collapseSpamItems(rows, true, new Set())).toHaveLength(800);
+    expect(reads).toBe(0);
+    rows[1].first.text = rows[0].first.text;
+    expect(collapseSpamItems(rows, true, new Set())).toHaveLength(799);
+    expect(reads).toBe(2);
+  });
+
   it("normalizes consecutive text signatures and ignores special message kinds", () => {
     const a = makeMsg(1, { text: "  Hello   World " });
     const b = makeMsg(2, { text: "hello world" });

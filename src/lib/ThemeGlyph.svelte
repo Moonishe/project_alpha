@@ -20,7 +20,8 @@
 
   .theme-glyph > span {
     grid-area: 1 / 1;
-    transition: opacity 180ms ease, transform 240ms cubic-bezier(.2, .75, .3, 1);
+    transition: opacity calc(180ms * var(--anim-speed-scale, 1)) ease,
+      transform calc(240ms * var(--anim-speed-scale, 1)) cubic-bezier(.2, .75, .3, 1);
     transition-timing-function: ease, linear(0, .8 43%, 1.025 76%, 1);
   }
 
@@ -29,6 +30,7 @@
   .night .day-mark { opacity: 0; transform: translateY(36%) rotate(32deg) scale(.8); }
 
   :global(:root[data-eco="true"]) .theme-glyph > span,
+  :global(:root[data-bg-idle="true"]) .theme-glyph > span,
   :global(:root[data-hq="false"]) .theme-glyph > span,
   :global(:root[data-reduced-motion="true"]) .theme-glyph > span { transition: none; }
 

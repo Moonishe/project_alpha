@@ -162,36 +162,10 @@ export function formatVersionBadge(semverOrRaw: string | null | undefined, displ
  * `0.0.1-unstable.1 > 0.0.1-alpha.1`).
  */
 export function compareDisplayVersions(a: string, b: string): number {
-  const na = parseBuildNumber(a);
-  const nb = parseBuildNumber(b);
-  if (na !== null && nb !== null) {
-    if (na !== nb) return na > nb ? 1 : -1;
-    // Tie-break same build number: stable > unstable.<M> (numeric M) > legacy alpha.<M>.
-    const parsePre = (raw: string): [number, number] => {
-      const c = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
-      const alphaM = /-alpha\.(\d+)$/.exec(c);
-      if (alphaM) return [0, Number.parseInt(alphaM[1], 10)];
-      const unsM = /-unstable\.(\d+)$/.exec(c);
-      if (unsM) return [1, Number.parseInt(unsM[1], 10)];
-      return [2, 0];
-    };
-    const [ra, subA] = parsePre(a);
-    const [rb, subB] = parsePre(b);
-    if (ra !== rb) return ra > rb ? 1 : -1;
-    if (subA !== subB) return subA > subB ? 1 : -1;
-    return 0;
-  }
-  const toCanonicalSemver = (v: string): string => {
-    const clean = (v.split("+")[0] ?? "").trim().replace(/^v/i, "");
-    const n = parseBuildNumber(clean);
-    if (n !== null) {
-      if (clean.includes("-")) return clean;
-      return `0.0.${n}`;
-    }
-    return clean;
-  };
+  // Compare normalized identities: alpha.K's display number is K, but its
+  // SemVer patch is still 1. Display aliases follow the same rules as stored ones.
   const split = (v: string) => {
-    const clean = toCanonicalSemver(v);
+    const clean = v.trim() ? normalizeSeenIdentity(v) : "0.0.0";
     const dash = clean.indexOf("-");
     const core = (dash >= 0 ? clean.slice(0, dash) : clean)
       .split(".")
@@ -218,8 +192,8 @@ export function compareDisplayVersions(a: string, b: string): number {
     const sb = pb.pre[i];
     if (sa === undefined) return -1;
     if (sb === undefined) return 1;
-    const n1 = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null;
-    const n2 = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null;
+    const n1 = /^\d+$/.test(sa) ? BigInt(sa) : null;
+    const n2 = /^\d+$/.test(sb) ? BigInt(sb) : null;
     if (n1 !== null && n2 !== null) {
       if (n1 !== n2) return n1 > n2 ? 1 : -1;
     } else if (n1 !== null) {
@@ -234,8 +208,7 @@ export function compareDisplayVersions(a: string, b: string): number {
 }
 
 export function getBundledChangelog(version?: string | null): ChangelogEntry {
-  const display = formatDisplayVersion(version);
-  return CHANGELOG[display] ?? CHANGELOG[releaseMeta.displayVersion];
+  return buildPreviewChangelogEntry(normalizeSeenIdentity(version), []);
 }
 
 export function buildPreviewChangelogEntry(
@@ -262,7 +235,7 @@ export function buildPreviewChangelogEntry(
     changes:
       safeNotes.length > 0
         ? safeNotes
-        : ["Улучшения стабильности, плавности интерфейса и исправления ошибок."],
+        : ["Описание этой версии пока недоступно."],
   };
 }
 

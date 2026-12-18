@@ -5,6 +5,11 @@ import { saveChatOrder, loadChatOrder } from "../chatOrder";
 import { saveFolderOrder, loadFolderOrder } from "../folderOrder";
 import { recordRecentChat, loadRecentChatIds } from "../recentChats";
 import { beginMessageCacheEviction, messageCacheState } from "../messageMediaCache.svelte";
+import { inlineBotSuggestions, rememberInlineBot } from "../inlineBotQuery";
+import { acquirePanelPlayerPool } from "../panelPlayerPool.svelte";
+import { clearOwedState, loadOwedState, markLocallyViewedPeer } from "../owedTracker";
+import { saveSettingsOnly, settings } from "../settings.svelte";
+import { acceptBlockedPeers, blockedPeersFor, blockedPeersReady } from "../moderation.svelte";
 
 describe("clearSlotWebData", () => {
   beforeEach(() => {
@@ -95,6 +100,71 @@ describe("clearSlotWebData", () => {
     expect(loadRecentChatIds("slot-10")).toEqual([202]);
     expect(messageCacheState("slot-1", 7, 1)).toBeNull();
     expect(messageCacheState("slot-10", 7, 1)).toBe("evicted");
+  });
+
+  it("immediately clears inline-bot history and decoded sticker frames only for the wiped slot", () => {
+    rememberInlineBot("slot-a", "oldbot");
+    rememberInlineBot("slot-b", "keepbot");
+    const slotABitmap = { width: 64, height: 64, close: vi.fn() } as unknown as ImageBitmap;
+    const slotBBitmap = { width: 64, height: 64, close: vi.fn() } as unknown as ImageBitmap;
+    const slotAPool = acquirePanelPlayerPool("slot-a");
+    const slotBPool = acquirePanelPlayerPool("slot-b");
+    slotAPool.frames.setBitmap("sticker", slotABitmap);
+    slotBPool.frames.setBitmap("sticker", slotBBitmap);
+
+    expect(inlineBotSuggestions("slot-a", "old")).toEqual(["oldbot"]);
+    expect(clearSlotWebData("slot-a")).toBe(true);
+
+    expect(inlineBotSuggestions("slot-a", "old")).toEqual([]);
+    expect(inlineBotSuggestions("slot-b", "keep")).toEqual(["keepbot"]);
+    expect(slotABitmap.close).toHaveBeenCalledOnce();
+    expect(slotBBitmap.close).not.toHaveBeenCalled();
+    expect(acquirePanelPlayerPool("slot-a")).not.toBe(slotAPool);
+    expect(acquirePanelPlayerPool("slot-b")).toBe(slotBPool);
+
+    clearSlotWebData("slot-a");
+    clearSlotWebData("slot-b");
+  });
+
+  it("clears owed tracking and quick-chat peers only for the wiped slot", () => {
+    markLocallyViewedPeer("slot-a", 1001, 17);
+    markLocallyViewedPeer("slot-b", 2002, 29);
+    settings.quickChatsBarPeersBySlot = { "slot-a": [1001], "slot-b": [2002] };
+    saveSettingsOnly();
+
+    expect(clearSlotWebData("slot-a")).toBe(true);
+
+    expect(loadOwedState("slot-a")).toEqual({ dismissed: {}, snoozedUntil: {}, ignored: [], locallyViewed: {} });
+    expect(loadOwedState("slot-b").locallyViewed).toEqual({ "2002": 29 });
+    expect(settings.quickChatsBarPeersBySlot).toEqual({ "slot-b": [2002] });
+    expect(JSON.parse(localStorage.getItem("project_alpha.settings") ?? "{}").quickChatsBarPeersBySlot).toEqual({ "slot-b": [2002] });
+    expect(clearOwedState("slot-b")).toBe(true);
+    settings.quickChatsBarPeersBySlot = {};
+    saveSettingsOnly();
+  });
+
+  it("clears cached blocked peers only for the wiped slot", () => {
+    acceptBlockedPeers("slot-a", { ready: true, peers: [17], revision: 1 });
+    acceptBlockedPeers("slot-b", { ready: true, peers: [29], revision: 1 });
+
+    expect(clearSlotWebData("slot-a")).toBe(true);
+
+    expect(blockedPeersReady("slot-a")).toBe(false);
+    expect(blockedPeersFor("slot-a").size).toBe(0);
+    expect(blockedPeersReady("slot-b")).toBe(true);
+    expect(blockedPeersFor("slot-b")).toEqual(new Set([29]));
+  });
+
+  it.each(["project_alpha.recentChatVisits:slot-a", "project_alpha.settings.presets:slot-a"])("reports failed cleanup of %s", (failedKey) => {
+    localStorage.setItem(failedKey, "[]");
+    const remove = localStorage.removeItem.bind(localStorage);
+    vi.spyOn(localStorage, "removeItem").mockImplementation((key) => {
+      if (key === failedKey) throw new Error("storage locked");
+      remove(key);
+    });
+
+    expect(clearSlotWebData("slot-a")).toBe(false);
+    expect(localStorage.getItem(failedKey)).toBe("[]");
   });
 
   it("preserves other slots' drafts on QuotaExceededError, returns false, and still runs remaining cleanups", () => {

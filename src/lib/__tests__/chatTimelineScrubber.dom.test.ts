@@ -1,0 +1,177 @@
+import { fireEvent, render } from "@testing-library/svelte";
+import { expect, it, vi } from "vitest";
+import ChatTimelineScrubber from "../ChatTimelineScrubber.svelte";
+
+it("projects new heights without rescanning pins and reactions, then refreshes changed rows", async () => {
+  const items = Array.from({ length: 800 }, (_, id) => ({
+    first: { id, date: 1700000000, reactions: id === 200 ? [{}] : [] },
+  }));
+  const localPinIds = new Set([600]);
+  const lookup = vi.spyOn(localPinIds, "has");
+  const props = { items, localPinIds, visible: true, onscrub: vi.fn() };
+  const view = render(ChatTimelineScrubber, props);
+  const markers = () => [...view.container.querySelectorAll<HTMLElement>(".timeline-marker")];
+  expect(lookup).toHaveBeenCalledTimes(800);
+  expect(markers().map(m => m.classList.contains("pin"))).toEqual([true, false]);
+  const cumHeights = Float64Array.from(items, (_, i) => i * 10);
+  await view.rerender({ cumHeights, totalHeight: 10000 });
+  expect(lookup).toHaveBeenCalledTimes(800);
+  expect(markers()[0].style.top).toContain("0.6");
+  const changed = items.slice();
+  changed[200] = { first: { ...items[200].first, reactions: [] } };
+  await view.rerender({ ...props, items: changed, localPinIds: new Set([300]) });
+  expect(markers()).toHaveLength(1);
+  expect(markers()[0].style.top).toContain("0.3");
+  view.unmount();
+});
+
+it("refreshes the accessible date after an edit at the same scroll position", async () => {
+  const props = { items: [{ first: { id: 1, date: 1700000000 } }], onscrub: vi.fn() };
+  const view = render(ChatTimelineScrubber, props);
+  const rail = view.getByRole("slider");
+  expect(rail.getAttribute("aria-valuetext")).toMatch(/2023/);
+  await view.rerender({ ...props, items: [{ first: { id: 1, date: 1740000000 } }] });
+  expect(rail.getAttribute("aria-valuetext")).toMatch(/2025/);
+  view.unmount();
+});
+
+it("clears focus and hover when empty items remove the rail", async () => {
+  const props = {
+    items: [{ first: { id: 1, date: 1700000000 } }], scrollRatio: 1, visible: false, onscrub: vi.fn(),
+  };
+  const view = render(ChatTimelineScrubber, props);
+  const rail = view.getByRole("slider");
+  rail.focus();
+  await fireEvent.pointerEnter(rail.parentElement!);
+  expect(rail.parentElement!.classList.contains("shown")).toBe(true);
+  await view.rerender({ ...props, items: [] });
+  await view.rerender(props);
+  const next = view.getByRole("slider");
+  expect(document.activeElement).not.toBe(next);
+  expect(next.parentElement!.classList.contains("shown")).toBe(false);
+  view.unmount();
+});
+
+it("announces the timeline date and supports both arrow axes and page steps", async () => {
+  const onscrub = vi.fn();
+  const { getByRole } = render(ChatTimelineScrubber, {
+    items: Array.from({ length: 41 }, (_, id) => ({ first: { id, date: 1700000000 } })),
+    scrollRatio: 0.5, visible: true, onscrub,
+  });
+  const rail = getByRole("slider");
+  expect(rail.getAttribute("aria-valuetext")).toMatch(/2023.*21 из 41/);
+  for (const key of ["Home", "PageUp", "ArrowLeft", "ArrowUp", "ArrowDown", "ArrowRight", "PageDown", "End", "Tab"]) {
+    await fireEvent.keyDown(rail, { key });
+  }
+  expect(onscrub.mock.calls.map(([idx]) => idx)).toEqual([0, 16, 19, 19, 21, 21, 24, 40]);
+});
+
+it.each(["pointerup", "pointercancel", "lostpointercapture"])("completes the active drag on %s only for its owner", async type => {
+  const onscrub = vi.fn();
+  const view = render(ChatTimelineScrubber, {
+    items: Array.from({ length: 11 }, (_, id) => ({ first: { id, date: 1700000000 } })),
+    scrollRatio: 0.2, visible: true, onscrub,
+  });
+  const rail = view.getByRole("slider");
+  rail.getBoundingClientRect = () => new DOMRect(0, 30, 20, 122);
+  rail.setPointerCapture = vi.fn();
+  rail.hasPointerCapture = id => id === 3 && type !== "lostpointercapture";
+  rail.releasePointerCapture = vi.fn();
+  const finish = (pointerId: number) => fireEvent(rail, new PointerEvent(type, { pointerId, bubbles: true }));
+  await fireEvent.pointerDown(rail, { pointerId: 3, isPrimary: true, button: 0, clientY: 20 });
+  expect(rail.setPointerCapture).toHaveBeenCalledWith(3);
+  await finish(8);
+  await fireEvent.pointerMove(rail, { pointerId: 8, clientY: 91 });
+  await fireEvent.pointerMove(rail, { pointerId: 3, clientY: 91 });
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  await fireEvent.pointerMove(rail, { pointerId: 3, clientY: 166 });
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  expect(onscrub.mock.calls.map(([i]) => i)).toEqual([0, 5, 10]);
+  await finish(3);
+  expect(rail.releasePointerCapture).toHaveBeenCalledTimes(type === "lostpointercapture" ? 0 : 1);
+  expect(rail.parentElement!.classList.contains("dragging")).toBe(false);
+  await fireEvent.pointerMove(rail, { pointerId: 3, clientY: 30 });
+  expect(onscrub).toHaveBeenCalledTimes(3);
+  view.unmount();
+});
+
+it("releases the timeline pointer when hidden and ignores stale moves", async () => {
+  const onscrub = vi.fn();
+  const { getByRole } = render(ChatTimelineScrubber, {
+    items: [{ first: { id: 1, date: 1700000000 } }], scrollRatio: 1, visible: true, onscrub,
+  });
+  const rail = getByRole("slider");
+  rail.hasPointerCapture = () => true;
+  rail.releasePointerCapture = vi.fn();
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  try {
+    await fireEvent.pointerDown(rail, { pointerId: 3, isPrimary: true, button: 0 });
+    expect(onscrub).toHaveBeenCalledOnce();
+    visibility.mockReturnValue("hidden");
+    await fireEvent(document, new Event("visibilitychange"));
+    visibility.mockReturnValue("visible");
+    await fireEvent.pointerMove(rail, { pointerId: 3, clientY: 30 });
+    expect(onscrub).toHaveBeenCalledOnce();
+    expect(rail.releasePointerCapture).toHaveBeenCalledWith(3);
+  } finally {
+    visibility.mockRestore();
+  }
+});
+
+it("coalesces pointermove geometry reads into one rAF and flushes synchronously on pointerup/pointercancel", async () => {
+  const rafQueue: FrameRequestCallback[] = [];
+  let nextId = 1;
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    rafQueue.push(cb);
+    return nextId++;
+  });
+  const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  try {
+    const onscrub = vi.fn();
+    const view = render(ChatTimelineScrubber, {
+      items: Array.from({ length: 11 }, (_, id) => ({ first: { id, date: 1700000000 } })),
+      scrollRatio: 0,
+      visible: true,
+      onscrub,
+    });
+    const rail = view.getByRole("slider");
+    const rectSpy = vi.fn(() => new DOMRect(0, 30, 20, 122));
+    rail.getBoundingClientRect = rectSpy;
+
+    await fireEvent.pointerDown(rail, { pointerId: 1, isPrimary: true, button: 0, clientY: 20 });
+    expect(onscrub).toHaveBeenCalledTimes(1);
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+
+    await fireEvent.pointerMove(rail, { pointerId: 1, clientY: 60 });
+    await fireEvent.pointerMove(rail, { pointerId: 1, clientY: 91 });
+    await fireEvent.pointerMove(rail, { pointerId: 1, clientY: 140 });
+    // Nothing read or scrubbed until rAF fires.
+    expect(rafQueue).toHaveLength(1);
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+    expect(onscrub).toHaveBeenCalledTimes(1);
+
+    // Flush the single rAF -> reads geometry once and scrubs to latest position (140).
+    rafQueue.shift()!(16);
+    expect(rectSpy).toHaveBeenCalledTimes(2);
+    expect(onscrub).toHaveBeenCalledTimes(2);
+
+    // Queue another move and immediately release with pointerup -> synchronous flush + cancelAnimationFrame.
+    await fireEvent.pointerMove(rail, { pointerId: 1, clientY: 166 });
+    expect(rafQueue).toHaveLength(1);
+    await fireEvent(rail, new PointerEvent("pointerup", { pointerId: 1, bubbles: true }));
+    expect(cafSpy).toHaveBeenCalled();
+    expect(rectSpy).toHaveBeenCalledTimes(3);
+    expect(onscrub).toHaveBeenLastCalledWith(10);
+
+    // Queue a move during a new drag and unmount -> cancels pending rAF without scrubbing.
+    await fireEvent.pointerDown(rail, { pointerId: 2, isPrimary: true, button: 0, clientY: 20 });
+    await fireEvent.pointerMove(rail, { pointerId: 2, clientY: 91 });
+    const countBeforeUnmount = onscrub.mock.calls.length;
+    view.unmount();
+    expect(cafSpy).toHaveBeenCalledTimes(2);
+    expect(onscrub).toHaveBeenCalledTimes(countBeforeUnmount);
+  } finally {
+    rafSpy.mockRestore();
+    cafSpy.mockRestore();
+  }
+});

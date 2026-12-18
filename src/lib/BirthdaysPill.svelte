@@ -17,10 +17,12 @@
 
   let {
     slot = undefined,
+    online = true,
     onopenchat,
     compactChip = false,
   }: {
     slot?: string;
+    online?: boolean;
     onopenchat: (peerId: number) => void;
     compactChip?: boolean;
   } = $props();
@@ -28,6 +30,15 @@
   let rawEntries = $state.raw<BirthdayEntry[]>([]);
   let refDate = $state<Date>(new Date());
   let open = $state(false);
+  let loading = $state(false);
+  let loadError = $state(false);
+  let hasLoaded = $state(false);
+  let needsReconnectRefresh = $state(false);
+  let fetchSeq = 0;
+  let lastSlot: string | undefined = undefined;
+  let slotInitialized = false;
+  // svelte-ignore state_referenced_locally
+  let prevOnline = online;
   let wrapEl = $state<HTMLDivElement>();
   let popoverEl = $state<HTMLDivElement>();
   let pillBtn = $state<HTMLButtonElement>();
@@ -86,27 +97,80 @@
     }
   });
 
-  $effect(() => {
-    const activeSlot = slot;
-    open = false;
-    rawEntries = [];
-    if (!settings.showBirthdaysPill) {
-      return;
+  function fetchBirthdays(targetSlot: string | undefined, preserveExisting: boolean) {
+    if (!settings.showBirthdaysPill) return;
+    const seq = ++fetchSeq;
+    if (!preserveExisting) {
+      rawEntries = [];
+      hasLoaded = false;
     }
-    let live = true;
-    upcomingBirthdays(activeSlot).then(
+    loading = true;
+    upcomingBirthdays(targetSlot).then(
       (list) => {
-        if (!live) return;
+        if (seq !== fetchSeq || targetSlot !== slot || !settings.showBirthdaysPill) return;
+        const normalized = Array.isArray(list) ? list : [];
         refDate = new Date();
-        rawEntries = Array.isArray(list) ? list : [];
+        rawEntries = normalized;
+        loading = false;
+        loadError = false;
+        hasLoaded = true;
+        // Backend can return an empty list during transient offline state; refresh once online returns.
+        needsReconnectRefresh = !online && normalized.length === 0;
       },
       () => {
-        if (!live) return;
-        rawEntries = [];
+        if (seq !== fetchSeq || targetSlot !== slot || !settings.showBirthdaysPill) return;
+        loading = false;
+        loadError = true;
+        needsReconnectRefresh = true;
       },
     );
+  }
+
+  $effect(() => {
+    const activeSlot = slot;
+    if (!settings.showBirthdaysPill) {
+      fetchSeq += 1;
+      open = false;
+      rawEntries = [];
+      loading = false;
+      loadError = false;
+      hasLoaded = false;
+      needsReconnectRefresh = false;
+      slotInitialized = false;
+      lastSlot = activeSlot;
+      return;
+    }
+    if (!slotInitialized || activeSlot !== lastSlot) {
+      slotInitialized = true;
+      lastSlot = activeSlot;
+      open = false;
+      loadError = false;
+      needsReconnectRefresh = false;
+      fetchBirthdays(activeSlot, false);
+    }
     return () => {
-      live = false;
+      fetchSeq += 1;
+    };
+  });
+
+  $effect(() => {
+    const isOnlineNow = online;
+    const reconnected = isOnlineNow && !prevOnline;
+    prevOnline = isOnlineNow;
+    if (reconnected && settings.showBirthdaysPill && (loadError || needsReconnectRefresh || !hasLoaded)) {
+      fetchBirthdays(slot, true);
+    }
+  });
+
+  $effect(() => {
+    const onBrowserOnline = () => {
+      if (settings.showBirthdaysPill && online && (loadError || needsReconnectRefresh || !hasLoaded)) {
+        fetchBirthdays(slot, true);
+      }
+    };
+    window.addEventListener("online", onBrowserOnline);
+    return () => {
+      window.removeEventListener("online", onBrowserOnline);
     };
   });
 
@@ -190,13 +254,20 @@
     });
     window.addEventListener("resize", reposition);
     window.addEventListener("scroll", reposition, true);
-    const ro = typeof ResizeObserver !== "undefined" && pillBtn ? new ResizeObserver(reposition) : null;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(reposition) : null;
     if (ro && pillBtn) ro.observe(pillBtn);
+    if (ro && popoverEl) ro.observe(popoverEl);
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", reposition);
       window.removeEventListener("scroll", reposition, true);
     };
+  });
+
+  $effect(() => {
+    if (open && (!settings.showBirthdaysPill || pillGroups.length === 0)) {
+      open = false;
+    }
   });
 
   function openPerson(peerId: number) {
@@ -229,8 +300,9 @@
 <svelte:document onpointerdowncapture={onDocPointerDown} />
 <svelte:window onkeydowncapture={onWindowKeydown} />
 
-{#if settings.showBirthdaysPill && pillGroups.length > 0}
+{#if settings.showBirthdaysPill && (pillGroups.length > 0 || loadError)}
   <div class="bday-wrap" class:compact={compactChip} bind:this={wrapEl}>
+    {#if pillGroups.length > 0}
     <button
       type="button"
       class="bday-pill"
@@ -273,6 +345,19 @@
         aria-label="Ближайшие дни рождения"
       >
         <div class="bday-head">Дни рождения</div>
+        {#if loadError}
+          <div class="bday-error-bar" role="alert">
+            <span>Не удалось обновить</span>
+            <button
+              type="button"
+              class="bday-retry-inline"
+              disabled={loading}
+              onclick={() => fetchBirthdays(slot, true)}
+            >
+              {loading ? "Обновление…" : "Повторить"}
+            </button>
+          </div>
+        {/if}
         <div class="bday-list">
           {#each groups as group (group.key)}
             <div class="bday-group">
@@ -298,6 +383,19 @@
           {/each}
         </div>
       </div>
+    {/if}
+    {:else}
+      <button
+        type="button"
+        class="bday-pill bday-retry"
+        disabled={loading}
+        use:squish={{ scale: 0.96 }}
+        aria-label="Не удалось загрузить дни рождения. Повторить"
+        onclick={() => fetchBirthdays(slot, true)}
+      >
+        <Icon name="cake" size={15} tone="solid" />
+        <span class="bday-label">{loading ? "Загрузка…" : "Дни рождения · Повторить"}</span>
+      </button>
     {/if}
   </div>
 {/if}
@@ -480,6 +578,34 @@
     font-weight: 600;
     color: var(--text);
     border-bottom: 1px solid var(--contour-edge);
+  }
+
+  .bday-error-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim-glass, var(--text-dim));
+    border-bottom: 1px solid var(--contour-edge);
+  }
+
+  .bday-retry-inline {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--contour-edge);
+    background: transparent;
+    color: var(--accent);
+    font-size: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .bday-retry-inline:hover:enabled {
+    background: var(--bg-hover);
   }
 
   .bday-list {

@@ -3,6 +3,12 @@
  * active pills. Animates exclusively via `transform` and `opacity`.
  */
 
+import {
+  isEcoOrIdle as isEcoMode,
+  isReducedMotion as prefersReducedMotion,
+  subscribeMotionPolicy,
+} from "./motionPolicy";
+
 export type SquishOptions = {
   dragPull?: boolean;
   scale?: number;
@@ -26,24 +32,6 @@ const MIN_JELLY_SQUASH = 0.94;
 const MAX_TILT_DEG = 3.5;
 
 const activePauseCallbacks = new Set<() => void>();
-
-function prefersReducedMotion(): boolean {
-  if (typeof document !== "undefined" && document.documentElement.dataset.reducedMotion === "true") {
-    return true;
-  }
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-  try {
-    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  } catch {
-    return false;
-  }
-}
-
-function isEcoMode(): boolean {
-  if (typeof document === "undefined") return false;
-  const ds = document.documentElement.dataset;
-  return ds.eco === "true" || ds.bgIdle === "true";
-}
 
 function currentPressProfile(): { disabled: boolean; stiffness: number; damping: number; scaleMul: number } {
   if (typeof document === "undefined") {
@@ -139,6 +127,7 @@ export function squish(
   let options: SquishOptions = { ...opts };
   let pressed = false;
   let pointerId: number | null = null;
+  let keyPressed: " " | "Enter" | null = null;
   let startX = 0;
   let startY = 0;
 
@@ -224,6 +213,7 @@ export function squish(
 
   function snapToRest(): void {
     pressed = false;
+    keyPressed = null;
     stopLoop();
     activePauseCallbacks.delete(snapToRest);
     if (node.dataset) delete node.dataset.pressed;
@@ -353,13 +343,22 @@ export function squish(
     targetRy = nx * MAX_TILT_DEG;
   }
 
+  function isControlDisabled(): boolean {
+    if (options.disabled || currentPressProfile().disabled) return true;
+    if ("disabled" in node && Boolean((node as HTMLButtonElement).disabled)) return true;
+    if (typeof node.getAttribute === "function" && node.getAttribute("aria-disabled") === "true") {
+      return true;
+    }
+    return false;
+  }
+
   function onPointerDown(e: PointerEvent): void {
-    const profile = currentPressProfile();
-    if (options.disabled || profile.disabled) return;
+    if (isControlDisabled()) return;
     if (prefersReducedMotion() || isEcoMode()) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (pressed && pointerId !== null && e.pointerId !== pointerId) return;
     pressed = true;
+    keyPressed = null;
     activePauseCallbacks.add(snapToRest);
     if (node.dataset) node.dataset.pressed = "true";
     pointerId = e.pointerId;
@@ -456,6 +455,56 @@ export function squish(
     if (pressed) snapToRest();
   }
 
+  function onKeyDown(e: KeyboardEvent): void {
+    if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    const key = e.key === "Spacebar" ? " " : e.key;
+    if (key !== " " && key !== "Enter") return;
+    if (e.target && e.target !== node) return;
+    if (isControlDisabled() || prefersReducedMotion() || isEcoMode()) return;
+    if (pressed && pointerId !== null) return;
+    pressed = true;
+    keyPressed = key;
+    activePauseCallbacks.add(snapToRest);
+    if (node.dataset) node.dataset.pressed = "true";
+    const pressScale = resolveProfiledPressScale();
+    targetScaleX = pressScale;
+    targetScaleY = pressScale;
+    targetTx = 0;
+    targetTy = 0;
+    targetRx = 0;
+    targetRy = 0;
+    scheduleFrame();
+  }
+
+  function releaseKeyPress(withBounce: boolean): void {
+    if (keyPressed === null) return;
+    keyPressed = null;
+    pressed = false;
+    if (node.dataset) delete node.dataset.pressed;
+    if (withBounce && !prefersReducedMotion() && !isEcoMode()) {
+      velScaleX += 0.16;
+      velScaleY += 0.16;
+    }
+    targetScaleX = 1;
+    targetScaleY = 1;
+    targetTx = 0;
+    targetTy = 0;
+    targetRx = 0;
+    targetRy = 0;
+    scheduleFrame();
+  }
+
+  function onKeyUp(e: KeyboardEvent): void {
+    if (keyPressed === null) return;
+    const key = e.key === "Spacebar" ? " " : e.key;
+    if (key !== keyPressed) return;
+    releaseKeyPress(true);
+  }
+
+  function onBlur(): void {
+    if (keyPressed !== null) releaseKeyPress(false);
+  }
+
   if (node.dataset) node.dataset.squishHost = "1";
   node.addEventListener("pointerdown", onPointerDown);
   node.addEventListener("pointermove", onPointerMove);
@@ -463,27 +512,14 @@ export function squish(
   node.addEventListener("pointerleave", onPointerLeave);
   node.addEventListener("pointercancel", onPointerCancel);
   node.addEventListener("lostpointercapture", onLostPointerCapture);
+  node.addEventListener("keydown", onKeyDown);
+  node.addEventListener("keyup", onKeyUp);
+  node.addEventListener("blur", onBlur);
 
   const onMotionRestrictionChange = (): void => {
     if (prefersReducedMotion() || isEcoMode() || currentPressProfile().disabled) snapToRest();
   };
-  let rootObserver: MutationObserver | null = null;
-  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
-    rootObserver = new MutationObserver(onMotionRestrictionChange);
-    rootObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-reduced-motion", "data-motion", "data-eco", "data-bg-idle", "data-press-style"],
-    });
-  }
-  let reducedMql: MediaQueryList | null = null;
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    try {
-      reducedMql = window.matchMedia("(prefers-reduced-motion: reduce)");
-      reducedMql.addEventListener?.("change", onMotionRestrictionChange);
-    } catch {
-      reducedMql = null;
-    }
-  }
+  const stopMotionPolicy = subscribeMotionPolicy(onMotionRestrictionChange);
 
   return {
     update(next: SquishOptions = {}) {
@@ -500,8 +536,7 @@ export function squish(
       }
     },
     destroy() {
-      rootObserver?.disconnect();
-      reducedMql?.removeEventListener?.("change", onMotionRestrictionChange);
+      stopMotionPolicy();
       snapToRest();
       if (node.dataset) delete node.dataset.squishHost;
       node.removeEventListener("pointerdown", onPointerDown);
@@ -510,6 +545,9 @@ export function squish(
       node.removeEventListener("pointerleave", onPointerLeave);
       node.removeEventListener("pointercancel", onPointerCancel);
       node.removeEventListener("lostpointercapture", onLostPointerCapture);
+      node.removeEventListener("keydown", onKeyDown);
+      node.removeEventListener("keyup", onKeyUp);
+      node.removeEventListener("blur", onBlur);
     },
   };
 }
@@ -784,6 +822,10 @@ export function createPillSpring(
       : { mainPos: y, cross: x, mainSize: h, crossSize: w };
   }
 
+  const stopMotionPolicy = subscribeMotionPolicy((snapshot) => {
+    if (snapshot.restricted) pauseSnap();
+  });
+
   return {
     sync(target: HTMLElement | null, immediate = false) {
       if (!target) {
@@ -885,6 +927,7 @@ export function createPillSpring(
       scheduleFrame();
     },
     destroy() {
+      stopMotionPolicy();
       delete pill.dataset.lifted;
       stopLoop();
       activePauseCallbacks.delete(pauseSnap);

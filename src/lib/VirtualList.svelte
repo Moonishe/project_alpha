@@ -3,6 +3,7 @@
   import { overscroll } from "./liquidGlass";
   import { settings as prefs } from "./settings.svelte";
   import { smoothWheel } from "./smoothScroll";
+  import { createIdleTimer } from "./idleTimer";
 
   // Fixed-height rows: only the rows in view (plus a small margin) exist in
   // the DOM, so the list costs the same with 50 items or 50 000.
@@ -40,23 +41,28 @@
       ? Math.min(items.length, Math.ceil((effectiveScrollTop + height) / rowHeight) + OVERSCAN)
       : items.length,
   );
-  const visible = $derived(items.slice(first, last));
+  // An offscreen patch replaces the list but leaves the visible rows intact.
+  // Keep just this window so Svelte can skip reconciling its keyed children.
+  let previous: T[] = [];
+  const visible = $derived.by(() => {
+    const rows = items, start = first, end = last;
+    if (previous.length === end - start && previous.every((item, i) => item === rows[start + i])) {
+      return previous;
+    }
+    previous = rows.slice(start, end);
+    return previous;
+  });
 
   $effect(() => {
-    if (!viewport) return;
-    let raf = 0;
+    const el = viewport;
+    if (!el) return;
+    // ResizeObserver runs after layout. Include the dialog dock padding and
+    // fill the viewport before paint, even when frame callbacks are throttled.
     const observer = new ResizeObserver(() => {
-      if (raf) return;
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        height = viewport?.clientHeight ?? 0;
-      });
+      height = el.clientHeight;
     });
-    observer.observe(viewport);
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      observer.disconnect();
-    };
+    observer.observe(el);
+    return () => observer.disconnect();
   });
 
   // Edge-trigger when crossing into the overscan tail or when new items load
@@ -76,18 +82,11 @@
   });
 
   let scrollRaf = 0;
-  let scrollIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let isScrolling = $state(false);
+  const scrollIdle = createIdleTimer(120, () => { isScrolling = false; });
   function scheduleScroll() {
-    if (scrollIdleTimer === null) {
-      isScrolling = true;
-    } else {
-      clearTimeout(scrollIdleTimer);
-    }
-    scrollIdleTimer = setTimeout(() => {
-      scrollIdleTimer = null;
-      isScrolling = false;
-    }, 120);
+    isScrolling = true;
+    scrollIdle.schedule();
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
@@ -96,15 +95,8 @@
   }
 
   onDestroy(() => {
-    if (scrollIdleTimer !== null) {
-      clearTimeout(scrollIdleTimer);
-      scrollIdleTimer = null;
-    }
-    isScrolling = false;
-    if (scrollRaf) {
-      cancelAnimationFrame(scrollRaf);
-      scrollRaf = 0;
-    }
+    scrollIdle.cancel();
+    if (scrollRaf) cancelAnimationFrame(scrollRaf);
   });
 </script>
 

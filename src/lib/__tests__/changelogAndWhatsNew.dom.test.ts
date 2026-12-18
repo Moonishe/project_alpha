@@ -2,10 +2,15 @@ import { fireEvent, render } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WhatsNewModal from "../WhatsNewModal.svelte";
 import {
+  foreignLayerOpen, layerAboveBirthdaysOpen, layerAboveCompactSearchOpen,
+  layerOpen, modalOpen, overlayAboveDrawerOpen,
+} from "../overlay";
+import {
   CHANGELOG,
   LAST_SEEN_VERSION_KEY,
   buildPreviewChangelogEntry,
   compareDisplayVersions,
+  getBundledChangelog,
   formatDisplayVersion,
   formatVersionBadge,
   isUnstableVersion,
@@ -49,6 +54,71 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     expect(localStorage.getItem(LAST_SEEN_VERSION_KEY)).toBe("0.0.1-alpha.1");
     expect(shouldShowWhatsNew("0.0.1-alpha.1")).toBe(false);
     expect(shouldShowWhatsNew("0.0.2-unstable.1")).toBe(true);
+  });
+
+  it("compares legacy alpha revisions by their machine version, including seen markers", () => {
+    expect(compareDisplayVersions("0.0.1-alpha.15", "0.0.2-unstable.1")).toBe(-1);
+    expect(compareDisplayVersions("0.0.0.15", "0.0.1-alpha.15")).toBe(0);
+    expect(compareDisplayVersions("0.002", "0.0.2-unstable.1")).toBe(0);
+    expect(compareDisplayVersions("0.0.2-unstable.9007199254740993", "0.0.2-unstable.9007199254740992")).toBe(1);
+    localStorage.setItem(LAST_SEEN_VERSION_KEY, "0.0.0.15");
+    expect(shouldShowWhatsNew("0.0.2-unstable.1")).toBe(true);
+  });
+
+  it("acknowledges an unbundled patch once without borrowing notes from its predecessor", () => {
+    const version = "0.0.2-unstable.2";
+    const entry = getBundledChangelog(version);
+    expect(entry.semver).toBe(version);
+    expect(entry.layout).toBe("compact");
+    expect(entry.changes).toEqual(["Описание этой версии пока недоступно."]);
+    markVersionSeen(entry.semver);
+    expect(shouldShowWhatsNew(version)).toBe(false);
+    expect(getBundledChangelog("0.0.1-alpha.2").semver).toBe("0.0.1-alpha.2");
+    expect(getBundledChangelog("0.002")).toBe(CHANGELOG["0.002"]);
+  });
+
+  it.each(["whats-new-backdrop", "whats-new-err-backdrop"])("registers %s above the menu and chat", (name) => {
+    const root = document.createElement("div");
+    root.className = name;
+    document.body.append(root);
+    try {
+      expect([
+        layerOpen(), foreignLayerOpen(), modalOpen(), overlayAboveDrawerOpen(),
+        layerAboveCompactSearchOpen(), layerAboveBirthdaysOpen(),
+      ]).toEqual([true, true, true, true, true, true]);
+      expect(overlayAboveDrawerOpen(root)).toBe(false);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it("peels only the foreground dialog and restores keyboard focus", async () => {
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    trigger.focus();
+    const onClose = vi.fn();
+    const view = render(WhatsNewModal, { props: {
+      release: buildPreviewChangelogEntry("0.0.3-unstable.1", ["Новое оформление"]),
+      onClose, onOpenAppearance: vi.fn(),
+    } });
+    const other = document.createElement("div");
+    other.className = "confirm";
+    other.style.zIndex = "99999";
+    document.body.append(other);
+    try {
+      await fireEvent.keyDown(window, { key: "Escape" });
+      expect(onClose).not.toHaveBeenCalled();
+      other.remove();
+      await fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(view.getByText("Понятно"));
+      await fireEvent.keyDown(window, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledOnce();
+      view.unmount();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      other.remove();
+      trigger.remove();
+    }
   });
 
   it("renders Ellada Attic calendar header, interactive hero reaction, and Appearance CTA", async () => {

@@ -106,8 +106,8 @@
       transparent 55%,
       rgb(0 0 0 / 10%) 100%
     );
-    backdrop-filter: var(--glass-panel-blur);
     -webkit-backdrop-filter: var(--glass-panel-blur);
+    backdrop-filter: var(--glass-panel-blur);
     animation: toast-island-in calc(240ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
@@ -162,8 +162,8 @@
   :global(:root[data-eco="true"]) .toast.glass-surface,
   :global(:root[data-hq="false"]) .toast.glass-surface {
     background: var(--bg-raised);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   @keyframes toast-island-in {
@@ -223,8 +223,8 @@
     .toast.glass-surface,
     :global(:root[data-theme="light"]) .toast.glass-surface {
       background: var(--bg-raised);
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
   }
 

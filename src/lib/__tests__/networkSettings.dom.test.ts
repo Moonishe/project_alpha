@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
+import NetworkSetupModal from "../NetworkSetupModal.svelte";
 import NetworkSettingsSection from "../NetworkSettingsSection.svelte";
 import { makeSettings } from "../test-setup/fixtures";
 import { callsOf, resetTauriMock, stubCommand } from "../test-setup/tauri";
@@ -28,6 +29,140 @@ afterEach(() => {
 });
 
 describe("NetworkSettingsSection", () => {
+  it("does not treat composition, modifiers or repeat Escape as a command in network setup", async () => {
+    const onclose = vi.fn();
+    stubCommand("get_settings", makeSettings());
+    const view = render(NetworkSetupModal, { props: { onclose } });
+    await settle();
+    for (const extra of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+      await fireEvent.keyDown(window, { key: "Escape", ...extra });
+    }
+    expect(onclose).not.toHaveBeenCalled();
+    const direct = view.container.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]')!;
+    for (const extra of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true }]) {
+      await fireEvent.keyDown(direct, { key: "ArrowRight", ...extra });
+      await settle();
+    }
+    expect(callsOf("net_set_tg_ws_proxy")).toHaveLength(0);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the user retry setup after a failed load and never implies direct mode during loading", async () => {
+    stubCommand("get_settings", () => { throw new Error("offline"); });
+    const view = render(NetworkSetupModal, { props: { onclose: vi.fn() } });
+    await settle();
+    expect(view.getByRole("alert")).toBeTruthy();
+    expect(view.queryByText("Обычное подключение")).toBeNull();
+    stubCommand("get_settings", makeSettings({ tgWsProxyEnabled: true }));
+    await fireEvent.click(view.getByRole("button", { name: /Повторить/ }));
+    await settle();
+    expect(view.getByRole("radio", { name: /WS-обход/ }).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("rolls advanced checkboxes and selects back to persisted values after failed writes", async () => {
+    for (const key of ["net_set_media_route", "net_set_advanced", "set_setting"]) {
+      stubCommand(key, () => { throw new Error("save failed"); });
+    }
+    const view = render(NetworkSettingsSection, { props: { privacy: makeSettings() } });
+    await settle();
+    for (const [label, next, initial] of [["Маршрут для файлов и медиа", "direct", "same"], ["Стратегия IP", "2", "0"], ["Таймаут авто-ротации", "30", "10"]]) {
+      const select = view.getByLabelText(label) as HTMLSelectElement;
+      await fireEvent.change(select, { target: { value: next } });
+      await settle();
+      expect(select.value).toBe(initial);
+    }
+    for (const label of ["Блокировать автозагрузку архивов", "Авто-ротация прокси"]) {
+      const toggle = view.getByLabelText(label).querySelector("input")!;
+      await fireEvent.click(toggle);
+      await settle();
+      expect(toggle.checked).toBe(false);
+    }
+    expect(view.container.textContent).toContain("save failed");
+  });
+
+  it("keeps edits made after an import started", async () => {
+    let complete!: (next: ReturnType<typeof makeSettings>) => void;
+    stubCommand("net_import_proxies", () => new Promise((resolve) => { complete = resolve; }));
+    const view = render(NetworkSettingsSection, { props: { privacy: makeSettings() } });
+    await fireEvent.click(view.getByText("Импорт"));
+    const draft = view.container.querySelector<HTMLTextAreaElement>(".net-textarea")!;
+    await fireEvent.input(draft, { target: { value: "draft 1" } });
+    await fireEvent.click(view.getByText("Импортировать"));
+    await fireEvent.input(draft, { target: { value: "draft 2" } });
+    complete(makeSettings());
+    await settle();
+    expect(draft.isConnected).toBe(true);
+    expect(draft.value).toBe("draft 2");
+  });
+
+  it("does not refresh another subscription when the saved entry is missing", async () => {
+    const base = makeSettings();
+    const existing = { id: "old", name: "Old", url: "https://existing.example.test/" };
+    base.proxySubscriptions = [existing as typeof base.proxySubscriptions[number]];
+    stubCommand("net_save_subscription", () => base);
+    const view = render(NetworkSettingsSection, { props: { privacy: base } });
+    await fireEvent.click(view.getByText("Подписка"));
+    await fireEvent.input(view.getByLabelText("URL подписки"), { target: { value: "https://new.example.test/" } });
+    await fireEvent.click(view.getByText("Добавить и загрузить"));
+    await settle();
+    expect(callsOf("net_refresh_subscription")).toHaveLength(0);
+    expect(view.getByLabelText("URL подписки")).toBeTruthy();
+    expect(view.container.textContent).toContain("найти добавленную подписку");
+  });
+
+  it("keeps a newer subscription draft during a save, resets per-subscription options after completion", async () => {
+    const base = makeSettings();
+    let complete!: () => void;
+    stubCommand("net_save_subscription", (args: unknown[]) => {
+      const entry = (args[0] as { subscription: object }).subscription;
+      return new Promise((resolve) => { complete = () => resolve({ ...base, proxySubscriptions: [{ ...entry, id: "one" }] }); });
+    });
+    stubCommand("net_refresh_subscription", () => base);
+    const view = render(NetworkSettingsSection, { props: { privacy: base } });
+    await fireEvent.click(view.getByText("Подписка"));
+    const url = view.getByLabelText("URL подписки") as HTMLInputElement;
+    const checkbox = view.getByText("Передавать HWID").parentElement!.querySelector("input")!;
+    await fireEvent.click(checkbox);
+    await fireEvent.input(url, { target: { value: "https://one.example.test/" } });
+    await fireEvent.click(view.getByText("Добавить и загрузить"));
+    await fireEvent.input(url, { target: { value: "https://two.example.test/" } });
+    complete();
+    await settle();
+    expect(url.isConnected).toBe(true);
+    expect(url.value).toBe("https://two.example.test/");
+    await fireEvent.click(view.getByText("Добавить и загрузить"));
+    complete();
+    await settle();
+    await fireEvent.click(view.getByText("Подписка"));
+    expect(view.getByText("Передавать HWID").parentElement!.querySelector("input")!.checked).toBe(false);
+  });
+
+  it("restores the existing media route when the proxy list has not loaded", async () => {
+    const privacy = { ...makeSettings(), proxies: undefined } as unknown as ReturnType<typeof makeSettings>;
+    const view = render(NetworkSettingsSection, { props: { privacy } });
+    await settle();
+    const route = view.getByLabelText("Маршрут для файлов и медиа") as HTMLSelectElement;
+    await fireEvent.change(route, { target: { value: "proxy" } });
+    await settle();
+    expect(route.value).toBe("same");
+    expect(view.getByText("Сначала добавьте прокси в пул выше.")).toBeTruthy();
+    expect(callsOf("net_set_media_route")).toHaveLength(0);
+  });
+
+  it("keeps the inspector usable after an empty log response", async () => {
+    stubCommand("net_logs_list", () => null);
+    const view = render(NetworkSettingsSection, { props: { privacy: makeSettings() } });
+    await fireEvent.click(view.getByText("Открыть"));
+    await settle();
+    expect(view.getByText("Записей пока нет.")).toBeTruthy();
+    const filter = view.getByLabelText("Фильтр событий инспектора");
+    await fireEvent.input(filter, { target: { value: "dns" } });
+    await settle();
+    expect(callsOf("net_logs_list")).toHaveLength(2);
+    expect(view.getByText("Записей пока нет.")).toBeTruthy();
+  });
+
   it("toggles TG WS-Proxy, updates auto-download guard, and opens Network Inspector", async () => {
     const base = makeSettings();
     stubCommand("net_set_tg_ws_proxy", (args: unknown[]) => {
@@ -240,7 +375,29 @@ describe("NetworkSettingsSection", () => {
   });
 
   it("renders a collapsed advanced disclosure by default and switches connection modes via the 3-tile chooser", async () => {
-    const base = makeSettings();
+    const proxyEntry = {
+      id: "p1",
+      kind: "socks5" as const,
+      label: "Node 1",
+      host: "127.0.0.1",
+      port: 1080,
+      username: "",
+      password: "",
+      secret: "",
+      sni: "",
+      transport: "",
+      path: "",
+      wsHost: "",
+      security: "",
+      alpn: "",
+      insecure: false,
+      flow: "",
+      subscriptionId: null,
+      enabled: true,
+      lastPingMs: null,
+      lastCheckedAt: null,
+    };
+    const base = { ...makeSettings(), proxies: [proxyEntry], activeProxyId: "p1" };
     stubCommand("net_set_tg_ws_proxy", (args: unknown[]) => {
       const p = args[0] as { enabled: boolean; dcMap: string };
       return { ...base, tgWsProxyEnabled: p.enabled, tgWsProxyDcMap: p.dcMap };
@@ -280,5 +437,139 @@ describe("NetworkSettingsSection", () => {
     await settle();
     const wsCalls = callsOf("net_set_tg_ws_proxy");
     expect((wsCalls[wsCalls.length - 1]?.args[0] as { dcMap: string }).dcMap).toBe("");
+  });
+
+  it("keeps custom DoH provider+URL as local draft and saves atomically after validation (R27-1)", async () => {
+    const base = makeSettings({ dohProvider: 0, customDohUrl: "" });
+    stubCommand("net_set_advanced", (args: unknown[]) => {
+      const p = args[0] as { dohProvider: number; customDohUrl: string };
+      return { ...base, dohProvider: p.dohProvider, customDohUrl: p.customDohUrl };
+    });
+    const view = render(NetworkSettingsSection, { props: { privacy: base } });
+    await settle();
+
+    const dohSelect = view.getByLabelText("Провайдер DoH") as HTMLSelectElement;
+    await fireEvent.change(dohSelect, { target: { value: "6" } });
+    await settle();
+
+    // Must reveal URL field without sending empty customDohUrl to Rust.
+    expect(callsOf("net_set_advanced")).toHaveLength(0);
+    const urlInput = view.getByLabelText("Свой DoH URL") as HTMLInputElement;
+    expect(urlInput).toBeTruthy();
+
+    // Rejects invalid non-HTTPS URL locally without IPC call.
+    await fireEvent.input(urlInput, { target: { value: "http://dns.example.com/dns-query" } });
+    await fireEvent.click(urlInput.parentElement!.querySelector("button")!);
+    await settle();
+    expect(callsOf("net_set_advanced")).toHaveLength(0);
+    expect(view.getByRole("alert").textContent).toContain("HTTPS");
+
+    // Saves provider 6 + valid URL atomically.
+    await fireEvent.input(urlInput, { target: { value: "https://dns.example.com/dns-query" } });
+    await fireEvent.click(urlInput.parentElement!.querySelector("button")!);
+    await settle();
+    expect(callsOf("net_set_advanced")).toHaveLength(1);
+    expect(callsOf("net_set_advanced")[0]?.args[0]).toMatchObject({
+      dohProvider: 6,
+      customDohUrl: "https://dns.example.com/dns-query",
+    });
+  });
+
+  it("does not disable working WS when selecting custom proxy with an empty pool, including mixed mode (R27-2)", async () => {
+    for (const proxyEnabled of [false, true]) {
+      resetTauriMock();
+      const base = makeSettings({ tgWsProxyEnabled: true, proxyEnabled, proxies: [] });
+      const view = render(NetworkSettingsSection, { props: { privacy: base } });
+      await settle();
+
+      const proxyTile = view.getByRole("radio", { name: /Свой прокси/ });
+      await fireEvent.click(proxyTile);
+      await settle();
+
+      expect(callsOf("net_set_tg_ws_proxy")).toHaveLength(0);
+      expect(callsOf("net_set_proxy_enabled")).toHaveLength(0);
+      expect(view.getByRole("radio", { name: /WS-обход/ }).getAttribute("aria-checked")).toBe("true");
+      expect(view.getByLabelText("Хост прокси")).toBeTruthy();
+      expect(view.container.textContent).toContain("текущее подключение сохранено");
+      cleanup();
+    }
+  });
+
+  it("distinguishes configured, failed, and verified proxy health in hero styling (R27-3)", async () => {
+    stubCommand("net_status", () => ({
+      effectiveRoute: "proxy",
+      mediaRoute: "same",
+      stallEvents: 0,
+      vpnActive: false,
+      vpnBypassed: false,
+      wsStats: null,
+    }));
+    const makeProxy = (lastPingMs: number | null, lastCheckedAt: number | null) => ({
+      id: "p1",
+      kind: "socks5" as const,
+      label: "Edge Proxy",
+      host: "proxy.example",
+      port: 1080,
+      username: "",
+      password: "",
+      secret: "",
+      sni: "",
+      transport: "",
+      path: "",
+      wsHost: "",
+      security: "",
+      alpn: "",
+      insecure: false,
+      flow: "",
+      subscriptionId: null,
+      enabled: true,
+      lastPingMs,
+      lastCheckedAt,
+    });
+
+    // 1. Configured, never checked -> NOT green (no is-ok), shows "не проверен".
+    const view = render(NetworkSettingsSection, {
+      props: {
+        privacy: makeSettings({
+          tgWsProxyEnabled: false,
+          proxyEnabled: true,
+          activeProxyId: "p1",
+          proxies: [makeProxy(null, null)],
+        }),
+      },
+    });
+    await settle();
+    const hero = view.container.querySelector(".net-hero")!;
+    expect(hero.classList.contains("is-ok")).toBe(false);
+    expect(hero.classList.contains("is-err")).toBe(false);
+    expect(hero.textContent).toContain("не проверен");
+
+    // 2. Checked and failed (lastPingMs === null, lastCheckedAt !== null) -> error styling.
+    await view.rerender({
+      privacy: makeSettings({
+        tgWsProxyEnabled: false,
+        proxyEnabled: true,
+        activeProxyId: "p1",
+        proxies: [makeProxy(null, 1_750_000_000)],
+      }),
+    });
+    await settle();
+    expect(hero.classList.contains("is-ok")).toBe(false);
+    expect(hero.classList.contains("is-err")).toBe(true);
+    expect(hero.textContent).toContain("не отвечает");
+
+    // 3. Verified ping -> green success styling.
+    await view.rerender({
+      privacy: makeSettings({
+        tgWsProxyEnabled: false,
+        proxyEnabled: true,
+        activeProxyId: "p1",
+        proxies: [makeProxy(42, 1_750_000_050)],
+      }),
+    });
+    await settle();
+    expect(hero.classList.contains("is-ok")).toBe(true);
+    expect(hero.classList.contains("is-err")).toBe(false);
+    expect(hero.textContent).toContain("проверен · 42 мс");
   });
 });

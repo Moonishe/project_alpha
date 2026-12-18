@@ -1,4 +1,30 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { dispatchProxyHealth } from "./proxyHealth";
+
+/** Account-local disk inventory. Retained media and SQLite are never clearable. */
+export interface InlineBotSwitch { text: string; value: string }
+export interface InlineBotResult {
+  id: string; kind: string; title: string; description: string; url: string | null;
+  hasThumb: boolean; animated: boolean; width: number; height: number;
+}
+export interface InlineBotPage {
+  queryId: string; nextOffset: string | null; gallery: boolean;
+  switchPm: InlineBotSwitch | null; switchWebview: InlineBotSwitch | null; results: InlineBotResult[];
+}
+
+export interface CacheBreakdown {
+  totalBytes: number;
+  photosBytes: number;
+  videosBytes: number;
+  audioBytes: number;
+  stickersBytes: number;
+  documentsBytes: number;
+  avatarsBytes: number;
+  dbBytes: number;
+  antiDeleteBytes: number;
+}
+export type CacheCategory = "photos" | "videos" | "audio" | "stickers" | "documents" | "avatars";
+import { stopChatPlayback } from "./chatPlayback";
 import type {
   AccountPrivacyProfile,
   ApproxActivity,
@@ -28,6 +54,7 @@ import type {
 } from "./generated-types";
 import { secondsShown, setShowSecondsFlag } from "./showSeconds.svelte";
 import { sanitizeDisplayLabel } from "./textSanitize";
+import { formatUiError } from "./telegramErrors";
 import type { EphemeralEvent } from "./welcomeMessages";
 import type { RichMessage } from "./richMessage";
 
@@ -57,6 +84,24 @@ export type {
   TranslatedPoll,
 };
 
+export interface CustomNotificationItem {
+  id: string;
+  kind: "chat" | "local";
+  title: string;
+  body: string;
+  attribution: string;
+  avatarDataUrl: string | null;
+  canReply: boolean;
+  allowMarkRead: boolean;
+  redacted: boolean;
+  silent: boolean;
+  createdAtMs: number;
+}
+
+export interface CustomNotificationSnapshot {
+  items: CustomNotificationItem[];
+}
+
 export type PluginInstallInput = {
   id: string;
   name: string;
@@ -74,7 +119,15 @@ export type PluginInstallInput = {
 export type AccountJob = { slot: string; epoch: number };
 
 /** Immutable identity and revision of one chat's unsent composer text. */
-export type DraftUpdate = { slot: string; peerId: number; text: string; revision: number };
+export type DraftUpdate = {
+  slot: string;
+  peerId: number;
+  topicId?: number;
+  text: string;
+  revision: number;
+  /** An initial value republished without editor changes keeps its original identity. */
+  untouched?: boolean;
+};
 
 let currentAccountSlot = "";
 let accountEpoch = 0;
@@ -95,9 +148,11 @@ export function activateAccount(slot: string): void {
   if (!slot) {
     accountEpoch += 1;
     slotInvalidated = true;
+    stopChatPlayback();
     return;
   }
   if (slot === currentAccountSlot && !slotInvalidated) return;
+  stopChatPlayback();
   currentAccountSlot = slot;
   slotInvalidated = false;
   accountEpoch += 1;
@@ -239,6 +294,8 @@ export type NetLogEntry = {
 /** Mirrors `AppSettings` in src-tauri/src/settings.rs; privacy off by
  * default, the display features on (local pins opt-in). */
 export type AppSettings = {
+  /** Process-local commit order of saved settings. Omitted before the first write. */
+  revision?: number;
   ghostRead: boolean;
   ghostTyping: boolean;
   ghostOnline: boolean;
@@ -256,6 +313,7 @@ export type AppSettings = {
   hideBlockedMessages: boolean;
   hideBlockedReplies: boolean;
   lazyAccounts: boolean;
+  autoMuteNewChats: boolean;
   shredBeforeDelete: boolean;
   proxyUrl: string;
   deviceModel: string;
@@ -288,6 +346,7 @@ export type AppSettings = {
   llmModel: string;
   llmApiKeys: string;
   llmSystemPrompt: string;
+  aiComposeEnabled: boolean;
   llmTemperatureTenths: number;
   autoTranslateChats: number[];
   autoTranslateChatsBySlot: Record<string, number[]>;
@@ -349,7 +408,7 @@ export type Entity = {
   kind: string;
   offset: number;
   length: number;
-  /** Target of a "textUrl", or the user ID of a "mentionName". */
+  /** URL, mention user ID, custom emoji document ID, or fenced-code language (pre). */
   target?: string;
 };
 
@@ -403,7 +462,7 @@ const MARKS: Record<string, string> = {
 /** The opener/closer a span emits. A textUrl uses the link form
  * `[текст](target)`; every other kind wraps itself in one marker. */
 function spanMarks(span: Entity): [string, string] {
-  if (span.kind === "textUrl") return ["[", `](${span.target})`];
+  if (span.kind === "textUrl") return ["[", `](${escapeUnbalancedParens(span.target!)})`];
   return [MARKS[span.kind], MARKS[span.kind]];
 }
 
@@ -411,20 +470,57 @@ function spanMarks(span: Entity): [string, string] {
  * the `[текст](target)` link form; everything else stays literal text. */
 const TEXT_URL_SCHEMES = new Set(["http", "https", "tg", "mailto", "tel"]);
 
-/** Whether a textUrl target survives an edit round-trip. Mirrors valid_url:
- * scheme from the allowlist (case-insensitive, `:` before the first `/`),
- * ≤2048 UTF-16 units — and no `)` or whitespace, because the parser reads the
- * target up to the first `)` and rejects spaces, so such links would either
- * point at a truncated address or turn back into literal bracketed text. */
+/** Rust reads balanced parentheses as part of a URL. Escape unmatched ones
+ * so a stored text link cannot consume the rest of the draft or close early. */
+function escapeUnbalancedParens(target: string): string {
+  let depth = 0;
+  for (const ch of target) {
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      if (!depth) return encodeLinkParens(target);
+      depth--;
+    }
+  }
+  return depth === 0 ? target : encodeLinkParens(target);
+}
+
+function encodeLinkParens(target: string): string {
+  return target.replace(/\(/g, "%28").replace(/\)/g, "%29");
+}
+
+/** Check the address that will actually be handed to markup.rs valid_url,
+ * including the UTF-16 limit after escaping. */
 export function textUrlTargetOk(target: string): boolean {
   const colon = target.indexOf(":");
-  const slash = target.indexOf("/");
-  if (colon < 1) return false;
-  if (slash >= 0 && colon > slash) return false;
+  if (colon < 1 || target.length > 2048 || /[\s\p{Cc}\\]/u.test(target)) return false;
   const scheme = target.slice(0, colon).toLowerCase();
-  if (!TEXT_URL_SCHEMES.has(scheme)) return false;
-  if (target.length > 2048) return false;
-  return !/[\s)]/.test(target);
+  if (!TEXT_URL_SCHEMES.has(scheme) || escapeUnbalancedParens(target).length > 2048) return false;
+  const rest = target.slice(colon + 1);
+  if (scheme === "http" || scheme === "https") {
+    if (!/^\/\/[^/?#]/.test(rest)) return false;
+    try {
+      const { hostname } = new URL(target);
+      return !!hostname && !/[()]/.test(hostname);
+    } catch { return false; }
+  }
+  const recipient = rest.split(/[?#]/, 1)[0];
+  if (scheme === "mailto") return recipient.split(",").every(s => /^[^@/]+@[^@/]+$/.test(s));
+  if (scheme === "tel") return /\d/.test(recipient) && !recipient.includes("/");
+  return /^(?:\/\/)?[^/]/.test(recipient);
+}
+
+/** Normalize input from the link dialog only. Preserve the exact path,
+ * query and existing escapes instead of serializing them through URL. */
+export function composerLinkTarget(value: string): string | null {
+  const raw = value.trim();
+  if (!raw || /[\s\p{Cc}\\]/u.test(raw) || /^[/?#]/.test(raw)) return null;
+  const scheme = /^([a-z][a-z\d+.-]*):/i.exec(raw)?.[1].toLowerCase();
+  // A host with a numeric port also looks like a URI scheme. Never silently
+  // reinterpret unsupported protocols (e.g. javascript:) as a destination.
+  const hostPort = /^(?:localhost|[^:/?#]+\.[^:/?#]+):\d+(?:[/?#]|$)/i.test(raw);
+  if (scheme && !TEXT_URL_SCHEMES.has(scheme) && !hostPort) return null;
+  const target = encodeLinkParens(scheme && !hostPort ? raw : "https://" + raw);
+  return textUrlTargetOk(target) ? target : null;
 }
 
 /** Escapes the literal characters the backend recognizes in a link label. */
@@ -631,6 +727,9 @@ export function markupLoss(entities: Entity[], text = ""): string[] {
 }
 
 export type WebPreview = { url: string; site: string; title: string; description: string };
+export type LinkPreviewOptions = { url: string; disabled: boolean; aboveText: boolean; mediaSize: string };
+export type AiTextResult = { text: string; entities: Entity[] };
+export type AiComposeMode = { kind: "proofread" } | { kind: "tone"; value: string } | { kind: "emojify" } | { kind: "translate"; value: string };
 
 /** A chat folder and the rules that fill it. */
 export type Folder = {
@@ -665,8 +764,14 @@ export interface AppPasscodeVerifyResult {
   cooldownRemainingSec: number;
 }
 
-/** Input payload for creating or updating a Telegram chat folder. */
-export interface SaveFolderInput {
+/** Pinning is a one-peer operation. Never send a stale copy of all folder rules. */
+export type SaveFolderInput = FolderEditInput | {
+  id: number;
+  pinChange: { peerId: number; pinned: boolean };
+};
+
+/** Full editor payload for creating or updating a Telegram chat folder. */
+export interface FolderEditInput {
   id: number | null;
   title: string;
   emoticon: string | null;
@@ -772,6 +877,15 @@ export type ReadReceipt = { maxId: number; at: number };
 export type LastSeen = { kind: string; at: number };
 
 /** AyuMode edit history: one archived previous version of a message. */
+export type MediaRevision = {
+  kind: string;
+  fileName: string;
+  fileSize: number;
+  imageW: number;
+  imageH: number;
+  duration: number;
+  spoiler: boolean;
+};
 export type Revision = {
   text: string;
   entities: Entity[];
@@ -779,6 +893,7 @@ export type Revision = {
   date: number;
   /** When the edit was observed locally (unix seconds). */
   savedAt: number;
+  media?: MediaRevision | null;
 };
 
 /** Online right now (an "online" status expires on its own). */
@@ -914,7 +1029,20 @@ export type Message = {
   richContent?: RichMessage | null;
   exportProtected?: boolean | null;
   topicId?: number | null;
+  service?: ServiceAction | null;
+  mediaSpoiler?: boolean;
 };
+
+export type ServiceAction =
+  | { kind: "call"; video: boolean }
+  | { kind: "photo_changed" }
+  | { kind: "photo_removed" }
+  | { kind: "gift"; title: string; days: number | null; stars: number | null }
+  | { kind: "pin" }
+  | { kind: "boost"; boosts: number }
+  | { kind: "topic_created"; title: string }
+  | { kind: "join" }
+  | { kind: "leave" };
 
 export type RoundVideoReport = {
   platform: string;
@@ -968,6 +1096,21 @@ export type DiscussionInfo = {
 
 export type PeerSummary = { kind: Dialog["kind"]; title: string; photoId: string | null };
 
+function editedMessageMediaChanged(old: Message, fresh: Message): boolean {
+  return (
+    old.kind !== fresh.kind ||
+    old.imageW !== fresh.imageW ||
+    old.imageH !== fresh.imageH ||
+    old.fileName !== fresh.fileName ||
+    old.fileSize !== fresh.fileSize ||
+    old.playable !== fresh.playable ||
+    old.groupedId !== fresh.groupedId ||
+    old.duration !== fresh.duration ||
+    (old.ephemeral ?? false) !== (fresh.ephemeral ?? false) ||
+    (old.stripped ?? null) !== (fresh.stripped ?? null)
+  );
+}
+
 /** An edited event must not clobber the local anti-delete bookkeeping:
  * the network row carries deleted=false, but the DB upsert preserves the
  * flags — the UI has to match, or the chip and preserved media vanish. */
@@ -976,19 +1119,45 @@ export function mergeEditedMessage(old: Message, fresh: Message): Message {
   // edited=true, the stale snapshot does not) wins over the snapshot text —
   // otherwise a history refresh resolves over an in-flight edit and reverts it.
   const liveEdit = old.edited && !fresh.edited;
+  // Text/caption edit events do not carry the local media cache path, so keep
+  // it while the media identity is unchanged. A replacement does carry
+  // changed media metadata and an explicit null path/thumbnail; preserve those
+  // nulls so the old file or stripped preview cannot survive in the UI.
+  const mediaChanged = !liveEdit && !old.deleted && editedMessageMediaChanged(old, fresh);
   return {
     ...fresh,
+    kind: liveEdit ? old.kind : fresh.kind,
     text: liveEdit ? old.text : fresh.text,
     entities: liveEdit ? old.entities : fresh.entities,
     richContent: liveEdit ? old.richContent : fresh.richContent,
     web: liveEdit ? old.web : fresh.web,
+    imageW: liveEdit ? old.imageW : fresh.imageW,
+    imageH: liveEdit ? old.imageH : fresh.imageH,
+    fileName: liveEdit ? old.fileName : fresh.fileName,
+    fileSize: liveEdit ? old.fileSize : fresh.fileSize,
+    playable: liveEdit ? old.playable : fresh.playable,
+    groupedId: liveEdit ? old.groupedId : fresh.groupedId,
+    duration: liveEdit ? old.duration : fresh.duration,
     exportProtected: fresh.exportProtected ?? old.exportProtected,
     edited: old.edited || fresh.edited,
     deleted: old.deleted || fresh.deleted,
     deletedAt: old.deletedAt ?? fresh.deletedAt,
-    mediaPath: old.mediaPath ?? fresh.mediaPath,
-    ephemeral: old.ephemeral || fresh.ephemeral,
-    stripped: old.stripped ?? fresh.stripped,
+    mediaPath: liveEdit
+      ? old.mediaPath
+      : mediaChanged
+        ? fresh.mediaPath
+        : (old.mediaPath ?? fresh.mediaPath),
+    ephemeral: liveEdit
+      ? old.ephemeral
+      : mediaChanged
+        ? fresh.ephemeral
+        : (old.ephemeral || fresh.ephemeral),
+    stripped: liveEdit
+      ? old.stripped
+      : mediaChanged
+        ? fresh.stripped
+        : (old.stripped ?? fresh.stripped),
+    mediaSpoiler: liveEdit ? old.mediaSpoiler : fresh.mediaSpoiler,
     // Edit events carry no forward header: keep the stored one (the DB
     // upsert preserves it the same way).
     fwdName: old.fwdName || fresh.fwdName,
@@ -1046,6 +1215,81 @@ export function mergeHistoryPage(
   return [...rows.values()].sort((a, b) => a.id - b.id);
 }
 
+/** One nonempty local calendar day in the active account's cached dialog. */
+export type ChatActivityDay = { date: string; count: number; messageId: number; topicId?: number };
+export type ActivityFilters = { channelAds: boolean; keywords: string; presetIds: string[]; customRules: string[] };
+
+/** Annual totals and day values are contributions for GitHub, seconds for WakaTime. */
+export type PublicActivityProvider = "github" | "wakatime";
+export type PublicActivityDay = { date: string; level: number; value: number | null };
+export type PublicActivityLanguage = { name: string; percent: number };
+export type PublicActivityWeek = { totalSeconds: number | null; languages: PublicActivityLanguage[] };
+export type PublicActivity = {
+  provider: PublicActivityProvider;
+  username: string;
+  total: number | null;
+  days: PublicActivityDay[];
+  week: PublicActivityWeek | null;
+};
+
+/** Public profile media. Telegram document IDs remain lossless decimal strings. */
+export type ProfilePhoto = { id: string; date: number | null };
+export type ProfilePhotoPage = { photos: ProfilePhoto[]; total: number; nextCursor: number | null };
+export type ProfileTrack = {
+  id: string;
+  title: string;
+  artist: string | null;
+  duration: number;
+  cover: string | null;
+  position: number;
+};
+
+export type ProfileRarity = { permille: number } | "uncommon" | "rare" | "epic" | "legendary";
+export type ProfileCommonGroup = { id: number; title: string; photoId: string | null };
+export type ProfileCommonGroupsPage = { groups: ProfileCommonGroup[]; nextMaxId: number | null };
+export type ProfileGiftCollection = {
+  id: number; title: string; count: number; icon: string | null; animation: string | null;
+};
+export type ProfileGift = {
+  key: string;
+  title: string;
+  number: number | null;
+  artwork: string | null;
+  animation: string | null;
+  pattern: string | null;
+  patternAnimation: string | null;
+  patternColor: string | null;
+  textColor: string | null;
+  modelRarity: ProfileRarity | null;
+  symbolRarity: ProfileRarity | null;
+  backdropRarity: ProfileRarity | null;
+  issued: number | null;
+  supply: number | null;
+  date: number;
+  pinned: boolean;
+  model: string | null;
+  symbol: string | null;
+  backdrop: string | null;
+  center: string | null;
+  edge: string | null;
+  sender: string | null;
+  senderId: number | null;
+  anonymous: boolean;
+  stars: string | null;
+  slug: string | null;
+};
+
+export type ProfileChannel = { id: number; title: string; photoId: string | null };
+export type ProfileShowcase = {
+  music: ProfileTrack | null;
+  giftCount: number;
+  channel: ProfileChannel | null;
+  accent: string | null;
+  darkAccent: string | null;
+};
+export type ProfileGiftPage = { gifts: ProfileGift[]; total: number; nextOffset: string | null };
+export type ProfileMusicPage = { tracks: ProfileTrack[]; total: number; nextOffset: number | null };
+
 /** Mirrors `PeerInfo` in src-tauri/src/chats.rs. */
 export type PeerInfo = {
   id: number;
@@ -1068,6 +1312,7 @@ export type PeerInfo = {
   telegramWarnings: TelegramPeerWarnings | null;
   linkedDiscussion?: LinkedDiscussion;
   technical?: PeerTechnicalInfo;
+  showcase?: ProfileShowcase;
 };
 
 export type SharedKind = "media" | "file" | "link" | "voice" | "audio";
@@ -1099,15 +1344,33 @@ export type UiEventEnvelope = {
 
 export type ReadOutboxSource = "snapshot" | "live";
 
+export type ProxyHealthStatus = "online" | "offline";
+export type ProxyHealth = {
+  proxyId: string;
+  latencyMs: number | null;
+  status: ProxyHealthStatus;
+  checkedAt: number;
+};
+
 /** Mirrors `UiEvent` in src-tauri/src/updates.rs. */
 export type UiEvent =
   | EphemeralEvent
-  | { type: "message"; message: Message; peer: PeerSummary; hiddenByBlockList?: boolean; topicId?: number; silent?: boolean }
+  | {
+      type: "message";
+      message: Message;
+      peer: PeerSummary;
+      hiddenByBlockList?: boolean;
+      topicId?: number;
+      silent?: boolean;
+      archived?: boolean;
+      muted?: boolean;
+    }
   | { type: "edited"; message: Message }
   | { type: "blockedPeers"; peers: number[]; revision: number; ready: boolean }
   | { type: "forumTopicsChanged"; peerId: number; topicIds: number[] }
-  | { type: "deleted"; peerId: number | null; ids: number[] }
+  | { type: "deleted"; peerId: number | null; ids: number[]; keepLocally?: boolean }
   | { type: "connection"; online: boolean }
+  | ({ type: "proxyHealth" } & ProxyHealth)
   | { type: "outgoingQueue"; peerId: number; messages: Message[]; topicId: number | null }
   | { type: "readOutbox"; peerId: number; maxId: number; source: ReadOutboxSource }
   | { type: "readInbox"; peerId: number; stillUnread: number }
@@ -1186,6 +1449,7 @@ export type InstantViewArticle = {
 
 export type StoryRow = {
   id: number;
+  mediaKey?: string | null;
   peerId: number;
   date: number;
   expireDate: number;
@@ -1253,6 +1517,14 @@ export function typingText(action: TypingAction): string {
   }
 }
 
+export type HistoryPage = {
+  messages: Message[];
+  /** Newest ID confirmed by the server before merging local arrivals. */
+  serverHeadId: number | null;
+  /** Exclusive cursor for the next request, even if every row was hidden. */
+  nextBeforeId: number | null;
+};
+
 export type DialogPage = {
   dialogs: Dialog[];
   done: boolean;
@@ -1269,7 +1541,25 @@ const UPLOAD_CHUNK_BYTES = 1024 * 1024;
 /** Matches the backend MAX_SEND_BYTES: 2 GiB (streamed in parallel chunks). */
 const UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
-export async function stageFile(file: Blob, token: string, slot: string): Promise<void> {
+export async function captureStagingGeneration(slot: string): Promise<number> {
+  const job = startAccountJob(slot);
+  const generation = await invoke<number>("staging_generation", { slot });
+  // Capture the UI epoch before the IPC await as well: a delayed capture
+  // response must not bind an operation from the previous visit to this slot
+  // to the newly logged-in account.
+  if (currentAccountSlot !== "" && !accountJobIsCurrent(job)) {
+    throw { code: "ACCOUNT_GONE", message: "account lifecycle changed before staging media", waitSeconds: null } satisfies UiError;
+  }
+  return generation;
+}
+
+export async function stageFile(file: Blob, token: string, slot: string, generation: number): Promise<void> {
+  const job = currentAccountSlot === "" ? null : startAccountJob(slot);
+  const ensureCurrent = () => {
+    if (job && !accountJobIsCurrent(job)) {
+      throw { code: "ACCOUNT_GONE", message: "account lifecycle changed while staging media", waitSeconds: null } satisfies UiError;
+    }
+  };
   if (file.size > UPLOAD_MAX_BYTES) {
     throw { code: "FILE_TOO_BIG", message: "the file is too big", waitSeconds: null } satisfies UiError;
   }
@@ -1277,10 +1567,22 @@ export async function stageFile(file: Blob, token: string, slot: string): Promis
   // do/while so an empty file still stages one (empty) chunk: the backend then
   // rejects it as FILE_EMPTY, exactly as the old whole-body path did.
   do {
+    ensureCurrent();
     const chunk = file.slice(offset, offset + UPLOAD_CHUNK_BYTES);
-    await invoke<void>("stage_file", new Uint8Array(await chunk.arrayBuffer()), {
-      headers: { "x-slot": slot, "x-token": token, "x-offset": String(offset) },
+    const bytes = new Uint8Array(await chunk.arrayBuffer());
+    ensureCurrent();
+    const response = await invoke<number>("stage_file", bytes, {
+      headers: {
+        "x-slot": slot,
+        "x-token": token,
+        "x-offset": String(offset),
+        "x-generation": String(generation),
+      },
     });
+    if (offset === 0 && response !== generation) {
+      throw { code: "ACCOUNT_GONE", message: "account lifecycle changed while staging media", waitSeconds: null } satisfies UiError;
+    }
+    ensureCurrent();
     offset += UPLOAD_CHUNK_BYTES;
   } while (offset < file.size);
 }
@@ -1360,8 +1662,13 @@ export function effectivePrivacy(
   slot?: string | null,
 ): AccountPrivacyProfile | null {
   if (!settings) return null;
+  const extra = slot ? settings.spoilerChatsBySlot?.[slot] : undefined;
   if (slot && settings.accountPrivacy?.[slot]) {
-    return settings.accountPrivacy[slot];
+    const profile = settings.accountPrivacy[slot];
+    // Older profiles keep a second collection. Merge like Settings::effective_profile
+    // without mutating a stored profile in response to an unrelated toggle.
+    if (!extra?.length) return profile;
+    return { ...profile, spoilerChatIds: [...new Set([...(profile.spoilerChatIds ?? []), ...extra])] };
   }
   return {
     ghostRead: settings.ghostRead,
@@ -1371,7 +1678,7 @@ export function effectivePrivacy(
     saveDeleted: settings.saveDeleted,
     saveTtl: settings.saveTtl,
     cacheRemovedChats: settings.cacheRemovedChats,
-    spoilerChatIds: slot ? (settings.spoilerChatsBySlot?.[slot] ?? []) : [],
+    spoilerChatIds: extra ?? [],
   };
 }
 
@@ -1401,6 +1708,12 @@ export type SavedGifItem = {
 };
 
 const PICKER_THUMB_LIMIT = 256;
+export async function pickerMediaAnimation(docId: string, slot = currentAccountSlot): Promise<{ url: string; kind: "tgs" | "webm" | "mp4" } | null> {
+  const result = await invoke<[string, string] | null>("picker_media_animation", { slot, docId });
+  if (!result || !["tgs", "webm", "mp4"].includes(result[1])) return null;
+  return { url: convertFileSrc(result[0]), kind: result[1] as "tgs" | "webm" | "mp4" };
+}
+
 const pickerThumbUrls = new Map<string, Promise<string | null>>();
 
 export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): Promise<string | null> {
@@ -1432,6 +1745,97 @@ export function pickerMediaThumbUrl(docId: string, slot = currentAccountSlot): P
   return req;
 }
 
+/**
+ * Batch disk-only lookup for already-downloaded sticker/GIF thumbnails.
+ * Populates `pickerThumbUrls` in 1 IPC round-trip so cached packs render
+ * immediately without queuing N separate `picker_media_thumb` calls.
+ */
+export async function pickerMediaThumbsCached(
+  docIds: readonly string[],
+  slot = currentAccountSlot,
+): Promise<Record<string, string>> {
+  if (docIds.length === 0) return {};
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const id of docIds) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id);
+    if (unique.length >= 128) break;
+  }
+  if (unique.length === 0) return {};
+  try {
+    const raw = await invoke<Record<string, string>>("picker_media_thumbs_cached", {
+      slot,
+      docIds: unique,
+    });
+    const out: Record<string, string> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [docId, path] of Object.entries(raw)) {
+      if (!path) continue;
+      const url = convertFileSrc(path);
+      out[docId] = url;
+      const key = `${slot}:${docId}`;
+      pickerThumbUrls.delete(key);
+      pickerThumbUrls.set(key, Promise.resolve(url));
+    }
+    while (pickerThumbUrls.size > PICKER_THUMB_LIMIT) {
+      const oldest = pickerThumbUrls.keys().next().value;
+      if (oldest === undefined) break;
+      pickerThumbUrls.delete(oldest);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function historyPage(
+  peerId: number,
+  beforeId: number | null,
+  limit: number,
+  slot = currentAccountSlot,
+): Promise<HistoryPage> {
+  const result = await invoke<HistoryPage | Message[]>("history", { slot, peerId, beforeId, limit });
+  if (!Array.isArray(result)) return result;
+  // A development WebView can still be attached to an older native build.
+  return {
+    messages: result,
+    serverHeadId: result[0]?.id ?? null,
+    nextBeforeId: result.length < limit ? null : result.at(-1)?.id ?? null,
+  };
+}
+
+// Preserve send order across Main remounts. A newer snapshot supersedes any
+// waiting one, so a slow native call cannot accumulate scroll or badge updates.
+function latestDesktopState() {
+  let busy = false;
+  let pending: { run: () => Promise<void>; resolve: () => void; reject: (err: unknown) => void } | undefined;
+  async function flush() {
+    busy = true;
+    while (pending) {
+      const job = pending;
+      pending = undefined;
+      try {
+        await job.run();
+        job.resolve();
+      } catch (error) {
+        job.reject(error);
+      }
+    }
+    busy = false;
+  }
+  return (run: () => Promise<void>) => new Promise<void>((resolve, reject) => {
+    pending?.resolve();
+    pending = { run, resolve, reject };
+    if (!busy) void flush();
+  });
+}
+const publishActiveView = latestDesktopState();
+const publishNotificationSound = latestDesktopState();
+const publishUnread = latestDesktopState();
+const publishTrayMenu = latestDesktopState();
+
 export const api = {
   getState: () => invoke<UiState>("get_state"),
   saveKeys: (apiId: number, apiHash: string) =>
@@ -1452,6 +1856,8 @@ export const api = {
       ...(offset !== undefined ? { offset } : {}),
       ...(limit !== undefined ? { limit } : {}),
     }),
+  cachedDialogsById: (peerIds: number[], slot: string) =>
+    invoke<Dialog[]>("cached_dialogs", { slot, peerIds }),
   searchCachedDialogs: (query: string, slot = currentAccountSlot, limit = 150) =>
     invoke<Dialog[]>("search_cached_dialogs", { slot, query, limit }),
   loadDialogs: (reset: boolean, slot = currentAccountSlot) => invoke<DialogPage>("load_dialogs", { slot, reset }),
@@ -1463,8 +1869,10 @@ export const api = {
     slot = currentAccountSlot,
     topicId: number | null = null,
   ) => invoke<Message[]>("cached_history", { slot, peerId, beforeId, limit, topicId }),
-  history: (peerId: number, beforeId: number | null, limit: number, slot = currentAccountSlot) =>
-    invoke<Message[]>("history", { slot, peerId, beforeId, limit }),
+  /** Local SQLite and existing thumbnails only; never wakes a lazy account. */
+  warmChatPreview: (peerId: number, slot = currentAccountSlot) =>
+    invoke<void>("warm_chat_preview", { slot, peerId }),
+  historyPage,
   prefetchHistory: (peerId: number, limit = 50, slot = currentAccountSlot) =>
     invoke<void>("prefetch_history", { slot, peerId, limit }),
   /** `slot` binds the send to the account captured before the first await:
@@ -1474,12 +1882,13 @@ export const api = {
     text: string,
     replyTo: number | null,
     slot: string,
-    options?: { silent?: boolean; scheduleDate?: number | null; plain?: boolean },
+    options?: { silent?: boolean; scheduleDate?: number | null; plain?: boolean; linkPreview?: LinkPreviewOptions },
   ) => {
     const payload: Record<string, unknown> = { slot, peerId, text, replyTo };
     if (options?.silent) payload.silent = true;
     if (options?.scheduleDate != null) payload.scheduleDate = options.scheduleDate;
     if (options?.plain) payload.plain = true;
+    if (options?.linkPreview) payload.linkPreview = options.linkPreview;
     return invoke<Message>("send_message", payload);
   },
   supportedVoiceMimeTypes: () => invoke<string[]>("supported_voice_mime_types"),
@@ -1497,8 +1906,13 @@ export const api = {
   allowedReactions: (peerId: number, slot = currentAccountSlot) => invoke<string[] | null>("allowed_reactions", { slot, peerId }),
   react: (peerId: number, messageId: number, emoji: string, slot: string, topicId?: number | null) =>
     invoke<void>("react", { slot, peerId, messageId, emoji, topicId: topicId ?? null }),
-  editMessage: (peerId: number, messageId: number, text: string, slot: string) =>
-    invoke<EditedText | void>("edit_message", { slot, peerId, messageId, text }),
+  linkPreview: (url: string, slot: string) => invoke<WebPreview | null>("link_preview", { slot, url }),
+  editMessage: (peerId: number, messageId: number, text: string, slot: string, linkPreview?: LinkPreviewOptions) =>
+    invoke<EditedText | void>("edit_message", { slot, peerId, messageId, text, ...(linkPreview ? { linkPreview } : {}) }),
+  summarizeMessage: (peerId: number, messageId: number, slot: string, toLang = "ru") =>
+    invoke<AiTextResult>("summarize_message", { slot, peerId, messageId, toLang }),
+  composeTextWithAi: (slot: string, text: string, entities: Entity[], mode: AiComposeMode) =>
+    invoke<AiTextResult>("compose_text_with_ai", { slot, text, entities, mode }),
   deleteMessages: (
     peerId: number,
     ids: number[],
@@ -1517,8 +1931,10 @@ export const api = {
     invoke<void>("pin_message", { slot, peerId, messageId, pinned }),
   pinnedSummary: (peerId: number, slot = currentAccountSlot) =>
     invoke<PinnedSummary>("pinned_summary", { slot, peerId }),
-  messagesAround: (peerId: number, messageId: number, limit = 50, slot = currentAccountSlot) =>
-    invoke<Message[]>("messages_around", { slot, peerId, messageId, limit }),
+  messagesAround: (peerId: number, messageId: number, limit = 50, slot = currentAccountSlot, offsetDate?: number) =>
+    invoke<Message[]>("messages_around", {
+      slot, peerId, messageId, limit, ...(offsetDate === undefined ? {} : { offsetDate }),
+    }),
   /** `dropAuthor` forwards without the original sender ("без автора"); `dropCaption` strips media captions. */
   forwardMessages: (
     fromPeerId: number,
@@ -1588,6 +2004,32 @@ export const api = {
   quotePreviews: (peerId: number, ids: number[], slot = currentAccountSlot) =>
     invoke<QuotePreview[]>("quote_previews", { slot, peerId, ids }),
   peerInfo: (peerId: number, slot: string) => invoke<PeerInfo>("peer_info", { slot, peerId }),
+  /** Local cache only. The active slot and visibility rules are checked on both sides of the query. */
+  chatActivity: (peerId: number, slot: string, filters?: ActivityFilters) =>
+    invoke<ChatActivityDay[]>("chat_activity", { peerId, slot, ...(filters ? { filters } : {}) }),
+  /** Explicit user action only. No Telegram account or peer identifiers. */
+  publicActivity: (provider: PublicActivityProvider, username: string) =>
+    invoke<PublicActivity>("public_activity", { provider, username }),
+  profilePhotos: (peerId: number, slot: string, cursor = 0) =>
+    invoke<ProfilePhotoPage>("profile_photos", { slot, peerId, cursor }),
+  profilePhoto: async (peerId: number, slot: string, photoId: string, cursor: number | null) => {
+    const path = await invoke<string>("profile_photo", { slot, peerId, photoId, cursor });
+    return path ? convertFileSrc(path) : null;
+  },
+  profileMusic: (peerId: number, slot: string, offset = 0) =>
+    invoke<ProfileMusicPage>("profile_music", { slot, peerId, offset }),
+  profileGifts: (peerId: number, slot: string, offset = "", collectionId: number | null = null, byValue = false) =>
+    invoke<ProfileGiftPage>("profile_gifts", { slot, peerId, offset, collectionId, byValue }),
+  profileCommonGroups: (peerId: number, slot: string, maxId = 0) =>
+    invoke<ProfileCommonGroupsPage>("profile_common_groups", { slot, peerId, maxId }),
+  profileGiftCollections: (peerId: number, slot: string) =>
+    invoke<ProfileGiftCollection[]>("profile_gift_collections", { slot, peerId }),
+  profileArtwork: async (peerId: number, slot: string, documentId: string, animation = false) => {
+    const path = await invoke<string | null>("profile_artwork", { slot, peerId, documentId, animation });
+    return path ? convertFileSrc(path) : null;
+  },
+  profileMusicUrl: (peerId: number, slot: string, track: ProfileTrack) =>
+    invoke<string>("profile_music_url", { slot, peerId, documentId: track.id, position: track.position }),
   /** Shared media of one kind, newest first; pages older than `beforeId`. */
   sharedMedia: (peerId: number, kind: SharedKind | "pinned", beforeId: number | null, limit = 60, slot = currentAccountSlot) =>
     invoke<Message[]>("shared_media", { slot, peerId, kind, beforeId, limit }),
@@ -1595,6 +2037,8 @@ export const api = {
     invoke<void>("set_muted", { slot, peerId, muted }),
   contacts: (slot = currentAccountSlot) => invoke<Contact[]>("contacts", { slot }),
   cacheSize: () => invoke<number>("cache_size"),
+  cacheBreakdown: (slot?: string) => invoke<CacheBreakdown>("cache_breakdown", { slot: slot ?? null }),
+  clearCacheCategories: (categories: CacheCategory[], slot?: string) => invoke<CacheBreakdown>("clear_cache_categories", { slot: slot ?? null, categories }),
   clearCache: (slot?: string) => invoke<number>("clear_cache", { slot: slot ?? null }),
   autostartEnabled: () => invoke<boolean>("plugin:autostart|is_enabled"),
   setAutostart: (on: boolean) => invoke<void>(on ? "plugin:autostart|enable" : "plugin:autostart|disable"),
@@ -1623,6 +2067,18 @@ export const api = {
     }),
   searchPeople: (query: string, slot = currentAccountSlot) => invoke<FoundChat[]>("search_people", { slot, query }),
   resolveUsername: (username: string, slot = currentAccountSlot) => invoke<FoundChat>("resolve_username", { slot, username }),
+  queryInlineBot: (slot: string, botUsername: string, peerId: number, query: string, offset: string, requestKey: string, sequence: number) =>
+    invoke<InlineBotPage>("query_inline_bot", { slot, botUsername, peerId, query, offset, requestKey, sequence }),
+  cancelInlineBotQuery: (slot: string, requestKey: string, sequence: number) =>
+    invoke<void>("cancel_inline_bot_query", { slot, requestKey, sequence }),
+  sendInlineBotResult: (slot: string, peerId: number, queryId: string, resultId: string, replyTo: number | null, topicId: number | null, silent = false, hideVia = false) =>
+    invoke<Message>("send_inline_bot_result", { slot, peerId, queryId, resultId, replyTo, topicId, silent, hideVia }),
+  inlineBotResultMedia: async (slot: string, peerId: number, queryId: string, resultId: string, animated = false): Promise<{ url: string; kind: string } | null> => {
+    const result = await invoke<[string, string] | null>("inline_bot_result_media", { slot, peerId, queryId, resultId, animated });
+    return result ? { url: convertFileSrc(result[0]), kind: result[1] } : null;
+  },
+  startInlineBot: (slot: string, botUsername: string, startParam: string) =>
+    invoke<number>("start_inline_bot", { slot, botUsername, startParam }),
   setTyping: (peerId: number, slot: string, topicId?: number) =>
     invoke<void>("set_typing", { slot, peerId, ...(topicId === undefined ? {} : { topicId }) }),
   ghostException: (peerId: number, on: boolean, slot = currentAccountSlot) =>
@@ -1693,18 +2149,37 @@ export const api = {
       peerId: opts?.peerId ?? null,
       includeArchived: opts?.includeArchived ?? false,
     }),
-  setActiveChat: (peerId: number | null, expectedSlot?: string, topicId: number | null = null) => {
+  setActiveChat: (peerId: number | null, expectedSlot?: string, topicId: number | null = null, secondaryPeerId: number | null = null) => {
     if (expectedSlot !== undefined && expectedSlot !== currentAccountSlot) return Promise.resolve();
-    return invoke<void>("set_active_chat", {
-      peerId,
-      topicId,
-      expectedSlot: expectedSlot ?? currentAccountSlot,
-    });
+    const slot = expectedSlot ?? currentAccountSlot;
+    return publishActiveView(() => slot === currentAccountSlot
+      ? invoke<void>("set_active_chat", { peerId, secondaryPeerId, topicId, expectedSlot: slot })
+      : Promise.resolve());
   },
   setUnread: (unread: number, expectedSlot?: string) => {
     if (expectedSlot !== undefined && expectedSlot !== currentAccountSlot) return Promise.resolve();
-    return invoke<void>("set_unread", { unread });
+    const slot = expectedSlot ?? currentAccountSlot;
+    return publishUnread(() => slot === currentAccountSlot
+      ? invoke<void>("set_unread", { unread, expectedSlot: slot })
+      : Promise.resolve());
   },
+  syncNotificationSound: (muted: boolean, custom: boolean) =>
+    publishNotificationSound(() => invoke<void>("sync_notification_sound", { muted, custom })),
+  syncCustomNotifications: (enabled: boolean) =>
+    invoke<void>("sync_custom_notifications", { enabled }),
+  notifyPopupBootstrap: () =>
+    invoke<CustomNotificationSnapshot>("notify_popup_bootstrap"),
+  notifyPopupResize: (height: number) =>
+    invoke<void>("notify_popup_resize", { height }),
+  notifyPopupFocusReply: (active: boolean) =>
+    invoke<void>("notify_popup_focus_reply", { active }),
+  notifyPopupAction: (
+    id: string,
+    action: "open" | "reply" | "mark_read" | "dismiss" | "dismiss_all",
+    replyText?: string,
+  ) => invoke<void>("notify_popup_action", { id, action, replyText: replyText ?? null }),
+  notifyPopupPreview: () =>
+    invoke<void>("notify_popup_preview"),
   /** The accounts on disk, with per-account unread, never opening a session. */
   accountsList: () => invoke<AccountInfo[]>("accounts_list"),
   /** The chosen account becomes the one every existing command talks to. */
@@ -1735,10 +2210,12 @@ export const api = {
     },
     slot: string,
   ) => {
-    await stageFile(file, options.token, slot);
+    const generation = await captureStagingGeneration(slot);
+    await stageFile(file, options.token, slot, generation);
     return invoke<Message>("send_file", new Uint8Array(0), {
       headers: {
         "x-slot": slot,
+        "x-generation": String(generation),
         "x-video": options.video,
         "x-peer": String(peerId),
         "x-name": encodeURIComponent(file.name || "file"),
@@ -1751,17 +2228,32 @@ export const api = {
       },
     });
   },
+  editMessageMedia: async (
+    peerId: number, messageId: number, file: File,
+    options: { token: string; asFile: boolean; spoiler: boolean; caption: string; video: string; linkPreview?: LinkPreviewOptions },
+    slot: string,
+  ) => {
+    const generation = await captureStagingGeneration(slot);
+    await stageFile(file, options.token, slot, generation);
+    return invoke<Message | null>("edit_message_media", {
+      slot, peerId, messageId, token: options.token, name: file.name || "file",
+      asFile: options.asFile, spoiler: options.spoiler, caption: options.caption, video: options.video,
+      linkPreview: options.linkPreview ?? null, generation,
+    });
+  },
   /** Uploads one file of an album; `sendAlbum` then sends them together. */
-  uploadFile: async (file: File, token: string, slot: string) => {
-    await stageFile(file, token, slot);
-    return invoke<void>("upload_file", new Uint8Array(0), {
+  uploadFile: async (file: File, token: string, slot: string, generation: number): Promise<number> => {
+    await stageFile(file, token, slot, generation);
+    await invoke<void>("upload_file", new Uint8Array(0), {
       headers: {
         "x-slot": slot,
+        "x-generation": String(generation),
         "x-name": encodeURIComponent(file.name || "file"),
         "x-token": token,
         "x-staged": "1",
       },
     });
+    return generation;
   },
   /**
    * Sends a voice recording. The bytes go as the raw request body (no base64
@@ -1782,8 +2274,9 @@ export const api = {
     caption: string,
     replyTo: number | null,
     slot: string,
+    generation: number,
     topicId?: number,
-  ) => invoke<Message[]>("send_album", { slot, peerId, items, caption, replyTo, ...(topicId === undefined ? {} : { topicId }) }),
+  ) => invoke<Message[]>("send_album", { slot, generation, peerId, items, caption, replyTo, ...(topicId === undefined ? {} : { topicId }) }),
   peerPresence: (peerId: number, slot = currentAccountSlot) => invoke<Presence | null>("peer_presence", { slot, peerId }),
   /** Resolves to the actual path in Downloads or Documents/project_alpha. */
   saveFile: (peerId: number, messageId: number, slot: string) =>
@@ -1796,8 +2289,8 @@ export const api = {
     invoke<Message>("send_rich_message", { slot, peerId, markdown, replyTo, topicId }),
   /** Cancels an in-flight full-file download (viewer closed / file switched).
    *  A miss is not an error; per-chunk timeouts bound it even without this. */
-  cancelDownload: (peerId: number, messageId: number, slot?: string) =>
-    invoke<boolean>("cancel_download", { slot: slot ?? null, peerId, messageId }),
+  cancelDownload: (peerId: number, messageId: number, slot?: string, channelId?: number) =>
+    invoke<boolean>("cancel_download", { slot: slot ?? null, peerId, messageId, channelId }),
   /**
    * Starts the live event stream; envelopes arrive in batches, each tagged
    * with its account. The handler gets envelopes (not bare events) because
@@ -1808,7 +2301,11 @@ export const api = {
   subscribe: async (handler: (envelopes: UiEventEnvelope[]) => void): Promise<() => void> => {
     const onEvent = new Channel<UiEventEnvelope[]>();
     let activeHandler: ((e: UiEventEnvelope[]) => void) | null = handler;
-    onEvent.onmessage = (e) => activeHandler?.(e);
+    onEvent.onmessage = (e) => {
+      if (!activeHandler) return;
+      dispatchProxyHealth(e);
+      activeHandler(e);
+    };
     await invoke<void>("subscribe", { onEvent });
     return () => {
       activeHandler = null;
@@ -1826,6 +2323,8 @@ export const api = {
   /** Sets the Socks5 proxy (`host:port` or `socks5://host:port`; "" clears). */
   setProxy: (url: string) => invoke<AppSettings>("set_proxy", { url }),
   netStatus: () => invoke<NetStatus>("net_status"),
+  netProxyHealth: () => invoke<ProxyHealth | null>("net_proxy_health"),
+  netCheckActiveProxy: () => invoke<ProxyHealth>("net_check_active_proxy"),
   netSaveProxy: (entry: ProxyEntry) => invoke<AppSettings>("net_save_proxy", { entry }),
   netDeleteProxy: (id: string) => invoke<AppSettings>("net_delete_proxy", { id }),
   netImportProxies: (raw: string) => invoke<AppSettings>("net_import_proxies", { raw }),
@@ -1855,8 +2354,9 @@ export const api = {
   netLogsList: (limit = 200, query?: string) =>
     invoke<NetLogEntry[]>("net_logs_list", { limit, query: query ?? null }),
   netLogsClear: () => invoke<void>("net_logs_clear"),
-  setAccountPrivacy: (slot: string, profile: AccountPrivacyProfile) =>
-    invoke<AppSettings>("set_account_privacy", { slot, profile }),
+  toggleAccountGhost: (slot: string) => invoke<AppSettings>("toggle_account_ghost", { slot }),
+  setAccountPrivacy: (slot: string, profile: AccountPrivacyProfile, field?: Exclude<keyof AccountPrivacyProfile, "spoilerChatIds">) =>
+    invoke<AppSettings>("set_account_privacy", { slot, profile, field }),
   clearAccountPrivacy: (slot: string) =>
     invoke<AppSettings>("clear_account_privacy", { slot }),
   toggleSpoilerChat: (slot: string, peerId: number, enabled: boolean) =>
@@ -1984,8 +2484,8 @@ export const api = {
     invoke<ApproxActivity | null>("user_approx_activity", { slot, userId }),
   currentSessionDevice: (slot = currentAccountSlot) =>
     invoke<SessionDeviceInfo>("current_session_device", { slot }),
-  groupMembers: (peerId: number, limit?: number, slot = currentAccountSlot) =>
-    invoke<GroupMemberRow[]>("group_members", { slot, peerId, limit: limit ?? null }),
+  groupMembers: (peerId: number, limit?: number, slot = currentAccountSlot, verifiedOnly = false) =>
+    invoke<GroupMemberRow[]>("group_members", { slot, peerId, limit: limit ?? null, verifiedOnly }),
   messageDetailsExport: (peerId: number, messageId: number, slot = currentAccountSlot) =>
     invoke<MessageDetailsExport | null>("message_details_export", { slot, peerId, messageId }),
   messageTechnicalDetails: (peerId: number, messageId: number, slot = currentAccountSlot) =>
@@ -2002,8 +2502,18 @@ export const api = {
     invoke<{ messageIds: number[]; removedFiles: number; failedPaths: number }>(
       "evict_message_media_cache", { slot, peerId, messageId, album },
     ),
-  showLocalNotification: (title: string, body: string) =>
-    invoke<void>("show_local_notification", { title, body }),
+  showLocalNotification: (
+    title: string,
+    body: string,
+    slot?: string | null,
+    peerId?: number | null,
+  ) =>
+    invoke<void>("show_local_notification", {
+      title,
+      body,
+      slot: slot ?? null,
+      peerId: peerId ?? null,
+    }),
   openCheckedExternalUrl: (url: string) =>
     invoke<void>("open_checked_external_url", { url }),
   scamRegistryImport: (rawJson: string) =>
@@ -2093,8 +2603,8 @@ export const api = {
     invoke<PeerStoryGroup[]>("stories_list", { slot }),
   storiesForPeer: (peerId: number, slot = currentAccountSlot) =>
     invoke<StoryRow[]>("stories_for_peer", { slot, peerId }),
-  storyMedia: (peerId: number, storyId: number, slot = currentAccountSlot) =>
-    invoke<string | null>("story_media", { slot, peerId, storyId }),
+  storyMedia: (peerId: number, storyId: number, slot = currentAccountSlot, mediaKey?: string | null, refresh = false) =>
+    invoke<string | null>("story_media", { slot, peerId, storyId, mediaKey, ...(refresh ? { refresh } : {}) }),
   storiesMarkRead: (peerId: number, maxId: number, slot = currentAccountSlot) =>
     invoke<boolean>("stories_mark_read", { slot, peerId, maxId }),
   renderUsernameQr: (username: string, darkHex?: string, lightHex?: string) =>
@@ -2189,83 +2699,6 @@ export function videoInfo(file: File): Promise<string> {
   });
 }
 
-const MESSAGES: Record<string, string> = {
-  REACTION_INVALID: "В этом чате такая реакция недоступна.",
-  REACTIONS_TOO_MANY: "Слишком много разных реакций на это сообщение.",
-  PREMIUM_ACCOUNT_REQUIRED: "Для этой реакции нужен Telegram Premium.",
-  KEYS_INVALID: "Проверьте ключи: api_id — число, api_hash — 32 символа (0–9, a–f).",
-  API_ID_INVALID: "Telegram не принял эти api_id / api_hash. Проверьте их и введите заново.",
-  API_ID_PUBLISHED_FLOOD: "Этот api_id ограничен Telegram. Нужен другой ключ.",
-  PHONE_NUMBER_INVALID: "Неверный номер телефона. Введите его в международном формате.",
-  PHONE_NUMBER_BANNED: "Этот номер заблокирован в Telegram.",
-  PHONE_NUMBER_FLOOD: "Слишком много попыток входа с этого номера. Попробуйте позже.",
-  PHONE_CODE_INVALID: "Неверный код.",
-  PHONE_CODE_EXPIRED: "Код устарел. Запросите новый.",
-  PHONE_CODE_EMPTY: "Введите код.",
-  PASSWORD_INVALID: "Неверный пароль.",
-  SIGN_UP_REQUIRED:
-    "Аккаунта с этим номером нет. Зарегистрироваться можно только в официальном приложении Telegram.",
-  SESSION_PASSWORD_NEEDED: "Нужен облачный пароль.",
-  NETWORK: "Нет связи с Telegram. Проверьте интернет и попробуйте ещё раз.",
-  PROXY_INVALID: "Неверный прокси: ожидается socks5://host:port или host:port",
-  NOT_AUTHORIZED: "Вход в аккаунт не выполнен.",
-  AUTH_KEY_UNREGISTERED: "Сессия завершена на сервере. Войдите заново.",
-  PEER_UNKNOWN: "Этот чат пока недоступен. Обновите список диалогов.",
-  PEER_ID_INVALID: "Чат недоступен или удалён.",
-  PEER_PURGE_INTERRUPTED: "Удаление чата прервалось перед перезапуском — автоотправка остановлена.",
-  USER_NOT_PARTICIPANT: "Вы не состоите в этом канале или группе.",
-  USER_ALREADY_PARTICIPANT: "Вы уже состоите в этом чате.",
-  CHANNEL_PRIVATE: "Этот канал или группа приватные — нет доступа.",
-  CHAT_ADMIN_REQUIRED: "Недостаточно прав администратора для этого действия.",
-  USER_ADMIN_INVALID: "Нельзя изменить права этого администратора.",
-  CHAT_FORBIDDEN: "Нет доступа к этому чату.",
-  MESSAGE_DELETE_FORBIDDEN: "Нет прав на удаление этого сообщения.",
-  MESSAGE_ID_INVALID: "Сообщение не найдено или уже удалено.",
-  MESSAGE_NOT_MODIFIED: "Текст сообщения не изменился.",
-  MESSAGE_EDIT_TIME_EXPIRED: "Время редактирования сообщения истекло.",
-  POLL_OPTION_INVALID: "Некорректный вариант ответа в опросе.",
-  MESSAGE_POLL_CLOSED: "Опрос уже закрыт.",
-  TOPIC_CLOSED: "Эта тема закрыта для новых сообщений.",
-  USER_PRIVACY_RESTRICTED: "Настройки приватности пользователя запрещают это действие.",
-  CHANNELS_TOO_MUCH: "Достигнут лимит Telegram по числу каналов и групп.",
-  INVITE_HASH_EXPIRED: "Пригласительная ссылка устарела.",
-  INVITE_HASH_INVALID: "Некорректная пригласительная ссылка.",
-  DATA_INVALID: "Кнопка бота устарела или недоступна.",
-  BOT_METHOD_INVALID: "Бот не поддерживает это действие.",
-  PROXY_UNSUPPORTED: "Выбранный прокси не подходит для этого запроса. Выберите SOCKS5 или отключите прокси.",
-  SUB_INVALID: "Некорректный адрес или параметры подписки.",
-  TRANSLATE_KEY_INVALID: "Некорректный API-ключ переводчика.",
-  MEDIA_EMPTY: "Файл недоступен.",
-  MEDIA_PROTECTED: "Файл защищён от сохранения.",
-  MEDIA_PROTECTION_UNKNOWN: "Не удалось проверить защиту файла. Подключитесь к Telegram и повторите.",
-  MEDIA_EXPORT_DIRECTORY: "Не удалось записать файл ни в «Загрузки», ни в «Документы/project_alpha».",
-  MEDIA_CACHE_BUSY: "Файл загружается или очищается. Повторите после завершения.",
-  MEDIA_CDN_REDIRECT: "Telegram перенаправил этот файл на CDN-сервер (пока не поддерживается).",
-  USERNAME_NOT_OCCUPIED: "Такого имени пользователя нет.",
-  USERNAME_INVALID: "Неверное имя пользователя.",
-  FILE_TOO_BIG: "Файл больше 2 ГБ — такой пока не отправить.",
-  RAW_BODY_TOO_BIG: "Файл больше 8 МБ нужно отправлять по частям.",
-  FILE_EMPTY: "Файл пустой.",
-  FORWARD_UNSUPPORTED: "Из этого канала нельзя скопировать такие сообщения.",
-  CAPTION_TOO_LONG: "Подпись длиннее 1024 символов.",
-  UPLOAD_FAILED: "Не удалось загрузить файл.",
-  MEDIA_EPHEMERAL: "Исчезающие фото и видео сохранить нельзя.",
-  MEDIA_NOT_BURNABLE: "Посты канала нельзя сжечь вручную — они исчезают по таймеру канала.",
-  MEDIA_PRESERVATION_FAILED: "Не удалось сохранить копию медиа — сжигание отменено.",
-  NO_DOWNLOADS_DIR: "Не найдена папка «Загрузки».",
-  MESSAGE_EMPTY: "Сообщение пустое.",
-  MESSAGE_TOO_LONG: "Сообщение длиннее 4096 символов.",
-  CHAT_WRITE_FORBIDDEN: "В этот чат нельзя писать.",
-  USER_IS_BLOCKED: "Пользователь вас заблокировал.",
-  WRONG_STAGE: "Этот шаг входа уже неактуален. Начните вход заново.",
-  NO_MIC: "Микрофон недоступен.",
-  MIC_DENIED: "Доступ к микрофону запрещён.",
-  VOICE_CONVERT_FAILED: "Не удалось обработать запись.",
-  VOICE_EMPTY: "Запись пустая.",
-  CLEANER_LOCAL_DELETE_UNSUPPORTED: "В каналах и супергруппах сообщения нельзя удалить только у себя — включите «Удалить также у собеседника».",
-  CLEANER_BUSY: "Очистка сообщений уже выполняется.",
-};
-
 function isUiError(value: unknown): value is UiError {
   return typeof value === "object" && value !== null && "code" in value && "message" in value;
 }
@@ -2273,22 +2706,13 @@ function isUiError(value: unknown): value is UiError {
 /** Turns anything thrown by `invoke` into a message for the user. */
 export function describeError(err: unknown): string {
   if (!isUiError(err)) return String(err);
-  if (err.waitSeconds != null) {
-    return `Telegram просит подождать ${formatWait(err.waitSeconds)} перед следующей попыткой.`;
-  }
-  return MESSAGES[err.code] ?? `${err.message} (${err.code})`;
+  return formatUiError(err);
 }
 
 export function errorCode(err: unknown): string | null {
   return isUiError(err) ? err.code : null;
 }
 
-function formatWait(seconds: number): string {
-  if (seconds < 60) return `${seconds} с`;
-  const minutes = Math.ceil(seconds / 60);
-  if (minutes < 60) return `${minutes} мин`;
-  return `${Math.ceil(minutes / 60)} ч`;
-}
 
 
 const KIND_LABELS: Record<string, string> = {
@@ -2438,23 +2862,25 @@ const imageUrls = new Map<string, Promise<string>>();
 const stickerUrlOwners = new WeakMap<Promise<string>, string>();
 
 type InFlightFileEntry = {
-  token: symbol;
   promise: Promise<string>;
-  consumers: Set<symbol>;
-  settled: boolean;
+  channelId: number | null;
+  // A viewer without a progress callback still holds the download open.
+  consumers: Map<symbol, ((bytes: number) => void) | undefined>;
 };
 
-/** Active full-file downloads live outside `imageUrls` so LRU thumbnail churn
- * never drops a running transfer or loses its shared consumer set. */
+/** Running transfers outlive thumbnail LRU churn. The entry itself identifies
+ * a generation, so a late reply cannot affect a replacement with the same key. */
 const inFlightFiles = new Map<string, InFlightFileEntry>();
 
-type ProgressEntry = { version: number; listeners: Map<symbol, (bytes: number) => void> };
-/** Who wants to hear about a running full-file download, by cache key. */
-const fileProgress = new Map<string, ProgressEntry>();
-let fileProgressVersion = 0;
+function forgetFileFlight(key: string) {
+  const entry = inFlightFiles.get(key);
+  if (!entry) return;
+  inFlightFiles.delete(key);
+  // Detach stale callbacks. A pending export still owns its handle, and
+  // the last viewer can still withdraw this exact channel on close.
+  for (const consumer of entry.consumers.keys()) entry.consumers.set(consumer, undefined);
+}
 
-let globalMediaEpoch = 0;
-const slotMediaEpochs = new Map<string, number>();
 const mediaInvalidationListeners = new Set<(slot: string | null) => void>();
 
 /** Subscribes to cache-invalidation broadcasts (`null` = all slots, string = one slot). */
@@ -2465,28 +2891,47 @@ export function subscribeMediaInvalidation(cb: (slot: string | null) => void): (
   };
 }
 
-function currentMediaEpoch(slot: string | null): number {
-  return globalMediaEpoch + (slot ? (slotMediaEpochs.get(slot) ?? 0) : 0);
-}
-
 const MAX_CONCURRENT_DECODES = 4;
 let activeDecodes = 0;
-const decodeWaiters: (() => void)[] = [];
+const decodeWaiters = new Set<() => void>();
 
-async function withDecodeSlot<T>(task: () => Promise<T>): Promise<T> {
+/**
+ * Custom emoji and picker thumbnail files are already compact (<=128px) WebP/JPEG
+ * assets. Re-encoding them through OffscreenCanvas + convertToBlob burns CPU and
+ * stalls the shared decode queue for zero memory benefit.
+ */
+function isCompactNativeAsset(assetUrl: string): boolean {
+  return /(?:^|[/\\]|%2f|%5c)(?:emoji|picker)(?:[/\\]|%2f|%5c)/i.test(assetUrl);
+}
+
+async function withDecodeSlot<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (activeDecodes >= MAX_CONCURRENT_DECODES) {
-    await new Promise<void>((resolve) => decodeWaiters.push(resolve));
+    // Transfer a busy slot directly to the oldest remaining request. A row
+    // that disappears while queued can leave without waiting for a decoder.
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => {
+        decodeWaiters.delete(start);
+        reject(signal?.reason);
+      };
+      const start = () => {
+        signal?.removeEventListener("abort", cancel);
+        resolve();
+      };
+      decodeWaiters.add(start);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
   } else {
     activeDecodes += 1;
   }
   try {
     return await task();
   } finally {
-    const next = decodeWaiters.shift();
+    const next = decodeWaiters.values().next().value;
     if (next) {
+      decodeWaiters.delete(next);
       next();
     } else {
-      activeDecodes = Math.max(0, activeDecodes - 1);
+      activeDecodes -= 1;
     }
   }
 }
@@ -2497,15 +2942,19 @@ async function withDecodeSlot<T>(task: () => Promise<T>): Promise<T> {
 // chat header whenever a DialogList row unmounted — so entries with live
 // references are never evicted.
 const AVATAR_CACHE_LIMIT = 128;
+const IDLE_AVATAR_BYTES_LIMIT = 8 * 1024 * 1024;
+let idleAvatarBytes = 0;
 
 type AvatarCacheEntry = {
+  /** Compressed bytes owned by the object URL. Asset URLs cost no blob storage. */
+  bytes: number;
   /** Resolved object/asset URL; null while the downscale is in flight. */
   url: string | null;
   promise: Promise<string>;
   /** Mounted Avatars (and the acquire that has not returned yet). */
   refs: number;
   slot: string | null;
-  epoch: number;
+  controller: AbortController | null;
 };
 
 const avatarCache = new Map<string, AvatarCacheEntry>();
@@ -2514,14 +2963,18 @@ function revokeBlobUrl(url: string | null): void {
   if (url !== null && url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
-/** Trims the least recently acquired unreferenced entries above the limit. */
-function evictAvatars(): void {
-  if (avatarCache.size <= AVATAR_CACHE_LIMIT) return;
+function unlinkAvatar(key: string, entry: AvatarCacheEntry): void {
+  avatarCache.delete(key);
+  if (entry.refs === 0) idleAvatarBytes -= entry.bytes;
+}
+
+/** Visit the LRU only under pressure. Mounted images never count as idle. */
+function trimIdleAvatars(maxEntries: number): void {
   for (const [key, entry] of avatarCache) {
-    if (avatarCache.size <= AVATAR_CACHE_LIMIT) break;
-    if (entry.refs > 0) continue;
-    avatarCache.delete(key);
+    if (entry.refs > 0 || (!entry.bytes && avatarCache.size <= maxEntries)) continue;
+    unlinkAvatar(key, entry);
     revokeBlobUrl(entry.url);
+    if (avatarCache.size <= maxEntries && idleAvatarBytes <= IDLE_AVATAR_BYTES_LIMIT) break;
   }
 }
 
@@ -2530,7 +2983,7 @@ export function evictUnreferencedAvatars(): number {
   let evicted = 0;
   for (const [key, entry] of avatarCache) {
     if (entry.refs > 0) continue;
-    avatarCache.delete(key);
+    unlinkAvatar(key, entry);
     revokeBlobUrl(entry.url);
     evicted += 1;
   }
@@ -2538,53 +2991,35 @@ export function evictUnreferencedAvatars(): number {
   return evicted;
 }
 
+function forgetSizedImages(slot?: string) {
+  for (const [key, entry] of avatarCache) {
+    if (slot !== undefined && entry.slot !== slot) continue;
+    unlinkAvatar(key, entry);
+    entry.controller?.abort();
+    revokeBlobUrl(entry.url);
+    entry.url = null;
+  }
+}
+
 /** Forgets fetched picture URLs, after the cache on disk was cleared (all slots or one slot). */
 export function forgetMediaUrls(slot?: string) {
-  if (slot === undefined) {
-    // Sized avatar blobs belong to the previous account's picture files: revoke
-    // them outright and drop the refcounts. A decode still in flight revokes its
-    // own blob when it lands (it is no longer the cache's entry by then).
-    globalMediaEpoch += 1;
-    for (const entry of avatarCache.values()) revokeBlobUrl(entry.url);
-    avatarCache.clear();
-    imageUrls.clear();
-    pickerThumbUrls.clear();
-    inFlightFiles.clear();
-    // Old Channel closures compare the entry identity/version before notifying;
-    // a new download of the same key can never reuse the old listener set.
-    fileProgress.clear();
-    for (const cb of [...mediaInvalidationListeners]) {
-      try {
-        cb(null);
-      } catch {
-        // Listener failures must not break cache invalidation.
-      }
+  forgetSizedImages(slot);
+  const prefix = slot === undefined ? null : `${slot}:`;
+  for (const cache of [imageUrls, pickerThumbUrls]) {
+    if (prefix === null) {
+      cache.clear();
+      continue;
     }
-    return;
-  }
-
-  slotMediaEpochs.set(slot, (slotMediaEpochs.get(slot) ?? 0) + 1);
-  for (const [key, entry] of avatarCache) {
-    if (entry.slot !== slot) continue;
-    avatarCache.delete(key);
-    revokeBlobUrl(entry.url);
-  }
-  const prefix = `${slot}:`;
-  for (const key of imageUrls.keys()) {
-    if (key.startsWith(prefix)) imageUrls.delete(key);
-  }
-  for (const key of pickerThumbUrls.keys()) {
-    if (key.startsWith(prefix)) pickerThumbUrls.delete(key);
+    for (const key of cache.keys()) {
+      if (key.startsWith(prefix)) cache.delete(key);
+    }
   }
   for (const key of inFlightFiles.keys()) {
-    if (key.startsWith(prefix)) inFlightFiles.delete(key);
-  }
-  for (const key of fileProgress.keys()) {
-    if (key.startsWith(prefix)) fileProgress.delete(key);
+    if (prefix === null || key.startsWith(prefix)) forgetFileFlight(key);
   }
   for (const cb of [...mediaInvalidationListeners]) {
     try {
-      cb(slot);
+      cb(slot ?? null);
     } catch {
       // Listener failures must not break cache invalidation.
     }
@@ -2602,7 +3037,6 @@ export function invalidateEvictedMessageMedia(peerId: number, messageId: number,
 }
 
 function invalidateCachedMessageUrls(peerId: number, messageId: number, slot: string, preserved: boolean) {
-  const normalizedSlot = slot ? slot : null;
   const keys = (preserved ? ["m", "d", "f"] : ["m", "f"])
     .map((kind) => `${slot}:${kind}:${peerId}:${messageId}`);
   const owner = `${slot}:${peerId}:${messageId}`;
@@ -2614,23 +3048,14 @@ function invalidateCachedMessageUrls(peerId: number, messageId: number, slot: st
     imageUrls.delete(key);
     if (existing) {
       void existing.then(
-        (assetUrl) => {
-          const prefix = `${normalizedSlot ?? ""}|${assetUrl}|`;
-          for (const [cacheKey, entry] of avatarCache) {
-            if (!cacheKey.startsWith(prefix)) continue;
-            avatarCache.delete(cacheKey);
-            if (entry.refs === 0) revokeBlobUrl(entry.url);
-          }
-        },
+        (assetUrl) => invalidateSizedAsset(slot, assetUrl),
         () => {},
       );
     }
   }
   const baseFlightKey = `${slot}:f:${peerId}:${messageId}`;
-  for (const fk of [baseFlightKey, `${baseFlightKey}:auto`]) {
-    inFlightFiles.delete(fk);
-    fileProgress.delete(fk);
-  }
+  forgetFileFlight(baseFlightKey);
+  forgetFileFlight(`${baseFlightKey}:auto`);
 }
 
 /** Invalidates a single avatar URL and any cached sized blob for it (used for controlled img retry). */
@@ -2641,12 +3066,15 @@ export function invalidateAvatar(
   assetUrl?: string,
 ) {
   imageUrls.delete(`${slot}:a:${peerId}:${photoId}`);
-  if (!assetUrl) return;
-  const normalizedSlot = slot ? slot : null;
-  const prefix = `${normalizedSlot ?? ""}|${assetUrl}|`;
+  if (assetUrl) invalidateSizedAsset(slot, assetUrl);
+}
+
+function invalidateSizedAsset(slot: string, assetUrl: string) {
+  const prefix = `${slot}|${assetUrl}|`;
   for (const [key, entry] of avatarCache) {
     if (!key.startsWith(prefix)) continue;
-    avatarCache.delete(key);
+    unlinkAvatar(key, entry);
+    entry.controller?.abort();
     if (entry.refs === 0) revokeBlobUrl(entry.url);
   }
 }
@@ -2656,83 +3084,66 @@ export function invalidateAvatar(
  * ~7KB, not ~100KB). Returns the asset URL unchanged when it is already at or
  * below the drawn size, or when createImageBitmap is unavailable. The caller
  * revokes the result on cleanup only when it is a `blob:` object URL. */
-export async function sizedImageUrl(assetUrl: string, widthPx: number): Promise<string> {
-  if (typeof createImageBitmap !== "function" || widthPx <= 0) return assetUrl;
+export async function sizedImageUrl(
+  assetUrl: string,
+  widthPx: number,
+  signal?: AbortSignal,
+  onEncoded?: (bytes: number) => void,
+): Promise<string> {
+  if (signal?.aborted || typeof createImageBitmap !== "function" || widthPx <= 0) return assetUrl;
   try {
     return await withDecodeSlot(async () => {
-      const response = await fetch(assetUrl);
+      if (signal?.aborted) return assetUrl;
+      const response = await (signal ? fetch(assetUrl, { signal }) : fetch(assetUrl));
       const blob = await response.blob();
+      if (signal?.aborted) return assetUrl;
       const bitmap = await createImageBitmap(blob);
-      let bitmapClosed = false;
-      const closeBitmap = () => {
-        if (!bitmapClosed) {
-          bitmapClosed = true;
-          bitmap.close();
-        }
-      };
-      let canvas: HTMLCanvasElement | null = null;
+      let drawn = false;
+      let canvas: HTMLCanvasElement | OffscreenCanvas | undefined;
       try {
-        // Already at or below the drawn size: a re-encode would only trade a compact
-        // WebP/JPEG for a fatter PNG blob and cost a canvas allocation. Hand back the
-        // asset URL untouched (no blob is created, so nothing new enters the LRU).
-        if (widthPx >= bitmap.width) {
+        // Do not upscale or re-encode sources that already fit the requested size
+        // or are already compact thumbnails (<=160px on both axes).
+        if (
+          signal?.aborted ||
+          widthPx >= bitmap.width ||
+          (bitmap.width <= 160 && bitmap.height <= 160)
+        ) {
           return assetUrl;
         }
-        // Downscale only: never upscale past the source, or a high-DPI target would
-        // grow the bitmap beyond the ≤800px thumbnail (a net memory increase).
-        const scale = Math.min(1, widthPx / bitmap.width);
-        const targetW = Math.max(1, Math.round(bitmap.width * scale));
-        const targetH = Math.max(1, Math.round(bitmap.height * scale));
-        // Preserve alpha/WebP for stickers/transparent sources (JPEG would blacken it).
-        const mime =
-          blob.type === "image/webp"
-            ? "image/webp"
-            : blob.type === "image/png"
-              ? "image/png"
-              : "image/jpeg";
-        if (typeof OffscreenCanvas === "function") {
-          const off = new OffscreenCanvas(targetW, targetH);
-          const offCtx = off.getContext("2d");
-          if (offCtx) {
-            offCtx.drawImage(bitmap, 0, 0, targetW, targetH);
-            closeBitmap();
-            let out: Blob | null = await off
-              .convertToBlob({ type: mime, quality: 0.85 })
-              .catch(() => null);
-            if (mime === "image/webp" && (out === null || out.size === 0 || out.type !== mime)) {
-              out = await off.convertToBlob({ type: "image/png", quality: 0.85 }).catch(() => null);
-            }
-            off.width = 0;
-            off.height = 0;
-            return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
-          }
-        }
-        canvas = document.createElement("canvas");
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext("2d");
+        const w = Math.max(1, Math.round(widthPx));
+        const h = Math.max(1, Math.round((bitmap.height * widthPx) / bitmap.width));
+        if (typeof OffscreenCanvas === "function") canvas = new OffscreenCanvas(w, h);
+        let ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null | undefined =
+          canvas?.getContext("2d");
         if (!ctx) {
-          return assetUrl;
+          canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          ctx = canvas.getContext("2d");
         }
-        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-        closeBitmap();
-        const encodeCanvas = (targetMime: string) =>
-          new Promise<Blob | null>((resolve) => {
-            canvas!.toBlob((out) => resolve(out), targetMime, 0.85);
-          });
-        let out = await encodeCanvas(mime);
-        if (mime === "image/webp" && (out === null || out.size === 0 || out.type !== mime)) {
-          out = await encodeCanvas("image/png");
+        if (!canvas || !ctx) return assetUrl;
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        bitmap.close();
+        drawn = true;
+        const target = canvas;
+        const encode = (type: string) => "convertToBlob" in target
+          ? target.convertToBlob({ type, quality: 0.85 }).catch(() => null)
+          : new Promise<Blob | null>((resolve) => target.toBlob(resolve, type, 0.85));
+        // Keep transparency, including on engines without a WebP encoder.
+        const mime = blob.type === "image/webp" || blob.type === "image/png" ? blob.type : "image/jpeg";
+        let out = await encode(mime);
+        if (!signal?.aborted && mime === "image/webp" && (!out?.size || out.type !== mime)) {
+          out = await encode("image/png");
         }
-        return out && out.size > 0 ? URL.createObjectURL(out) : assetUrl;
+        if (signal?.aborted || !out?.size) return assetUrl;
+        const url = URL.createObjectURL(out);
+        onEncoded?.(out.size);
+        return url;
       } finally {
-        closeBitmap();
-        if (canvas) {
-          canvas.width = 0;
-          canvas.height = 0;
-        }
+        if (!drawn) bitmap.close();
+        if (canvas) canvas.width = canvas.height = 0;
       }
-    });
+    }, signal);
   } catch {
     return assetUrl;
   }
@@ -2745,101 +3156,70 @@ export type SizedAvatar = {
   release: () => void;
 };
 
-/** One release closure per acquire, so a double cleanup cannot underflow refs. */
-function avatarHandle(key: string, entry: AvatarCacheEntry, url: string): SizedAvatar {
-  let released = false;
-  return {
-    url,
-    release: () => {
-      if (released) return;
-      released = true;
-      if (entry.refs > 0) entry.refs -= 1;
-      if (entry.refs === 0) {
-        if (avatarCache.get(key) !== entry) {
-          revokeBlobUrl(entry.url);
-        } else {
-          evictAvatars();
-        }
-      }
-    },
-  };
-}
-
-/**
- * Returns an avatar decoded at `targetW` pixels wide, shared by every caller
- * with the same (assetUrl, targetW, slot). The first caller fetches and
- * re-encodes; the rest wait for the same promise.
- *
- * release() only drops a reference: the blob stays in the LRU so scrolling
- * back reuses it, and is revoked when the cache evicts it (never while
- * refs > 0) or forgetMediaUrls() clears the cache.
- */
+/** Share one resize across holders. The last departing holder cancels pending
+ * work. Completed blobs remain in the LRU until pressure or invalidation. */
 export async function acquireSizedAvatar(
   assetUrl: string,
   targetW: number,
   slot?: string,
+  signal?: AbortSignal,
 ): Promise<SizedAvatar> {
-  const normalizedSlot = slot ? slot : null;
-  const key = `${normalizedSlot ?? ""}|${assetUrl}|${Math.round(targetW)}`;
-  const existing = avatarCache.get(key);
-  if (existing) {
-    // Refresh the LRU position: the oldest unreferenced entry goes first.
-    avatarCache.delete(key);
-    avatarCache.set(key, existing);
-    existing.refs += 1;
-    const url = await existing.promise;
-    if (
-      avatarCache.get(key) !== existing ||
-      currentMediaEpoch(normalizedSlot) !== existing.epoch
-    ) {
-      return avatarHandle(key, existing, assetUrl);
-    }
-    return avatarHandle(key, existing, url);
+  if (signal?.aborted || isCompactNativeAsset(assetUrl)) {
+    return { url: assetUrl, release() {} };
   }
-
-  let settle!: (url: string) => void;
-  const promise = new Promise<string>((resolve) => (settle = resolve));
-  const epoch = currentMediaEpoch(normalizedSlot);
-  const created: AvatarCacheEntry = {
-    url: null,
-    promise,
-    refs: 1,
-    slot: normalizedSlot,
-    epoch,
+  const key = `${slot ?? ""}|${assetUrl}|${Math.round(targetW)}`;
+  let entry = avatarCache.get(key);
+  if (entry) {
+    unlinkAvatar(key, entry); // Move to the end and stop charging idle bytes.
+  } else {
+    // Above the limit all entries are pinned, so there's no need to search.
+    if (avatarCache.size === AVATAR_CACHE_LIMIT) trimIdleAvatars(AVATAR_CACHE_LIMIT - 1);
+    const controller = new AbortController();
+    const created: AvatarCacheEntry = {
+      bytes: 0,
+      refs: 0,
+      slot: slot || null,
+      url: null,
+      controller,
+      promise: sizedImageUrl(assetUrl, targetW, controller.signal, (bytes) => {
+        created.bytes = bytes;
+      }).then((url) => {
+        created.controller = null;
+        // An invalidation or a new acquire can replace the entry mid-decode.
+        if (avatarCache.get(key) !== created) {
+          revokeBlobUrl(url);
+          return assetUrl;
+        }
+        created.url = url;
+        return url;
+      }),
+    };
+    entry = created;
+  }
+  avatarCache.set(key, entry);
+  entry.refs += 1;
+  const held = entry;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (--held.refs > 0) return;
+    if (avatarCache.get(key) !== held) {
+      revokeBlobUrl(held.url);
+    } else if (held.controller || avatarCache.size > AVATAR_CACHE_LIMIT || held.bytes > IDLE_AVATAR_BYTES_LIMIT) {
+      // Never charged to the idle budget. A giant image only evicts itself.
+      avatarCache.delete(key);
+      held.controller?.abort();
+      revokeBlobUrl(held.url);
+    } else {
+      idleAvatarBytes += held.bytes;
+      if (idleAvatarBytes > IDLE_AVATAR_BYTES_LIMIT) trimIdleAvatars(AVATAR_CACHE_LIMIT);
+    }
   };
-  avatarCache.set(key, created);
-  evictAvatars();
-  // refs is already 1, so eviction can never pick this in-flight decode.
-  void (async () => {
-    let url = assetUrl;
-    try {
-      url = await sizedImageUrl(assetUrl, targetW);
-    } catch {
-      // sizedImageUrl falls back to assetUrl itself; keep the raw URL if a
-      // browser API threw outside its guard.
-    }
-    if (
-      avatarCache.get(key) !== created ||
-      currentMediaEpoch(normalizedSlot) !== created.epoch
-    ) {
-      // forgetMediaUrls() (global or slot-scoped) invalidated this decode mid-flight.
-      // Nobody may reuse the blob, so revoke it and hand waiting holders the
-      // never-revoked asset URL instead of a dead object URL.
-      revokeBlobUrl(url);
-      settle(assetUrl);
-      return;
-    }
-    created.url = url;
-    settle(url);
-  })();
-  const resolvedUrl = await created.promise;
-  if (
-    avatarCache.get(key) !== created ||
-    currentMediaEpoch(normalizedSlot) !== created.epoch
-  ) {
-    return avatarHandle(key, created, assetUrl);
-  }
-  return avatarHandle(key, created, resolvedUrl);
+  signal?.addEventListener("abort", release, { once: true });
+  const url = await held.promise;
+  signal?.removeEventListener("abort", release);
+  return { url: !released && avatarCache.get(key) === held ? url : assetUrl, release };
 }
 
 export const acquireSharedSizedImage = acquireSizedAvatar;
@@ -2927,6 +3307,27 @@ export function messageImageUrl(peerId: number, messageId: number, slot = curren
   );
 }
 
+let thumbPreloadId = 0;
+/** Only completed speculative downloads enter the shared URL cache. */
+export async function preloadMessageImageUrl(peerId: number, messageId: number, signal: AbortSignal, slot: string): Promise<string> {
+  const key = `${slot}:m:${peerId}:${messageId}`;
+  if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+  const cached = imageUrls.get(key);
+  if (cached) return cached;
+  const requestId = `${Date.now().toString(36)}-${(++thumbPreloadId).toString(36)}`;
+  const cancel = () => { void invoke<void>("cancel_thumb_preload", { slot, requestId }).catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const path = await invoke<string>("preload_message_thumb", { slot, peerId, messageId, requestId });
+    if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+    const url = convertFileSrc(path);
+    setCachedImageUrl(key, Promise.resolve(url));
+    return url;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 /** The preserved attachment of a deleted message; never downloads from Telegram. */
 export function deletedMediaUrl(peerId: number, messageId: number, slot = currentAccountSlot): Promise<string> {
   return cachedUrl(`${slot}:d:${peerId}:${messageId}`, () =>
@@ -2957,101 +3358,62 @@ export function acquireMessageFileUrl(
 
   const flightKey = auto ? `${key}:auto` : key;
   let entry = inFlightFiles.get(flightKey);
-  let progressEntry = fileProgress.get(flightKey);
   if (!entry) {
-    progressEntry = { version: ++fileProgressVersion, listeners: new Map() };
-    fileProgress.set(flightKey, progressEntry);
-    const token = Symbol("flight");
+    const consumers: InFlightFileEntry["consumers"] = new Map();
     const onProgress = new Channel<number>();
-    const version = progressEntry.version;
-    const capturedProgressEntry = progressEntry;
-    onProgress.onmessage = (bytes) => {
-      const current = fileProgress.get(flightKey);
-      if (current !== capturedProgressEntry || current.version !== version) return;
-      current.listeners.forEach((listener) => listener(bytes));
-    };
-
-    const created: InFlightFileEntry = {
-      token,
-      promise: Promise.resolve(""),
-      consumers: new Set(),
-      settled: false,
-    };
-    created.promise = invoke<string>(
+    onProgress.onmessage = (bytes) => consumers.forEach((listener) => listener?.(bytes));
+    const promise = invoke<string>(
       "message_file",
       auto ? { slot, peerId, messageId, auto: true, onProgress } : { slot, peerId, messageId, onProgress },
-    )
-      .then((raw) => {
-        const url = convertFileSrc(raw);
-        created.settled = true;
-        if (inFlightFiles.get(flightKey)?.token === token) {
-          inFlightFiles.delete(flightKey);
-          setCachedImageUrl(key, Promise.resolve(url));
-        }
-        return url;
-      })
-      .catch((err) => {
-        created.settled = true;
-        if (inFlightFiles.get(flightKey)?.token === token) {
-          inFlightFiles.delete(flightKey);
-        }
-        throw err;
-      })
-      .finally(() => {
-        onProgress.onmessage = () => {};
-        capturedProgressEntry.listeners.clear();
-        if (fileProgress.get(flightKey) === capturedProgressEntry) {
-          fileProgress.delete(flightKey);
-        }
-      });
-    // Prevent unhandled rejection if the last consumer releases early.
-    created.promise.catch(() => {});
+    ).then((path) => {
+      const url = convertFileSrc(path);
+      // A viewer can release and reopen the file in the next microtask.
+      finish(true);
+      return url;
+    });
+    const created: InFlightFileEntry = { promise, consumers, channelId: onProgress.id };
+    inFlightFiles.set(flightKey, created);
     entry = created;
-    inFlightFiles.set(flightKey, entry);
-  } else if (!progressEntry) {
-    progressEntry = { version: ++fileProgressVersion, listeners: new Map() };
-    fileProgress.set(flightKey, progressEntry);
+
+    // Detach even when all viewers have already left. Only the active
+    // generation may populate the URL cache or remove the running transfer.
+    const finish = (success: boolean) => {
+      onProgress.onmessage = () => {};
+      created.channelId = null;
+      consumers.clear();
+      if (inFlightFiles.get(flightKey) !== created) return;
+      inFlightFiles.delete(flightKey);
+      if (success) setCachedImageUrl(key, promise);
+    };
+    promise.catch(() => finish(false));
   }
 
-  const consumerToken = Symbol("consumer");
-  entry.consumers.add(consumerToken);
-  if (onprogress) progressEntry.listeners.set(consumerToken, onprogress);
-
-  let released = false;
-  const capturedEntry = entry;
-  const capturedProgress = progressEntry;
+  const consumer = Symbol();
+  const held = entry;
+  held.consumers.set(consumer, onprogress);
   const release = () => {
-    if (released) return;
-    released = true;
-    capturedProgress.listeners.delete(consumerToken);
-    if (
-      capturedEntry.settled &&
-      capturedProgress.listeners.size === 0 &&
-      fileProgress.get(flightKey) === capturedProgress
-    ) {
-      fileProgress.delete(flightKey);
-    }
-    capturedEntry.consumers.delete(consumerToken);
-    if (
-      !capturedEntry.settled &&
-      capturedEntry.consumers.size === 0 &&
-      inFlightFiles.get(flightKey)?.token === capturedEntry.token
-    ) {
-      inFlightFiles.delete(flightKey);
-      if (fileProgress.get(flightKey) === capturedProgress) {
-        fileProgress.delete(flightKey);
-      }
-      const siblingKey = flightKey.endsWith(":auto")
-        ? flightKey.slice(0, -5)
-        : `${flightKey}:auto`;
-      const sibling = inFlightFiles.get(siblingKey);
-      if (!sibling || sibling.settled || sibling.consumers.size === 0) {
-        void api.cancelDownload(peerId, messageId, slot).catch(() => {});
-      }
-    }
+    if (!held.consumers.delete(consumer) || held.consumers.size > 0) return;
+    if (inFlightFiles.get(flightKey) === held) inFlightFiles.delete(flightKey);
+    // Manual and automatic calls share the transfer, but each has its own
+    // policy check and interest. Never withdraw a newer or an internal call.
+    void cancelFileViewer(held, slot, peerId, messageId);
   };
+  return { promise: held.promise, release };
+}
 
-  return { promise: entry.promise, release };
+async function cancelFileViewer(entry: InFlightFileEntry, slot: string, peerId: number, messageId: number) {
+  const id = entry.channelId;
+  if (id === null) return;
+  try {
+    const found = await api.cancelDownload(peerId, messageId, slot, id);
+    // Tauri may run a fast close before it starts the download command.
+    // Retry a miss once, only for this still-pending channel.
+    if (found !== false || entry.channelId === null) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    if (entry.channelId !== null) await api.cancelDownload(peerId, messageId, slot, id);
+  } catch {
+    // Best effort when the window or account is already closing.
+  }
 }
 
 /**
@@ -3156,8 +3518,18 @@ export function cleanerPurgeOwn(
   slot = currentAccountSlot,
 ): Promise<void> {
   const onProgress = new Channel<CleanerProgress>();
-  onProgress.onmessage = onProgressHandler;
-  return invoke<void>("cleaner_purge_own", { slot, peerId, revoke, onProgress });
+  let finished = false;
+  onProgress.onmessage = (update) => {
+    if (finished) return;
+    if (update.done) finished = true;
+    onProgressHandler(update);
+  };
+  return invoke<CleanerProgress>("cleaner_purge_own", { slot, peerId, revoke, onProgress }).then((result) => {
+    if (result && !finished) {
+      finished = true;
+      onProgressHandler(result);
+    }
+  });
 }
 
 export function cleanerCancel(expectedSlot?: string): Promise<void> {
@@ -3171,6 +3543,7 @@ export function setRecordingAudioMute(muted: boolean): Promise<void> {
 export type ShellActionEvent =
   | { kind: "open_saved" }
   | { kind: "switch_account"; slot: string }
+  | { kind: "open_peer"; slot: string; peerId: number; topicId?: number | null }
   | { kind: "toggle_ghost" }
   | { kind: "toggle_streamer" };
 
@@ -3180,12 +3553,9 @@ export function syncTrayMenu(
   ghostMode: boolean,
   streamerMode: boolean,
 ): Promise<void> {
-  return invoke<void>("sync_tray_menu", {
-    accounts,
-    activeSlot,
-    ghostMode,
-    streamerMode,
-  });
+  return publishTrayMenu(() => activeSlot === currentAccountSlot
+    ? invoke<void>("sync_tray_menu", { accounts, activeSlot, ghostMode, streamerMode })
+    : Promise.resolve());
 }
 
 /** Module-level FIFO queue, drain lock & listener surviving Main.svelte remounts across account switches. */
@@ -3229,6 +3599,34 @@ export function subscribeShellActionQueue(listener: () => void): () => void {
   return () => {
     shellActionQueueListeners.delete(listener);
   };
+}
+
+// Taking removes the entire Rust queue. Keep just one read in flight even
+// across account remounts, or a later reply may overtake an earlier batch.
+let shellReadActive = false;
+let shellReadRequested = false;
+export async function drainPendingShellActions(): Promise<void> {
+  shellReadRequested = true;
+  if (shellReadActive) return;
+  shellReadActive = true;
+  try {
+    let retry = true;
+    while (shellReadRequested) {
+      shellReadRequested = false;
+      let items: ShellActionEvent[];
+      try {
+        items = await takePendingShellAction();
+        retry = true;
+      } catch {
+        if (retry) shellReadRequested = true;
+        retry = false;
+        continue;
+      }
+      enqueueShellActions(items);
+    }
+  } finally {
+    shellReadActive = false;
+  }
 }
 
 export function takePendingShellAction(): Promise<ShellActionEvent[]> {

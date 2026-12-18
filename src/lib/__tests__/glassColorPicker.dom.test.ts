@@ -29,6 +29,13 @@ describe("GlassColorPicker", () => {
     expect(document.body.querySelector('[data-testid="glass-preview-dark"]')?.textContent).toContain("Тёмный");
     expect(document.body.querySelector('[data-testid="glass-preview-light"]')?.textContent).toContain("Светлый");
 
+    const hue = popover!.querySelector<HTMLInputElement>('[aria-label="Оттенок"]')!;
+    await fireEvent.input(hue, { target: { value: "120" } });
+    expect(hue.getAttribute("aria-valuetext")).toBe("120°");
+    const saturation = popover!.querySelector<HTMLInputElement>('[aria-label="Насыщенность"]')!;
+    await fireEvent.input(saturation, { target: { value: "45" } });
+    expect(saturation.getAttribute("aria-valuetext")).toBe("45%");
+
     const hexInput = document.body.querySelector<HTMLInputElement>('[data-testid="glass-color-hex"]')!;
     await fireEvent.input(hexInput, { target: { value: "not-a-hex" } });
     expect(hexInput.getAttribute("aria-invalid")).toBe("true");

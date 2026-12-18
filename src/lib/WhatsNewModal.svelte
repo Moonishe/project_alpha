@@ -13,7 +13,7 @@
   import Logo from "./Logo.svelte";
   import TrayIconPreview from "./TrayIconPreview.svelte";
   import { isWindowsDesktop } from "./desktopAppearance";
-  import { trapFocusInContainer } from "./overlay";
+  import { whatsNewDialog } from "./whatsNewDialog";
   import { formatVersionBadge, type ChangelogEntry } from "./changelog";
   import { squish } from "./liquidGlass";
 
@@ -32,57 +32,18 @@
   } = $props();
 
   const uid = $props.id();
-  let dialogEl: HTMLDivElement | null = $state(null);
-  let closeBtnEl: HTMLButtonElement | null = $state(null);
   let reacted = $state(false);
   let reactionCount = $derived(reacted ? 13 : 12);
 
   onMount(() => {
-    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     onPresented?.(release.semver || release.version);
-    closeBtnEl?.focus({ preventScroll: true });
-
-    // Mark background siblings inert while the modal dialog is active.
-    const hostBackdrop = dialogEl?.parentElement ?? null;
-    const inertSiblings: HTMLElement[] = [];
-    if (hostBackdrop && hostBackdrop.parentElement) {
-      for (const child of Array.from(hostBackdrop.parentElement.children)) {
-        if (child !== hostBackdrop && child instanceof HTMLElement && !child.inert) {
-          child.inert = true;
-          inertSiblings.push(child);
-        }
-      }
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector('.lock-overlay, .security-curtain, [role="alertdialog"]')) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onClose();
-        return;
-      }
-      if (dialogEl) {
-        trapFocusInContainer(e, dialogEl);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      for (const el of inertSiblings) {
-        el.inert = false;
-      }
-      if (!document.querySelector(".lock-overlay, .security-curtain")) {
-        prevFocus?.focus?.({ preventScroll: true });
-      }
-    };
   });
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
+  use:whatsNewDialog={{ onEscape: () => onClose() }}
   class="whats-new-backdrop"
   data-testid="whats-new-backdrop"
   onclick={(e) => {
@@ -90,7 +51,6 @@
   }}
 >
   <div
-    bind:this={dialogEl}
     class="whats-new glass-panel"
     data-testid="whats-new-modal"
     data-motion={motion ? "full" : "reduced"}
@@ -121,7 +81,6 @@
         {/if}
       </div>
       <button
-        bind:this={closeBtnEl}
         type="button"
         class="sheet-close-btn whats-new__close"
         aria-label="Закрыть «Что нового»"
@@ -276,6 +235,7 @@
   .whats-new {
     position: relative;
     width: min(680px, 100%);
+    overflow-wrap: anywhere;
     max-height: min(760px, calc(100dvh - 32px));
     margin-block: auto;
     display: flex;
@@ -430,7 +390,7 @@
     gap: 10px;
     padding: 12px 14px;
     border-radius: 16px;
-    background: color-mix(in srgb, var(--bg-elevated, var(--bg-input)) 72%, transparent);
+    background: color-mix(in srgb, var(--bg-raised) 72%, transparent);
     border: 1px solid var(--contour-edge);
   }
 
@@ -618,7 +578,7 @@
     padding: 12px 14px;
     border-radius: 16px;
     border: 1px solid var(--contour-edge);
-    background: color-mix(in srgb, var(--bg-elevated, var(--bg-input)) 60%, transparent);
+    background: color-mix(in srgb, var(--bg-raised) 60%, transparent);
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -641,7 +601,7 @@
     padding: 12px 14px 12px 28px;
     border-radius: 16px;
     border: 1px solid var(--contour-edge);
-    background: color-mix(in srgb, var(--bg-elevated, var(--bg-input)) 60%, transparent);
+    background: color-mix(in srgb, var(--bg-raised) 60%, transparent);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -652,7 +612,7 @@
   .release-changes-drawer {
     border-radius: 16px;
     border: 1px solid var(--contour-edge);
-    background: color-mix(in srgb, var(--bg-elevated, var(--bg-input)) 52%, transparent);
+    background: color-mix(in srgb, var(--bg-raised) 52%, transparent);
     overflow: hidden;
   }
 
@@ -738,6 +698,31 @@
     outline-offset: 2px;
   }
 
+  @media (max-width: 560px), (max-height: 560px) {
+    /* Share the scroll area with the heading at large text sizes. */
+    .whats-new {
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .whats-new__body {
+      flex: none;
+      overflow: visible;
+      scrollbar-gutter: auto;
+      padding: 14px;
+    }
+
+    .whats-new__header {
+      align-items: flex-start;
+      padding: 14px;
+      gap: 10px;
+    }
+
+    .whats-new__title {
+      font-size: calc(16px * var(--text-scale, var(--scale, 1)));
+    }
+  }
+
   @media (max-width: 560px) {
     .demo-tray-strip,
     .release-highlights {
@@ -766,8 +751,8 @@
   }
 
   :global(:root:is([data-eco="true"], [data-hq="false"], [data-bg-idle="true"])) .whats-new-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-hq="false"], [data-bg-idle="true"])) .whats-new,

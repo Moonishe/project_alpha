@@ -5,7 +5,7 @@ export type TimelineMarker = {
   messageId: number;
 };
 
-type TimelineItemLike = {
+export type TimelineItemLike = {
   first: {
     id: number;
     date: number;
@@ -13,10 +13,26 @@ type TimelineItemLike = {
   };
 };
 
-export function buildTimelineMarkers(
+// Marker membership changes with the messages or pins, independently of row
+// measurements. Keep only indices so this snapshot never retains messages.
+export function timelineMarkerRows(
   items: readonly TimelineItemLike[],
   pinnedId: number | null,
   localPinIds: ReadonlySet<number>,
+) {
+  const pins: number[] = [];
+  const reactions: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const msg = items[i].first;
+    if (msg.id === pinnedId || localPinIds.has(msg.id)) pins.push(i);
+    else if (msg.reactions?.length) reactions.push(i);
+  }
+  return { pins, reactions };
+}
+
+export function projectTimelineMarkers(
+  items: readonly TimelineItemLike[],
+  rows: ReturnType<typeof timelineMarkerRows>,
   maxMarkers = 32,
   cumHeights?: ArrayLike<number>,
   totalHeight?: number,
@@ -26,39 +42,35 @@ export function buildTimelineMarkers(
   const useHeights = Boolean(
     cumHeights && cumHeights.length >= n && typeof totalHeight === "number" && totalHeight > 0,
   );
-  const pins: TimelineMarker[] = [];
-  const reactions: TimelineMarker[] = [];
-
-  for (let i = 0; i < n; i++) {
-    const msg = items[i].first;
-    const ratio = useHeights
-      ? Math.min(1, Math.max(0, (cumHeights![i] ?? 0) / totalHeight!))
-      : n <= 1
-        ? 1
-        : i / (n - 1);
-    if ((pinnedId !== null && msg.id === pinnedId) || localPinIds.has(msg.id)) {
-      pins.push({ ratio, kind: "pin", index: i, messageId: msg.id });
-    } else if (msg.reactions && msg.reactions.length > 0) {
-      reactions.push({ ratio, kind: "reaction", index: i, messageId: msg.id });
-    }
-  }
-
   const out: TimelineMarker[] = [];
-  const accept = (list: TimelineMarker[]) => {
+  const accept = (indices: number[], kind: TimelineMarker["kind"]) => {
     let lastRatio = -1;
-    for (const m of list) {
+    for (const index of indices) {
       if (out.length >= maxMarkers) break;
-      if (lastRatio >= 0 && Math.abs(m.ratio - lastRatio) < 0.018) continue;
-      if (out.some((existing) => existing.kind === m.kind && Math.abs(existing.ratio - m.ratio) < 0.018)) {
-        continue;
-      }
-      out.push(m);
-      lastRatio = m.ratio;
+      const ratio = useHeights
+        ? Math.min(1, Math.max(0, (cumHeights![index] ?? 0) / totalHeight!))
+        : n <= 1 ? 1 : index / (n - 1);
+      // Both the row indices and cumulative heights are in ascending order.
+      if (ratio - lastRatio < 0.018) continue;
+      out.push({ ratio, kind, index, messageId: items[index].first.id });
+      lastRatio = ratio;
     }
   };
-  accept(pins);
-  accept(reactions);
+  accept(rows.pins, "pin");
+  accept(rows.reactions, "reaction");
   return out;
+}
+
+export function buildTimelineMarkers(
+  items: readonly TimelineItemLike[],
+  pinnedId: number | null,
+  localPinIds: ReadonlySet<number>,
+  maxMarkers = 32,
+  cumHeights?: ArrayLike<number>,
+  totalHeight?: number,
+): TimelineMarker[] {
+  if (maxMarkers <= 0) return [];
+  return projectTimelineMarkers(items, timelineMarkerRows(items, pinnedId, localPinIds), maxMarkers, cumHeights, totalHeight);
 }
 
 export function ratioToItemIndex(

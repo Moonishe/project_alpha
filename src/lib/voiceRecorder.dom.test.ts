@@ -178,6 +178,52 @@ describe("VoiceRecorder 10-minute auto-stop", () => {
 });
 
 describe("VoiceRecorder device failures", () => {
+  it("always releases the microphone when the browser rejects stop()", async () => {
+    const { onsend } = mountRecorder();
+    await settle();
+    const recorder = FakeMediaRecorder.instances[0];
+    vi.spyOn(recorder, "stop").mockImplementation(() => { throw new DOMException("Device failed"); });
+    await fireEvent.click(sendButton());
+    await settle();
+    expect(trackStop).toHaveBeenCalledOnce();
+    expect(micTrack.onended).toBeNull();
+    expect(recorder.onerror).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe("Запись голосового прервана.");
+    expect(onsend).not.toHaveBeenCalled();
+  });
+
+  it("does not hand an empty recording to the send pipeline", async () => {
+    const start = vi.spyOn(FakeMediaRecorder.prototype, "start").mockImplementation(function (this: FakeMediaRecorder) {
+      this.state = "recording";
+    });
+    const request = vi.spyOn(FakeMediaRecorder.prototype, "requestData").mockImplementation(() => {});
+    try {
+      const { onsend } = mountRecorder();
+      await settle();
+      await fireEvent.click(sendButton());
+      await vi.advanceTimersByTimeAsync(1);
+      await settle();
+      expect(onsend).not.toHaveBeenCalled();
+      expect(trackStop).toHaveBeenCalledOnce();
+      expect(screen.getByRole("alert").textContent).toContain("Запись пуста");
+    } finally {
+      start.mockRestore();
+      request.mockRestore();
+    }
+  });
+
+  it("cancels a pending send synchronously before the parent unmounts", async () => {
+    FakeMediaRecorder.onstopDelay = 20;
+    const { onsend, oncancel } = mountRecorder();
+    await settle();
+    await fireEvent.click(sendButton());
+    await fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(oncancel).toHaveBeenCalledOnce();
+    expect(onsend).not.toHaveBeenCalled();
+    expect(trackStop).toHaveBeenCalledOnce();
+  });
+
   it("stops into the ready-to-send state when the microphone track ends", async () => {
     const { onsend } = mountRecorder();
     await settle();
@@ -213,6 +259,34 @@ describe("VoiceRecorder device failures", () => {
 });
 
 describe("VoiceRecorder reduced motion", () => {
+  it("skips the decorative sine floor for saturated bars and restores it on quiet input", async () => {
+    stubRafQueue();
+    let sample = 0;
+    const analyser = vi.spyOn(AudioContext.prototype, "createAnalyser").mockReturnValue({
+      fftSize: 256,
+      getByteTimeDomainData: (data: Uint8Array) => data.fill(sample),
+      disconnect: () => {},
+    } as unknown as AnalyserNode);
+    mountRecorder();
+    await settle();
+    const bars = [...document.querySelectorAll<HTMLElement>(".wave-bar")];
+    const sine = vi.spyOn(Math, "sin");
+    try {
+      runPulseRound();
+      expect(bars).toHaveLength(28);
+      expect(bars.every((bar) => bar.style.transform === "scaleY(1.000)")).toBe(true);
+      expect(sine).not.toHaveBeenCalled();
+      sample = 128;
+      await vi.advanceTimersByTimeAsync(50);
+      runPulseRound();
+      expect(sine).toHaveBeenCalledTimes(28);
+      expect(bars.every((bar) => bar.style.transform !== "scaleY(1.000)")).toBe(true);
+    } finally {
+      sine.mockRestore();
+      analyser.mockRestore();
+    }
+  });
+
   it("pulses the mic with the live level by default", async () => {
     stubRafQueue();
     mountRecorder();

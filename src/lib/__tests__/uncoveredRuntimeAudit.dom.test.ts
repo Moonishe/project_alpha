@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { render } from "@testing-library/svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { startAudioFadeIn } from "../audioCrossfade";
 import { playCustomNotifySound } from "../notifySound";
@@ -133,16 +134,22 @@ describe("Uncovered runtime audit regressions", () => {
   });
 
   it("CustomEmoji falls back to sparkle glyph when img fails to load", async () => {
+    const release = vi.fn();
     vi.spyOn(ipcModule, "customEmojiUrl").mockResolvedValue("blob:fake-emoji");
     vi.spyOn(ipcModule, "acquireSharedSizedImage").mockResolvedValue({
       url: "blob:fake-emoji",
-      release: vi.fn(),
+      release,
     });
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    mounted.push(mount(CustomEmoji, { target: host, props: { id: "12345" } }));
-    flushSync();
+    vi.stubGlobal("IntersectionObserver", undefined);
+    try {
+      mounted.push(mount(CustomEmoji, { target: host, props: { id: "12345" } }));
+      flushSync();
+    } finally {
+      vi.unstubAllGlobals();
+    }
     await new Promise((r) => setTimeout(r, 0));
     flushSync();
 
@@ -153,6 +160,93 @@ describe("Uncovered runtime audit regressions", () => {
 
     expect(host.querySelector("img")).toBeNull();
     expect(host.textContent).toContain("✨");
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("CustomEmoji ignores a detached image error after changing accounts", async () => {
+    vi.spyOn(ipcModule, "customEmojiUrl").mockImplementation(async (id, slot) => `asset://${slot}/${id}`);
+    const first = vi.fn();
+    const current = vi.fn();
+    vi.spyOn(ipcModule, "acquireSharedSizedImage")
+      .mockImplementationOnce(async (url) => ({ url, release: first }))
+      .mockImplementationOnce(async (url) => ({ url, release: current }));
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const view = render(CustomEmoji, { props: { id: "42", slot: "111" } });
+    try {
+      const old = await view.findByRole("presentation");
+      expect(old.getAttribute("src")).toBe("asset://111/42");
+      await view.rerender({ id: "42", slot: "222" });
+      await new Promise(r => setTimeout(r, 0));
+      flushSync();
+      expect(old.isConnected).toBe(false);
+      expect(first).toHaveBeenCalledOnce();
+      old.dispatchEvent(new Event("error"));
+      flushSync();
+      expect(current).not.toHaveBeenCalled();
+      expect(view.container.querySelector("img")?.getAttribute("src")).toBe("asset://222/42");
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+    }
+    expect(current).toHaveBeenCalledOnce();
+  });
+
+  it("CustomEmoji cancels off-screen decodes and releases late results after re-entry", async () => {
+    const lookup = vi.spyOn(ipcModule, "customEmojiUrl").mockResolvedValue("asset://preview");
+    const release = vi.fn();
+    const current = vi.fn();
+    let finish!: () => void;
+    const acquire = vi.spyOn(ipcModule, "acquireSharedSizedImage").mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ url: "blob:sized", release });
+    })).mockResolvedValueOnce({ url: "blob:current", release: vi.fn() })
+      .mockResolvedValueOnce({ url: "blob:current", release: current });
+    let visible!: (flag: boolean) => void;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        visible = (isIntersecting) => {
+          this.callback([{ target, isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+          flushSync();
+        };
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      mounted.push(mount(CustomEmoji, { target: document.body, props: { id: "42", slot: "111" } }));
+      flushSync();
+      expect(lookup).not.toHaveBeenCalled();
+      visible(true);
+      await Promise.resolve();
+      expect(lookup).toHaveBeenCalledWith("42", "111");
+      const signal = acquire.mock.calls[0][3];
+      expect(signal?.aborted).toBe(false);
+      visible(false);
+      expect(signal?.aborted).toBe(true);
+      visible(true);
+      await Promise.resolve();
+      expect(acquire.mock.calls[1][3]?.aborted).toBe(false);
+      finish();
+      await new Promise(r => setTimeout(r, 0));
+      flushSync();
+      expect(release).toHaveBeenCalledOnce();
+      const old = document.querySelector(".ce-wrap img")!;
+      expect(old.getAttribute("src")).toBe("blob:current");
+      visible(false);
+      expect(document.querySelector(".ce-wrap img")).toBeNull();
+      visible(true);
+      await new Promise(r => setTimeout(r, 0));
+      flushSync();
+      expect(old.isConnected).toBe(false);
+      old.dispatchEvent(new Event("error"));
+      flushSync();
+      expect(current).not.toHaveBeenCalled();
+      expect(document.querySelector(".ce-wrap img")?.getAttribute("src")).toBe("blob:current");
+      visible(false);
+      expect(current).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("NeuralTypingPreview mounts cleanly with default settings", () => {
@@ -218,6 +312,36 @@ describe("Uncovered runtime audit regressions", () => {
     );
     flushSync();
     expect(host.textContent).not.toContain("SECRET_CIPHERTEXT_BLOB");
+  });
+
+  it("updates a capsule at label boundaries and rechecks elapsed time when visible", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-15T08:00:00.250Z"));
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const host = document.createElement("div");
+      const unlockAt = Math.floor(Date.now() / 1000) + 3659;
+      mounted.push(mount(P2pSealedMessage, {
+        target: host,
+        props: { slot: "default", peerId: 42, envelope: { kind: "capsule", unlockAt, iv: "AAAA", ct: "ABCD" } },
+      }));
+      flushSync();
+      expect(host.textContent).toContain("1 ч 0 мин");
+      vi.advanceTimersToNextTimer();
+      flushSync();
+      expect(host.textContent).toContain("59 мин 59 с");
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(3600_000);
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      flushSync();
+      expect(host.textContent).toContain("Открыть капсулу");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("RichText hides unrevealed spoiler content from screen readers until revealed", () => {

@@ -1,6 +1,17 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { cubicOut } from "svelte/easing";
+  import type { TransitionConfig } from "svelte/transition";
   import Avatar from "./Avatar.svelte";
+  import Confirm from "./Confirm.svelte";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
+  import VirtualList from "./VirtualList.svelte";
+  import { settings } from "./settings.svelte";
+  import { normalizeListQuery, normalizedDialogTitle } from "./listSearch";
+  import { focusVirtualRow } from "./focusVirtualRow";
   import Icon from "./Icon.svelte";
   import { folderIcon, FOLDER_ICON_PRESETS } from "./folderIcons";
   import { floatingWindow } from "./floatingWindow";
@@ -9,14 +20,16 @@
     api,
     describeError,
     dialogTitle,
-    inFolder,
+    folderMatcher,
     type Dialog,
     type Folder,
-    type SaveFolderInput,
+    type FolderEditInput,
   } from "./ipc";
   import { overscroll, squish } from "./liquidGlass";
+  import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { sanitizeDisplayLabel } from "./textSanitize";
+  import { isUiMotionAllowed, uiMotionDuration } from "./uiMotion";
 
   const EMOJI_PRESETS = [
     ...FOLDER_ICON_PRESETS.map(({ emoji }) => emoji),
@@ -28,6 +41,7 @@
     dialogs,
     selfId,
     slot,
+    waitingForWrite = false,
     onupdated,
     onclose,
   }: {
@@ -35,6 +49,7 @@
     dialogs: Dialog[];
     selfId: number;
     slot: string;
+    waitingForWrite?: boolean;
     onupdated: (next: Folder[]) => void;
     onclose: () => void;
   } = $props();
@@ -54,12 +69,18 @@
   $effect(() => {
     if (slot !== loadedSlot) {
       stopDrag(false);
+      cancelVisualMotions();
       slotGen += 1;
       loadedSlot = slot;
       orderIds = loadFolderOrder(slot);
       if (view === "edit") cancelEdit();
       confirmDeleteId = null;
-      busy = false;
+      confirmDiscard = null;
+      extraDialogs = [];
+      cachedSearchActive = false;
+      reorderMode = false;
+      orderAnnouncement = "";
+      writing = false;
       errorText = "";
     }
   });
@@ -67,9 +88,19 @@
   const orderedFolders = $derived(applyFolderOrder(folders, orderIds));
 
   let view = $state<"list" | "edit">("list");
+  let reorderMode = $state(false);
+  let orderAnnouncement = $state("");
   let editingFolderId = $state<number | null>(null);
   let confirmDeleteId = $state<number | null>(null);
-  let busy = $state(false);
+  let confirmDiscard = $state<"list" | "close" | null>(null);
+  let initialDraftSnapshot = $state("");
+  let writing = $state(false);
+  let exiting = $state(false);
+  const busy = $derived(writing || waitingForWrite || exiting);
+  // An earlier sidebar drag can roll back while this dialog is already open.
+  $effect(() => {
+    if (!waitingForWrite) orderIds = loadFolderOrder(slot);
+  });
   let errorText = $state("");
 
   // Create / edit form state.
@@ -87,16 +118,101 @@
   let draftPinnedPeers = $state<number[]>([]);
   let draftExclude = $state<number[]>([]);
   let dialogQuery = $state("");
+  const deleteLabel = $derived(masked ? "Папка" : folderLabel(folders.find((folder) => folder.id === editingFolderId) ?? { title: draftTitle }));
 
-  const normalizedDialogQuery = $derived(dialogQuery.trim().toLowerCase());
+  let dialogSearch = $state<HTMLInputElement>();
+  let pickerList = $state<HTMLDivElement>();
+  let extraDialogs = $state<Dialog[]>([]);
+  let cachedSearchActive = $state(false);
+  let searchGen = 0;
+  let resolveGen = 0;
+  const pickerRowHeight = $derived(Math.max(48, Math.ceil(24 * settings.textScalePct / 100) + 20));
+  const normalizedDialogQuery = $derived(normalizeListQuery(dialogQuery));
+  const allKnownDialogs = $derived.by(() => {
+    if (extraDialogs.length === 0) return dialogs;
+    const seen = new Set(dialogs.map((d) => d.id));
+    const extras = extraDialogs.filter((d) => !seen.has(d.id));
+    return extras.length ? [...dialogs, ...extras] : dialogs;
+  });
+  const knownDialogIds = $derived(new Set(allKnownDialogs.map((d) => d.id)));
   const filteredDialogs = $derived(
     normalizedDialogQuery
-      ? dialogs.filter((d) => dialogTitle(d).toLowerCase().includes(normalizedDialogQuery))
-      : dialogs,
+      ? allKnownDialogs.filter((d) => normalizedDialogTitle(d).includes(normalizedDialogQuery))
+      : allKnownDialogs,
   );
-  const includedSet = $derived(new Set(draftInclude));
+  const includedSet = $derived(new Set([...draftInclude, ...draftPinnedPeers]));
   const excludedSet = $derived(new Set(draftExclude));
+  const unloadedIncluded = $derived([...includedSet].filter((id) => !knownDialogIds.has(id)));
+  const unloadedExcluded = $derived(draftExclude.filter((id) => !knownDialogIds.has(id)));
   const titleCharCount = $derived(Array.from(draftTitle.trim()).length);
+
+  function draftSnapshot(): string {
+    return JSON.stringify([
+      draftTitle,
+      draftEmoticon,
+      draftContacts,
+      draftNonContacts,
+      draftGroups,
+      draftChannels,
+      draftBots,
+      draftExcludeMuted,
+      draftExcludeRead,
+      draftExcludeArchived,
+      [...draftInclude].sort((a, b) => a - b),
+      [...draftPinnedPeers].sort((a, b) => a - b),
+      [...draftExclude].sort((a, b) => a - b),
+    ]);
+  }
+  const isDraftDirty = $derived(view === "edit" && draftSnapshot() !== initialDraftSnapshot);
+
+  function mergeExtraDialogs(found: Dialog[]) {
+    if (!found.length) return;
+    const map = new Map(extraDialogs.map((d) => [d.id, d]));
+    let changed = false;
+    for (const d of found) {
+      if (!map.has(d.id)) {
+        map.set(d.id, d);
+        changed = true;
+      }
+    }
+    if (changed) extraDialogs = [...map.values()];
+  }
+
+  $effect(() => {
+    const q = dialogQuery.trim();
+    const curSlot = slot;
+    const curSlotGen = slotGen;
+    if (view !== "edit" || !q) {
+      cachedSearchActive = false;
+      return;
+    }
+    const gen = ++searchGen;
+    void api.searchCachedDialogs(q, curSlot, 100)
+      .then((found) => {
+        if (modalDestroyed || gen !== searchGen || curSlot !== slot || curSlotGen !== slotGen) return;
+        if (!Array.isArray(found)) return;
+        cachedSearchActive = true;
+        mergeExtraDialogs(found);
+      })
+      .catch(() => {
+        if (!modalDestroyed && gen === searchGen) cachedSearchActive = false;
+      });
+  });
+
+  $effect(() => {
+    if (view !== "edit") return;
+    const missing = [...new Set([...unloadedIncluded, ...unloadedExcluded])];
+    if (!missing.length) return;
+    const curSlot = slot;
+    const curSlotGen = slotGen;
+    const gen = ++resolveGen;
+    void api.cachedDialogsById(missing, curSlot)
+      .then((found) => {
+        if (modalDestroyed || gen !== resolveGen || curSlot !== slot || curSlotGen !== slotGen) return;
+        if (Array.isArray(found)) mergeExtraDialogs(found);
+      })
+      .catch(() => {});
+  });
 
   function updateDraftTitle(event: Event) {
     if ((event as InputEvent).isComposing) return;
@@ -118,25 +234,244 @@
   onDestroy(() => {
     modalDestroyed = true;
     stopDrag(false);
+    cancelVisualMotions();
   });
 
+  const motionEase = "cubic-bezier(0.16, 1, 0.3, 1)";
+  const visualMotions = new Map<HTMLElement, Animation>();
+  let contentMounted = false;
+  let modeMotionGen = 0;
+  let lastMotionFocus: HTMLElement | null = null;
+
+  // A hidden surface and standalone DOM tests have no geometry to animate.
+  function canAnimate(node: HTMLElement): boolean {
+    return isUiMotionAllowed() && node.offsetWidth > 0 && node.offsetHeight > 0;
+  }
+
+  function folderSurfaceTransition(node: HTMLElement, { backdrop = false } = {}) {
+    // A single reversible timeline preserves progress if the sheet reopens
+    // during its exit. Preferences are read again for each direction.
+    return ({ direction }: { direction: "in" | "out" } = { direction: "in" }): TransitionConfig => {
+      if (!node.offsetWidth || !node.offsetHeight) return { duration: 0 };
+      const { eco, bgIdle } = document.documentElement.dataset;
+      if (eco === "true" || bgIdle === "true") return { duration: 0 };
+      const spatial = isUiMotionAllowed();
+      const exit = direction === "out";
+      return {
+        duration: uiMotionDuration(spatial ? (backdrop ? (exit ? 120 : 150) : (exit ? 140 : 220)) : (exit ? 70 : 90)),
+        easing: cubicOut,
+        // Individual transform properties preserve floating-window positioning.
+        css: (t) => `opacity: ${t};${!backdrop && spatial ? ` translate: 0 ${(1 - t) * 6}px; scale: ${0.99 + t * 0.01};` : ""}`,
+      };
+    };
+  }
+
+  function watchFolderMotion(node: HTMLElement) {
+    const rememberFocus = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement && box?.contains(event.target)) lastMotionFocus = event.target;
+    };
+    const finishMotion = () => {
+      if (isUiMotionAllowed()) return;
+      cancelVisualMotions();
+      for (const animation of node.getAnimations?.({ subtree: true }) ?? []) {
+        if (animation.playState !== "running" && animation.playState !== "paused") continue;
+        try { animation.finish(); } catch { /* Detached and cancelled effects have no work left. */ }
+      }
+    };
+    node.addEventListener("focusin", rememberFocus);
+    const unsubscribeMotion = subscribeMotionPolicy(finishMotion);
+    return {
+      destroy() {
+        unsubscribeMotion();
+        node.removeEventListener("focusin", rememberFocus);
+        lastMotionFocus = null;
+      },
+    };
+  }
+
+  function cancelVisualMotions() {
+    modeMotionGen += 1;
+    for (const animation of visualMotions.values()) animation.cancel();
+    visualMotions.clear();
+  }
+
+  function playVisualMotion(node: HTMLElement, frames: Keyframe[], duration: number) {
+    visualMotions.get(node)?.cancel();
+    visualMotions.delete(node);
+    if (!canAnimate(node) || typeof node.animate !== "function") return;
+    const animation = node.animate(frames, { duration: uiMotionDuration(duration), easing: motionEase });
+    visualMotions.set(node, animation);
+    animation.onfinish = animation.oncancel = () => {
+      if (visualMotions.get(node) === animation) visualMotions.delete(node);
+    };
+  }
+
+  function contentEntry(node: HTMLElement, direction: number) {
+    // The sheet already animates its first render; only later view changes move.
+    if (contentMounted) {
+      playVisualMotion(node, [{ opacity: 0, translate: `${direction * 8}px 0` }, { opacity: 1, translate: "0 0" }], 160);
+    }
+    contentMounted = true;
+    return { destroy: () => { visualMotions.get(node)?.cancel(); visualMotions.delete(node); } };
+  }
+
+  function orderControlEntry(node: HTMLElement) {
+    playVisualMotion(node, [{ opacity: 0 }, { opacity: 1 }], 120);
+    return { destroy: () => { visualMotions.get(node)?.cancel(); visualMotions.delete(node); } };
+  }
+
+  function motionPositions(selector: string): Map<HTMLElement, DOMRect> | null {
+    if (!box || !canAnimate(box)) return null;
+    const positions = new Map(Array.from(box.querySelectorAll<HTMLElement>(selector), (node) => [node, node.getBoundingClientRect()]));
+    for (const node of positions.keys()) { visualMotions.get(node)?.cancel(); visualMotions.delete(node); }
+    return positions;
+  }
+
+  function animatePositions(positions: Map<HTMLElement, DOMRect> | null, duration: number) {
+    if (!positions || modalDestroyed || exiting) return;
+    for (const [node, before] of positions) {
+      if (!node.isConnected) continue;
+      const after = node.getBoundingClientRect();
+      const x = before.left - after.left, y = before.top - after.top;
+      if (Math.abs(x) < 1 && Math.abs(y) < 1) continue;
+      playVisualMotion(node, [{ translate: `${x}px ${y}px` }, { translate: "0 0" }], duration);
+    }
+  }
+
+  function beginExit() {
+    exiting = true;
+    slotGen += 1;
+    writing = false;
+    stopDrag(false);
+    cancelVisualMotions();
+  }
+
+  function beginIntro() {
+    const returning = exiting;
+    exiting = false;
+    if (!returning) return;
+    void tick().then(() => {
+      if (modalDestroyed || exiting || overlayAboveDrawerOpen()) return;
+      const target = lastMotionFocus;
+      (target?.isConnected && box?.contains(target) && !target.matches(":disabled") ? target : box)?.focus({ preventScroll: true });
+    });
+  }
+
+  // All controls become disabled or inert during a write. Keep keyboard focus
+  // on the dialog until the original control can receive it again.
+  function beginWrite() {
+    const previous = document.activeElement;
+    if (!overlayAboveDrawerOpen()) box?.focus({ preventScroll: true });
+    writing = true;
+    errorText = "";
+    return async () => {
+      writing = false;
+      await tick();
+      if (modalDestroyed || busy || document.activeElement !== box || overlayAboveDrawerOpen()) return;
+      if (previous instanceof HTMLElement && box?.contains(previous) && !previous.matches(":disabled")) {
+        previous.focus();
+      }
+    };
+  }
+
+  async function cancelDelete() {
+    const id = confirmDeleteId;
+    confirmDeleteId = null;
+    await tick();
+    if (modalDestroyed || overlayAboveDrawerOpen()) return;
+    const trigger = box?.querySelector<HTMLButtonElement>(`[data-delete-id="${id}"]`);
+    (trigger ?? box)?.focus();
+  }
+
+  function closeIfIdle() {
+    if (writing || exiting || confirmDiscard !== null) return;
+    if (view === "edit" && isDraftDirty) {
+      confirmDiscard = "close";
+      return;
+    }
+    onclose();
+  }
+
+  function requestCancelEdit() {
+    if (busy || confirmDiscard !== null) return;
+    if (isDraftDirty) {
+      confirmDiscard = "list";
+      return;
+    }
+    cancelEdit();
+  }
+
+  function resetPickerScroll() {
+    const viewport = pickerList?.querySelector<HTMLElement>(".viewport");
+    if (viewport) viewport.scrollTop = 0;
+  }
+
+  function navigatePicker(event: KeyboardEvent) {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    const row = target.closest<HTMLElement>(".picker-row");
+    const fromSearch = target === dialogSearch && event.key === "ArrowDown";
+    if (!fromSearch && (!row || !pickerList?.contains(row))) return;
+    const column = target.classList.contains("exclude-chip") ? 1 : 0;
+    const viewport = pickerList?.querySelector<HTMLElement>(".viewport");
+    if (!viewport || !filteredDialogs.length) return;
+    const current = fromSearch ? -1 : filteredDialogs.findIndex(d => d.id === Number(row?.dataset.dialogId));
+    if (!fromSearch && current < 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const next = current + (event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0);
+    if (next < 0) {
+      dialogSearch?.focus();
+      return;
+    }
+    const dialog = filteredDialogs[next];
+    if (!dialog) return;
+    const to = event.key === "ArrowLeft" ? 0 : event.key === "ArrowRight" ? 1 : column;
+    const selector = `.picker-row[data-dialog-id="${dialog.id}"] .picker-toggles button:nth-child(${to + 1})`;
+    focusVirtualRow(viewport, selector, next, pickerRowHeight, next > current && !fromSearch ? "end" : "start");
+  }
+
   function onkeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (exiting) {
+      if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (confirmDiscard !== null) return;
+    if (view === "edit" && !busy && event.key.startsWith("Arrow") && !overlayAboveDrawerOpen()) {
+      navigatePicker(event);
+      return;
+    }
     if (event.key === "Escape" && !event.repeat) {
       if (overlayAboveDrawerOpen()) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      if (dragActive) {
+      if (writing) return;
+      if (dragFolderId !== null) {
         stopDrag(false);
         return;
       }
       if (confirmDeleteId !== null) {
-        confirmDeleteId = null;
+        void cancelDelete();
         return;
       }
-      if (busy) return;
+      if (view === "list" && reorderMode) {
+        void setReorderMode(false).then(() => box?.querySelector<HTMLButtonElement>(".order-toggle")?.focus());
+        return;
+      }
       if (view === "edit") {
-        cancelEdit();
+        if (dialogQuery && (event.target === dialogSearch || pickerList?.contains(document.activeElement))) {
+          dialogQuery = "";
+          resetPickerScroll();
+          dialogSearch?.focus();
+          return;
+        }
+        requestCancelEdit();
       } else {
         onclose();
       }
@@ -156,10 +491,13 @@
   }
 
   function folderChatCount(folder: Folder): number {
-    return dialogs.filter((d) => inFolder(d, folder)).length;
+    const matches = folderMatcher(folder);
+    let count = 0;
+    for (const dialog of dialogs) if (matches(dialog)) count++;
+    return count;
   }
 
-  function folderLabel(folder: Folder): string {
+  function folderLabel(folder: Pick<Folder, "title">): string {
     return sanitizeDisplayLabel(folder.title) || "Без названия";
   }
 
@@ -198,7 +536,9 @@
     stopDrag(false);
     editingFolderId = null;
     confirmDeleteId = null;
+    confirmDiscard = null;
     resetDraft();
+    initialDraftSnapshot = draftSnapshot();
     view = "edit";
     await tick();
     titleInputEl?.focus();
@@ -208,6 +548,7 @@
     stopDrag(false);
     editingFolderId = folder.id;
     confirmDeleteId = null;
+    confirmDiscard = null;
     draftTitle = sanitizeDisplayLabel(folder.title);
     draftEmoticon = folder.emoticon && folder.emoticon.trim() ? folder.emoticon : null;
     draftContacts = folder.contacts;
@@ -219,19 +560,28 @@
     draftExcludeRead = folder.excludeRead;
     draftExcludeArchived = folder.excludeArchived;
     draftInclude = [...folder.include];
-    draftPinnedPeers = [...folder.pinnedPeers];
+    draftPinnedPeers = [...(folder.pinnedPeers ?? [])];
     draftExclude = [...folder.exclude];
     dialogQuery = "";
     errorText = "";
+    initialDraftSnapshot = draftSnapshot();
     view = "edit";
     await tick();
     titleInputEl?.focus();
   }
 
   function cancelEdit() {
+    const id = editingFolderId;
     view = "list";
     editingFolderId = null;
+    confirmDeleteId = null;
+    confirmDiscard = null;
     errorText = "";
+    void tick().then(() => {
+      if (modalDestroyed || overlayAboveDrawerOpen()) return;
+      const trigger = id === null ? ".primary-pill-btn" : `[data-edit-id="${id}"]`;
+      (box?.querySelector<HTMLButtonElement>(trigger) ?? box)?.focus();
+    });
   }
 
   function toggleIncludePeer(peerId: number) {
@@ -267,37 +617,92 @@
   let dragRowCenters: number[] = [];
   let dragScrollRaf = 0;
   let dragListenersActive = false;
+  let dragPointerId: number | null = null;
+  let previousUserSelect: string | null = null;
 
-  async function commitFolderOrder(nextOrder: number[]) {
-    if (busy) return;
+  function toggleReorderMode() {
+    void setReorderMode(!reorderMode);
+  }
+
+  async function setReorderMode(next: boolean) {
+    stopDrag(false);
+    const positions = motionPositions(".folder-main");
+    const reqGen = ++modeMotionGen;
+    reorderMode = next;
+    await tick();
+    if (reqGen === modeMotionGen) animatePositions(positions, 140);
+  }
+
+  function onOrderKey(event: KeyboardEvent, folderId: number) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || busy) return;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    event.stopPropagation();
+    void moveFolder(folderId, event.key === "ArrowUp" ? -1 : 1);
+  }
+
+  async function requestDelete() {
+    if (busy || editingFolderId === null) return;
+    confirmDeleteId = editingFolderId;
+    await tick();
+    if (!modalDestroyed && !overlayAboveDrawerOpen()) {
+      box?.querySelector<HTMLButtonElement>("[data-cancel-delete]")?.focus();
+    }
+  }
+
+  async function commitFolderOrder(nextOrder: number[], animateRows = false): Promise<boolean> {
+    if (busy) return false;
     const opSlot = slot;
+    const reqGen = slotGen;
+    const live = () => !modalDestroyed && slot === opSlot && slotGen === reqGen;
+    const before = folders;
     const prevOrder = orderIds;
+    const positions = animateRows ? motionPositions(".folder-card") : null;
     orderIds = nextOrder;
-    saveFolderOrder(opSlot, nextOrder);
-    busy = true;
-    errorText = "";
+    const finishWrite = beginWrite();
     try {
+      if (positions) {
+        await tick();
+        if (!live()) return false;
+        animatePositions(positions, 180);
+      }
       const next = await api.reorderFolders(selfId, nextOrder, opSlot);
-      if (slot !== opSlot) return;
-      onupdated(next);
+      if (!live()) return false;
+      saveFolderOrder(opSlot, nextOrder);
+      onupdated(folders === before ? next : applyFolderOrder(folders, nextOrder));
+      return true;
     } catch (err) {
-      if (slot !== opSlot) return;
+      if (!live()) return false;
+      const rollbackPositions = animateRows ? motionPositions(".folder-card") : null;
       orderIds = prevOrder;
-      saveFolderOrder(opSlot, prevOrder);
       errorText = describeError(err);
+      if (rollbackPositions) {
+        await tick();
+        if (live()) animatePositions(rollbackPositions, 180);
+      }
+      return false;
     } finally {
-      busy = false;
+      if (live()) await finishWrite();
     }
   }
 
   async function moveFolder(folderId: number, delta: -1 | 1) {
     if (busy) return;
+    const opSlot = slot;
+    const reqGen = slotGen;
     const ids = orderedFolders.map((f) => f.id);
     const fromIndex = ids.indexOf(folderId);
     const targetIndex = fromIndex + delta;
     if (fromIndex < 0 || targetIndex < 0 || targetIndex >= ids.length) return;
     const nextOrder = moveFolderInOrder(ids, folderId, targetIndex);
-    await commitFolderOrder(nextOrder);
+    if (!await commitFolderOrder(nextOrder, true)) return;
+    if (modalDestroyed || slot !== opSlot || slotGen !== reqGen) return;
+    const index = orderedFolders.findIndex((folder) => folder.id === folderId);
+    orderAnnouncement = `Позиция ${index + 1} из ${orderedFolders.length}`;
+    if (document.activeElement === box && !overlayAboveDrawerOpen()) {
+      box?.querySelector<HTMLButtonElement>(`[data-folder-id="${folderId}"] .drag-handle`)?.focus();
+    }
   }
 
   function computeDragTargetIndex(dy: number): number {
@@ -332,6 +737,7 @@
       if (Math.abs(dy) < 4) return;
       dragActive = true;
       if (typeof document !== "undefined") {
+        previousUserSelect = document.body.style.userSelect;
         document.body.style.userSelect = "none";
       }
     }
@@ -361,6 +767,7 @@
   }
 
   function onDragPointerMove(event: PointerEvent) {
+    if (event.pointerId !== dragPointerId) return;
     updateDragPosition(event.clientY);
     if (dragActive && folderListEl && dragScrollRaf === 0) {
       const rect = folderListEl.getBoundingClientRect();
@@ -370,11 +777,13 @@
     }
   }
 
-  function onDragPointerUp() {
+  function onDragPointerUp(event: PointerEvent) {
+    if (event.pointerId !== dragPointerId) return;
     stopDrag(true);
   }
 
-  function onDragPointerCancel() {
+  function onDragPointerCancel(event: Event) {
+    if (event instanceof PointerEvent && event.pointerId !== dragPointerId) return;
     stopDrag(false);
   }
 
@@ -390,8 +799,9 @@
       window.removeEventListener("blur", onDragPointerCancel);
       dragListenersActive = false;
     }
-    if (typeof document !== "undefined") {
-      document.body.style.userSelect = "";
+    if (typeof document !== "undefined" && previousUserSelect !== null) {
+      document.body.style.userSelect = previousUserSelect;
+      previousUserSelect = null;
     }
     const currentIds = orderedFolders.map((f) => f.id);
     const shouldCommit =
@@ -407,6 +817,7 @@
     const targetIdx = dragTargetIndex;
 
     dragFolderId = null;
+    dragPointerId = null;
     dragSlot = "";
     dragActive = false;
     dragStartIndex = -1;
@@ -421,11 +832,10 @@
   }
 
   function startFolderDrag(event: PointerEvent, folderId: number, index: number) {
-    if (event.button !== 0 || busy || confirmDeleteId !== null || orderedFolders.length < 2) return;
-    const target = event.target as HTMLElement | null;
-    if (target?.closest("button, input, a, select, textarea")) return;
+    if (!reorderMode || event.button !== 0 || event.isPrimary === false || busy || orderedFolders.length < 2) return;
 
     stopDrag(false);
+    cancelVisualMotions();
     const cards = folderListEl ? [...folderListEl.querySelectorAll<HTMLElement>(".folder-card")] : [];
     const scrollTop = folderListEl?.scrollTop ?? 0;
     dragRowCenters = cards.map((card) => {
@@ -448,6 +858,7 @@
     }
 
     dragFolderId = folderId;
+    dragPointerId = event.pointerId;
     dragSlot = slot;
     dragStartIndex = index;
     dragTargetIndex = index;
@@ -480,8 +891,7 @@
     if (busy) return;
     const reqSlot = slot;
     const reqGen = slotGen;
-    busy = true;
-    errorText = "";
+    const finishWrite = beginWrite();
     try {
       const next = await api.deleteFolder(selfId, folderId, reqSlot);
       if (modalDestroyed || slot !== reqSlot || slotGen !== reqGen) return;
@@ -490,25 +900,27 @@
       saveFolderOrder(reqSlot, nextOrder);
       confirmDeleteId = null;
       onupdated(next);
+      view = "list";
+      editingFolderId = null;
     } catch (err) {
       if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) {
         errorText = describeError(err);
       }
     } finally {
-      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) busy = false;
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) await finishWrite();
     }
   }
 
   async function saveFolder(event: SubmitEvent) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || confirmDeleteId !== null || confirmDiscard !== null) return;
     const trimmed = Array.from(draftTitle.trim()).slice(0, 12).join("");
     if (!trimmed) {
       errorText = "Название папки не может быть пустым";
       return;
     }
 
-    const input: SaveFolderInput = {
+    const input: FolderEditInput = {
       id: editingFolderId,
       title: trimmed,
       emoticon: draftEmoticon,
@@ -527,8 +939,7 @@
 
     const reqSlot = slot;
     const reqGen = slotGen;
-    busy = true;
-    errorText = "";
+    const finishWrite = beginWrite();
     try {
       const next = await api.saveFolder(selfId, input, reqSlot);
       if (modalDestroyed || slot !== reqSlot || slotGen !== reqGen) return;
@@ -543,19 +954,21 @@
         errorText = describeError(err);
       }
     } finally {
-      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) busy = false;
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) await finishWrite();
     }
   }
 </script>
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="fm-overlay">
-  <div class="backdrop modal-backdrop" onclick={onclose} role="presentation"></div>
+<div class="fm-overlay" use:watchFolderMotion>
+  <div class="backdrop modal-backdrop" onclick={closeIfIdle} role="presentation"
+    transition:folderSurfaceTransition|global={{ backdrop: true }}></div>
   <div
-    class="modal glass-panel-static fm-modal"
+    class="modal glass-panel-static glass-sheet fm-modal"
     role="dialog"
     aria-modal="true"
+    aria-hidden={exiting ? "true" : undefined}
     aria-label={view === "list"
       ? "Папки чатов"
       : editingFolderId === null
@@ -563,7 +976,10 @@
         : "Редактировать папку"}
     tabindex="-1"
     bind:this={box}
-    use:floatingWindow={{ key: "folder-manager", minWidth: 460, minHeight: 420 }}
+    transition:folderSurfaceTransition|global
+    onintrostart={beginIntro}
+    onoutrostart={beginExit}
+    use:floatingWindow={{ key: "folder-manager", minWidth: 320, minHeight: 360 }}
   >
     <header class="modal-head">
       <div class="head-left">
@@ -571,7 +987,7 @@
           <button
             type="button"
             class="icon-pill-btn"
-            onclick={cancelEdit}
+            onclick={requestCancelEdit}
             disabled={busy}
             aria-label="Назад к списку папок"
             use:squish={{ scale: 0.96 }}
@@ -585,7 +1001,7 @@
           {:else if editingFolderId === null}
             Новая папка
           {:else}
-            Редактировать папку
+            <span class="edit-caption">Редактировать папку</span><span class="short-caption">Папка</span>
           {/if}
         </h2>
       </div>
@@ -594,17 +1010,21 @@
           <button
             type="button"
             class="primary-pill-btn"
+            title="Новая папка"
+            aria-label="Новая папка"
             disabled={busy}
             onclick={startCreate}
             use:squish={{ dragPull: true, scale: 0.95 }}
           >
-            + Новая папка
+            <span class="wide-label">+ Новая папка</span>
+            <span class="action-glyph" aria-hidden="true"><Icon name="plus" size={19} tone="solid" /></span>
           </button>
         {/if}
         <button
           type="button"
           class="sheet-close-btn"
-          onclick={onclose}
+          onclick={closeIfIdle}
+          disabled={writing}
           aria-label="Закрыть"
           use:squish={{ scale: 0.96 }}
         >
@@ -613,24 +1033,39 @@
       </div>
     </header>
 
-    {#if errorText}
+    {#if busy && view === "list"}
+      <p class="saving-banner" role="status">Сохраняем изменения…</p>
+    {:else if errorText}
       <p class="error-banner" role="alert">{errorText}</p>
     {/if}
 
     {#if view === "list"}
+      <div class="list-view" use:contentEntry={-1}>
+      <div class="list-toolbar">
+        <p class="dim list-hint" id="folder-order-hint">
+          {reorderMode ? "Перетащите папку за значок или используйте Alt + ↑ / ↓" : "Откройте папку, чтобы настроить её чаты и правила"}
+        </p>
+        {#if orderedFolders.length > 1}
+          <button type="button" class="ghost order-toggle" disabled={writing} aria-pressed={reorderMode}
+            aria-label={reorderMode ? "Завершить изменение порядка папок" : "Изменить порядок папок"}
+            onclick={toggleReorderMode}>
+            {reorderMode ? "Готово" : "Порядок"}
+          </button>
+        {/if}
+      </div>
+      <span class="sr-only" aria-live="polite">{orderAnnouncement}</span>
       <div class="folder-list" bind:this={folderListEl}>
         <div class="folder-list-inner" use:overscroll={{ scroller: folderListEl }}>
           {#each orderedFolders as folder, index (folder.id)}
-            {@const title = folderLabel(folder)}
+            {@const title = masked ? `Папка ${index + 1}` : folderLabel(folder)}
             {@const count = folderChatCount(folder)}
             {@const tags = folderFilterTags(folder)}
             {@const name = folderIcon(folder)}
             {@const isDragging = dragActive && dragFolderId === folder.id}
             {@const shiftY = isDragging ? dragOffsetY : cardShiftY(index)}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="folder-card"
-              class:draggable={orderedFolders.length > 1 && !busy}
+              class:draggable={reorderMode && orderedFolders.length > 1 && !busy}
               class:dragging={isDragging}
               class:drag-shifting={dragActive && !isDragging}
               data-folder-id={folder.id}
@@ -639,53 +1074,40 @@
                 : isDragging
                   ? "scale(1.015)"
                   : undefined}
-              onpointerdown={(event) => startFolderDrag(event, folder.id, index)}
             >
-              <div class="folder-main">
-                {#if orderedFolders.length > 1}
-                  <span class="drag-handle" aria-hidden="true" title="Перетащите для изменения порядка">
+                {#if reorderMode}
+                  <button type="button" class="ghost drag-handle" disabled={busy} use:orderControlEntry
+                    aria-label={`Порядок папки «${title}»`}
+                    aria-describedby="folder-order-hint"
+                    title="Перетащите или нажмите Alt + ↑ / ↓"
+                    onkeydown={(event) => onOrderKey(event, folder.id)}
+                    onpointerdown={(event) => startFolderDrag(event, folder.id, index)}>
                     <Icon name="grip" size={18} tone="solid" />
-                  </span>
+                  </button>
                 {/if}
+              <button type="button" class="ghost folder-main" data-edit-id={folder.id} title={title}
+                disabled={busy || reorderMode} aria-label={`Изменить папку «${title}»`}
+                onclick={() => startEdit(folder)}>
                 <span class="folder-emoji" aria-hidden="true">
                   {#if name}<Icon {name} size={18} tone="solid" />{:else}{folder.emoticon}{/if}
                 </span>
-                <div class="folder-info">
+                <span class="folder-info">
                   <strong class="folder-title">{title}</strong>
-                  <div class="folder-subline">
+                  <span class="folder-subline">
                     <span class="dim folder-count">{count} {pluralChats(count)}</span>
                     {#each tags.slice(0, 2) as tag (tag)}
                       <span class="folder-tag">{tag}</span>
                     {/each}
                     {#if tags.length > 2}
-                      <span class="folder-tag">+{tags.length - 2}</span>
+                      <span class="folder-tag" title={tags.slice(2).join(", ")}>+{tags.length - 2}</span>
                     {/if}
-                  </div>
-                </div>
-              </div>
+                  </span>
+                </span>
+                {#if !reorderMode}<span class="row-chevron" aria-hidden="true"><Icon name="chevron-right" size={18} /></span>{/if}
+              </button>
 
-              <div class="folder-actions">
-                {#if confirmDeleteId === folder.id}
-                  <button
-                    type="button"
-                    class="danger small-btn"
-                    disabled={busy}
-                    aria-label={`Подтвердить удаление папки «${title}»`}
-                    onclick={() => confirmDelete(folder.id)}
-                    use:squish={{ scale: 0.96 }}
-                  >
-                    Подтвердить
-                  </button>
-                  <button
-                    type="button"
-                    class="ghost small-btn"
-                    disabled={busy}
-                    onclick={() => (confirmDeleteId = null)}
-                    use:squish={{ scale: 0.96 }}
-                  >
-                    Отмена
-                  </button>
-                {:else}
+              {#if reorderMode}
+                <div class="folder-actions" use:orderControlEntry>
                   <button
                     type="button"
                     class="ghost move-btn"
@@ -712,35 +1134,14 @@
                       <Icon name="chevron-down" size={14} />
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    class="ghost small-btn"
-                    disabled={busy}
-                    aria-label={`Изменить папку «${title}»`}
-                    onclick={() => startEdit(folder)}
-                    use:squish={{ scale: 0.96 }}
-                  >
-                    Изменить
-                  </button>
-                  <button
-                    type="button"
-                    class="ghost small-btn danger-text"
-                    disabled={busy}
-                    aria-label={`Удалить папку «${title}»`}
-                    onclick={() => {
-                      stopDrag(false);
-                      confirmDeleteId = folder.id;
-                    }}
-                    use:squish={{ scale: 0.96 }}
-                  >
-                    Удалить
-                  </button>
-                {/if}
-              </div>
+                </div>
+              {/if}
             </div>
           {:else}
             <div class="empty-card">
-              <p class="dim empty-note">Папок пока нет.</p>
+              <Icon name="folder" size={32} />
+              <strong>Разложите чаты по папкам</strong>
+              <p class="dim empty-note">Создайте папку для работы, друзей или любимых каналов.</p>
             </div>
           {/each}
         </div>
@@ -750,15 +1151,17 @@
         <button
           type="button"
           class="ghost"
-          onclick={onclose}
+          onclick={closeIfIdle}
+          disabled={writing}
           use:squish={{ dragPull: true, scale: 0.94 }}
         >
           Закрыть
         </button>
       </footer>
+      </div>
     {:else}
-      <form class="editor-form" onsubmit={saveFolder}>
-        <div class="editor-scroll">
+      <form class="editor-form" onsubmit={saveFolder} use:contentEntry={1}>
+        <div class="editor-scroll" inert={busy || confirmDeleteId !== null}>
           <div class="section-card">
             <div class="field-head">
               <label class="group-title" for="folder-title-input">Название</label>
@@ -911,7 +1314,7 @@
             <div class="field-head">
               <span class="group-title">Чаты вручную</span>
               <span class="dim picker-stats">
-                Включено: {draftInclude.length} · Исключено: {draftExclude.length}
+                Включено: {includedSet.size} · Исключено: {draftExclude.length}
               </span>
             </div>
 
@@ -926,64 +1329,138 @@
                 placeholder="Поиск чатов…"
                 aria-label="Поиск чатов"
                 bind:value={dialogQuery}
+                bind:this={dialogSearch}
+                oninput={resetPickerScroll}
+                onkeydown={(event) => {
+                  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+                }}
               />
             </div>
 
-            <div class="picker-list">
-              {#each filteredDialogs as dialog (dialog.id)}
-                {@const title = dialogTitle(dialog)}
-                {@const isIncluded = includedSet.has(dialog.id)}
-                {@const isExcluded = excludedSet.has(dialog.id)}
-                <div class="picker-row" data-dialog-id={dialog.id}>
-                  <div class="picker-peer">
-                    <Avatar
-                      peerId={dialog.id}
-                      photoId={dialog.photoId}
-                      {title}
-                      saved={dialog.kind === "saved"}
-                      size={28}
-                      {slot}
-                    />
-                    <span class="picker-name">{title}</span>
-                  </div>
-                  <div class="picker-toggles">
-                    <button
-                      type="button"
-                      class="chip-pill compact-chip"
-                      class:on={isIncluded}
-                      aria-pressed={isIncluded}
-                      aria-label={`Включить чат «${title}»`}
-                      onclick={() => toggleIncludePeer(dialog.id)}
-                      use:squish={{ scale: 0.96 }}
-                    >
-                      {isIncluded ? "Включён" : "+ Включить"}
-                    </button>
-                    <button
-                      type="button"
-                      class="chip-pill compact-chip exclude-chip"
-                      class:on={isExcluded}
-                      aria-pressed={isExcluded}
-                      aria-label={`Исключить чат «${title}»`}
-                      onclick={() => toggleExcludePeer(dialog.id)}
-                      use:squish={{ scale: 0.96 }}
-                    >
-                      {isExcluded ? "Исключён" : "− Исключить"}
-                    </button>
-                  </div>
-                </div>
+            <p class="dim picker-scope">
+              {#if cachedSearchActive}
+                Поиск среди загруженных чатов ({dialogs.length}) и локального кэша
               {:else}
-                <p class="dim empty-note">Подходящих чатов не найдено</p>
-              {/each}
+                Поиск по загруженным чатам ({dialogs.length})
+              {/if}
+            </p>
+
+            {#if unloadedIncluded.length > 0 || unloadedExcluded.length > 0}
+              <div class="unloaded-selections" role="group" aria-label="Выбранные чаты вне загруженного списка">
+                <span class="dim unloaded-title">Вне загруженного списка:</span>
+                <div class="unloaded-chips">
+                  {#each unloadedIncluded as peerId (peerId)}
+                    <button
+                      type="button"
+                      class="chip-pill compact-chip on"
+                      aria-label={`Убрать чат #${peerId} из включённых`}
+                      onclick={() => toggleIncludePeer(peerId)}
+                    >
+                      +{masked ? mask.label(peerId) : `ID ${peerId}`} ×
+                    </button>
+                  {/each}
+                  {#each unloadedExcluded as peerId (peerId)}
+                    <button
+                      type="button"
+                      class="chip-pill compact-chip exclude-chip on"
+                      aria-label={`Убрать чат #${peerId} из исключённых`}
+                      onclick={() => toggleExcludePeer(peerId)}
+                    >
+                      −{masked ? mask.label(peerId) : `ID ${peerId}`} ×
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <div class="picker-list" bind:this={pickerList} style:height="{Math.min(220, Math.max(120, filteredDialogs.length * pickerRowHeight))}px">
+              {#if filteredDialogs.length}
+                <VirtualList items={filteredDialogs} rowHeight={pickerRowHeight} key={(dialog) => dialog.id}>
+                  {#snippet row(dialog)}
+                    {@const title = masked ? mask.label(dialog.id) : dialogTitle(dialog)}
+                    {@const isIncluded = includedSet.has(dialog.id)}
+                    {@const isExcluded = excludedSet.has(dialog.id)}
+                    <div class="picker-row" data-dialog-id={dialog.id}>
+                      <div class="picker-peer">
+                        <Avatar
+                          peerId={dialog.id}
+                          photoId={dialog.photoId}
+                          {title}
+                          saved={dialog.kind === "saved"}
+                          size={28}
+                          {slot}
+                        />
+                        <span class="picker-name" {title}>{title}</span>
+                      </div>
+                      <div class="picker-toggles">
+                        <button
+                          type="button"
+                          class="chip-pill compact-chip"
+                          class:on={isIncluded}
+                          aria-pressed={isIncluded}
+                          title={isIncluded ? "Убрать из включённых" : "Включить чат"}
+                          aria-label={`Включить чат «${title}»`}
+                          onclick={() => toggleIncludePeer(dialog.id)}
+                          use:squish={{ scale: 0.96 }}
+                        >
+                          <span class="wide-label">{isIncluded ? "Включён" : "+ Включить"}</span>
+                          <span class="action-glyph" aria-hidden="true"><Icon name="plus" size={18} tone="solid" /></span>
+                        </button>
+                        <button
+                          type="button"
+                          class="chip-pill compact-chip exclude-chip"
+                          class:on={isExcluded}
+                          aria-pressed={isExcluded}
+                          title={isExcluded ? "Убрать из исключённых" : "Исключить чат"}
+                          aria-label={`Исключить чат «${title}»`}
+                          onclick={() => toggleExcludePeer(dialog.id)}
+                          use:squish={{ scale: 0.96 }}
+                        >
+                          <span class="wide-label">{isExcluded ? "Исключён" : "− Исключить"}</span>
+                          <span class="action-glyph" aria-hidden="true"><Icon name="minus" size={18} tone="solid" /></span>
+                        </button>
+                      </div>
+                    </div>
+                  {/snippet}
+                </VirtualList>
+              {:else}
+                <p class="dim empty-note">
+                  {#if normalizedDialogQuery}
+                    {cachedSearchActive
+                      ? "В загруженных и сохранённых чатах ничего не найдено"
+                      : `В загруженных чатах (${dialogs.length}) ничего не найдено. Прокрутите основной список, чтобы загрузить остальные.`}
+                  {:else}
+                    Загруженных чатов пока нет
+                  {/if}
+                </p>
+              {/if}
             </div>
           </div>
         </div>
 
-        <footer class="modal-foot">
+        <footer class="modal-foot" class:confirming-delete={confirmDeleteId !== null}>
+          {#if confirmDeleteId !== null}
+            <div class="delete-explanation">
+              <strong>Удалить «{deleteLabel}»?</strong>
+              <span class="dim">Чаты и сообщения останутся на месте.</span>
+            </div>
+            <button type="button" class="ghost" disabled={busy} data-cancel-delete onclick={cancelDelete}>Отмена</button>
+            <button type="button" class="danger" disabled={busy}
+              aria-label={`Подтвердить удаление папки «${deleteLabel}»`}
+              onclick={() => confirmDelete(confirmDeleteId!)}>{busy ? "Удаление…" : "Удалить"}</button>
+          {:else}
+          {#if editingFolderId !== null}
+            <button type="button" class="ghost danger-text delete-folder-btn" data-delete-id={editingFolderId} title="Удалить папку"
+              disabled={busy} aria-label={`Удалить папку «${deleteLabel}»`}
+              onclick={requestDelete}>
+              <Icon name="delete" size={16} /><span>Удалить папку</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="ghost"
             disabled={busy}
-            onclick={cancelEdit}
+            onclick={requestCancelEdit}
             use:squish={{ scale: 0.96 }}
           >
             Отмена
@@ -995,11 +1472,27 @@
           >
             {busy ? "Сохранение…" : "Сохранить"}
           </button>
+          {/if}
         </footer>
       </form>
     {/if}
   </div>
 </div>
+
+{#if confirmDiscard !== null}
+  <Confirm
+    title="Отменить изменения папки?"
+    text="Несохранённые изменения правил и списка чатов будут потеряны."
+    confirmLabel="Не сохранять"
+    onconfirm={() => {
+      const scope = confirmDiscard;
+      confirmDiscard = null;
+      if (scope === "close") onclose();
+      else cancelEdit();
+    }}
+    oncancel={() => (confirmDiscard = null)}
+  />
+{/if}
 
 <style>
   .fm-overlay {
@@ -1016,11 +1509,11 @@
     position: absolute;
     inset: 0;
     background: var(--scrim);
-    animation: fm-backdrop-in 170ms ease both;
-    animation-duration: calc(170ms * var(--anim-speed-scale, 1));
+    animation: none;
   }
 
   .fm-modal {
+    container: folder-editor / inline-size;
     position: relative;
     z-index: 1;
     width: min(calc(560px * var(--ui-scale, 1)), 94vw);
@@ -1033,24 +1526,8 @@
     color: var(--text);
     font-size: calc(14px * var(--text-scale, var(--scale, 1)));
     overflow: hidden;
-    animation: fm-modal-in 220ms var(--ease-out-expo) both;
-    animation-duration: calc(220ms * var(--anim-speed-scale, 1));
-  }
-
-  @keyframes fm-backdrop-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-
-  @keyframes fm-modal-in {
-    from {
-      opacity: 0;
-      transform: translateY(10px) scale(0.975);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
+    animation: none;
+    transform-origin: center;
   }
 
   .modal-head {
@@ -1110,6 +1587,19 @@
     color: var(--text);
   }
 
+  .saving-banner {
+    position: absolute;
+    inset-inline-start: 20px;
+    inset-inline-end: 130px;
+    inset-block-end: 20px;
+    z-index: 1;
+    margin: 0;
+    font-size: calc(12px * var(--text-scale, 1));
+    line-height: 1.4;
+    pointer-events: none;
+    color: var(--text-secondary, var(--text));
+  }
+
   .error-banner {
     flex: none;
     margin: 10px 20px 0;
@@ -1135,16 +1625,18 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: 12px 20px;
+    padding: 0 20px 16px;
   }
 
   .folder-list-inner {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0;
+    border: 1px solid var(--contour-edge);
+    border-radius: var(--radius-control, 12px);
+    background: var(--bg-raised);
   }
 
-  .folder-card,
   .section-card,
   .empty-card {
     display: flex;
@@ -1162,16 +1654,24 @@
   }
 
   .folder-card {
+    display: flex;
     position: relative;
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 4px;
     flex-wrap: nowrap;
-    padding: 10px 12px;
+    padding: 0 8px;
+    border-bottom: 1px solid var(--contour-edge);
+    background: var(--bg-raised);
     touch-action: pan-y;
-    transition: box-shadow 160ms ease, border-color 160ms ease, background 160ms ease;
+    border-radius: inherit;
   }
+
+  .folder-card:not(:first-child):not(:last-child) { border-radius: 0; }
+  .folder-card:first-child:not(:last-child) { border-end-start-radius: 0; border-end-end-radius: 0; }
+  .folder-card:last-child:not(:first-child) { border-start-start-radius: 0; border-start-end-radius: 0; }
+  .folder-card:last-child { border-bottom-color: transparent; }
 
   .folder-card.draggable {
     cursor: grab;
@@ -1179,7 +1679,7 @@
   }
 
   .folder-card.drag-shifting {
-    transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo);
     will-change: transform;
   }
 
@@ -1198,11 +1698,13 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
-    margin-inline: -4px;
+    width: 36px;
+    height: 40px;
+    min-width: 36px;
+    padding: 0;
+    border: 1px solid transparent;
+    background: transparent;
+    box-shadow: none;
     flex: none;
     touch-action: none;
     color: var(--text-dim);
@@ -1222,12 +1724,39 @@
     gap: 10px;
     min-width: 0;
     flex: 1 1 auto;
+    min-height: 68px;
+    padding: 10px 4px;
+    text-align: start;
+    border: 1px solid transparent;
+    border-radius: var(--radius-control, 12px);
+    background: transparent;
+    box-shadow: none;
+    color: var(--text);
+    cursor: pointer;
+    transition: background-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      border-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui);
+  }
+
+  .folder-main:disabled { opacity: 1; cursor: default; }
+  .folder-main:focus-visible { background: var(--bg-hover); border-color: var(--focus-ring); }
+  .folder-main:focus-visible, .drag-handle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+  .row-chevron { display: inline-flex; flex: none; color: var(--text-dim); }
+
+  @media (hover: hover) {
+    .folder-main:not(:disabled):hover { background: var(--bg-hover); }
   }
 
   .folder-emoji {
     font-size: 20px;
     line-height: 1;
     flex: none;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--radius-control, 12px);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent);
   }
 
   .folder-info {
@@ -1248,6 +1777,7 @@
 
   .folder-subline {
     display: flex;
+    flex-wrap: nowrap;
     align-items: center;
     gap: 5px;
     min-width: 0;
@@ -1263,10 +1793,7 @@
   .folder-tag {
     display: inline-flex;
     align-items: center;
-    padding: 1px 6px;
-    border-radius: var(--radius-pill, 9999px);
-    background: rgb(255 255 255 / 7%);
-    border: 1px solid rgb(255 255 255 / 10%);
+    padding: 0;
     color: var(--text-dim);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
@@ -1283,26 +1810,13 @@
     flex: none;
   }
 
-  @container (max-width: 440px) {
-    .folder-card {
-      flex-direction: column;
-      align-items: stretch;
-      gap: 8px;
-    }
-
-    .folder-actions {
-      justify-content: flex-end;
-      flex-wrap: wrap;
-    }
-  }
-
   .move-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    min-width: 28px;
-    height: 28px;
+    width: 32px;
+    min-width: 32px;
+    height: 36px;
     padding: 0;
     flex: none;
     border-radius: var(--radius-control, 12px);
@@ -1312,13 +1826,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-  }
-
-  .small-btn {
-    padding: 5px 9px;
-    border-radius: var(--radius-control, 12px);
-    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
-    white-space: nowrap;
   }
 
   .danger {
@@ -1338,7 +1845,58 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
   }
 
+  .picker-scope {
+    margin: 0;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.35;
+  }
+
+  .unloaded-selections {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: color-mix(in srgb, var(--bg-input) 68%, transparent);
+  }
+
+  .unloaded-title {
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .unloaded-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .empty-card { align-items: center; text-align: center; padding: 28px 20px; border: 0; background: transparent; box-shadow: none; }
+  .empty-card .empty-note { padding: 0; }
+  .list-toolbar { display: flex; align-items: center; gap: 16px; padding: 12px 20px; }
+  .list-hint { min-width: 0; flex: 1; margin: 0; font-size: calc(12px * var(--text-scale, 1)); line-height: 1.45; }
+  .order-toggle {
+    flex: none;
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: inherit;
+    border-radius: var(--radius-control, 12px);
+    transition: background-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      border-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui);
+  }
+  .order-toggle[aria-pressed="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--contour-edge)); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
   .editor-form {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .list-view {
     flex: 1 1 auto;
     min-height: 0;
     display: flex;
@@ -1468,38 +2026,40 @@
 
   .search-ico {
     position: absolute;
-    left: 10px;
+    inset-inline-start: 10px;
     display: inline-flex;
     color: var(--text-dim);
     pointer-events: none;
   }
 
   .search-input {
-    padding-left: 30px;
+    padding-inline-start: 30px;
   }
 
   .picker-list {
     display: flex;
     flex-direction: column;
     gap: 4px;
+    flex: none;
+    container: folder-picker / inline-size;
     min-height: 120px;
     max-height: 220px;
-    overflow-y: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
-    padding-right: 2px;
+    padding-inline-end: 2px;
   }
 
   .picker-row {
+    height: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 8px;
+    padding: 4px 6px;
     border-radius: var(--radius-control, 12px);
     border: 1px solid transparent;
     transition: background 120ms ease, border-color 120ms ease;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 44px;
+    min-width: 0;
   }
 
   .picker-row:hover {
@@ -1535,6 +2095,34 @@
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
   }
 
+  .action-glyph, .short-caption { display: none; }
+
+  .picker-card .field-head { flex-wrap: wrap; }
+
+  @container folder-editor (max-width: 25em) {
+    .edit-caption, .primary-pill-btn .wide-label { display: none; }
+    .folder-subline .folder-tag, .delete-folder-btn span { display: none; }
+    .delete-folder-btn { padding-inline: 10px; }
+    .short-caption { display: inline; }
+    .modal-head { gap: 8px; padding: 12px; }
+    .head-actions { gap: 6px; }
+    .primary-pill-btn { width: 36px; height: 36px; padding: 0; }
+    .primary-pill-btn .action-glyph { display: grid; place-items: center; }
+  }
+
+  @container folder-editor (max-width: 20em) {
+    .folder-list, .editor-scroll, .list-toolbar { padding-inline: 12px; }
+    .fm-modal .modal-foot { padding-inline: 12px; gap: 6px; }
+  }
+
+  @container folder-picker (max-width: 30em) {
+    .compact-chip { width: 34px; height: 34px; padding: 0; }
+    .compact-chip .wide-label { display: none; }
+    .compact-chip .action-glyph { display: grid; place-items: center; }
+    .compact-chip.on { color: var(--accent); border-color: currentColor; }
+    .compact-chip.exclude-chip.on { color: var(--danger); }
+  }
+
   .modal-foot {
     flex: none;
     display: flex;
@@ -1548,10 +2136,10 @@
     border-radius: var(--radius-control, 12px);
   }
 
-  :global(:root[data-theme="light"]) .folder-tag {
-    background: rgb(15 23 42 / 5%);
-    border-color: rgb(15 23 42 / 10%);
-  }
+  .delete-folder-btn { display: inline-flex; align-items: center; gap: 6px; margin-inline-end: auto; }
+  .confirming-delete { flex-wrap: wrap; }
+  .delete-explanation { flex: 1 1 100%; display: flex; flex-direction: column; gap: 4px; padding-block-end: 8px; line-height: 1.4; }
+  .delete-explanation span { font-size: calc(12px * var(--text-scale, 1)); }
 
   :global(:root[data-theme="light"]) .icon-pill-btn {
     background: rgb(255 255 255 / 72%);
@@ -1565,7 +2153,6 @@
     color: var(--text);
   }
 
-  :global(:root[data-theme="light"]) .folder-card,
   :global(:root[data-theme="light"]) .section-card,
   :global(:root[data-theme="light"]) .empty-card {
     background:

@@ -135,6 +135,28 @@ afterEach(() => {
   cleanup();
 });
 
+it("hands Escape and focus off to the newer dialog", async () => {
+  const invoker = document.createElement("button");
+  document.body.append(invoker);
+  invoker.focus();
+  const { view, onclose } = mountPicker();
+  await settle();
+  const covering = document.createElement("button");
+  covering.className = "confirm";
+  covering.style.zIndex = "800";
+  document.body.append(covering);
+  try {
+    covering.focus();
+    covering.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onclose).not.toHaveBeenCalled();
+    view.unmount();
+    expect(document.activeElement).toBe(covering);
+  } finally {
+    covering.remove();
+    invoker.remove();
+  }
+});
+
 describe("PhotoPickerModal", () => {
   it("renders folder chips from listLocalMediaFolders and switches active folder calling listLocalMedia", async () => {
     mountPicker();
@@ -196,6 +218,84 @@ describe("PhotoPickerModal", () => {
 
     expect(settings.photoPickerCustomFolders).toEqual([]);
     expect(document.querySelector('button[aria-label="Удалить папку Photos"]')).toBeNull();
+  });
+
+  it("selects a canonical Windows folder, deduplicates its spelling and removes it from settings", async () => {
+    stubCommand("list_local_media_folders", (args: unknown[]) => {
+      const { customFolders = [] } = args[0] as { customFolders?: string[] };
+      return makeFolders(customFolders.length ? ["C:\\Photos"] : []);
+    });
+    mountPicker();
+    await settle();
+    const add = async (path: string) => {
+      await fireEvent.click(document.querySelector(".pp-add-folder-btn")!);
+      await fireEvent.input(document.querySelector('input[aria-label="Путь к папке"]')!, { target: { value: path } });
+      await fireEvent.submit(document.querySelector("form.pp-add-folder-form")!);
+      await settle();
+    };
+    await add("c:/photos/");
+    expect(document.querySelector(".pp-folder-chip-inner")?.getAttribute("aria-selected")).toBe("true");
+    expect(callsOf("list_local_media").at(-1)?.args[0]).toMatchObject({ folderPaths: ["C:\\Photos"] });
+    await add("C:\\Photos");
+    expect(settings.photoPickerCustomFolders).toHaveLength(1);
+    await fireEvent.click(document.querySelector(".pp-folder-remove")!);
+    await settle();
+    expect(settings.photoPickerCustomFolders).toEqual([]);
+    expect(document.querySelector(".pp-folder-chip-inner")).toBeNull();
+  });
+
+  it("removes selected files from a forgotten folder and cancels pending confirmation", async () => {
+    settings.photoPickerCustomFolders = ["C:\\Photos"];
+    const pic = makeItems()[0];
+    const custom = { ...pic, path: "C:\\Photos\\x.jpg", name: "x.jpg", folderName: "Photos" };
+    const sibling = { ...pic, path: "C:\\Photos-2\\y.jpg", name: "y.jpg", folderName: "Photos-2" };
+    settings.photoPickerCustomFolders.push("C:\\Photos-2");
+    stubCommand("list_local_media", (args: unknown[]) => {
+      const { folderPaths } = args[0] as { folderPaths: string[] };
+      return folderPaths.includes("C:\\Photos") ? [custom, sibling] : [sibling];
+    });
+    let resolve!: (bytes: ArrayBuffer) => void;
+    const pending = new Promise<ArrayBuffer>((done) => { resolve = done; });
+    stubCommand("read_local_media_bytes", () => pending);
+    const { onpick } = mountPicker();
+    await settle();
+    const tiles = document.querySelectorAll(".pp-tile");
+    await fireEvent.click(tiles[0]);
+    await fireEvent.click(tiles[1]);
+    const confirm = document.querySelector<HTMLButtonElement>(".pp-foot-right .primary")!;
+    await fireEvent.click(confirm);
+    await fireEvent.click(document.querySelector('button[aria-label="Удалить папку Photos"]')!);
+    await settle();
+    resolve(new ArrayBuffer(4));
+    await settle();
+    expect(onpick).not.toHaveBeenCalled();
+    expect(confirm.textContent).toContain("Выбрать (1)");
+    await fireEvent.click(confirm);
+    await settle();
+    expect(onpick).toHaveBeenCalledOnce();
+    expect(onpick.mock.calls[0][0].map((file) => file.name)).toEqual(["y.jpg"]);
+  });
+
+  it("drops files if the selection changed while bytes were pending, even when reselected", async () => {
+    let resolve!: (bytes: ArrayBuffer) => void;
+    const pending = new Promise<ArrayBuffer>((done) => { resolve = done; });
+    stubCommand("read_local_media_bytes", () => pending);
+    const { onpick } = mountPicker();
+    await settle();
+    const tile = document.querySelector<HTMLButtonElement>(".pp-tile")!;
+    const confirm = document.querySelector<HTMLButtonElement>(".pp-foot-right .primary")!;
+    await fireEvent.click(tile);
+    await fireEvent.click(confirm);
+    expect(callsOf("read_local_media_bytes")).toHaveLength(1);
+    await fireEvent.click(document.querySelector(".pp-clear-sel")!);
+    await fireEvent.click(tile);
+    resolve(new ArrayBuffer(16));
+    await settle();
+    expect(onpick).not.toHaveBeenCalled();
+    expect(confirm.disabled).toBe(false);
+    await fireEvent.click(confirm);
+    await settle();
+    expect(onpick).toHaveBeenCalledOnce();
   });
 
   it("assigns numbered selection order pills and passes constructed File[] to onpick", async () => {

@@ -10,6 +10,7 @@ import { makeMessage } from "../../lib/test-setup/fixtures";
 import { EST_ROW_H } from "../../lib/windowing";
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -28,6 +29,55 @@ function captureScrollTargets(): HTMLElement[] {
 }
 
 describe("Chat reveal without full-list mount (T3.2)", () => {
+  it.each([40, 100, -40])("keeps the visible row still when an earlier row resizes by %spx before ResizeObserver runs", async (heightChange) => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout"] });
+    const observers = new Map<Element, ResizeObserverCallback>();
+    class RowObserver {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(el: Element) { observers.set(el, this.callback); }
+      unobserve(el: Element) { observers.delete(el); }
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", RowObserver);
+    const { target } = mountChat({ cached: Array.from({ length: 8 }, (_, i) => makeMessage(i + 1)) });
+    await settle();
+    const scroll = target.querySelector<HTMLElement>(".messages")!;
+    Object.defineProperties(scroll, {
+      scrollHeight: { configurable: true, get: () => 1000 + growth },
+      clientHeight: { configurable: true, value: 200 },
+    });
+    let growth = 0;
+    vi.spyOn(scroll, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 200));
+    const rows = [...target.querySelectorAll<HTMLElement>("[data-row-key]")];
+    for (const [i, row] of rows.entries()) {
+      vi.spyOn(row, "getBoundingClientRect").mockImplementation(() =>
+        new DOMRect(0, i * EST_ROW_H + (i > 0 ? growth : 0) - scroll.scrollTop, 400, EST_ROW_H + (i === 0 ? growth : 0)),
+      );
+    }
+    vi.advanceTimersByTime(250);
+    await settle();
+    const initialSize = [{ blockSize: EST_ROW_H, inlineSize: 400 }];
+    observers.get(rows[0])!([
+      { target: rows[0], borderBoxSize: initialSize } as unknown as ResizeObserverEntry,
+    ], {} as ResizeObserver);
+    vi.advanceTimersToNextFrame();
+    scroll.scrollTop = 130;
+    scroll.dispatchEvent(new Event("scroll"));
+    vi.advanceTimersToNextFrame();
+    await settle();
+    const anchorTop = rows[1].getBoundingClientRect().top;
+    growth = heightChange;
+    const size = [{ blockSize: EST_ROW_H + growth, inlineSize: 400 }];
+    observers.get(rows[0])!([
+      { target: rows[0], borderBoxSize: size } as unknown as ResizeObserverEntry,
+    ], {} as ResizeObserver);
+    vi.advanceTimersToNextFrame();
+    await settle();
+    expect(scroll.scrollTop).toBe(130 + heightChange);
+    expect(rows[1].getBoundingClientRect().top).toBe(anchorTop);
+    vi.useRealTimers();
+  });
+
   it("skips viewport geometry reads when the observed row height is unchanged", async () => {
     const observers = new Map<Element, ResizeObserverCallback>();
     class RowObserver {

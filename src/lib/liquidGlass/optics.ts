@@ -677,7 +677,8 @@ function readEnvironment(): {
     return { eco: false, hq: true, glass: "realistic", theme: "dark", transparencyPct: 65 };
   }
   const ds = document.documentElement.dataset;
-  const eco = ds.eco === "true" || ds.bgIdle === "true";
+  // Unfocused windows stay visible. Pause motion in bg-idle but keep static layers.
+  const eco = ds.eco === "true";
   const hq = ds.hq !== "false";
   const glassRaw = ds.glass;
   const glass: GlassTier =
@@ -711,8 +712,8 @@ function updateSurface(node: HTMLElement): void {
   const meta = registry.get(node);
   if (!meta) return;
 
-  const { eco, hq, glass } = readEnvironment();
-  if (meta.opts.disabled || eco || !hq) {
+  const { eco, hq, glass, transparencyPct } = readEnvironment();
+  if (meta.opts.disabled || eco || !hq || transparencyPct === 0) {
     if (meta.lastStateKey === "off") return;
     clearSurfaceFilter(node, meta);
     meta.lastStateKey = "off";

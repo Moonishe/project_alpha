@@ -177,6 +177,72 @@ describe("universal LMB hold-to-describe system", () => {
     }
   });
 
+  it("refreshes changed controls without searching the whole chat and stops when disabled", async () => {
+    vi.useFakeTimers();
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="pref-row" data-hold-desc="Старая"></div>'.repeat(200) + '<span>👍</span>';
+    document.body.append(root);
+    const scope = holdDescriptionScope(root);
+    const first = root.firstElementChild as HTMLElement;
+    const scan = vi.spyOn(root, "querySelectorAll");
+    const unrelated = vi.spyOn(root.children[1], "querySelector");
+    try {
+      expect(first.getAttribute("aria-description")).toBe("Старая");
+      first.dataset.holdDesc = "Новая";
+      root.lastElementChild!.textContent = "👍 2";
+      await vi.advanceTimersByTimeAsync(100);
+      expect(first.dataset.searchNotes).toBe("Новая");
+      expect(first.getAttribute("aria-description")).toBe("Новая");
+      expect(scan).not.toHaveBeenCalled();
+      expect(unrelated).not.toHaveBeenCalled();
+      scope.update({ disabled: true });
+      first.dataset.holdDesc = "Другая";
+      await vi.advanceTimersByTimeAsync(100);
+      expect(first.hasAttribute("aria-description")).toBe(false);
+      scope.update({ disabled: false });
+      expect(first.dataset.searchNotes).toBe("Другая");
+    } finally {
+      scan.mockRestore();
+      unrelated.mockRestore();
+      scope.destroy();
+      root.remove();
+    }
+  });
+
+  it("moves annotations between a row and a newly nested control and honors a changing guard", async () => {
+    vi.useFakeTimers();
+    const root = document.createElement("div");
+    root.innerHTML = '<div class="pref-row" data-hold-desc="Строка"><span></span></div>';
+    document.body.append(root);
+    const row = root.firstElementChild as HTMLElement;
+    const child = row.firstElementChild as HTMLElement;
+    const scope = holdDescriptionScope(root);
+    try {
+      child.dataset.holdDesc = "Кнопка";
+      await vi.advanceTimersByTimeAsync(100);
+      expect(row.dataset.searchNotes).toBeUndefined();
+      expect(child.dataset.searchNotes).toBe("Кнопка");
+      row.dataset.skipHoldDesc = "true";
+      await vi.advanceTimersByTimeAsync(100);
+      expect(child.dataset.searchNotes).toBeUndefined();
+      delete row.dataset.skipHoldDesc;
+      delete child.dataset.holdDesc;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(row.dataset.searchNotes).toBe("Строка");
+      expect(child.dataset.searchNotes).toBeUndefined();
+      child.innerHTML = '<button data-hold-desc="Вложенная"></button>';
+      await vi.advanceTimersByTimeAsync(100);
+      expect(row.dataset.searchNotes).toBeUndefined();
+      expect(child.firstElementChild?.getAttribute("aria-description")).toBe("Вложенная");
+      child.replaceChildren();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(row.dataset.searchNotes).toBe("Строка");
+    } finally {
+      scope.destroy();
+      root.remove();
+    }
+  });
+
   it("computes viewport-safe hold popover layout: flips above near bottom edge, follows cursor on wide/tall blocks, and clamps strictly", () => {
     const bottomRow: HoldDescriptionPayload = {
       title: "Системный акцент Windows",

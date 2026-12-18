@@ -189,6 +189,31 @@ describe("PluginSandboxHost & isolated worker script", () => {
     }
   });
 
+  it("reports worker startup errors and timeouts to sync, never as separate runtime strikes", async () => {
+    vi.useFakeTimers();
+    const env = installFakeWorkerEnv();
+    const runtimeStrike = vi.fn();
+    const host = new PluginSandboxHost(runtimeStrike);
+    try {
+      const sync = host.syncPlugins([
+        { id: "error", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+        { id: "timeout", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+      ]);
+      await Promise.resolve();
+      FakeWorker.instances[0].emitError("startup error");
+      await vi.advanceTimersByTimeAsync(500);
+      const { errors } = await sync;
+      expect(errors).toHaveLength(2);
+      expect(errors).toContainEqual({ id: "error", error: "startup error" });
+      expect(errors).toContainEqual({ id: "timeout", error: expect.stringMatching(/450/) });
+      expect(runtimeStrike).not.toHaveBeenCalled();
+      expect(host.isWorkerAlive).toBe(false);
+    } finally {
+      host.dispose();
+      env.restore();
+    }
+  });
+
   it("ignores repeated started messages (startedOnce), terminates hung worker, and preserves healthy sibling", async () => {
     vi.useFakeTimers();
     const env = installFakeWorkerEnv();
@@ -360,6 +385,57 @@ describe("PluginSandboxHost & isolated worker script", () => {
       expect(strikes).toHaveLength(1);
       expect(strikes[0].id).toBe("bg-spin");
       expect(strikes[0].reason).toMatch(/heartbeat/i);
+    } finally {
+      host.dispose();
+      env.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses a single shared heartbeat scheduler across multiple plugins, spares ponging workers, and clears timer when empty", async () => {
+    vi.useFakeTimers();
+    const env = installFakeWorkerEnv();
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const strikes: Array<{ id: string; reason: string }> = [];
+    const host = new PluginSandboxHost((id, reason) => strikes.push({ id, reason }));
+    try {
+      const syncPromise = host.syncPlugins([
+        { id: "healthy-plug", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+        { id: "hung-plug", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+      ]);
+      await Promise.resolve();
+      expect(FakeWorker.instances).toHaveLength(2);
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+
+      const [wHealthy, wHung] = FakeWorker.instances;
+      wHealthy.emitMessage({ reqId: wHealthy.posted[0].reqId as number, ok: true, result: { menus: [], error: null } });
+      wHung.emitMessage({ reqId: wHung.posted[0].reqId as number, ok: true, result: { menus: [], error: null } });
+      await syncPromise;
+
+      // Advance 12s: shared scheduler pings both loaded plugins.
+      await vi.advanceTimersByTimeAsync(12_000);
+      const healthyPing = wHealthy.posted.find((m) => m.type === "ping");
+      const hungPing = wHung.posted.find((m) => m.type === "ping");
+      expect(healthyPing).toBeDefined();
+      expect(hungPing).toBeDefined();
+
+      // Healthy plugin replies with pong; hung plugin stays silent.
+      wHealthy.emitMessage({ reqId: healthyPing!.reqId as number, pong: true });
+
+      // Advance past 1.5s watchdog deadline: only hung-plug is terminated.
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(wHung.terminated).toBe(true);
+      expect(wHealthy.terminated).toBe(false);
+      expect(strikes).toHaveLength(1);
+      expect(strikes[0].id).toBe("hung-plug");
+      expect(strikes[0].reason).toMatch(/heartbeat/i);
+
+      // Disposing the last remaining plugin clears the shared timer (no further pings).
+      const postedBeforeDispose = wHealthy.posted.length;
+      host.disposePlugin("healthy-plug");
+      expect(host.isWorkerAlive).toBe(false);
+      await vi.advanceTimersByTimeAsync(24_000);
+      expect(wHealthy.posted.length).toBe(postedBeforeDispose);
     } finally {
       host.dispose();
       env.restore();

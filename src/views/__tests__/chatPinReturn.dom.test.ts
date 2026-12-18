@@ -7,7 +7,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { activateAccount } from "../../lib/ipc";
 import { click, mountChat, query, settle } from "../../lib/test-setup/chat";
-import { makeMessage } from "../../lib/test-setup/fixtures";
+import { makeMessage, makePeer } from "../../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 
 const RETURN = '[aria-label="Вернуться к месту чтения"]';
@@ -79,6 +79,20 @@ async function scrollTo(scroller: HTMLElement, top: number) {
 }
 
 describe("return to reading after opening a pin", () => {
+  it("lets a pin jump supersede a live batch before the next render", async () => {
+    const { chat, scroller, maxScroll } = await openChat(3);
+    await scrollTo(scroller, maxScroll);
+    chat.component.receiveBatch(Array.from({ length: 70 }, (_, i) => ({
+      type: "message", message: makeMessage(121 + i), peer: makePeer(),
+    })));
+    click(".pin-body");
+    await nextFrame();
+    expect(query(".reveal-state")).toBeNull();
+    const pin = query('[data-row-key="3"]')!.getBoundingClientRect();
+    expect(pin.top).toBeGreaterThanOrEqual(scroller.getBoundingClientRect().top);
+    expect(pin.bottom).toBeLessThanOrEqual(scroller.getBoundingClientRect().bottom);
+  });
+
   it("loads General's pins, jumps from the drawer and returns within the same topic", async () => {
     const { chat, scroller, maxScroll } = await openChat(120, "server", 1);
     await scrollTo(scroller, 744);

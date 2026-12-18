@@ -1,30 +1,42 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
-  import { api, formatDay, formatTime, type Dialog, type FeedPost, type LocalChannelRow, type RecommendedChannel } from "./ipc";
-  import Icon from "./Icon.svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { api, describeError, formatCount, formatDay, formatTime, type Dialog, type FeedPost, type LocalChannelRow, type RecommendedChannel } from "./ipc";
+  import Icon, { type IconName } from "./Icon.svelte";
   import { liquidGlass, squish } from "./liquidGlass";
   import { showToast } from "./notify.svelte";
-  import { trapFocusInContainer } from "./overlay";
-  import { saveSettings, settings, type FeedCategory } from "./settings.svelte";
+  import { normalizeListQuery } from "./listSearch";
+  import { screenMask } from "./streamer";
+  import { scrollStripWithWheel } from "./smoothScroll";
+  import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
+  import { saveSettingsOnly, settings, settingsStorage, type FeedCategory } from "./settings.svelte";
   import { sanitizeDisplayLabel, stripZalgo } from "./textSanitize";
 
   let {
     accountSlot,
     dialogs = [],
     onmarkread,
+    onlocalchannels,
     onopenpost,
     onclose,
   }: {
     accountSlot: string;
     dialogs?: Dialog[];
-    onmarkread?: (peerId: number, slot: string) => void;
+    onmarkread?: (peerId: number, slot: string, snapshot: Dialog) => void;
+    onlocalchannels?: (rows: LocalChannelRow[]) => void;
     onopenpost: (post: FeedPost) => void;
     onclose: () => void;
   } = $props();
 
   const PAGE_SIZE = 40;
+  const MAX_FILTER_SCAN_PAGES = 5;
 
-  let posts = $state<FeedPost[]>([]);
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+  let posts = $state.raw<FeedPost[]>([]);
+  let listEl = $state<HTMLDivElement>();
+  let retry = $state<"initial" | "more" | "refresh" | null>(null);
+  let notice = $state("");
+  const describe = (err: unknown) => err instanceof Error ? err.message : describeError(err);
   let loading = $state(false);
   let loadingMore = $state(false);
   let refreshing = $state(false);
@@ -33,57 +45,64 @@
   let searchQuery = $state("");
   let selectedPeerId = $state<number | null>(null);
   let selectedCategoryId = $state<string | null>(null);
-  let showHiddenManager = $state(false);
-  let showCategoryCreator = $state(false);
-  let showRecommendations = $state(false);
+  type Section = "hidden" | "editor" | "recommendations";
+  let section = $state<Section | null>(null);
+  let sectionButton: HTMLButtonElement | null = null;
+  let nameInput = $state<HTMLInputElement>();
+  function toggleSection(next: Section, trigger: HTMLButtonElement) {
+    section = section === next ? null : next;
+    sectionButton = trigger;
+    if (section === "editor") void tick().then(() => {
+      if (!masked && section === "editor") nameInput?.focus();
+    });
+  }
   let recLoading = $state(false);
   let recError = $state("");
   let recommendations = $state<RecommendedChannel[]>([]);
   let recSeq = 0;
+  // svelte-ignore state_referenced_locally
+  let loadedSlot = accountSlot;
 
   async function loadRecommendations() {
+    if (masked || section !== "recommendations" || accountSlot !== loadedSlot) return;
     const seq = ++recSeq;
-    const selectedInfo =
-      selectedPeerId !== null
-        ? knownChannels.find((c) => c.peerId === selectedPeerId) ?? null
-        : null;
-    // Local channels use synthetic IDs unknown to Telegram; query general recommendations instead.
-    const queryPeerId = selectedInfo?.isLocal ? null : selectedPeerId;
+    const slot = accountSlot;
     recLoading = true;
     recError = "";
     try {
-      const list = await api.channelRecommendations(queryPeerId, accountSlot);
-      if (!alive || seq !== recSeq) return;
-      recommendations = list ?? [];
+      const list = await api.channelRecommendations(recommendationPeer, slot);
+      if (!alive || slot !== accountSlot || seq !== recSeq || masked) return;
+      recommendations = [...new Map((list ?? []).map((ch) => [ch.id, ch])).values()];
     } catch (err) {
-      if (!alive || seq !== recSeq) return;
-      recError = err instanceof Error ? err.message : String(err);
+      if (!alive || slot !== accountSlot || seq !== recSeq || masked) return;
+      recError = describe(err);
     } finally {
       if (alive && seq === recSeq) recLoading = false;
     }
   }
 
   $effect(() => {
-    const _peer = selectedPeerId;
-    const _slot = accountSlot;
-    if (showRecommendations) {
-      void _peer;
-      void _slot;
-      void loadRecommendations();
+    if (!masked && section === "recommendations" && accountSlot === loadedSlot) void loadRecommendations();
+    else ++recSeq;
+  });
+
+  $effect(() => {
+    if (masked) {
+      ++markAllGen;
+      markingAllRead = false;
     }
   });
 
-  function toggleRecommendations() {
-    showRecommendations = !showRecommendations;
-  }
   let newCatEmoji = $state("📰");
   let newCatName = $state("");
   let newCatPeers = $state<Set<number>>(new Set());
-  let knownChannels = $state<Array<{ peerId: number; title: string; isLocal: boolean }>>([]);
-  let localChannels = $state<LocalChannelRow[]>([]);
+  type Source = { peerId: number; title: string; isLocal: boolean };
+  let discovered = $state.raw<Source[]>([]);
+  let localChannels = $state.raw<LocalChannelRow[]>([]);
   let hasMore = $state(false);
   let generation = 0;
 
+  let wrapEl = $state<HTMLDivElement | null>(null);
   let panelEl = $state<HTMLDivElement | null>(null);
   let invokerEl: HTMLElement | null = null;
   let alive = true;
@@ -93,24 +112,32 @@
   );
 
   function mergeKnownChannels(items: FeedPost[]) {
-    const map = new Map<number, { peerId: number; title: string; isLocal: boolean }>();
-    for (const c of knownChannels) map.set(c.peerId, c);
+    const map = new Map(discovered.map((c) => [c.peerId, c]));
+    for (const post of items) {
+      map.set(post.peerId, { peerId: post.peerId, title: post.peerTitle, isLocal: post.isLocal });
+    }
+    discovered = Array.from(map.values());
+  }
+
+  const knownChannels = $derived.by(() => {
+    const map = new Map<number, Source>();
     for (const d of dialogs) {
       if (d.kind === "channel" && (settings.feedIncludeArchived || !d.archived)) {
         map.set(d.id, { peerId: d.id, title: d.title, isLocal: false });
       }
     }
-    for (const p of items) {
-      const joined = joinedChannelIds.has(p.peerId);
-      if (!map.has(p.peerId)) {
-        map.set(p.peerId, { peerId: p.peerId, title: p.peerTitle, isLocal: p.isLocal && !joined });
-      } else if (joined) {
-        const cur = map.get(p.peerId)!;
-        if (cur.isLocal) map.set(p.peerId, { ...cur, isLocal: false });
-      }
+    for (const ch of localChannels) {
+      if (!joinedChannelIds.has(ch.peerId)) map.set(ch.peerId, { peerId: ch.peerId, title: ch.title, isLocal: true });
     }
-    knownChannels = Array.from(map.values());
-  }
+    for (const item of discovered) {
+      if (!map.has(item.peerId) && !joinedChannelIds.has(item.peerId)) map.set(item.peerId, item);
+    }
+    return Array.from(map.values());
+  });
+
+  // Page merges and unread counters must not repeat a network request.
+  const recommendationPeer = $derived(selectedPeerId !== null &&
+    !knownChannels.find((c) => c.peerId === selectedPeerId)?.isLocal ? selectedPeerId : null);
 
   const hiddenSet = $derived(new Set(settings.feedHiddenPeers));
   const activeCategory = $derived(
@@ -151,7 +178,7 @@
   );
 
   const visiblePosts = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = normalizeListQuery(searchQuery);
     const catPeers = activeCategory ? new Set(activeCategory.peerIds) : null;
     return posts.filter((post) => {
       if (hiddenSet.has(post.peerId)) return false;
@@ -159,17 +186,42 @@
       if (selectedPeerId !== null && post.peerId !== selectedPeerId) return false;
       if (!q) return true;
       return (
-        post.peerTitle.toLowerCase().includes(q) ||
-        post.message.text.toLowerCase().includes(q) ||
-        post.message.fileName.toLowerCase().includes(q)
+        normalizeListQuery(post.peerTitle).includes(q) ||
+        normalizeListQuery(post.message.text).includes(q) ||
+        normalizeListQuery(post.message.fileName).includes(q)
       );
     });
   });
 
+  const hasActiveFilter = $derived(
+    Boolean(
+      searchQuery.trim() ||
+        activeCategory ||
+        selectedPeerId !== null ||
+        (posts.length > 0 && settings.feedHiddenPeers.length > 0),
+    ),
+  );
+
+  let saveFailed = $state(false);
+
+  function saveFeedPreference<K extends "feedCategories" | "feedHiddenPeers" | "feedIncludeArchived">(
+    key: K, value: (typeof settings)[K],
+  ): boolean {
+    const previous = settings[key];
+    settings[key] = value;
+    saveSettingsOnly();
+    saveFailed = settingsStorage.failed;
+    if (saveFailed) settings[key] = previous;
+    return !saveFailed;
+  }
+
   function hideChannel(peerId: number) {
     if (!settings.feedHiddenPeers.includes(peerId)) {
-      settings.feedHiddenPeers = [...settings.feedHiddenPeers, peerId].slice(0, 500);
-      saveSettings();
+      if (settings.feedHiddenPeers.length >= 500) {
+        showToast("Можно скрыть не больше 500 каналов");
+        return;
+      }
+      if (!saveFeedPreference("feedHiddenPeers", [...settings.feedHiddenPeers, peerId])) return;
     }
     if (selectedPeerId === peerId) {
       selectedPeerId = null;
@@ -178,130 +230,162 @@
   }
 
   function unhideChannel(peerId: number) {
-    settings.feedHiddenPeers = settings.feedHiddenPeers.filter((id) => id !== peerId);
-    saveSettings();
+    if (saveFeedPreference("feedHiddenPeers", settings.feedHiddenPeers.filter((id) => id !== peerId)) &&
+      settings.feedHiddenPeers.length === 0) section = null;
   }
 
   function selectCategory(catId: string | null) {
     const hadPeer = selectedPeerId !== null;
     selectedCategoryId = catId;
     selectedPeerId = null;
-    if (hadPeer) {
-      void loadInitial();
+    if (listEl) listEl.scrollTop = 0;
+    if (hadPeer) void loadInitial();
+  }
+
+  function selectChannel(peer: number | null) {
+    if (selectedPeerId === peer) return;
+    if (peer !== null && activeCategory && !activeCategory.peerIds.includes(peer)) selectedCategoryId = null;
+    selectedPeerId = peer;
+    void loadInitial();
+  }
+
+  function toggleArchive() {
+    if (!saveFeedPreference("feedIncludeArchived", !settings.feedIncludeArchived)) return;
+    if (!settings.feedIncludeArchived && dialogs.some((d) => d.id === selectedPeerId && d.archived)) {
+      selectedPeerId = null;
     }
+    discovered = [];
+    void loadInitial();
   }
 
   function createCategory() {
-    const name = newCatName.trim().slice(0, 32);
-    if (!name || newCatPeers.size === 0) return;
+    const name = [...newCatName.trim()].slice(0, 32).join("");
+    if (masked || !name || !newCatPeers.size || newCatPeers.size > 200) return;
     if (settings.feedCategories.length >= 20) {
       showToast("Можно создать не больше 20 категорий");
       return;
     }
-    const emoji = newCatEmoji.trim().slice(0, 8) || "📁";
+    const emoji = [...newCatEmoji.trim()].slice(0, 8).join("") || "📁";
     const cat: FeedCategory = {
       id: `cat-${Date.now().toString(36)}`,
       name,
       emoji,
       peerIds: [...newCatPeers].slice(0, 200),
     };
-    settings.feedCategories = [...settings.feedCategories, cat].slice(0, 20);
-    saveSettings();
+    if (!saveFeedPreference("feedCategories", [...settings.feedCategories, cat])) return;
     selectCategory(cat.id);
     newCatName = "";
     newCatPeers = new Set();
-    showCategoryCreator = false;
+    section = null;
+    sectionButton?.focus();
   }
 
   function deleteCategory(id: string) {
-    settings.feedCategories = settings.feedCategories.filter((c) => c.id !== id);
-    saveSettings();
+    if (!saveFeedPreference("feedCategories", settings.feedCategories.filter((c) => c.id !== id))) return;
     if (selectedCategoryId === id) selectedCategoryId = null;
   }
 
   let markAllGen = 0;
   let localLoadSeq = 0;
+  let localLoad = $state<"loading" | "failed" | "ready">("loading");
 
   async function loadLocalChannels(slotSnap: string) {
     const seq = ++localLoadSeq;
-    const list = await api.listLocalChannels(slotSnap);
-    if (!alive || accountSlot !== slotSnap || seq !== localLoadSeq) return;
-    localChannels = Array.isArray(list) ? list : [];
-  }
-
-  async function markAllFeedRead() {
-    if (markingAllRead || (unreadFeedChannels.length === 0 && unreadLocalChannels.length === 0)) return;
-    markingAllRead = true;
-    const slotSnap = accountSlot;
-    const opGen = ++markAllGen;
-    let marked = 0;
+    const current = () => alive && accountSlot === slotSnap && seq === localLoadSeq;
+    localLoad = "loading";
     try {
-      const targets = [...unreadFeedChannels];
-      const localTargets = [...unreadLocalChannels];
-      for (const ch of targets) {
-        if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
-        try {
-          await api.markRead(ch.id, slotSnap);
-          if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
-          onmarkread?.(ch.id, slotSnap);
-          marked += 1;
-        } catch {
-          // Continue marking remaining channels.
-        }
-      }
-      let markedLocal = false;
-      for (const lc of localTargets) {
-        if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
-        try {
-          await api.markLocalChannelRead(lc.peerId, slotSnap);
-          if (!alive || accountSlot !== slotSnap || opGen !== markAllGen) return;
-          localLoadSeq += 1;
-          localChannels = localChannels.map((item) =>
-            item.peerId === lc.peerId ? { ...item, unreadCount: 0 } : item,
-          );
-          marked += 1;
-          markedLocal = true;
-        } catch {
-          // Continue marking remaining local channels.
-        }
-      }
-      if (markedLocal && alive && accountSlot === slotSnap && opGen === markAllGen) {
-        void loadLocalChannels(slotSnap).catch(() => {});
-      }
-      if (alive && accountSlot === slotSnap && opGen === markAllGen && marked > 0) {
-        showToast(`Прочитано каналов: ${marked}`, "ok");
-      }
-    } finally {
-      if (alive && opGen === markAllGen) markingAllRead = false;
+      const list = await api.listLocalChannels(slotSnap);
+      if (!current()) return;
+      localChannels = Array.isArray(list) ? list : [];
+      if (Array.isArray(list)) onlocalchannels?.(list);
+      localLoad = "ready";
+    } catch {
+      if (current()) localLoad = "failed";
     }
   }
 
-  async function loadInitial() {
+  async function markAllFeedRead() {
+    if (masked || markingAllRead || refreshing || localLoad !== "ready" || !totalUnread) return;
+    markingAllRead = true;
+    notice = "";
+    const slot = accountSlot;
+    const op = ++markAllGen;
+    const current = () => alive && !masked && slot === accountSlot && op === markAllGen;
+    const targets = unreadFeedChannels;
+    const locals = unreadLocalChannels;
+    let marked = 0;
+    let failed = 0;
+    try {
+      for (const ch of targets) {
+        if (!current()) return;
+        try {
+          await api.markRead(ch.id, slot);
+          if (!current()) return;
+          onmarkread?.(ch.id, slot, ch);
+          ++marked;
+        } catch {
+          ++failed;
+        }
+      }
+      for (const lc of locals) {
+        if (!current()) return;
+        try {
+          await api.markLocalChannelRead(lc.peerId, slot);
+          if (!current()) return;
+          ++localLoadSeq;
+          localChannels = localChannels.map((item) =>
+            item.peerId === lc.peerId && item.lastMsgId === lc.lastMsgId ? { ...item, unreadCount: 0 } : item,
+          );
+          onlocalchannels?.(localChannels);
+          ++marked;
+        } catch {
+          ++failed;
+        }
+      }
+      if (!current()) return;
+      if (locals.length) void loadLocalChannels(slot);
+      if (failed) notice = `Прочитано каналов: ${marked}. Не удалось отметить: ${failed}.`;
+      else if (marked) showToast(`Прочитано каналов: ${marked}`, "ok");
+    } finally {
+      if (alive && op === markAllGen) markingAllRead = false;
+    }
+  }
+
+  function uniquePosts(page: FeedPost[], previous: FeedPost[] = []) {
+    const keys = new Set(previous.map((post) => post.peerId + ":" + post.message.id));
+    const result: FeedPost[] = [];
+    for (const post of page) {
+      const key = post.peerId + ":" + post.message.id;
+      if (keys.has(key)) continue;
+      keys.add(key);
+      result.push(post.message.stripped ? { ...post, message: { ...post.message, stripped: null } } : post);
+    }
+    return result;
+  }
+
+  async function loadInitial(includeLocal = false) {
     const reqGen = ++generation;
-    const slotSnap = accountSlot;
+    const slot = accountSlot;
     loading = true;
     loadingMore = false;
+    hasMore = false;
     errorText = "";
+    retry = null;
+    // A different filter needs its own page and cursor, even if this request fails.
+    posts = [];
+    if (listEl) listEl.scrollTop = 0;
+    if (includeLocal) void loadLocalChannels(slot);
     try {
-      const [page] = await Promise.all([
-        api.channelFeed({
-          slot: slotSnap,
-          limit: PAGE_SIZE,
-          peerId: selectedPeerId,
-          includeArchived: settings.feedIncludeArchived,
-        }),
-        loadLocalChannels(slotSnap).catch(() => undefined),
-      ]);
-      if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
-      const cleaned = page.map((p) =>
-        p.message.stripped ? { ...p, message: { ...p.message, stripped: null } } : p,
-      );
-      posts = cleaned;
-      mergeKnownChannels(cleaned);
-      hasMore = page.length === PAGE_SIZE;
+      const page = await api.channelFeed({ slot, limit: PAGE_SIZE, peerId: selectedPeerId,
+        includeArchived: settings.feedIncludeArchived });
+      if (!alive || reqGen !== generation || accountSlot !== slot) return;
+      posts = uniquePosts(page ?? []);
+      mergeKnownChannels(posts);
+      hasMore = page?.length === PAGE_SIZE;
     } catch (err) {
-      if (!alive || reqGen !== generation) return;
-      errorText = err instanceof Error ? err.message : String(err);
+      if (!alive || reqGen !== generation || accountSlot !== slot) return;
+      errorText = describe(err);
+      retry = "initial";
     } finally {
       if (alive && reqGen === generation) loading = false;
     }
@@ -313,6 +397,7 @@
     const slotSnap = accountSlot;
     const last = posts[posts.length - 1];
     loadingMore = true;
+    retry = null;
     errorText = "";
     try {
       const page = await api.channelFeed({
@@ -325,77 +410,115 @@
         includeArchived: settings.feedIncludeArchived,
       });
       if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
-      const existingKeys = new Set(posts.map((p) => `${p.peerId}:${p.message.id}`));
-      const fresh = page
-        .filter((p) => !existingKeys.has(`${p.peerId}:${p.message.id}`))
-        .map((p) => (p.message.stripped ? { ...p, message: { ...p.message, stripped: null } } : p));
+      const fresh = uniquePosts(page ?? [], posts);
       posts = [...posts, ...fresh];
       mergeKnownChannels(fresh);
-      hasMore = page.length === PAGE_SIZE;
+      hasMore = fresh.length > 0 && page.length === PAGE_SIZE;
     } catch (err) {
       if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
-      errorText = err instanceof Error ? err.message : String(err);
+      errorText = describe(err);
+      retry = "more";
     } finally {
       if (alive && reqGen === generation && accountSlot === slotSnap) loadingMore = false;
     }
   }
 
-  async function handleRefreshLocal() {
-    if (refreshing) return;
+  async function searchOlderPosts() {
+    if (loading || loadingMore || !hasMore || posts.length === 0) return;
     const slotSnap = accountSlot;
-    refreshing = true;
-    errorText = "";
-    try {
-      await api.refreshLocalChannels(slotSnap);
-      if (!alive || accountSlot !== slotSnap) return;
-      await loadInitial();
-    } catch (err) {
-      if (!alive || accountSlot !== slotSnap) return;
-      errorText = err instanceof Error ? err.message : String(err);
-    } finally {
-      if (alive && accountSlot === slotSnap) refreshing = false;
+    const querySnap = searchQuery;
+    const catSnap = selectedCategoryId;
+    const peerSnap = selectedPeerId;
+    for (let pageCount = 0; pageCount < MAX_FILTER_SCAN_PAGES; pageCount += 1) {
+      if (
+        !alive ||
+        accountSlot !== slotSnap ||
+        searchQuery !== querySnap ||
+        selectedCategoryId !== catSnap ||
+        selectedPeerId !== peerSnap ||
+        !hasMore ||
+        visiblePosts.length > 0 ||
+        errorText
+      ) {
+        break;
+      }
+      await loadMore();
     }
   }
 
-  function mediaBadge(kind: string): string | null {
+  let refreshSeq = 0;
+
+  async function handleRefreshLocal() {
+    if (refreshing || markingAllRead || masked) return;
+    const slotSnap = accountSlot;
+    const seq = ++refreshSeq;
+    refreshing = true;
+    errorText = "";
+    try {
+      const result = await api.refreshLocalChannels(slotSnap);
+      if (!alive || accountSlot !== slotSnap || seq !== refreshSeq) return;
+      notice = result?.floodWaitSec != null ? "Пауза перед следующим обновлением — " + result.floodWaitSec + " с" : "";
+      await loadInitial(true);
+    } catch (err) {
+      if (!alive || accountSlot !== slotSnap || seq !== refreshSeq) return;
+      errorText = describe(err);
+      retry = "refresh";
+    } finally {
+      if (alive && accountSlot === slotSnap && seq === refreshSeq) refreshing = false;
+    }
+  }
+
+  function mediaBadge(kind: string): { label: string; icon: IconName } | null {
     switch (kind) {
       case "photo":
-        return "Фото";
+        return { label: "Фото", icon: "image" };
       case "video":
-        return "Видео";
+        return { label: "Видео", icon: "video" };
       case "round":
-        return "Видеосообщение";
+        return { label: "Видеосообщение", icon: "video" };
       case "voice":
-        return "Голосовое";
+        return { label: "Голосовое", icon: "mic" };
       case "audio":
-        return "Аудио";
+        return { label: "Аудио", icon: "music" };
       case "file":
-        return "Файл";
+        return { label: "Файл", icon: "file" };
       case "poll":
-        return "Опрос";
+        return { label: "Опрос", icon: "poll" };
       case "sticker":
-        return "Стикер";
+        return { label: "Стикер", icon: "sticker" };
       default:
         return null;
     }
   }
 
   // Reload feed if the active account slot changes while the modal is open.
-  // svelte-ignore state_referenced_locally
-  let loadedSlot = accountSlot;
   $effect(() => {
     if (accountSlot !== loadedSlot) {
       loadedSlot = accountSlot;
       markAllGen += 1;
+      refreshSeq += 1;
+      recSeq += 1;
+      recommendations = [];
+      recError = "";
+      recLoading = false;
+      section = null;
+      sectionButton = null;
+      notice = "";
+      selectedCategoryId = null;
+      searchQuery = "";
+      newCatName = "";
+      newCatEmoji = "📰";
+      newCatPeers = new Set();
+      saveFailed = false;
       markingAllRead = false;
       refreshing = false;
       loadingMore = false;
       posts = [];
       hasMore = false;
-      knownChannels = [];
+      discovered = [];
       localChannels = [];
       selectedPeerId = null;
-      void loadInitial();
+      untrack(() => void loadInitial(true));
     }
   });
 
@@ -406,7 +529,7 @@
         panelEl.focus();
       }
     });
-    void loadInitial();
+    void loadInitial(true);
   });
 
   onDestroy(() => {
@@ -414,14 +537,22 @@
     generation += 1;
     const ret = invokerEl;
     invokerEl = null;
-    if (ret?.isConnected) void tick().then(() => ret.focus());
+    if (ret?.isConnected) void tick().then(() => {
+      if (document.activeElement === document.body && ret.isConnected) ret.focus();
+    });
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      (event.key !== "Escape" && event.key !== "Tab") || panelEl?.closest("[inert]") ||
+      overlayAboveDrawerOpen(wrapEl ?? panelEl?.parentElement)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      onclose();
+      if (section && !masked) {
+        section = null;
+        sectionButton?.focus();
+      } else onclose();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, panelEl ?? undefined);
     }
@@ -430,10 +561,10 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
-<div class="channel-feed-wrap">
+<div class="channel-feed-wrap channel-feed-modal" bind:this={wrapEl}>
   <div class="backdrop" onclick={onclose} role="presentation"></div>
   <div
-    class="modal channel-feed-modal glass-panel"
+    class="channel-feed-panel glass-panel"
     role="dialog"
     aria-modal="true"
     aria-label="Лента каналов"
@@ -445,35 +576,41 @@
       <div class="feed-title-wrap">
         <Icon name="layers" size={18} />
         <h2>Лента каналов</h2>
-        {#if totalUnread > 0}
-          <span class="feed-unread-pill" title="Непрочитанных сообщений в видимых каналах">{totalUnread}</span>
+        {#if !masked && localLoad === "ready" && totalUnread > 0}
+          <span class="feed-unread-pill" title="Непрочитанных сообщений в видимых каналах">{formatCount(totalUnread)}</span>
         {/if}
       </div>
       <div class="feed-head-actions">
-        {#if totalUnread > 0}
+        {#if !masked && totalUnread > 0}
           <button
             type="button"
             class="ghost small feed-action"
             use:squish={{ dragPull: true, scale: 0.95 }}
-            disabled={markingAllRead}
+            title="Прочитать все"
+            aria-label={markingAllRead ? "Отметка…" : "Прочитать все"}
+            disabled={markingAllRead || refreshing || localLoad !== "ready"}
             aria-busy={markingAllRead}
             onclick={() => void markAllFeedRead()}
           >
             <Icon name={markingAllRead ? "loading-ring" : "read"} size={15} tone="solid" />
-            {markingAllRead ? "Отметка…" : "Прочитать все"}
+            <span>{markingAllRead ? "Отметка…" : "Прочитать все"}</span>
           </button>
         {/if}
-        <button
-          type="button"
-          class="ghost small feed-action"
-          use:squish={{ dragPull: true, scale: 0.95 }}
-          disabled={refreshing || loading}
-          aria-busy={refreshing}
-          onclick={handleRefreshLocal}
-        >
-          <Icon name={refreshing ? "loading-ring" : "refresh"} size={15} tone="solid" />
-          {refreshing ? "Обновление…" : "Обновить локальные"}
-        </button>
+        {#if !masked}
+          <button
+            type="button"
+            class="ghost small feed-action"
+            title="Обновить локальные"
+            aria-label={refreshing ? "Обновление…" : "Обновить локальные"}
+            use:squish={{ dragPull: true, scale: 0.95 }}
+            disabled={refreshing || loading || markingAllRead}
+            aria-busy={refreshing}
+            onclick={handleRefreshLocal}
+          >
+            <Icon name={refreshing ? "loading-ring" : "refresh"} size={15} tone="solid" />
+            <span>{refreshing ? "Обновление…" : "Обновить локальные"}</span>
+          </button>
+        {/if}
       </div>
       <button
         type="button"
@@ -485,13 +622,20 @@
       </button>
     </header>
 
-    <div class="feed-controls">
+    {#if masked}
+      <div class="feed-masked" role="status">
+        <Icon name="eye-off" size={26} />
+        <p>Публикации скрыты в режиме стримера</p>
+      </div>
+    {:else}
+    <div class="feed-controls" class:expanded={section !== null}>
       <div class="feed-search-bar">
         <label class="feed-search">
           <Icon name="search" size={15} />
           <input
             type="search"
             class="os-input"
+            aria-label="Поиск по ленте"
             placeholder="Поиск по ленте…"
             bind:value={searchQuery}
           />
@@ -501,38 +645,42 @@
           class="feed-chip"
           class:on={settings.feedIncludeArchived}
           aria-pressed={settings.feedIncludeArchived}
-          onclick={() => {
-            settings.feedIncludeArchived = !settings.feedIncludeArchived;
-            saveSettings();
-            void loadInitial();
-          }}
-        ><Icon name="archive" size={14} tone="solid" />Архивные</button>
+          onclick={toggleArchive}
+          title="Включить архивные каналы"
+          aria-label="Архивные"
+        ><Icon name="archive" size={17} tone="solid" /><span>Архивные</span></button>
         <button
           type="button"
           class="feed-chip"
-          class:on={showCategoryCreator}
-          aria-expanded={showCategoryCreator}
-          onclick={() => (showCategoryCreator = !showCategoryCreator)}
-        ><Icon name="plus" size={14} tone="solid" />Категория</button>
+          class:on={section === "editor"}
+          aria-expanded={section === "editor"}
+          onclick={(e) => toggleSection("editor", e.currentTarget)}
+          title="Создать категорию"
+          aria-label="Категория"
+        ><Icon name="plus" size={17} tone="solid" /><span>Категория</span></button>
         <button
           type="button"
           class="feed-chip"
-          class:on={showRecommendations}
-          aria-expanded={showRecommendations}
-          onclick={toggleRecommendations}
-        ><Icon name="sparkle" size={14} tone="solid" />Рекомендации</button>
+          class:on={section === "recommendations"}
+          aria-expanded={section === "recommendations"}
+          onclick={(e) => toggleSection("recommendations", e.currentTarget)}
+          title="Рекомендации"
+          aria-label="Рекомендации"
+        ><Icon name="sparkle" size={17} tone="solid" /><span>Рекомендации</span></button>
         {#if settings.feedHiddenPeers.length > 0}
           <button
             type="button"
             class="feed-chip"
-            class:on={showHiddenManager}
-            aria-expanded={showHiddenManager}
-            onclick={() => (showHiddenManager = !showHiddenManager)}
-          ><Icon name="eye-off" size={14} tone="solid" />Скрытые ({settings.feedHiddenPeers.length})</button>
+            class:on={section === "hidden"}
+            aria-expanded={section === "hidden"}
+            onclick={(e) => toggleSection("hidden", e.currentTarget)}
+            title="Скрытые каналы"
+            aria-label="Скрытые ({settings.feedHiddenPeers.length})"
+          ><Icon name="eye-off" size={17} tone="solid" /><span>Скрытые ({settings.feedHiddenPeers.length})</span></button>
         {/if}
       </div>
 
-      {#if showRecommendations}
+      {#if section === "recommendations"}
         <div class="feed-recs-panel" aria-label="Рекомендованные каналы">
           {#if recLoading}
             <span class="feed-recs-state"><Icon name="loading-ring" size={14} /> Загружаю похожие каналы…</span>
@@ -548,16 +696,17 @@
                   type="button"
                   class="feed-rec-card"
                   title={ch.username ? `@${ch.username}` : ch.title}
+                  aria-label={ch.username ? "Скопировать ссылку на «" + ch.title + "»" : ch.title}
                   onclick={async () => {
-                    if (ch.username) {
-                      try {
-                        await navigator.clipboard.writeText(`https://t.me/${ch.username}`);
-                        showToast(`Скопировано: @${ch.username}`);
-                      } catch {
-                        showToast(`@${ch.username}`);
-                      }
-                    } else {
-                      showToast(ch.title);
+                    if (masked) return;
+                    if (!ch.username) return showToast(ch.title);
+                    const seq = recSeq;
+                    const current = () => alive && !masked && seq === recSeq;
+                    try {
+                      await navigator.clipboard.writeText("https://t.me/" + ch.username);
+                      if (current()) showToast("Ссылка на канал скопирована");
+                    } catch {
+                      if (current()) showToast("Не удалось скопировать ссылку", "error");
                     }
                   }}
                 >
@@ -574,11 +723,12 @@
       {/if}
 
       {#if settings.feedCategories.length > 0}
-        <div class="feed-chips" aria-label="Категории ленты">
+        <div class="feed-chips" role="group" onwheel={scrollStripWithWheel} aria-label="Категории ленты">
           <button
             type="button"
             class="feed-chip"
             class:on={selectedCategoryId === null}
+            aria-pressed={selectedCategoryId === null}
             onclick={() => selectCategory(null)}
           >Все категории</button>
           {#each settings.feedCategories as cat (cat.id)}
@@ -587,6 +737,7 @@
                 type="button"
                 class="feed-chip"
                 class:on={selectedCategoryId === cat.id}
+                aria-pressed={selectedCategoryId === cat.id}
                 onclick={() => selectCategory(cat.id)}
               >{cat.emoji} {cat.name}</button>
               <button
@@ -600,35 +751,39 @@
         </div>
       {/if}
 
-      {#if showCategoryCreator}
+      {#if section === "editor"}
         <div class="feed-editor-box">
-          <div class="feed-editor-row">
+          <form class="feed-editor-row" onsubmit={(e) => { e.preventDefault(); createCategory(); }}>
             <input
               type="text"
               class="os-input feed-emoji-in"
-              maxlength="4"
+              maxlength="16"
               aria-label="Эмодзи категории"
               bind:value={newCatEmoji}
             />
             <input
               type="text"
               class="os-input"
-              placeholder="Название категории (напр. Новости)"
+              aria-label="Название категории"
+              bind:this={nameInput}
+              maxlength="64"
+              placeholder="Название категории"
               bind:value={newCatName}
             />
             <button
-              type="button"
+              type="submit"
               class="ghost small"
-              disabled={!newCatName.trim() || newCatPeers.size === 0}
-              onclick={createCategory}
+              disabled={!newCatName.trim() || newCatPeers.size === 0 || newCatPeers.size > 200}
             >Создать</button>
-          </div>
+          </form>
+          {#if newCatPeers.size >= 200}<span class="feed-subnote">Выбрано 200 каналов из 200</span>{/if}
           <div class="feed-editor-peers">
             {#each knownChannels as ch (ch.peerId)}
               <label class="feed-peer-pick">
                 <input
                   type="checkbox"
                   checked={newCatPeers.has(ch.peerId)}
+                  disabled={!newCatPeers.has(ch.peerId) && newCatPeers.size >= 200}
                   onchange={(e) => {
                     const next = new Set(newCatPeers);
                     if (e.currentTarget.checked) next.add(ch.peerId);
@@ -643,10 +798,10 @@
         </div>
       {/if}
 
-      {#if showHiddenManager && settings.feedHiddenPeers.length > 0}
+      {#if section === "hidden" && settings.feedHiddenPeers.length > 0}
         <div class="feed-editor-box">
           <span class="feed-subnote">Скрытые каналы (нажмите, чтобы вернуть в ленту):</span>
-          <div class="feed-chips">
+          <div class="feed-chips" onwheel={scrollStripWithWheel}>
             {#each settings.feedHiddenPeers as hid (hid)}
               {@const found = hiddenChannels.find((c) => c.peerId === hid)}
               <button
@@ -664,15 +819,13 @@
       {/if}
 
       {#if channelChips.length > 0}
-        <div class="feed-chips" role="tablist" aria-label="Фильтр по каналу">
+        <div class="feed-chips" role="group" onwheel={scrollStripWithWheel} aria-label="Фильтр по каналу">
           <button
             type="button"
             class="feed-chip"
             class:on={selectedPeerId === null}
-            onclick={() => {
-              selectedPeerId = null;
-              void loadInitial();
-            }}
+            aria-pressed={selectedPeerId === null}
+            onclick={() => selectChannel(null)}
           >Все каналы</button>
           {#each channelChips as ch (ch.peerId)}
             <span class="feed-cat-wrap">
@@ -681,10 +834,8 @@
                 class="feed-chip"
                 class:on={selectedPeerId === ch.peerId}
                 title="Фильтровать по каналу"
-                onclick={() => {
-                  selectedPeerId = ch.peerId;
-                  void loadInitial();
-                }}
+                aria-pressed={selectedPeerId === ch.peerId}
+                onclick={() => selectChannel(ch.peerId)}
               >
                 {settings.zalgoFilter ? sanitizeDisplayLabel(ch.title) : ch.title}
                 {#if ch.isLocal}<span class="chip-tag">лок.</span>{/if}
@@ -702,38 +853,68 @@
       {/if}
     </div>
 
+    {#if saveFailed}
+      <p class="feed-error" role="alert">Не удалось сохранить настройки ленты. Повторите попытку.</p>
+    {/if}
     {#if errorText}
-      <p class="feed-error" role="alert">{errorText}</p>
+      <p class="feed-error" role="alert">
+        {errorText}
+        <button type="button" class="ghost small" onclick={() => retry === "more" ? loadMore() : retry === "refresh" ? handleRefreshLocal() : loadInitial()}>Повторить</button>
+      </p>
+    {:else if localLoad === "failed"}
+      <p class="feed-error" role="alert">
+        Не удалось загрузить локальные каналы.
+        <button type="button" class="ghost small" onclick={() => void loadLocalChannels(accountSlot)}>Повторить</button>
+      </p>
+    {:else if notice}
+      <p class="feed-error" role="status">{notice}</p>
     {/if}
 
-    <div class="feed-list">
+    <div class="feed-list" bind:this={listEl} aria-busy={loading || loadingMore}>
       {#if loading && posts.length === 0}
-        <p class="feed-empty">Загрузка ленты…</p>
+        <p class="feed-empty" role="status">Загрузка ленты…</p>
       {:else if visiblePosts.length === 0}
-        <p class="feed-empty">Постов в кэше пока нет. Откройте каналы или добавьте локальные.</p>
-        {#if hasMore}
+        {#if !errorText}
+          {#if loadingMore}
+            <p class="feed-empty" role="status">
+              {hasActiveFilter
+                ? `Поиск в более ранних публикациях… (проверено ${posts.length})`
+                : `Загрузка более ранних публикаций… (загружено ${posts.length})`}
+            </p>
+          {:else if hasMore}
+            <p class="feed-empty" role="status">
+              Среди {posts.length} загруженных публикаций совпадений нет. В кэше есть более ранние записи.
+            </p>
+          {:else}
+            <p class="feed-empty" role="status">{hasActiveFilter
+              ? "Нет публикаций по выбранным фильтрам."
+              : "Постов в кэше пока нет. Откройте каналы или добавьте локальные."}</p>
+          {/if}
+        {/if}
+        {#if hasMore && retry !== "more"}
           <button
             type="button"
             class="ghost load-more-btn"
             disabled={loadingMore}
-            onclick={loadMore}
+            onclick={hasActiveFilter ? searchOlderPosts : loadMore}
           >
-            {loadingMore ? "Загрузка…" : "Показать ещё"}
+            {loadingMore ? "Загрузка…" : hasActiveFilter ? "Искать в более ранних" : "Показать ещё"}
           </button>
         {/if}
       {:else}
         {#each visiblePosts as post (`${post.peerId}:${post.message.id}`)}
           {@const badge = mediaBadge(post.message.kind)}
+          {@const sourceTitle = settings.zalgoFilter ? sanitizeDisplayLabel(post.peerTitle) : post.peerTitle}
           <button
             type="button"
             class="feed-card"
             onclick={() => {
-              if (accountSlot === loadedSlot) onopenpost(post);
+              if (!masked && accountSlot === loadedSlot) onopenpost(post);
             }}
           >
             <div class="feed-card-top">
               <div class="feed-card-source">
-                <strong>{settings.zalgoFilter ? sanitizeDisplayLabel(post.peerTitle) : post.peerTitle}</strong>
+                <strong title={sourceTitle}>{sourceTitle}</strong>
                 {#if post.isLocal}
                   <span class="local-pill">Локальный</span>
                 {/if}
@@ -743,7 +924,7 @@
               </time>
             </div>
             {#if badge}
-              <span class="media-badge">{badge}</span>
+              <span class="media-badge"><Icon name={badge.icon} size={12} />{badge.label}</span>
             {/if}
             <p class="feed-card-body">
               {(settings.zalgoFilter ? stripZalgo(post.message.text) : post.message.text) || post.message.fileName || "Медиасообщение"}
@@ -753,13 +934,13 @@
               {#if (post.message.forwards ?? 0) > 0}
                 <span class="forwards-meta">
                   <Icon name="forward" size={13} />
-                  {post.message.forwards}
+                  {formatCount(post.message.forwards ?? 0)}
                 </span>
               {/if}
             </div>
           </button>
         {/each}
-        {#if hasMore}
+        {#if hasMore && retry !== "more"}
           <button
             type="button"
             class="ghost load-more-btn"
@@ -771,6 +952,7 @@
         {/if}
       {/if}
     </div>
+    {/if}
   </div>
 </div>
 
@@ -791,11 +973,12 @@
     background: var(--scrim);
   }
 
-  .channel-feed-modal {
+  .channel-feed-panel {
     position: relative;
     z-index: 1;
-    width: min(680px, 100%);
-    max-height: min(84dvh, 760px, calc(100dvh - 40px));
+    width: min(780px, 100%);
+    height: min(84dvh, 760px, calc(100dvh - 40px));
+    container: feed / inline-size;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -815,14 +998,28 @@
     gap: 12px;
   }
 
+  .feed-masked {
+    display: grid;
+    justify-items: center;
+    gap: 10px;
+    margin: auto;
+    color: var(--text-dim);
+    text-align: center;
+    max-width: 24em;
+    overflow-wrap: anywhere;
+  }
+  .feed-masked p { margin: 0; text-wrap: balance; }
   .feed-title-wrap {
     display: inline-flex;
+    min-width: 0;
     align-items: center;
     gap: 8px;
   }
 
   .feed-title-wrap h2 {
     margin: 0;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
     font-size: calc(16px * var(--text-scale, var(--scale, 1)));
     font-weight: 650;
   }
@@ -843,38 +1040,22 @@
     white-space: nowrap;
   }
 
-  @media (max-width: 600px) {
-    .feed-head {
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px;
-    }
-
-    .feed-head-actions {
-      grid-column: 1 / -1;
-      grid-row: 2;
-      justify-content: flex-start;
-    }
-
-    .feed-action {
-      padding-inline: 10px;
-    }
-
-    .feed-head > .sheet-close-btn {
-      grid-column: 2;
-      grid-row: 1;
-    }
+  @media (max-width: 540px), (max-height: 560px) {
+    .channel-feed-wrap { padding: 8px; }
+    .channel-feed-panel { height: calc(100dvh - 16px); padding: 12px; gap: 8px; }
   }
-
   .feed-controls {
     flex: 0 1 auto;
     min-height: 0;
+    max-height: 46%;
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
-
+  .feed-controls.expanded { max-height: 66%; }
+  .feed-controls > * { flex: none; }
   .feed-search {
     display: flex;
     align-items: center;
@@ -896,6 +1077,7 @@
     outline-offset: -2px;
   }
 
+  .feed-search input, .feed-editor-row input { text-overflow: ellipsis; }
   .feed-search input {
     border: none;
     background: transparent;
@@ -910,6 +1092,8 @@
 
   .feed-chips {
     display: flex;
+    align-items: center;
+    overscroll-behavior-x: contain;
     gap: 6px;
     overflow-x: auto;
     padding-bottom: 2px;
@@ -917,6 +1101,8 @@
 
   .feed-chip {
     flex: 0 0 auto;
+    min-height: 32px;
+    white-space: nowrap;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -942,6 +1128,9 @@
 
   .feed-error {
     flex: none;
+    overflow-wrap: anywhere;
+    max-height: 18%;
+    overflow: auto;
     margin: 0;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--danger, #e5484d);
@@ -949,7 +1138,7 @@
 
   .feed-list {
     flex: 1;
-    min-height: 0;
+    min-height: min(22%, 96px);
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
@@ -959,6 +1148,8 @@
     padding-right: 4px;
   }
 
+  .feed-error[role="status"] { color: var(--text-dim); }
+
   .feed-empty {
     margin: 28px auto;
     color: var(--text-dim);
@@ -967,6 +1158,7 @@
   }
 
   .feed-card {
+    flex: none;
     text-align: left;
     display: flex;
     flex-direction: column;
@@ -978,7 +1170,7 @@
     color: var(--text);
     font: inherit;
     cursor: pointer;
-    transition: border-color 140ms ease, background 140ms ease;
+    transition: border-color var(--dur-ui) var(--ease-ui), background var(--dur-ui) var(--ease-ui);
     content-visibility: auto;
     contain-intrinsic-size: auto 110px;
   }
@@ -1032,6 +1224,12 @@
     color: var(--link);
   }
 
+  .media-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
   .feed-card-date {
     flex-shrink: 0;
     color: var(--text-dim);
@@ -1053,6 +1251,8 @@
 
   .feed-card-foot {
     display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
     align-items: center;
     justify-content: space-between;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
@@ -1090,7 +1290,7 @@
   }
   .feed-search-bar .feed-search {
     flex: 1;
-    min-width: min(180px, 100%);
+    min-width: min(130px, 100%);
   }
   .feed-cat-wrap {
     flex: none;
@@ -1128,12 +1328,18 @@
     border: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
   }
   .feed-editor-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: 2.8em minmax(0, 1fr) auto;
     gap: 6px;
     align-items: center;
   }
+  .feed-editor-row input {
+    min-width: 0;
+    width: 100%;
+    font-size: var(--fs-sm);
+  }
   .feed-emoji-in {
-    width: 48px;
+    padding-inline: 2px;
     text-align: center;
   }
   .feed-editor-peers {
@@ -1146,11 +1352,24 @@
   }
   .feed-peer-pick {
     display: inline-flex;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    cursor: pointer;
     align-items: center;
     gap: 5px;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
-  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"])) :is(.feed-card, .feed-rec-card) {
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"], [data-bg-idle="true"])) :is(.feed-editor-box, .feed-recs-panel) {
+      animation: feed-section-in var(--dur-ui) var(--ease-ui);
+    }
+  }
+  @keyframes feed-section-in {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: none; }
+  }
+  .feed-chip:focus-visible, .feed-chip-x:focus-visible { outline-offset: -3px; }
+  :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"], [data-bg-idle="true"])) :is(.feed-card, .feed-rec-card) {
     transition: none;
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1189,6 +1408,7 @@
   }
   .feed-rec-card {
     display: flex;
+    min-width: 0;
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
@@ -1199,7 +1419,7 @@
     color: var(--text);
     text-align: left;
     cursor: pointer;
-    transition: border-color 140ms ease, background-color 140ms ease;
+    transition: border-color var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
   }
   .feed-rec-card:hover {
     border-color: var(--accent);
@@ -1212,6 +1432,32 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  @container feed (max-width: 46em) {
+    .feed-search-bar .feed-chip span { display: none; }
+    .feed-search-bar .feed-chip { width: 36px; height: 36px; padding: 0; justify-content: center; }
+  }
+  @container feed (max-width: 39em) {
+    .feed-head { gap: 6px; }
+    .feed-head-actions { gap: 4px; }
+    .feed-action span { display: none; }
+    .feed-head .feed-action { min-width: 36px; min-height: 36px; padding: 6px; justify-content: center; }
+    .feed-card-top { flex-direction: column; align-items: stretch; gap: 4px; }
+    .feed-card-source { justify-content: space-between; }
+    .feed-editor-row { grid-template-columns: 2.5em minmax(0, 1fr); }
+    .feed-editor-row button { grid-column: 1 / -1; }
+  }
+  @container feed (max-width: 19em) {
+    .feed-title-wrap > :global(svg) { display: none; }
+    .feed-controls { gap: 6px; }
+    .feed-search-bar { gap: 4px; }
+    .feed-card-source { flex-wrap: wrap; }
+    .feed-card-source strong { max-width: 100%; }
+    .feed-card { padding: 10px; }
+  }
+  @container feed (max-width: 330px) {
+    .feed-search-bar .feed-search { flex-basis: 100%; }
+    .feed-title-wrap { flex-wrap: wrap; }
   }
   .feed-rec-meta {
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));

@@ -6,6 +6,10 @@
   import { loadRecentChatIds, prioritizeRecentChats } from "./recentChats";
   import type { Theme } from "./theme";
   import Avatar from "./Avatar.svelte";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
   import Icon, { type IconName } from "./Icon.svelte";
 
   type QuickSwitcherItem =
@@ -98,6 +102,7 @@
   );
 
   const DIALOG_LIMIT = 30;
+  type SwitcherDialog = Dialog & { username?: string | null };
   const SECTION_TITLES: Record<QuickSwitcherItem["section"], string> = {
     dialogs: "Чаты",
     folders: "Папки",
@@ -202,12 +207,12 @@
   let navigated = false;
 
   /**
-   * Scores how well `needle` (already lowercased & trimmed) matches `haystack`.
-   * Returns -1 on mismatch, higher numbers for tighter matches (prefix > substring > fuzzy subsequence).
+   * Scores a lowercased field against a lowercased, trimmed query.
+   * Returns -1 on mismatch, higher numbers for tighter matches (exact > prefix > substring > fuzzy subsequence).
    */
-  function fuzzyScore(haystack: string, needle: string): number {
+  function fuzzyScore(text: string, needle: string): number {
     if (!needle) return 0;
-    const text = haystack.toLocaleLowerCase();
+    if (text === needle) return 1200;
     const idx = text.indexOf(needle);
     if (idx === 0) return 1000 - text.length * 0.01;
     if (idx > 0) return 700 - idx - text.length * 0.01;
@@ -226,12 +231,36 @@
     return 300 - gaps;
   }
 
+  function previewMatchScore(text: string, needle: string): number {
+    const raw = fuzzyScore(text, needle);
+    if (raw < 0) return -1;
+    // Preview-only matches stay discoverable but never outrank direct title/command matches.
+    if (raw >= 700) return 450 + (raw - 700) * 0.1;
+    return Math.min(200, raw * 0.5);
+  }
+
   function bestFieldScore(fields: Array<string | null | undefined>, needle: string): number {
     let best = -1;
     for (const field of fields) {
       if (!field) continue;
-      const score = fuzzyScore(field, needle);
+      const score = fuzzyScore(field.toLocaleLowerCase(), needle);
       if (score > best) best = score;
+    }
+    return best;
+  }
+
+  function scoreLabelAndSecondary(
+    label: string,
+    secondary: Array<string | null | undefined>,
+    needle: string,
+  ): number {
+    let best = fuzzyScore(label.toLocaleLowerCase(), needle);
+    for (const field of secondary) {
+      if (!field) continue;
+      const raw = fuzzyScore(field.toLocaleLowerCase(), needle);
+      if (raw < 0) continue;
+      const weighted = raw === 1200 ? 1100 : raw * 0.85;
+      if (weighted > best) best = weighted;
     }
     return best;
   }
@@ -314,113 +343,159 @@
       icon: "folder",
       run: () => runAction(() => onselectfolder(null)),
     },
-    ...folders.map((folder) => ({
+    ...folders.map((folder, index) => ({
       key: `folder:${folder.id}`,
       section: "folders" as const,
-      label: folder.title,
+      label: masked ? `Папка ${index + 1}` : folder.title,
       keywords: ["Папка"],
       icon: "folder" as const,
       run: () => runAction(() => onselectfolder(folder.id)),
     })),
   ]);
 
+  // Keep only normalized titles while typing. A cleared query releases them,
+  // and message previews never become part of a second, long-lived index.
+  const searching = $derived(Boolean(query.trim()));
+  const searchTitles = $derived(searching ? dialogs.map(dialog => dialogTitle(dialog).toLocaleLowerCase()) : null);
+
   const results = $derived.by<QuickSwitcherItem[]>(() => {
     const needle = query.trim().toLocaleLowerCase();
-    const orderedDialogs = needle ? dialogs : prioritizeRecentChats(dialogs, loadRecentChatIds(activeSlot));
-
-    const matchedDialogs: Array<{ score: number; item: QuickSwitcherItem }> = [];
-    for (const dialog of orderedDialogs) {
-      const title = dialogTitle(dialog);
-      const isSpoiler = spoilerSet.has(dialog.id);
-      const username = (dialog as Dialog & { username?: string | null }).username;
+    const titles = searchTitles;
+    const spoilers = spoilerSet;
+    const hideLabels = masked;
+    const orderedDialogs = needle ? dialogs : prioritizeRecentChats(dialogs, loadRecentChatIds(activeSlot), DIALOG_LIMIT);
+    const best: Array<{ score: number; dialog: SwitcherDialog; label?: string }> = [];
+    for (let i = 0; i < orderedDialogs.length; i++) {
+      const dialog: SwitcherDialog = orderedDialogs[i];
+      let score = 0;
+      if (titles) {
+        score = fuzzyScore(titles[i], needle);
+        const username = dialog.username?.toLocaleLowerCase();
+        if (username) {
+          score = Math.max(score, fuzzyScore(username, needle));
+          // A leading @ cannot improve the plain username score for other queries.
+          if (needle.startsWith("@") && !username.startsWith("@")) {
+            score = Math.max(score, fuzzyScore("@" + username, needle));
+          }
+        }
+        if (!spoilers.has(dialog.id) && dialog.lastText) {
+          score = Math.max(score, previewMatchScore(dialog.lastText.toLocaleLowerCase(), needle));
+        }
+        if (score < 0) continue;
+      }
+      // Streamer aliases are assigned in match order, including off-page matches.
+      const label = hideLabels ? mask.label(dialog.id) : undefined;
+      // Insert after existing ties so earlier dialogs keep their place at the cutoff.
+      if (best.length === DIALOG_LIMIT && score <= best[DIALOG_LIMIT - 1].score) continue;
+      let pos = best.length;
+      while (pos > 0 && best[pos - 1].score < score) pos--;
+      best.splice(pos, 0, { score, dialog, label });
+      if (best.length > DIALOG_LIMIT) best.pop();
+    }
+    const topDialogs = best.map<QuickSwitcherItem>(({ dialog, label }) => {
+      const username = dialog.username;
       const usernameHandle = username
         ? username.startsWith("@")
           ? username
           : `@${username}`
         : undefined;
-      const score = needle
-        ? bestFieldScore(
-            isSpoiler ? [title, usernameHandle, username] : [title, usernameHandle, username, dialog.lastText],
-            needle,
-          )
-        : 0;
-      if (score >= 0) {
-        matchedDialogs.push({
-          score,
-          item: {
-            key: `dialog:${dialog.id}`,
-            section: "dialogs",
-            label: title,
-            subtitle: isSpoiler
-              ? usernameHandle ?? "Скрытое сообщение"
-              : usernameHandle ?? (dialog.lastText || undefined),
-            dialog,
-            run: () => runAction(() => onopenchat(dialog.id)),
-          },
-        });
-      }
-      if (!needle && matchedDialogs.length >= DIALOG_LIMIT) break;
-    }
-    if (needle) {
-      matchedDialogs.sort((a, b) => b.score - a.score);
-    }
-    const topDialogs = matchedDialogs.slice(0, DIALOG_LIMIT).map((entry) => entry.item);
+      return {
+        key: `dialog:${dialog.id}`,
+        section: "dialogs",
+        label: label ?? dialogTitle(dialog),
+        subtitle: hideLabels ? undefined : usernameHandle ?? (spoilers.has(dialog.id) ? "Скрытое сообщение" : dialog.lastText || undefined),
+        dialog,
+        run: () => runAction(() => onopenchat(dialog.id)),
+      };
+    });
 
-    const matchedCommands = needle
-      ? commandItems.filter(
-          (item) => bestFieldScore([item.label, item.subtitle, ...(item.keywords ?? [])], needle) >= 0,
-        )
-      : commandItems;
+    const rankedCommands = needle
+      ? commandItems
+          .map((item) => ({
+            item,
+            score: scoreLabelAndSecondary(item.label, [item.subtitle, ...(item.keywords ?? [])], needle),
+          }))
+          .filter((hit) => hit.score >= 0)
+          .sort((a, b) => b.score - a.score)
+      : commandItems.map((item) => ({ item, score: 0 }));
+    const matchedCommands = rankedCommands.map((hit) => hit.item);
 
-    const matchedFolders = needle
-      ? folderItems.filter((item) => bestFieldScore([item.label, ...(item.keywords ?? [])], needle) >= 0)
-      : folderItems;
+    const rankedFolders = needle
+      ? folderItems
+          .map((item) => ({
+            item,
+            score: scoreLabelAndSecondary(item.label, item.keywords ?? [], needle),
+          }))
+          .filter((hit) => hit.score >= 0)
+          .sort((a, b) => b.score - a.score)
+      : folderItems.map((item) => ({ item, score: 0 }));
+    const matchedFolders = rankedFolders.map((hit) => hit.item);
 
     const showAccounts = accounts.length > 1 || needle.length > 0;
-    const matchedAccounts: QuickSwitcherItem[] = [];
+    const rankedAccounts: Array<{ item: QuickSwitcherItem; score: number }> = [];
     if (showAccounts) {
-      for (const account of accounts) {
+      for (const [index, account] of accounts.entries()) {
         const handle = account.username ? `@${account.username}` : undefined;
         const score = needle
-          ? bestFieldScore([account.name, handle, account.slot], needle)
+          ? scoreLabelAndSecondary(account.name, [handle, account.slot], needle)
           : 0;
         if (score >= 0) {
           const isActive = account.slot === activeSlot;
-          matchedAccounts.push({
-            key: `account:${account.slot}`,
-            section: "accounts",
-            label: account.name,
-            subtitle: isActive ? "Активный аккаунт" : handle ?? (account.online ? "В сети" : "Не в сети"),
-            active: isActive,
-            unread: account.unread,
-            icon: "user",
-            run: () => runAction(() => onswitchaccount(account)),
+          rankedAccounts.push({
+            score,
+            item: {
+              key: `account:${account.slot}`,
+              section: "accounts",
+              label: masked ? `Аккаунт ${index + 1}` : account.name,
+              subtitle: isActive ? "Активный аккаунт" : masked ? undefined : handle ?? (account.online ? "В сети" : "Не в сети"),
+              active: isActive,
+              unread: account.unread,
+              icon: "user",
+              run: () => runAction(() => onswitchaccount(account)),
+            },
           });
         }
       }
+      if (needle) rankedAccounts.sort((a, b) => b.score - a.score);
     }
+    const matchedAccounts = rankedAccounts.map((hit) => hit.item);
 
-    const matchedSettings = needle
+    const rankedSettings = needle
       ? SETTINGS_CATALOG.map((entry) => ({
           entry,
-          score: bestFieldScore([entry.label, entry.subtitle, ...entry.keywords], needle),
+          rawScore: bestFieldScore([entry.label, entry.subtitle, ...entry.keywords], needle),
+          score: scoreLabelAndSecondary(entry.label, [entry.subtitle, ...entry.keywords], needle),
         }))
-          .filter((hit) => hit.score >= 500)
+          .filter((hit) => hit.rawScore >= 500)
           .sort((a, b) => b.score - a.score)
-          .map<QuickSwitcherItem>(({ entry }) => ({
-            key: `setting:${entry.id}`,
-            section: "settings",
-            label: entry.label,
-            subtitle: entry.subtitle,
-            keywords: entry.keywords,
-            icon: entry.icon,
-            run: () => runAction(() => onopensettings(entry.tab)),
+          .map(({ entry, score }) => ({
+            score,
+            item: {
+              key: `setting:${entry.id}`,
+              section: "settings" as const,
+              label: entry.label,
+              subtitle: entry.subtitle,
+              keywords: entry.keywords,
+              icon: entry.icon,
+              run: () => runAction(() => onopensettings(entry.tab)),
+            } satisfies QuickSwitcherItem,
           }))
       : [];
+    const matchedSettings = rankedSettings.map((hit) => hit.item);
 
-    return needle
-      ? [...topDialogs, ...matchedFolders, ...matchedAccounts, ...matchedCommands, ...matchedSettings]
-      : [...matchedCommands, ...matchedFolders, ...matchedAccounts, ...topDialogs];
+    if (!needle) {
+      return [...matchedCommands, ...matchedFolders, ...matchedAccounts, ...topDialogs];
+    }
+
+    const groups: Array<{ priority: number; topScore: number; items: QuickSwitcherItem[] }> = [
+      { priority: 0, topScore: best[0]?.score ?? -Infinity, items: topDialogs },
+      { priority: 1, topScore: rankedFolders[0]?.score ?? -Infinity, items: matchedFolders },
+      { priority: 2, topScore: rankedAccounts[0]?.score ?? -Infinity, items: matchedAccounts },
+      { priority: 3, topScore: rankedCommands[0]?.score ?? -Infinity, items: matchedCommands },
+      { priority: 4, topScore: rankedSettings[0]?.score ?? -Infinity, items: matchedSettings },
+    ].filter((group) => group.items.length > 0);
+    groups.sort((a, b) => (b.topScore !== a.topScore ? b.topScore - a.topScore : a.priority - b.priority));
+    return groups.flatMap((group) => group.items);
   });
 
   function runAction(fn: () => void) {
@@ -433,11 +508,25 @@
     onclose();
   }
 
+  const uid = $props.id();
+  const PRIORITY_OVERLAY_SELECTOR =
+    ".lock-overlay, .security-curtain, .hidden-pin-backdrop, [role='alertdialog']";
+
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    inputEl?.focus();
+    if (!document.querySelector(PRIORITY_OVERLAY_SELECTOR)) {
+      inputEl?.focus();
+    }
     return () => {
-      if (!navigated && invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if (
+        (!active || active === document.body || cardEl?.contains(active)) &&
+        !navigated &&
+        invoker?.isConnected &&
+        !document.querySelector(PRIORITY_OVERLAY_SELECTOR)
+      ) {
+        invoker.focus();
+      }
     };
   });
 
@@ -468,7 +557,9 @@
     }
     if (activeIndex >= count) activeIndex = 0;
     const idx = activeIndex;
+    let cancelled = false;
     void tick().then(() => {
+      if (cancelled) return;
       const target = itemEls[idx] ?? null;
       if (!target) {
         pillSpring?.sync(null);
@@ -478,6 +569,7 @@
       pillSpring?.sync(target, !pillHasSynced);
       pillHasSynced = true;
     });
+    return () => { cancelled = true; };
   });
 
   $effect(() => {
@@ -488,9 +580,7 @@
   function moveSelection(delta: -1 | 1, focusItem = false) {
     if (results.length === 0) return;
     activeIndex = (activeIndex + delta + results.length) % results.length;
-    const el = itemEls[activeIndex];
-    el?.scrollIntoView?.({ block: "nearest" });
-    if (focusItem) el?.focus();
+    if (focusItem) itemEls[activeIndex]?.focus({ preventScroll: true });
   }
 
   function trapTab(event: KeyboardEvent) {
@@ -519,7 +609,8 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (document.querySelector(".lock-overlay, .security-curtain")) return;
+    if (cardEl?.closest("[inert]")) return;
+    if (document.querySelector(PRIORITY_OVERLAY_SELECTOR)) return;
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
@@ -553,7 +644,7 @@
 <div class="qs-overlay">
   <div class="qs-backdrop" onclick={cancel} role="presentation"></div>
   <div
-    class="qs-card glass-panel-static modal"
+    class="qs-card glass-panel-static glass-sheet modal"
     role="dialog"
     aria-modal="true"
     aria-label="Быстрый переход"
@@ -567,6 +658,11 @@
         bind:this={inputEl}
         bind:value={query}
         type="search"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded="true"
+        aria-controls="{uid}-results"
+        aria-activedescendant={results.length ? `${uid}-option-${activeIndex}` : undefined}
         placeholder="Чаты, папки, аккаунты или команды..."
         aria-label="Быстрый переход"
         spellcheck="false"
@@ -575,7 +671,7 @@
       <kbd class="qs-hint">Esc</kbd>
     </div>
 
-    <div class="qs-list" role="listbox" aria-label="Результаты" bind:this={listEl}>
+    <div class="qs-list" id="{uid}-results" role="listbox" aria-label="Результаты" bind:this={listEl}>
       <span
         class="qs-active-pill"
         class:visible={results.length > 0}
@@ -589,13 +685,16 @@
         {/if}
         <button
           type="button"
+          id="{uid}-option-{i}"
           class="qs-item"
           class:active={i === activeIndex}
           role="option"
           aria-selected={i === activeIndex}
           use:regItem={i}
           use:squish={{ dragPull: true, scale: 0.94 }}
-          onpointerenter={() => (activeIndex = i)}
+          onpointerenter={() => {
+            if (!listEl?.contains(document.activeElement)) activeIndex = i;
+          }}
           onfocus={() => (activeIndex = i)}
           onclick={item.run}
         >

@@ -126,14 +126,14 @@ describe("toMarkup interval serialization", () => {
     ).toBe("see `link`");
   });
 
-  // The backend parser reads the target up to the first ")" and accepts only
+  // The backend parser balances parentheses and accepts only
   // http/https/tg/mailto/tel (markup.rs valid_url): anything else would turn
   // back into literal bracketed text on save — worse than dropping the span.
   it("serializes only targets the parser accepts; others stay verbatim with a loss warning", () => {
     // A foreign scheme (Telegram can deliver any) would not parse as a link.
     expect(toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "viber://x" }])).toBe("l");
     expect(markupLoss([{ kind: "textUrl", offset: 0, length: 1, target: "viber://x" }])).toContain("textUrl");
-    // A ")" inside the target would truncate the link at that character.
+    // Parentheses in the hostname are invalid even if balanced.
     expect(
       toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "https://a(b)" }]),
     ).toBe("l");
@@ -142,10 +142,10 @@ describe("toMarkup interval serialization", () => {
     expect(
       toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "https://a b" }]),
     ).toBe("l");
-    // A valid target round-trips and is not a loss.
+    // Escape the unmatched opener so the final parenthesis still closes the link.
     expect(
       toMarkup("l", [{ kind: "textUrl", offset: 0, length: 1, target: "https://example.com/a(b" }]),
-    ).toBe("[l](https://example.com/a(b)");
+    ).toBe("[l](https://example.com/a%28b)");
     expect(markupLoss([{ kind: "textUrl", offset: 0, length: 1, target: "https://example.com/a(b" }])).toEqual([]);
   });
 

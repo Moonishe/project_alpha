@@ -1,3 +1,4 @@
+import { fromStore, writable } from "svelte/store";
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,9 +9,12 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import type { Dialog, Folder, FoundMessage, PeerStoryGroup } from "../lib/ipc";
 import { chatOrderKey } from "../lib/chatOrder";
+import { prepareStories } from "../lib/dialogStories";
 import { folderOrderKey } from "../lib/folderOrder";
 import { settings } from "../lib/settings.svelte";
-import { makeDialog, makeMessage, makePeer } from "../lib/test-setup/fixtures";
+import { closeMenu, contextMenu } from "../lib/menu.svelte";
+import { acceptBlockedPeers } from "../lib/moderation.svelte";
+import { makeDialog, makeMessage, makePeer, makeSettings } from "../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke } from "../lib/test-setup/tauri";
 import DialogList from "./DialogList.svelte";
 
@@ -36,6 +40,7 @@ function makeFolder(id: number): Folder {
 function mountList(
   options: {
     compact?: boolean;
+    privacy?: ReturnType<typeof makeSettings>;
     slot?: string;
     folders?: Folder[];
     dialogs?: Dialog[];
@@ -51,10 +56,14 @@ function mountList(
 ) {
   const target = document.createElement("div");
   document.body.append(target);
+  const onopen = vi.fn();
+  const onopenmessage = vi.fn();
+  const rows = fromStore(writable(options.dialogs ?? []));
   const component = mount(DialogList, {
     target,
     props: {
-      dialogs: options.dialogs ?? [],
+      get dialogs() { return rows.current; },
+      privacy: options.privacy,
       activeId: null,
       now: options.now ?? 1_700_000_000,
       loading: false,
@@ -63,7 +72,7 @@ function mountList(
       showArchive: options.showArchive ?? false,
       stories: options.stories ?? [],
       onopenstory: options.onopenstory,
-      onopen: vi.fn(),
+      onopen,
       onend: vi.fn(),
       onmenu: vi.fn(),
       onmarkread: vi.fn(),
@@ -72,7 +81,7 @@ function mountList(
       onunread: vi.fn(),
       onarchive: vi.fn(),
       onmute: vi.fn(),
-      onopenmessage: vi.fn(),
+      onopenmessage,
       onclear: vi.fn(),
       ondelete: vi.fn(),
       onmanagefolders: options.onmanagefolders,
@@ -85,7 +94,7 @@ function mountList(
     },
   });
   flushSync();
-  return { target, unmount: () => unmount(component) };
+  return { target, rows, onopen, onopenmessage, unmount: () => unmount(component) };
 }
 
 async function settle(rounds = 5): Promise<void> {
@@ -146,7 +155,325 @@ describe("DialogList unread reaction indicator", () => {
   });
 });
 
+function pressKey(target: Element, key: string, options: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+  target.dispatchEvent(event);
+  flushSync();
+  return event;
+}
+
+describe("DialogList search keyboard", () => {
+  it("moves through the results, returns to the query, and opens once on Enter", () => {
+    const view = mountList({ dialogs: [
+      makeDialog({ id: 7, title: "Alpha" }), makeDialog({ id: 8, title: "Alpine" }),
+    ] });
+    try {
+      const input = view.target.querySelector<HTMLInputElement>("input.search")!;
+      input.focus();
+      search(view.target, "al");
+      pressKey(input, "Enter", { isComposing: true });
+      pressKey(input, "Enter", { repeat: true });
+      pressKey(input, "ArrowDown", { altKey: true });
+      expect(document.activeElement).toBe(input);
+      expect(view.onopen).not.toHaveBeenCalled();
+      expect(pressKey(input, "ArrowDown").defaultPrevented).toBe(true);
+      expect((document.activeElement as HTMLElement).dataset.dialogId).toBe("7");
+      pressKey(document.activeElement!, "ArrowDown");
+      expect((document.activeElement as HTMLElement).dataset.dialogId).toBe("8");
+      pressKey(document.activeElement!, "ArrowUp");
+      pressKey(document.activeElement!, "ArrowUp");
+      expect(document.activeElement).toBe(input);
+      pressKey(input, "Enter");
+      expect(view.onopen).toHaveBeenCalledTimes(1);
+      expect(view.onopen).toHaveBeenCalledWith(expect.objectContaining({ id: 7 }));
+    } finally { view.unmount(); }
+  });
+
+  it("opens a global message with Enter when it is the only match", async () => {
+    vi.useFakeTimers();
+    const messages = deferredInvoke<FoundMessage[]>("search_global");
+    const hit = { message: makeMessage(80), peer: makePeer() };
+    const view = mountList();
+    try {
+      search(view.target, "test");
+      await vi.advanceTimersByTimeAsync(450);
+      messages.resolve([hit]);
+      await settle();
+      const input = view.target.querySelector<HTMLInputElement>("input.search")!;
+      input.focus();
+      pressKey(input, "Enter");
+      expect(view.onopenmessage).toHaveBeenCalledWith(hit);
+    } finally { view.unmount(); }
+  });
+
+  it.each([0, 1])("makes folder management available in the compact rail with %i folders", (count) => {
+    const onmanagefolders = vi.fn();
+    const view = mountList({ compact: true, folders: count ? [makeFolder(12)] : [], onmanagefolders });
+    try {
+      const folderButton = view.target.querySelector<HTMLButtonElement>(".folder-menu-btn");
+      expect(folderButton).not.toBeNull();
+      folderButton!.click();
+      contextMenu.items.find(item => item.label === "Управление папками")?.action();
+      expect(onmanagefolders).toHaveBeenCalledTimes(1);
+    } finally { closeMenu(); view.unmount(); }
+  });
+
+  it("keeps search pinning global even if the previous folder did not contain this peer", () => {
+    const view = mountList({ dialogs: [makeDialog({ id: 7, title: "Alice", pinned: true })],
+      folders: [{ ...makeFolder(12), exclude: [7] }],
+    });
+    try {
+      tabNamed(view.target, "Folder 12").click();
+      flushSync();
+      search(view.target, "Alice");
+      const row = view.target.querySelector<HTMLButtonElement>('[data-dialog-id="7"]')!;
+      expect(row.querySelector(".pin")).not.toBeNull();
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      expect(contextMenu.items.some(item => item.label === "Открепить")).toBe(true);
+    } finally { closeMenu(); view.unmount(); }
+  });
+
+  it("clears a focused search before leaving the archive and restores archive focus", async () => {
+    const view = mountList({ dialogs: [makeDialog({ archived: true })] });
+    try {
+      view.target.querySelector<HTMLButtonElement>(".archive-row")!.click();
+      await settle();
+      const input = view.target.querySelector<HTMLInputElement>("input.search")!;
+      expect(document.activeElement).toBe(input);
+      search(view.target, "test");
+      expect(pressKey(document.body, "Escape", { isComposing: true }).defaultPrevented).toBe(false);
+      expect(pressKey(input, "Escape").defaultPrevented).toBe(true);
+      expect(input.value).toBe("");
+      expect(input.placeholder).toBe("Поиск в архиве");
+      expect(pressKey(input, "Escape", { repeat: true }).defaultPrevented).toBe(false);
+      expect(pressKey(input, "Escape").defaultPrevented).toBe(true);
+      await settle();
+      expect(document.activeElement).toBe(view.target.querySelector(".archive-row"));
+    } finally { view.unmount(); }
+  });
+
+  it("leaves Escape to the conversation outside the expanded list", () => {
+    const view = mountList();
+    try {
+      search(view.target, "needle");
+      expect(pressKey(document.body, "Escape").defaultPrevented).toBe(false);
+      const input = view.target.querySelector<HTMLInputElement>("input.search")!;
+      expect(input.value).toBe("needle");
+      input.focus();
+      expect(pressKey(input, "Escape").defaultPrevented).toBe(true);
+      expect(input.value).toBe("");
+    } finally { view.unmount(); }
+  });
+
+  it("leaves compact search untouched under an overlay or during composition", async () => {
+    const view = mountList({ compact: true, folders: [makeFolder(12)] });
+    const layer = document.createElement("div");
+    layer.className = "modal";
+    try {
+      view.target.querySelector<HTMLButtonElement>('button[aria-label="Поиск"]')!.click();
+      await settle();
+      search(view.target, "needle");
+      const input = view.target.querySelector<HTMLInputElement>("input.search")!;
+      pressKey(input, "Escape", { isComposing: true });
+      expect(input.isConnected).toBe(true);
+      document.body.append(layer);
+      pressKey(input, "Escape");
+      expect(input.isConnected).toBe(true);
+      layer.remove();
+      pressKey(input, "2", { code: "Digit2", ctrlKey: true, isComposing: true });
+      expect(input.value).toBe("needle");
+      expect(pressKey(input, "2", { code: "Digit2", ctrlKey: true }).defaultPrevented).toBe(true);
+      await settle();
+      expect(input.isConnected).toBe(false);
+      expect(document.activeElement).toBe(view.target.querySelector('button[aria-label="Поиск"]'));
+    } finally { layer.remove(); view.unmount(); }
+  });
+});
+
 describe("DialogList global search states", () => {
+  it("shows only archived chats and messages with live rows overriding stale cached flags", async () => {
+    vi.useFakeTimers();
+    const cached = deferredInvoke<Dialog[]>("search_cached_dialogs");
+    const messages = deferredInvoke<FoundMessage[]>("search_global");
+    const view = mountList({ showArchive: true, dialogs: [
+      makeDialog({ id: 1, title: "Needle active" }),
+      makeDialog({ id: 2, title: "Needle local", archived: true }),
+      makeDialog({ id: 3, title: "Other", archived: true }),
+    ] });
+    try {
+      search(view.target, "needle");
+      await vi.advanceTimersByTimeAsync(450);
+      cached.resolve([
+        makeDialog({ id: 1, title: "Needle stale", archived: true }),
+        makeDialog({ id: 4, title: "Needle cached", archived: true }),
+        makeDialog({ id: 5, title: "Needle cached active" }),
+      ]);
+      messages.resolve([1, 3, 4, 5, 6].map(peerId => ({
+        message: makeMessage(1, { peerId }), peer: makePeer({ title: "From " + peerId }),
+      })));
+      await settle();
+      const titles = [...view.target.querySelectorAll(".results .title")].map(el => el.textContent?.trim());
+      expect(titles).toEqual(["Needle local", "Needle cached", "From 3", "From 4"]);
+      expect(callsOf("search_people")).toHaveLength(0);
+      const media = deferredInvoke<FoundMessage[]>("search_global");
+      buttonNamed(view.target, "Фото").click();
+      await vi.advanceTimersByTimeAsync(450);
+      media.resolve([{ message: makeMessage(2, { peerId: 1 }), peer: makePeer() }]);
+      await settle();
+      expect(view.target.querySelector(".dialog.hit")).toBeNull();
+      expect(view.target.textContent).toContain("Ничего не найдено");
+    } finally { view.unmount(); }
+  });
+
+  it("masks blocked cached previews and filters blocked message hits as the account list changes", async () => {
+    vi.useFakeTimers();
+    const cached = deferredInvoke<Dialog[]>("search_cached_dialogs");
+    const messages = deferredInvoke<FoundMessage[]>("search_global");
+    const slot = "blocked-search";
+    const privacy = makeSettings({ hideBlockedMessages: true, hideBlockedReplies: true });
+    const view = mountList({ slot, privacy });
+    try {
+      search(view.target, "needle");
+      await vi.advanceTimersByTimeAsync(450);
+      cached.resolve([
+        makeDialog({ id: 42, title: "Needle Alice", lastText: "secret cache" }),
+        makeDialog({ id: -2, kind: "group", title: "Needle group", lastReplySenderId: 42, lastText: "secret reply" }),
+      ]);
+      messages.resolve([
+        { message: makeMessage(1, { text: "secret global" }), peer: makePeer() },
+        { message: makeMessage(2, { replyToId: 1, senderId: 99, text: "secret quote" }), peer: makePeer() },
+        { message: makeMessage(3, { outgoing: true, text: "my outgoing" }), peer: makePeer() },
+        { message: makeMessage(4, { peerId: -4, senderId: 99, text: "safe text" }), peer: makePeer() },
+      ]);
+      await settle();
+      expect(view.target.textContent).not.toContain("secret");
+      acceptBlockedPeers(slot, { peers: [42], revision: 1, ready: true });
+      await settle();
+      expect(view.target.textContent).not.toContain("secret");
+      expect(view.target.textContent).toContain("my outgoing");
+      expect(view.target.textContent).toContain("safe text");
+      expect(view.target.textContent).toContain("Сообщение скрыто");
+      acceptBlockedPeers(slot, { peers: [], revision: 2, ready: true });
+      await settle();
+      expect(view.target.textContent).toContain("secret global");
+      expect(view.target.textContent).toContain("secret cache");
+      expect(callsOf("search_global")).toHaveLength(1);
+    } finally { view.unmount(); }
+  });
+
+  it.each(["я", "🌙"])("explains a one-character miss for %s after cache lookup", async (letter) => {
+    vi.useFakeTimers();
+    const cached = deferredInvoke<Dialog[]>("search_cached_dialogs");
+    const view = mountList();
+    try {
+      search(view.target, letter);
+      await vi.advanceTimersByTimeAsync(450);
+      expect(callsOf("search_global")).toHaveLength(0);
+      expect(callsOf("search_people")).toHaveLength(0);
+      expect(view.target.textContent).not.toContain("ещё один символ");
+      cached.resolve([]);
+      await settle();
+      expect(view.target.querySelector(".results [role=status]")?.textContent).toContain("ещё один символ");
+    } finally { view.unmount(); }
+  });
+
+  it("matches folded local titles and keeps Saved Messages in the people filter", () => {
+    const view = mountList({ dialogs: [
+      makeDialog({ title: "Алёна    Чайкина" }), makeDialog({ id: 9, kind: "saved" }),
+    ] });
+    try {
+      search(view.target, "алена ч");
+      expect(view.target.querySelector('[data-dialog-id="7"]')).not.toBeNull();
+      search(view.target, "избр");
+      buttonNamed(view.target, "Люди").click();
+      flushSync();
+      expect(view.target.querySelector('[data-dialog-id="9"]')).not.toBeNull();
+    } finally { view.unmount(); }
+  });
+
+  it("resets scrolled results when changing query or filter", () => {
+    const view = mountList({ dialogs: Array.from({ length: 75 }, (_, i) =>
+      makeDialog({ id: i + 1, title: "Needle " + i, kind: "channel" })) });
+    search(view.target, "nee");
+    const results = () => view.target.querySelector<HTMLElement>(".results")!;
+    results().scrollTop = 640;
+    search(view.target, "needle");
+    expect(results().scrollTop).toBe(0);
+    results().scrollTop = 640;
+    buttonNamed(view.target, "Каналы").click();
+    flushSync();
+    expect(results().scrollTop).toBe(0);
+    view.unmount();
+  });
+
+  it("keeps searching until the cached chats arrive", async () => {
+    vi.useFakeTimers();
+    const cached = deferredInvoke<Dialog[]>("search_cached_dialogs");
+    const people = deferredInvoke<Dialog[]>("search_people");
+    const messages = deferredInvoke<FoundMessage[]>("search_global");
+    const view = mountList();
+    search(view.target, "needle");
+    await vi.advanceTimersByTimeAsync(450);
+    people.resolve([]);
+    messages.resolve([]);
+    await settle();
+    expect(view.target.textContent).not.toContain("Ничего не найдено");
+    cached.resolve([makeDialog({ title: "Needle cached" })]);
+    await settle();
+    expect(view.target.textContent).toContain("Needle cached");
+    view.unmount();
+  });
+
+  it("waits for people before declaring the search empty", async () => {
+    vi.useFakeTimers();
+    const people = deferredInvoke<Dialog[]>("search_people");
+    const messages = deferredInvoke<FoundMessage[]>("search_global");
+    const view = mountList();
+    search(view.target, "needle");
+    await vi.advanceTimersByTimeAsync(450);
+    messages.resolve([]);
+    await settle();
+    expect(view.target.textContent).not.toContain("Ничего не найдено");
+    people.resolve([makeDialog({ title: "Needle user" })]);
+    await settle();
+    expect(view.target.textContent).toContain("Needle user");
+    view.unmount();
+  });
+
+  it("filters local, cached and remote chats, reuses name results and skips them for media", async () => {
+    vi.useFakeTimers();
+    const cached = deferredInvoke<Dialog[]>("search_cached_dialogs");
+    const people = deferredInvoke<Dialog[]>("search_people");
+    const messages = deferredInvoke<FoundMessage[]>("search_global");
+    const view = mountList({ dialogs: [
+      makeDialog({ id: 1, title: "Needle local" }),
+      makeDialog({ id: 2, title: "Needle channel", kind: "channel" }),
+    ] });
+    search(view.target, "needle");
+    await vi.advanceTimersByTimeAsync(450);
+    cached.resolve([makeDialog({ id: 3, title: "Needle cached", kind: "group" })]);
+    people.resolve([
+      makeDialog({ id: 2, title: "Needle duplicate", kind: "channel" }),
+      makeDialog({ id: 4, title: "Needle remote", kind: "channel" }),
+      makeDialog({ id: 5, title: "Needle user" }),
+    ]);
+    messages.resolve([]);
+    await settle();
+    expect(view.target.textContent).toContain("Needle cached");
+    buttonNamed(view.target, "Каналы").click();
+    await settle();
+    const titles = () => [...view.target.querySelectorAll(".results .title")].map(el => el.textContent?.trim());
+    expect(titles()).toEqual(["Needle channel", "Needle remote"]);
+    const media = deferredInvoke<FoundMessage[]>("search_global");
+    buttonNamed(view.target, "Фото").click();
+    await vi.advanceTimersByTimeAsync(450);
+    media.resolve([]);
+    await settle();
+    expect(titles()).toEqual([]);
+    expect(callsOf("search_people")).toHaveLength(1);
+    view.unmount();
+  });
+
   it("shows an error with Retry instead of the empty-result message", async () => {
     vi.useFakeTimers();
     const failed = deferredInvoke<FoundMessage[]>("search_global");
@@ -190,6 +517,10 @@ describe("DialogList global search states", () => {
     await settle();
 
     expect(view.target.textContent).toContain("needle in a message");
+    view.target.querySelector<HTMLButtonElement>(".dialog.hit")!.click();
+    expect(view.onopenmessage).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.objectContaining({ peerId: 7, id: 11 }),
+    }));
     expect(view.target.textContent).not.toContain("Поиск сообщений…");
     expect(view.target.textContent).not.toContain("Ничего не найдено");
     view.unmount();
@@ -219,6 +550,18 @@ describe("DialogList account folder preference", () => {
 
     expect(buttonNamed(view.target, "Folder 12").classList.contains("on")).toBe(true);
     expect(buttonNamed(view.target, "Folder 34").classList.contains("on")).toBe(false);
+    view.unmount();
+  });
+
+  it("respects the archive when a saved folder would exclude archived rows", () => {
+    localStorage.setItem("123:folder", "12");
+    const view = mountList({
+      slot: "123", showArchive: true,
+      folders: [{ ...makeFolder(12), excludeArchived: true }],
+      dialogs: [makeDialog({ id: 1, title: "Inbox" }), makeDialog({ id: 2, title: "Archived", archived: true })],
+    });
+    expect([...view.target.querySelectorAll(".dialog .title")].map((row) => row.textContent)).toEqual(["Archived"]);
+    expect(localStorage.getItem("123:folder")).toBe("12");
     view.unmount();
   });
 
@@ -368,6 +711,72 @@ describe("DialogList tab strip overflow", () => {
       right: target.querySelector<HTMLElement>('button[aria-label="Прокрутить вправо"]'),
     };
   }
+
+  it.each(["top", "side"] as const)("navigates %s folders with one tab stop", (position) => {
+    settings.folderPosition = position;
+    const view = mountList({ folders: [makeFolder(12), makeFolder(34)] });
+    const all = tabNamed(view.target, "Все чаты");
+    const last = tabNamed(view.target, "Folder 34");
+    all.focus();
+    const press = (key: string) => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      flushSync();
+    };
+    press(position === "side" ? "ArrowLeft" : "ArrowUp");
+    expect(document.activeElement).toBe(all);
+    press(position === "side" ? "ArrowUp" : "ArrowLeft");
+    expect(document.activeElement).toBe(last);
+    expect(last.getAttribute("aria-selected")).toBe("true");
+    expect([...view.target.querySelectorAll('.tab[tabindex="0"]')]).toEqual([last]);
+    press("Home");
+    expect(document.activeElement).toBe(all);
+    press("End");
+    expect(document.activeElement).toBe(last);
+    view.unmount();
+  });
+
+  it("retains the selected tab and switches keyboard axes when moving the strip", () => {
+    const view = mountList({ folders: [makeFolder(12), makeFolder(34)] });
+    try {
+      tabNamed(view.target, "Folder 12").click();
+      for (const position of ["side", "top"] as const) {
+        settings.folderPosition = position;
+        flushSync();
+        const strip = view.target.querySelector<HTMLElement>(".folders")!;
+        expect(strip.getAttribute("aria-orientation")).toBe(position === "side" ? "vertical" : "horizontal");
+        expect(strip.querySelector(".folder-pill")!.classList.contains("side")).toBe(position === "side");
+        const tab = tabNamed(view.target, position === "side" ? "Folder 12" : "Folder 34");
+        expect(strip.querySelector('.tab[aria-selected="true"]')).toBe(tab);
+        pressKey(tab, position === "side" ? "ArrowDown" : "ArrowLeft");
+        expect(document.activeElement).toBe(tabNamed(view.target, position === "side" ? "Folder 34" : "Folder 12"));
+      }
+    } finally { view.unmount(); }
+  });
+
+  it("moves focus and selection together in the search filters", () => {
+    const view = mountList();
+    search(view.target, "test");
+    const tabs = view.target.querySelectorAll<HTMLButtonElement>(".search-filter-tab");
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flushSync();
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[0].tabIndex).toBe(-1);
+    view.unmount();
+  });
+
+  it("keeps the folder strip where the user left it when a message arrives", () => {
+    const view = mountList({ folders: [makeFolder(12), makeFolder(34)] });
+    const geometry = stubStripGeometry(view);
+    geometry.set({ scrollLeft: 210, clientWidth: 200, scrollWidth: 500 });
+    const all = tabNamed(view.target, "Все чаты");
+    Object.defineProperty(all, "offsetWidth", { configurable: true, value: 72 });
+    view.rows.current = [makeDialog({ id: 1, unread: 1 })];
+    flushSync();
+    expect(geometry.strip.scrollLeft).toBe(210);
+    view.unmount();
+  });
 
   it("a small list shows neither arrow", () => {
     const view = mountList({ folders: [makeFolder(12)] });
@@ -542,6 +951,7 @@ describe("DialogList tab strip overflow", () => {
     // A folder created while the list is open swaps the folders prop; nothing
     // scrolls, and the new tab is invisible to the attach-phase observer —
     // the arrows must still catch up.
+    localStorage.setItem("123:folder", "12");
     const { render } = await import("@testing-library/svelte");
     const rendered = render(DialogList, {
       props: {
@@ -586,10 +996,14 @@ describe("DialogList tab strip overflow", () => {
     // its width. No scroll event is dispatched: the folder-change effect must
     // re-read the geometry once the new tab is in the DOM.
     geometry.scrollWidth = 500;
+    localStorage.setItem(folderOrderKey("123"), "[34,12]");
     await rendered.rerender({ folders: [makeFolder(12), makeFolder(34)] });
     await settle();
 
+    expect(tabNamed(view.target, "Folder 12").getAttribute("aria-selected")).toBe("true");
     expect(navButtons(view.target).right).not.toBeNull();
+    expect([...strip.querySelectorAll<HTMLElement>(".tab[data-folder-id]")].map((tab) => tab.dataset.folderId)).toEqual(["0", "34", "12"]);
+    localStorage.removeItem(folderOrderKey("123"));
     view.unmount();
   });
 });
@@ -936,7 +1350,7 @@ describe("DialogList press-and-hold drag-to-reorder", () => {
     unmount(component);
   });
 
-  it("cancels active drag on Escape without saving to localStorage", async () => {
+  it.each(["Escape", "blur"])("cancels active drag on %s without saving to localStorage", async (reason) => {
     vi.useFakeTimers();
     const dialogs = [
       makeDialog({ id: 101, title: "Alpha" }),
@@ -972,7 +1386,7 @@ describe("DialogList press-and-hold drag-to-reorder", () => {
     );
     flushSync();
 
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    window.dispatchEvent(reason === "blur" ? new Event("blur") : new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     flushSync();
 
     expect(view.target.querySelector(".drag-ghost")).toBeNull();
@@ -1178,6 +1592,44 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     view.unmount();
   });
 
+  it("reuses story expiry and folder rules while live rows and archive flags change", () => {
+    const expires = vi.fn(() => 1_700_000_100);
+    const included = vi.fn(() => [7]);
+    const peer = makeDialog({ id: 7, archived: false, unread: 1, photoId: "fresh" });
+    const stories: PeerStoryGroup[] = [{
+      peerId: 7, title: "Peer", username: null, archived: false, maxReadId: 0, unreadCount: 0, photoId: "old",
+      items: [{ id: 1, peerId: 7, date: 1_699_999_900, get expireDate() { return expires(); },
+        caption: "", kind: "photo", duration: 0, pinned: false, closeFriends: false, noforwards: false,
+        out: false, viewsCount: null }],
+    }];
+    const resolve = prepareStories(stories, 1_700_000_000);
+    const live = resolve([peer]);
+    expect(live[0].photoId).toBe("fresh");
+    expect(resolve([{ ...peer, unread: 2 }])).toBe(live);
+    expect(resolve([])[0].photoId).toBe("old");
+    expect(prepareStories(stories, 1_700_000_100)([peer])).toEqual([]);
+    const view = mountList({
+      dialogs: [peer],
+      folders: [{ ...makeFolder(1), get include() { return included(); } }],
+      stories,
+      onopenstory: vi.fn(),
+    });
+    expect(view.target.querySelector(".story-pill.unread")).not.toBeNull();
+    expect(expires).toHaveBeenCalled();
+    expect(included).toHaveBeenCalled();
+    expires.mockClear();
+    included.mockClear();
+    view.rows.current = [{ ...peer, lastText: "New message" }];
+    flushSync();
+    view.rows.current = [{ ...peer, archived: true, unread: 0 }];
+    flushSync();
+    expect(view.target.querySelector(".story-pill")).toBeNull();
+    expect(view.target.querySelector(".archive-row.has-unread-stories")).not.toBeNull();
+    expect(expires).not.toHaveBeenCalled();
+    expect(included).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
   it("hides archived stories from main strip, renders real Avatar in story rings, and outlines Archive only for unmuted archived stories", () => {
     const nowSec = 10_000;
     const dialogs: Dialog[] = [
@@ -1233,7 +1685,7 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     expect(mainPills[0].querySelector(".story-ring .avatar")).not.toBeNull();
 
     // Archive chip must be outlined because ArchivedUnmuted has active unmuted story.
-    const archiveBtn = view.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    const archiveBtn = view.target.querySelector<HTMLButtonElement>(".archive-row");
     expect(archiveBtn).not.toBeNull();
     expect(archiveBtn!.classList.contains("has-stories")).toBe(true);
     expect(archiveBtn!.classList.contains("has-unread-stories")).toBe(true);
@@ -1251,7 +1703,7 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
       stories: [mkStory(101, "MainUser", 0, "p101"), mkStory(103, "ArchivedMuted", 1, "p103")],
       onopenstory,
     });
-    const mutedArchiveBtn = mutedOnlyView.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    const mutedArchiveBtn = mutedOnlyView.target.querySelector<HTMLButtonElement>(".archive-row");
     expect(mutedArchiveBtn).not.toBeNull();
     expect(mutedArchiveBtn!.classList.contains("has-stories")).toBe(false);
     mutedOnlyView.unmount();
@@ -1330,7 +1782,7 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     expect(view.target.querySelectorAll(".stories-strip .story-pill").length).toBe(0);
     // Archive chip still appears (because archiveHasAnyStories is true even when archivedCount === 0),
     // and must NOT acquire .has-stories because authoritative remote metadata says muted: true.
-    const archiveBtn = view.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    const archiveBtn = view.target.querySelector<HTMLButtonElement>(".archive-row");
     expect(archiveBtn).not.toBeNull();
     expect(archiveBtn!.classList.contains("has-stories")).toBe(false);
     view.unmount();
@@ -1355,7 +1807,7 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
         },
       ],
     });
-    const unmutedArchiveBtn = unmutedView.target.querySelector<HTMLButtonElement>(".quick-chips .archive");
+    const unmutedArchiveBtn = unmutedView.target.querySelector<HTMLButtonElement>(".archive-row");
     expect(unmutedArchiveBtn).not.toBeNull();
     expect(unmutedArchiveBtn!.classList.contains("has-stories")).toBe(true);
     unmutedView.unmount();

@@ -5,13 +5,16 @@
   import type { IconPack } from "./iconPacks";
   import { iconTheme, type Theme } from "./theme";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
+  import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
   import {
     GREEK_GREETING,
     getCurrentLocalGreeting,
+    initSystemLocale,
     resolveGreetingForLocales,
     systemLocales,
     type Greeting,
   } from "./welcomeGreeting";
+  import { markWelcomeSeen, readAnimDurationScale, resolveWelcomeMode, type WelcomeRunMode } from "./welcome";
   import {
     ALPHA_LIGHT_PATH_D,
     ALPHA_PATH_D,
@@ -19,13 +22,9 @@
     centeredHeroBox,
     computeLensTransform,
     createWelcomePhysics,
-    markWelcomeSeen,
     measureLogoSlot,
-    readAnimDurationScale,
-    resolveWelcomeMode,
     stepWelcomePhysics,
     type RectBox,
-    type WelcomeRunMode,
   } from "./welcomeMotion";
 
   export type WelcomeFinishReason =
@@ -92,6 +91,7 @@
   let dewBotEl = $state<HTMLDivElement>();
   let wordmarkEl = $state<HTMLDivElement>();
   let controlsEl = $state<HTMLDivElement>();
+  let skipBtnEl = $state<HTMLButtonElement>();
 
   let runMode = $state<WelcomeRunMode>("full");
   let fadeLeaving = $state(false);
@@ -109,10 +109,35 @@
   let rafId = 0;
   let fadeTimer: ReturnType<typeof setTimeout> | null = null;
   let hiddenSlotEl: HTMLElement | null = null;
-  let mediaQuery: MediaQueryList | null = null;
-  let onMediaChange: ((e: MediaQueryListEvent) => void) | null = null;
-  let rootAttrObserver: MutationObserver | null = null;
+  let unsubscribeMotion: (() => void) | null = null;
   let unsubscribeLocales: (() => void) | null = null;
+  let inertedSiblings: HTMLElement[] = [];
+  let invokerEl: HTMLElement | null = null;
+  const PRIORITY_OVERLAY_SELECTOR =
+    ".lock-overlay, .security-curtain, .hidden-pin-backdrop, [role='alertdialog']";
+
+  function lockBlockingBackground() {
+    if (!rootEl?.parentElement) return;
+    for (const child of Array.from(rootEl.parentElement.children)) {
+      if (
+        child !== rootEl &&
+        child instanceof HTMLElement &&
+        !child.inert &&
+        !child.matches(PRIORITY_OVERLAY_SELECTOR) &&
+        !child.querySelector(PRIORITY_OVERLAY_SELECTOR)
+      ) {
+        child.inert = true;
+        inertedSiblings.push(child);
+      }
+    }
+  }
+
+  function releaseBlockingBackground() {
+    for (const el of inertedSiblings) {
+      el.inert = false;
+    }
+    inertedSiblings = [];
+  }
 
   function revealHiddenSlot() {
     if (hiddenSlotEl) {
@@ -125,6 +150,7 @@
     if (revealEmitted) return;
     revealEmitted = true;
     backdropInteractive = false;
+    releaseBlockingBackground();
     onreveal?.();
   }
 
@@ -132,6 +158,7 @@
     if (finished) return;
     finished = true;
     backdropInteractive = false;
+    releaseBlockingBackground();
     if (rafId && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
       rafId = 0;
@@ -140,25 +167,28 @@
       clearTimeout(fadeTimer);
       fadeTimer = null;
     }
-    if (rootAttrObserver) {
-      rootAttrObserver.disconnect();
-      rootAttrObserver = null;
-    }
-    if (mediaQuery && onMediaChange) {
-      try {
-        mediaQuery.removeEventListener("change", onMediaChange);
-      } catch {
-        // Ignore older MediaQueryList cleanup quirks.
-      }
-      mediaQuery = null;
-      onMediaChange = null;
-    }
+    unsubscribeMotion?.();
+    unsubscribeMotion = null;
     if (unsubscribeLocales) {
       unsubscribeLocales();
       unsubscribeLocales = null;
     }
     revealHiddenSlot();
     emitRevealOnce();
+    const restoreTarget = invokerEl;
+    invokerEl = null;
+    if (
+      reason !== "network" &&
+      reason !== "unmount" &&
+      restoreTarget?.isConnected &&
+      !restoreTarget.closest("[inert]") &&
+      !document.querySelector(PRIORITY_OVERLAY_SELECTOR)
+    ) {
+      const active = document.activeElement;
+      if (!active || active === document.body || rootEl?.contains(active)) {
+        restoreTarget.focus({ preventScroll: true });
+      }
+    }
     // Technical unmount does not prove the user actually saw or dismissed the intro.
     if (!replay && reason !== "unmount") markWelcomeSeen();
     onfinish(reason);
@@ -439,17 +469,20 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (finished) return;
-    if (overlayAboveDrawerOpen(rootEl)) return;
+    if (finished || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (overlayAboveDrawerOpen(backdropInteractive ? rootEl : undefined)) return;
+    const blockedBackgroundNav =
+      (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown" || /^[1-9]$/.test(event.key))) ||
+      (event.ctrlKey && !event.altKey && event.key === "Tab");
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      finish("skip");
+      if (!event.repeat) finish("skip");
     } else if (event.key === "Tab" && backdropInteractive && controlsEl) {
       trapFocusInContainer(event, controlsEl);
     } else if (
       backdropInteractive &&
-      !(event.target instanceof Node && controlsEl?.contains(event.target))
+      (blockedBackgroundNav || !(event.target instanceof Node && controlsEl?.contains(event.target)))
     ) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -481,32 +514,16 @@
       return;
     }
 
-    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-      try {
-        mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-        onMediaChange = (e: MediaQueryListEvent) => {
-          if (e.matches) finish("reduced-motion");
-        };
-        mediaQuery.addEventListener("change", onMediaChange);
-      } catch {
-        // Ignore matchMedia listener errors in older or synthetic environments.
+    unsubscribeMotion = subscribeMotionPolicy(() => {
+      if (finished) return;
+      const modeNow = resolveWelcomeMode();
+      if (modeNow === "skip" || (modeNow === "fade" && runMode === "full")) {
+        finish("reduced-motion");
       }
-    }
+    });
 
-    if (typeof MutationObserver !== "undefined") {
-      rootAttrObserver = new MutationObserver(() => {
-        if (finished) return;
-        const modeNow = resolveWelcomeMode();
-        if (modeNow === "skip" || (modeNow === "fade" && runMode === "full")) {
-          finish("reduced-motion");
-        }
-      });
-      rootAttrObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["data-reduced-motion", "data-bg-idle", "data-eco", "data-hq"],
-      });
-    }
-
+    // The first greeting is Greek. OS locale updates are accepted until the morph starts.
+    void initSystemLocale();
     unsubscribeLocales = systemLocales.subscribe((tags) => {
       if (localeFrozen || finished) return;
       const next = resolveGreetingForLocales(tags);
@@ -547,9 +564,20 @@
 
     let cancelled = false;
     const lockedScale = readAnimDurationScale();
+    invokerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (backdropInteractive) {
+      lockBlockingBackground();
+    }
 
     void tick().then(() => {
       if (cancelled || finished) return;
+      if (
+        backdropInteractive &&
+        !document.querySelector(PRIORITY_OVERLAY_SELECTOR) &&
+        !overlayAboveDrawerOpen(rootEl)
+      ) {
+        skipBtnEl?.focus({ preventScroll: true });
+      }
       const vw = window.innerWidth || 960;
       const vh = window.innerHeight || 680;
       const from = centeredHeroBox(vw, vh);
@@ -649,9 +677,13 @@
 
 <div
   class="welcome-root"
+  class:welcome-blocking={backdropInteractive}
   class:variant-light={frozenVariant === "light"}
   class:mode-fade={runMode === "fade"}
   class:fade-leaving={fadeLeaving}
+  role={backdropInteractive ? "dialog" : undefined}
+  aria-modal={backdropInteractive ? "true" : undefined}
+  aria-label={backdropInteractive ? "Приветствие project_alpha" : undefined}
   bind:this={rootEl}
   data-welcome-variant={frozenVariant}
   data-welcome-mode={runMode}
@@ -955,6 +987,7 @@
     <button
       type="button"
       class="welcome-pill skip-pill"
+      bind:this={skipBtnEl}
       onclick={() => finish("skip")}
       aria-label="Пропустить приветствие"
     >
@@ -1234,8 +1267,8 @@
       rgb(255 255 255 / 9%) 100%
     );
     border: 1px solid rgb(210 230 255 / 19%);
-    backdrop-filter: blur(18px) saturate(160%);
     -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(18px) saturate(160%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 34%),
       inset 0 -1px 0 rgb(138 192 255 / 16%),
@@ -1417,8 +1450,8 @@
     border-radius: 999px;
     opacity: 0;
     pointer-events: none;
-    backdrop-filter: blur(11px) saturate(205%) brightness(1.22);
     -webkit-backdrop-filter: blur(11px) saturate(205%) brightness(1.22);
+    backdrop-filter: blur(11px) saturate(205%) brightness(1.22);
     background: linear-gradient(
       90deg,
       transparent 0%,
@@ -1434,8 +1467,8 @@
   }
 
   :global(:root[data-theme="light"]) .welcome-lens-wave {
-    backdrop-filter: blur(6px) saturate(165%) brightness(1.06);
     -webkit-backdrop-filter: blur(6px) saturate(165%) brightness(1.06);
+    backdrop-filter: blur(6px) saturate(165%) brightness(1.06);
     background: linear-gradient(
       90deg,
       transparent 0%,

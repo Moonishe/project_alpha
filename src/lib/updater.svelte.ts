@@ -16,6 +16,7 @@ export interface UpdateRelease {
   displayVersion: string;
   sizeBytes: number | null;
   notes: readonly string[];
+  manualOnly?: boolean;
 }
 
 export type UpdateState =
@@ -29,6 +30,8 @@ export type UpdateState =
       attemptId: string;
       receivedBytes: number;
       totalBytes: number | null;
+      cancelPending?: boolean;
+      cancelError?: string | null;
     }
   | {
       kind: "verifying";
@@ -121,8 +124,7 @@ function parseNotes(raw: string | null | undefined): string[] {
   return raw
     .split(/\r?\n/)
     .map((line) => line.replace(/^[-*•]\s*/, "").trim())
-    .filter((line) => line.length > 0)
-    .slice(0, 8);
+    .filter((line) => line.length > 0);
 }
 
 export function formatBytesRu(bytes: number | null | undefined): string {
@@ -187,6 +189,10 @@ type BackendUpdaterSnapshot = {
   self_update_supported?: boolean;
 };
 
+function isBackendBusy({ phase }: BackendUpdaterSnapshot): boolean {
+  return phase === "checking" || phase === "downloading" || phase === "verifying" || phase === "installing";
+}
+
 class UpdaterController {
   state = $state<UpdateState>({ kind: "idle" });
   channel = $state<ReleaseChannel>(readInitialChannel());
@@ -196,12 +202,15 @@ class UpdaterController {
   selfUpdateSupported = $state(true);
   lastCheckOutcome = $state<"up_to_date" | null>(null);
   channelError = $state<string | null>(null);
-  cancelError = $state<string | null>(null);
+  get cancelError(): string | null {
+    return this.state.kind === "downloading" ? this.state.cancelError ?? null : null;
+  }
   skippedByChannel = $state<SkippedMap>(readSkippedMap());
   private switchingChannel = $state(false);
   private cancellingDownload = $state(false);
   private downloadInFlight = $state(false);
   private activeDownloadPromise: Promise<void> | null = null;
+  private autoInstallRequested = false;
 
   private attemptCounter = 0;
   private opGeneration = 0;
@@ -209,6 +218,9 @@ class UpdaterController {
   private consumedTokens = new Set<string>();
   private draftFlushers = new Set<() => Promise<void> | void>();
   private recordingIdleWaiters = new Set<() => void>();
+  private activeRecorders = new Set<symbol>();
+  private pendingVoiceTasks = 0;
+  private voiceFailures = 0;
 
   private nextAttemptId(): string {
     this.attemptCounter += 1;
@@ -276,14 +288,40 @@ class UpdaterController {
     };
   }
 
-  setVoiceRecordingActive(active: boolean): void {
-    this.recordingActive = active;
-    if (!active) {
-      for (const resolve of [...this.recordingIdleWaiters]) {
-        resolve();
-      }
-      this.recordingIdleWaiters.clear();
+  // Several chats can remain mounted at once. Only the owner can release its hold.
+  holdVoiceRecording(): () => void {
+    const owner = Symbol();
+    this.activeRecorders.add(owner);
+    this.syncVoiceActivity();
+    return () => {
+      if (this.activeRecorders.delete(owner)) this.syncVoiceActivity();
+    };
+  }
+
+  // The recorder closes before the outbox accepts the audio or dictation reaches
+  // the draft. Keep these operations alive independently of their chat's lifetime.
+  async withVoiceTask(task: () => Promise<boolean | void>): Promise<void> {
+    this.pendingVoiceTasks++;
+    this.syncVoiceActivity();
+    let succeeded = false;
+    try {
+      succeeded = (await task()) !== false;
+    } finally {
+      if (!succeeded) this.voiceFailures++;
+      this.pendingVoiceTasks--;
+      this.syncVoiceActivity();
     }
+  }
+
+  private syncVoiceActivity(): void {
+    const active = this.activeRecorders.size > 0 || this.pendingVoiceTasks > 0;
+    this.recordingActive = active;
+    if (!active) this.wakeRecordingWaiters();
+  }
+
+  private wakeRecordingWaiters(): void {
+    for (const resolve of this.recordingIdleWaiters) resolve();
+    this.recordingIdleWaiters.clear();
   }
 
   canStartVoiceRecording(): boolean {
@@ -323,6 +361,7 @@ class UpdaterController {
     myGen: number,
     requestedChannel: ReleaseChannel,
     initialSnap: BackendUpdaterSnapshot,
+    silent: boolean,
   ): Promise<boolean> {
     const attemptId = this.nextAttemptId();
     const toRelease = (s: BackendUpdaterSnapshot): UpdateRelease | null => {
@@ -333,6 +372,7 @@ class UpdaterController {
         displayVersion: formatDisplayVersion(s.version),
         sizeBytes: null,
         notes: parseNotes(s.notes),
+        manualOnly: !this.selfUpdateSupported,
       };
     };
 
@@ -352,7 +392,9 @@ class UpdaterController {
           continue;
         }
         consecutivePollErrors = 0;
-        if (current.active_channel !== requestedChannel) {
+        // Follow any active operation after a reload, but only offer a package
+        // from the selected channel when the operation is finished.
+        if (current.active_channel !== requestedChannel && !isBackendBusy(current)) {
           if (acquiredInstallBarriers && current.phase !== "installing") {
             installConfirmedEnded = true;
           }
@@ -361,12 +403,14 @@ class UpdaterController {
         const rel = toRelease(current);
         if (current.phase === "ready" && rel) {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
-          this.state = { kind: "ready_to_install", release: rel, attemptId };
+          this.state = { kind: this.selfUpdateSupported ? "ready_to_install" : "available", release: rel, attemptId };
           return true;
         }
         if (current.phase === "available" && rel) {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
-          this.state = { kind: "available", release: rel, attemptId };
+          this.state = silent && initialSnap.phase === "checking" && this.skippedByChannel[requestedChannel] === rel.version
+            ? { kind: "idle" }
+            : { kind: "available", release: rel, attemptId };
           return true;
         }
         if (current.phase === "installing") {
@@ -389,7 +433,11 @@ class UpdaterController {
               typeof current.total_bytes === "number" && Number.isFinite(current.total_bytes) && current.total_bytes > 0
                 ? current.total_bytes
                 : null;
-            this.state = { kind: "downloading", release: rel, attemptId, receivedBytes: received, totalBytes: total };
+            const previous = this.state.kind === "downloading" && this.state.release.id === rel.id ? this.state : null;
+            this.state = {
+              kind: "downloading", release: rel, attemptId, receivedBytes: received, totalBytes: total,
+              cancelPending: previous?.cancelPending, cancelError: previous?.cancelError,
+            };
           }
         } else if (current.phase === "verifying") {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
@@ -414,17 +462,21 @@ class UpdaterController {
     }
   }
 
-  async check(silent = false): Promise<void> {
-    if (
+  get canCheck(): boolean {
+    return !(
       this.isBusy ||
       this.state.kind === "ready_to_install" ||
       (this.state.kind === "error" &&
         this.state.release !== null &&
         this.state.retryable &&
         (this.state.stage === "prepare" || this.state.stage === "install"))
-    ) {
-      return;
-    }
+    );
+  }
+
+  async check(silent = false): Promise<void> {
+    if (!this.canCheck) return;
+    // A timed check would replace the pending download and the user's retry choice.
+    if (silent && this.state.kind === "error" && this.state.stage === "download" && this.state.retryable) return;
 
     if (!hasTauriRuntime()) {
       if (!silent) {
@@ -449,28 +501,24 @@ class UpdaterController {
       }
       // Recover an already downloaded & verified package or active backend operation
       // (e.g. after tray window recreation) instead of clobbering it with a redundant check.
-      if (snap && snap.active_channel === requestedChannel) {
-        if (snap.phase === "ready" && snap.update_id && snap.version) {
+      if (snap) {
+        if (snap.active_channel === requestedChannel && snap.phase === "ready" && snap.update_id && snap.version) {
           this.state = {
-            kind: "ready_to_install",
+            kind: this.selfUpdateSupported ? "ready_to_install" : "available",
             release: {
               id: snap.update_id,
               version: snap.version,
               displayVersion: formatDisplayVersion(snap.version),
               sizeBytes: null,
               notes: parseNotes(snap.notes),
+              manualOnly: !this.selfUpdateSupported,
             },
             attemptId: this.nextAttemptId(),
           };
           return;
         }
-        if (
-          snap.phase === "checking" ||
-          snap.phase === "downloading" ||
-          snap.phase === "verifying" ||
-          snap.phase === "installing"
-        ) {
-          const recovered = await this.recoverInFlightFromBackend(myGen, requestedChannel, snap);
+        if (isBackendBusy(snap)) {
+          const recovered = await this.recoverInFlightFromBackend(myGen, requestedChannel, snap, silent);
           if (recovered || myGen !== this.opGeneration || this.channel !== requestedChannel) {
             return;
           }
@@ -493,13 +541,14 @@ class UpdaterController {
       }
       if (reply.status === "ready") {
         this.state = {
-          kind: "ready_to_install",
+          kind: this.selfUpdateSupported ? "ready_to_install" : "available",
           release: {
             id: reply.id,
             version: reply.version,
             displayVersion: formatDisplayVersion(reply.version),
             sizeBytes: null,
             notes: parseNotes(reply.notes),
+            manualOnly: !this.selfUpdateSupported,
           },
           attemptId: this.nextAttemptId(),
         };
@@ -518,6 +567,7 @@ class UpdaterController {
           displayVersion: formatDisplayVersion(reply.version),
           sizeBytes: reply.size_bytes ?? null,
           notes: parseNotes(reply.notes),
+          manualOnly: !this.selfUpdateSupported,
         },
       };
     } catch (err) {
@@ -541,10 +591,10 @@ class UpdaterController {
     if (this.isBusy) return;
     const st = this.state;
     const release =
-      st.kind === "available" || (st.kind === "error" && st.release)
+      st.kind === "available" || (st.kind === "error" && st.stage === "download" && st.retryable)
         ? st.release
         : null;
-    if (!release) return;
+    if (!release || !this.selfUpdateSupported || release.manualOnly) return;
     if (this.skippedByChannel[this.channel] === release.version) {
       const next = { ...this.skippedByChannel };
       delete next[this.channel];
@@ -556,7 +606,6 @@ class UpdaterController {
     const attemptId = this.nextAttemptId();
     let settled = false;
     this.cancellingDownload = false;
-    this.cancelError = null;
     this.downloadInFlight = true;
     this.state = {
       kind: "downloading",
@@ -566,20 +615,24 @@ class UpdaterController {
       totalBytes: release.sizeBytes,
     };
 
-    let shouldAutoInstall = false;
+    this.autoInstallRequested = autoInstall;
 
     const runDownload = async () => {
       try {
         const channel = new Channel<BackendUpdateEvent>();
         channel.onmessage = (event) => {
-          if (settled || this.cancellingDownload || myGen !== this.opGeneration || event.id !== release.id) return;
+          if (settled || myGen !== this.opGeneration || event.id !== release.id) return;
+          const current = this.state;
+          if (current.kind !== "downloading") return;
           if (event.type === "downloading") {
-            const fallbackSize = this.currentRelease()?.sizeBytes ?? release.sizeBytes;
-            const total = event.total && event.total > 0 ? event.total : fallbackSize;
+            if (!Number.isFinite(event.downloaded) || event.downloaded < current.receivedBytes) return;
+            const total = event.total && Number.isFinite(event.total) && event.total > 0 ? event.total : current.totalBytes;
             this.state = {
               kind: "downloading",
               release: total !== release.sizeBytes ? { ...release, sizeBytes: total } : release,
               attemptId,
+              cancelPending: current.cancelPending,
+              cancelError: current.cancelError,
               receivedBytes: event.downloaded,
               totalBytes: total,
             };
@@ -601,7 +654,6 @@ class UpdaterController {
         });
         settled = true;
         if (myGen !== this.opGeneration) return;
-        const wasCancelling = this.cancellingDownload;
 
         const verifiedRelease = this.currentRelease() ?? release;
         this.state = {
@@ -609,8 +661,6 @@ class UpdaterController {
           release: verifiedRelease,
           attemptId,
         };
-
-        shouldAutoInstall = autoInstall && !wasCancelling && this.selfUpdateSupported;
       } catch (err) {
         settled = true;
         if (myGen !== this.opGeneration) return;
@@ -644,44 +694,43 @@ class UpdaterController {
     this.activeDownloadPromise = promise;
     await promise;
     const afterKind = (this.state as UpdateState).kind;
-    if (shouldAutoInstall && myGen === this.opGeneration && afterKind === "ready_to_install") {
+    if (
+      this.autoInstallRequested &&
+      this.selfUpdateSupported &&
+      myGen === this.opGeneration &&
+      afterKind === "ready_to_install"
+    ) {
       await this.installNow();
     }
   }
 
   /** Cancels an active download cleanly and waits for the backend download command to settle. */
   async cancelDownload(): Promise<void> {
-    if (this.state.kind !== "downloading" || this.cancellingDownload) return;
+    if (this.state.kind !== "downloading" || this.state.cancelPending || this.cancellingDownload) return;
     const release = this.state.release;
     const attemptId = this.state.attemptId;
     const myGen = this.opGeneration;
     const pendingDownload = this.activeDownloadPromise;
+    // A failed cancel IPC may leave the download running, but must never trigger a restart.
+    this.autoInstallRequested = false;
     this.cancellingDownload = true;
-    this.cancelError = null;
+    this.state.cancelPending = true;
+    this.state.cancelError = null;
     try {
       if (hasTauriRuntime()) {
         await invoke("updater_cancel_download");
-        if (pendingDownload) {
-          await pendingDownload;
-        } else if (this.opGeneration === myGen && (this.state as UpdateState).kind === "downloading") {
-          this.state = { kind: "available", release, attemptId };
-        }
+        // For restored downloads the recovery loop owns the transition. A cancel
+        // acknowledgement only signals intent; verification may have won the race.
+        if (pendingDownload) await pendingDownload;
       } else if (this.opGeneration === myGen && (this.state as UpdateState).kind === "downloading") {
         this.state = { kind: "available", release, attemptId };
       }
     } catch (err) {
       // Do NOT overwrite active downloading or already-ready state if the backend download is still running
       // or finished cleanly; surface the cancellation failure separately.
-      this.cancelError = describeUpdaterError(err);
-      if (!pendingDownload && !this.activeDownloadPromise && this.opGeneration === myGen && (this.state as UpdateState).kind === "downloading") {
-        this.state = {
-          kind: "error",
-          release,
-          attemptId,
-          stage: "download",
-          message: this.cancelError,
-          retryable: true,
-        };
+      if (this.opGeneration === myGen && this.state.kind === "downloading" && this.state.release.id === release.id) {
+        this.state.cancelPending = false;
+        this.state.cancelError = describeUpdaterError(err);
       }
     } finally {
       this.cancellingDownload = false;
@@ -709,6 +758,19 @@ class UpdaterController {
     }
     this.skippedByChannel = {};
     writeSkippedMap({});
+  }
+
+  postponeInstall(): void {
+    const st = this.state;
+    if (st.kind !== "waiting_recording") return;
+    // Settle the current wait immediately, even if dictation is still running.
+    // A subsequent install gets a fresh generation and its own wait.
+    this.opGeneration++;
+    this.autoInstallRequested = false;
+    this.activeInstallPromise = null;
+    this.recordingBlockedForInstall = false;
+    this.state = { kind: "ready_to_install", release: st.release, attemptId: st.attemptId };
+    this.wakeRecordingWaiters();
   }
 
   async installNow(): Promise<void> {
@@ -750,8 +812,14 @@ class UpdaterController {
             release,
             attemptId,
           };
-          await this.waitForRecordingIdle();
-          if (myGen !== this.opGeneration) return;
+          const failures = this.voiceFailures;
+          while (this.recordingActive) {
+            await this.waitForRecordingIdle();
+            if (myGen !== this.opGeneration) return;
+          }
+          if (failures !== this.voiceFailures) {
+            throw new Error("Не удалось обработать запись. Проверьте голосовое сообщение или черновик и повторите установку.");
+          }
         }
 
         // Pause editing BEFORE the unconditional final durable draft flush so no
@@ -796,7 +864,7 @@ class UpdaterController {
           retryable: code !== "unsupported",
         };
       } finally {
-        if (!installSucceeded) {
+        if (!installSucceeded && myGen === this.opGeneration) {
           this.editingPausedForInstall = false;
           this.recordingBlockedForInstall = false;
         }
@@ -820,7 +888,7 @@ class UpdaterController {
     } else if (st.stage === "prepare" || st.stage === "install") {
       await this.installNow();
     } else {
-      await this.startDownload(true);
+      await this.startDownload(this.autoInstallRequested);
     }
   }
 

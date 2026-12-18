@@ -15,9 +15,9 @@
   let hiddenPinCardEl = $state<HTMLDivElement>();
   let hiddenPinRestoreFocusEl: HTMLElement | null = null;
   function onHiddenPinWindowKey(event: KeyboardEvent) {
-    if (!hiddenUnlockOpen || overlayAboveDrawerOpen(hiddenPinCardEl)) return;
+    if (!hiddenUnlockOpen || event.defaultPrevented || event.isComposing || overlayAboveDrawerOpen(hiddenPinCardEl)) return;
     if (document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.repeat) {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
@@ -143,15 +143,15 @@
       .catch(() => {});
   });
 
-  function openNetworkSetup() {
+  async function openNetworkSetup() {
+    if (suspended || NetworkSetupModalLazy.loading) return;
+    const gen = uiGen;
     netChanged = false;
-    void NetworkSetupModalLazy.load()
-      .then(() => {
-        if (alive) netModalOpen = true;
-      })
-      .catch(() => {
-        if (alive) error = "Не удалось открыть настройки сети";
-      });
+    const modal = await NetworkSetupModalLazy.load();
+    if (!alive || suspended || gen !== uiGen || hiddenUnlockOpen || confirmKeys) return;
+    netModalOpen = Boolean(modal);
+    if (!modal) error = "Не удалось открыть настройки сети";
+    else if (error === "Не удалось открыть настройки сети") error = "";
   }
 
   function closeNetworkSetup() {
@@ -225,6 +225,9 @@
   let qrRefreshing = $state(false);
   let qrPulse = $state(false);
   let qrHint = $state("");
+  let codeHelpOpen = $state(false);
+  let codeResending = $state(false);
+  let codeResendNotice = $state("");
   let pulseTimer: ReturnType<typeof setTimeout> | null = null;
   let hintTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -262,9 +265,18 @@
     onstate(next);
   }
 
+  let resyncAfterCancel = false;
   $effect(() => {
     if (suspended) {
       uiGen += 1;
+      resyncAfterCancel ||= busy;
+      return;
+    }
+    // A failed cancel can resume this screen before or after a submitted
+    // command settles. Its old reply was invalidated, so read the actual stage.
+    if (resyncAfterCancel && !busy) {
+      resyncAfterCancel = false;
+      void run(api.getState);
     }
   });
 
@@ -297,6 +309,7 @@
     } catch (err) {
       if (!alive || suspended || gen !== uiGen || rGen !== reqGen) return;
       password = "";
+      showPassword = false;
       error = describeError(err);
       const failure = errorCode(err);
       keysRejected = failure === "API_ID_INVALID" || failure === "API_ID_PUBLISHED_FLOOD";
@@ -315,20 +328,38 @@
     }
   }
 
+  async function resendCode() {
+    if (busy || suspended || login.stage !== "needCode") return;
+    const targetPhone = login.phone;
+    codeResending = true;
+    codeResendNotice = "";
+    const request = reqGen + 1;
+    try {
+      await run(() => api.requestCode(targetPhone));
+      if (alive && !suspended && request === reqGen && login.stage === "needCode" && !error) {
+        codeResendNotice = `Запросили повторную отправку кода на ${targetPhone}. Проверьте чат «Telegram» на других устройствах и SMS.`;
+      }
+    } finally {
+      if (request === reqGen) codeResending = false;
+    }
+  }
+
   async function refreshQr() {
-    if (busy) return;
+    if (busy || suspended || login.stage !== "needQr") return;
     qrRefreshing = true;
     qrHint = "";
     if (hintTimer) {
       clearTimeout(hintTimer);
       hintTimer = null;
     }
-    const prevToken = login.stage === "needQr" ? login.token : "";
+    const prevToken = login.token;
+    const refresh = run(api.qrRefresh);
+    const request = reqGen;
     try {
-      await run(api.qrRefresh);
+      await refresh;
     } finally {
-      qrRefreshing = false;
-      if (alive && login.stage === "needQr" && !error) {
+      if (request === reqGen) qrRefreshing = false;
+      if (alive && !suspended && request === reqGen && login.stage === "needQr" && !error) {
         if (pulseTimer) clearTimeout(pulseTimer);
         qrPulse = true;
         pulseTimer = setTimeout(() => {
@@ -429,12 +460,20 @@
     }
     if (stage === lastStage) return;
     lastStage = stage;
+    // A parent-driven navigation can bypass applyState(). Drop the previous
+    // form's response and release the new form even if the old IPC is stalled.
+    uiGen += 1;
+    reqGen += 1;
+    busy = false;
     error = "";
     pollError = "";
     keysRejected = false;
     qrRefreshing = false;
     qrPulse = false;
     qrHint = "";
+    codeHelpOpen = false;
+    codeResending = false;
+    codeResendNotice = "";
     clearFeedbackTimers();
     code = "";
     password = "";
@@ -468,24 +507,24 @@
       if (qrCheckBusy || busy || hiddenUnlockOpen || suspended) return;
       qrCheckBusy = true;
       const checkGen = uiGen;
+      const request = reqGen;
+      const current = () => live && !suspended && !hiddenUnlockOpen && !busy && checkGen === uiGen && request === reqGen;
       api
         .checkQr()
         .then(
           (next) => {
             // A late answer after leaving the QR screen (cancel/phone switch)
             // or after a newer command committed must not drag the UI back.
-            if (!live || suspended || hiddenUnlockOpen || checkGen !== uiGen) return;
+            if (!current()) return;
             failures = 0;
             // The connection is back: the poll hint expires on its own.
             pollError = "";
-            // The command's answer is authoritative; just drop this poll.
-            if (busy || suspended || hiddenUnlockOpen || checkGen !== uiGen) return;
             // An unchanged QR must keep its original countdown baseline.
             if (next.stage === "needQr" && next.token === token && next.expires === expires) return;
             applyState(next);
           },
           () => {
-            if (!live) return;
+            if (!current()) return;
             failures += 1;
             // A dead connection otherwise freezes the countdown at 0 s with
             // no hint why the QR stops following the clock.
@@ -524,8 +563,15 @@
     };
   });
 
+  const canSubmit = $derived(!busy && !suspended && (
+    (login.stage === "needPhone" && phone.trim().length >= 5) ||
+    (login.stage === "needCode" && code.trim().length > 0) ||
+    (login.stage === "needPassword" && password.length > 0)
+  ));
+
   function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (!canSubmit) return;
     if (login.stage === "needPhone") run(() => api.requestCode(phone));
     else if (login.stage === "needCode") run(() => api.submitCode(code));
     else run(() => api.submitPassword(password));
@@ -642,6 +688,7 @@
               class="action-btn qr-refresh-btn"
               type="button"
               disabled={busy || suspended}
+              aria-busy={qrRefreshing}
               onclick={refreshQr}
               use:squish={{ scale: 0.97 }}
             >
@@ -659,6 +706,7 @@
               <span>Номер телефона в международном формате</span>
               <input
                 bind:value={phone}
+                readonly={busy || suspended}
                 use:focus
                 type="tel"
                 autocomplete="off"
@@ -674,12 +722,19 @@
               <input
                 class="otp-input"
                 bind:value={code}
+                oninput={() => {
+                  if (codeResendNotice) codeResendNotice = "";
+                }}
+                readonly={busy || suspended}
                 use:focus
                 inputmode="numeric"
                 autocomplete="one-time-code"
                 placeholder="12345"
               />
             </label>
+            {#if codeResendNotice}
+              <p class="code-resend-notice" role="status">{codeResendNotice}</p>
+            {/if}
           {:else}
             <p class="stage-note">На аккаунте включена двухэтапная проверка.</p>
             <label class="field">
@@ -687,6 +742,7 @@
               <div class="pw-wrap">
                 <input
                   bind:value={password}
+                  readonly={busy || suspended}
                   use:focus
                   type={showPassword ? "text" : "password"}
                   autocomplete="off"
@@ -694,6 +750,7 @@
                 <button
                   type="button"
                   class="pw-toggle"
+                  disabled={busy || suspended}
                   aria-label={showPassword ? "Скрыть пароль" : "Показать пароль"}
                   aria-pressed={showPassword}
                   use:squish={{ scale: 0.88 }}
@@ -709,15 +766,50 @@
             class="primary-btn"
             type="submit"
             aria-busy={busy}
-            disabled={busy || suspended ||
-              (login.stage === "needPhone" && phone.trim().length < 5) ||
-              (login.stage === "needCode" && code.trim().length === 0) ||
-              (login.stage === "needPassword" && password.length === 0)}
+            disabled={!canSubmit}
             use:squish={{ scale: 0.97 }}
           >
             {busy ? "Подождите…" : login.stage === "needPhone" ? "Получить код" : "Войти"}
           </button>
         </form>
+
+        {#if login.stage === "needCode"}
+          <div class="code-recovery-group">
+            <button
+              class="action-btn"
+              type="button"
+              disabled={busy || suspended}
+              aria-busy={codeResending}
+              onclick={() => void resendCode()}
+              use:squish={{ scale: 0.97 }}
+            >
+              <Icon name={codeResending ? "loading-ring" : "refresh"} size={14} />
+              <span>{codeResending ? "Отправляем код…" : "Отправить код повторно"}</span>
+            </button>
+            <button
+              class="code-help-toggle"
+              type="button"
+              aria-expanded={codeHelpOpen}
+              aria-controls="login-code-help"
+              onclick={() => (codeHelpOpen = !codeHelpOpen)}
+            >
+              <span>Не пришёл код?</span>
+              <Icon name={codeHelpOpen ? "chevron-up" : "chevron-down"} size={14} />
+            </button>
+            {#if codeHelpOpen}
+              <div id="login-code-help" class="code-help-panel">
+                <p>
+                  Сначала Telegram отправляет код в служебный чат «Telegram» на уже авторизованном устройстве. Если код не пришёл в течение минуты:
+                </p>
+                <ul>
+                  <li>Нажмите «Отправить код повторно» выше — новый запрос уйдёт на <strong>{login.phone}</strong> (с учётом лимита ожидания Telegram).</li>
+                  <li>Проверьте номер телефона или нажмите «Другой номер», чтобы ввести его заново.</li>
+                  <li>При проблемах с доставкой проверьте «Настройку сети и прокси» внизу окна.</li>
+                </ul>
+              </div>
+            {/if}
+          </div>
+        {/if}
 
         {#if login.stage === "needCode" || login.stage === "needPassword"}
           <button
@@ -783,6 +875,7 @@
         class="footer-link footer-link-icon"
         type="button"
         disabled={busy || suspended}
+        aria-busy={NetworkSetupModalLazy.loading}
         onclick={openNetworkSetup}
         use:squish={{ scale: 0.97 }}
       >
@@ -833,12 +926,14 @@
     >
       <form style="display:contents" onsubmit={submitHiddenPin}>
         <h3 id="login-hidden-pin-title">Скрытые аккаунты</h3>
-        <p class="dim">Введите Rust PIN для раскрытия скрытых слотов (или Panic PIN).</p>
+        <p class="dim">Введите PIN-код, чтобы увидеть скрытые аккаунты.</p>
         <input
           class="os-input"
           type="password"
           aria-label="Rust PIN-код"
           bind:value={hiddenPinDraft}
+          readonly={hiddenPinBusy}
+          autocomplete="off"
           placeholder="PIN-код"
           use:focus
         />
@@ -889,7 +984,8 @@
   .mode-switch.segmented {
     position: relative;
     display: inline-grid;
-    grid-template-columns: 1fr 1fr;
+    max-width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     padding: 3px;
     gap: 4px;
     border-radius: 11px;
@@ -924,7 +1020,9 @@
     color: var(--text-dim);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
-    white-space: nowrap;
+    white-space: normal;
+    min-width: 0;
+    overflow-wrap: anywhere;
     transition: color 150ms ease;
   }
 
@@ -1143,6 +1241,10 @@
     line-height: 1.45;
   }
 
+  :global(:root[data-icon-pack="hellas"]) .step-num {
+    color: var(--accent);
+  }
+
   .step-num {
     flex: none;
     font-variant-numeric: tabular-nums;
@@ -1261,6 +1363,7 @@
   }
 
   .pw-wrap {
+    --eye-size: clamp(30px, calc(26px * var(--text-scale, 1)), 46px);
     position: relative;
     display: flex;
     align-items: center;
@@ -1268,14 +1371,14 @@
   }
 
   .pw-wrap input {
-    padding-right: 40px;
+    padding-right: calc(12px + var(--eye-size));
   }
 
   .pw-toggle {
     position: absolute;
     right: 6px;
-    width: 28px;
-    height: 28px;
+    width: var(--eye-size);
+    height: var(--eye-size);
     padding: 0;
     display: inline-flex;
     align-items: center;
@@ -1287,6 +1390,11 @@
     transition:
       color 150ms ease,
       background-color 150ms ease;
+  }
+
+  .pw-toggle :global(.pw-eye) {
+    width: 60%;
+    height: 60%;
   }
 
   .pw-toggle:hover:not(:disabled) {
@@ -1305,6 +1413,73 @@
   }
 
   .stage-note strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .code-resend-notice {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--radius-control, 10px);
+    border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
+    background: color-mix(in srgb, var(--ok) 11%, transparent);
+    color: var(--ok);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
+  }
+
+  .code-recovery-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .code-help-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 8px;
+    border: 0;
+    border-radius: var(--radius-control, 10px);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .code-help-toggle:hover {
+    color: var(--text);
+  }
+
+  .code-help-panel {
+    padding: 10px 12px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge);
+    background: color-mix(in srgb, var(--bg-input) 84%, transparent);
+    color: var(--text-dim);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.45;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .code-help-panel p {
+    margin: 0;
+  }
+
+  .code-help-panel ul {
+    margin: 0;
+    padding-inline-start: 1.25em;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .code-help-panel strong {
     color: var(--text);
     font-weight: 600;
   }
@@ -1360,6 +1535,12 @@
     animation: stage-in calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
+  :is(.alert-banner, .action-btn, .footer-link) :global(.ox-icon) {
+    flex: none;
+    width: clamp(16px, 1.2em, 27px);
+    height: clamp(16px, 1.2em, 27px);
+  }
+
   .alert-banner :global(.ox-icon) {
     margin-top: 0.12em;
   }
@@ -1379,7 +1560,12 @@
   }
 
   .footer-link {
-    padding: 6px 12px;
+    min-width: 0;
+    max-width: 100%;
+    justify-content: flex-start;
+    text-align: left;
+    overflow-wrap: anywhere;
+    padding: 6px 8px;
     border: 1px solid transparent;
     border-radius: 12px;
     background: transparent;
@@ -1538,10 +1724,15 @@
   }
 
   .login-footer-links {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 8px;
+    display: grid;
+    width: 100%;
+    min-width: 0;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(168px * var(--text-scale, 1))), 1fr));
+    gap: 4px 8px;
+  }
+
+  .login-footer-links:has(> :nth-child(4)) {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(198px * var(--text-scale, 1))), 1fr));
   }
 
   .hidden-pin-backdrop {
@@ -1553,25 +1744,29 @@
     align-items: center;
     justify-content: center;
     background: var(--scrim, rgb(5 10 18 / 55%));
-    backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
   }
 
   :global(:root[data-eco="true"]) .hidden-pin-backdrop,
   :global(:root[data-hq="false"]) .hidden-pin-backdrop {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   @media (prefers-reduced-transparency: reduce) {
     .hidden-pin-backdrop {
-      backdrop-filter: none;
       -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
   }
 
   .hidden-pin-card {
-    width: min(340px, 90vw);
+    width: min(380px, calc(100vw - 32px));
+    max-height: calc(100% - 32px);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
     padding: 18px;
     border: 1px solid var(--contour-edge, rgb(255 255 255 / 14%));
     border-radius: 16px;
@@ -1594,10 +1789,22 @@
     color: var(--danger);
   }
 
+  .hidden-pin-card :is(input, button) {
+    min-width: 0;
+    max-width: 100%;
+    flex-shrink: 0;
+  }
+
   .hidden-pin-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  .hidden-pin-actions button {
+    flex: 1 0 max-content;
+    white-space: normal;
   }
 
   /* Coordinated login entrance after the welcome Liquid Glass icon docks into Card. */

@@ -7,7 +7,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync } from "svelte";
-import type { PeerInfo } from "../../lib/ipc";
+import { activateAccount, type PeerInfo } from "../../lib/ipc";
 import { settle } from "../../lib/test-setup/chat";
 import { stubCommand } from "../../lib/test-setup/tauri";
 import VoiceRecorder from "../../lib/VoiceRecorder.svelte";
@@ -58,6 +58,33 @@ afterEach(() => {
 });
 
 describe("InfoPanel Escape above a live voice recorder", () => {
+  it("keeps the profile photo open while a confirmation above it owns Escape", async () => {
+    activateAccount("111");
+    stubCommand("peer_info", { ...makePeerInfo(7), photoId: "777" });
+    stubCommand("avatar", "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=");
+    const view = render(InfoPanel, {
+      props: { peerId: 7, slot: "111", onclose: vi.fn(), onmuted: vi.fn() },
+    });
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Открыть фотографию профиля" }));
+    await settle();
+    expect(view.container.querySelector(".viewer")).not.toBeNull();
+    const modal = document.createElement("div");
+    modal.className = "confirm";
+    modal.style.zIndex = "99999";
+    document.body.append(modal);
+    try {
+      await fireEvent.keyDown(document.body, { key: "Escape" });
+      await settle();
+      expect(view.container.querySelector(".viewer")).not.toBeNull();
+    } finally {
+      modal.remove();
+    }
+    await fireEvent.keyDown(document.body, { key: "Escape" });
+    await settle();
+    expect(view.container.querySelector(".viewer")).toBeNull();
+  });
+
   it("closes the overlay panel and leaves the recording running", async () => {
     // The recorder is mounted first, as in Main (Chat owns it, the panel is
     // rendered above): its Escape listener sits on the window bubble phase.

@@ -45,6 +45,103 @@ afterEach(() => {
 });
 
 describe("SendFiles image compression controls", () => {
+  it("does not send or offer the old files if the selection changes mid-encode", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const spy = vi.spyOn(jpegQuality, "reencodeImageFile").mockImplementation(async (file) => {
+      await gate;
+      return { file, fallback: false, width: 10, height: 10, originalBytes: file.size, compressedBytes: file.size };
+    });
+    try {
+      const { view, onsend } = mountSendFiles();
+      await settle();
+      await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".actions button.primary")!);
+      await settle();
+      expect(spy).toHaveBeenCalled();
+      await view.rerender({ files: [new File(["two"], "replacement.txt")] });
+      await settle();
+      release();
+      await settle();
+      await settle();
+      expect(onsend).not.toHaveBeenCalled();
+      expect(view.container.querySelector(".warn-send-original")).toBeNull();
+      expect(view.container.textContent).toContain("Список файлов изменился");
+      await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".actions button.primary")!);
+      expect(onsend.mock.calls[0][0].map((file) => file.name)).toEqual(["replacement.txt"]);
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps an in-progress submission stable while still allowing cancellation", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const spy = vi.spyOn(jpegQuality, "reencodeImageFile").mockImplementation(async (file) => {
+      await gate;
+      return { file, fallback: false, width: 10, height: 10, originalBytes: file.size, compressedBytes: file.size };
+    });
+    try {
+      const { view, onsend } = mountSendFiles([makePngFile(), new File(["b"], "b.txt")]);
+      await settle();
+      await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".actions button.primary")!);
+      await settle();
+      for (const selector of [".add", ".remove", ".seg-btn", ".quality-slider", ".metadata-strip-row input",
+        '[aria-label="Переместить вправо"]']) {
+        expect(view.container.querySelector<HTMLButtonElement>(selector)?.disabled).toBe(true);
+      }
+      expect(view.container.querySelector("textarea")?.readOnly).toBe(true);
+      expect((view.getByRole("button", { name: "Отмена" }) as HTMLButtonElement).disabled).toBe(false);
+      view.unmount();
+      release();
+      await settle();
+      expect(onsend).not.toHaveBeenCalled();
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+  });
+
+  it("does not intercept Enter from a foreign editor above the caption", async () => {
+    const { onsend } = mountSendFiles([new File(["one"], "file.txt")]);
+    const other = document.createElement("textarea");
+    document.body.append(other);
+    try {
+      await fireEvent.keyDown(other, { key: "Enter" });
+      await settle();
+      expect(onsend).not.toHaveBeenCalled();
+    } finally {
+      other.remove();
+    }
+  });
+
+  it("sends the entire batch as originals if only one image fails compression", async () => {
+    const first = makePngFile();
+    const second = new File(["b"], "other.png", { type: "image/png" });
+    const jpeg = new File(["compressed"], "photo.jpg", { type: "image/jpeg" });
+    const spy = vi.spyOn(jpegQuality, "reencodeImageFile").mockImplementation(async (file) => ({
+      file: file === first ? jpeg : file,
+      fallback: file === second,
+      width: 10, height: 10, originalBytes: file.size, compressedBytes: jpeg.size,
+    }));
+    try {
+      const { view, onsend } = mountSendFiles([first, second]);
+      await settle();
+      await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".actions button.primary")!);
+      await settle();
+      expect(onsend).not.toHaveBeenCalled();
+      await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".warn-send-original")!);
+      await settle();
+      expect(onsend).toHaveBeenCalledOnce();
+      const [sent, , asPhoto] = onsend.mock.calls[0];
+      expect(asPhoto).toBe(false);
+      expect(sent[0]).toBe(first);
+      expect(sent[1]).toBe(second);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("renders compression mode toggle, JPEG quality preset chips (60/80/90/100%), and remember checkbox", async () => {
     mountSendFiles();
     await settle();
@@ -219,6 +316,25 @@ describe("SendFiles image compression controls", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("keeps the order when duplicate File references are removed and appended", async () => {
+    const a = new File(["a"], "A.txt");
+    const b = new File(["b"], "B.txt");
+    const c = new File(["c"], "C.txt");
+    const { view, onsend } = mountSendFiles([a, b, a]);
+    await settle();
+    const right = () => view.getAllByRole("button", { name: "Переместить вправо" });
+    await fireEvent.click(right()[0]); // B, A1, A2
+    await view.rerender({ files: [a, b, a, c] });
+    await settle();
+    const names = () => Array.from(view.container.querySelectorAll(".item .name"), el => el.textContent);
+    expect(names()).toEqual(["B.txt", "A.txt", "A.txt", "C.txt"]);
+    await view.rerender({ files: [a, b, c] });
+    await settle();
+    expect(names()).toEqual(["B.txt", "A.txt", "C.txt"]);
+    await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".actions button.primary")!);
+    expect(onsend.mock.calls[0][0]).toEqual([b, a, c]);
   });
 
   it("reorders multiple files with ←/→ and passes original index on remove", async () => {
@@ -590,6 +706,45 @@ describe("SendFiles image compression controls", () => {
     }
   });
 
+  it.each([
+    { sizes: [8, 8, 8], missing: [] },
+    { sizes: [10, 10, 10], missing: [0] },
+    { sizes: [10, 25, 10], missing: [1] },
+  ])("caps active JPEGs at 24 MiB and reuses measured sizes after reordering $sizes MiB", async ({ sizes, missing }) => {
+    vi.useFakeTimers();
+    const files = sizes.map((_, i) => new File(["png"], `${i}.png`, { type: "image/png" }));
+    const spy = vi.spyOn(jpegQuality, "reencodeImageFile").mockImplementation(async (file) => {
+      const index = files.indexOf(file);
+      return {
+        file: new File(["jpeg"], `${index}.jpg`, { type: "image/jpeg" }),
+        originalBytes: file.size,
+        compressedBytes: sizes[index] * 1024 * 1024,
+        width: 100,
+        height: 100,
+      };
+    });
+    try {
+      const { view, onsend } = mountSendFiles(files);
+      await vi.advanceTimersByTimeAsync(130);
+      await settle();
+      expect(spy).toHaveBeenCalledTimes(3);
+      const total = sizes.reduce((sum, n) => sum + n, 0);
+      expect(view.container.querySelector(".compression-badge")?.textContent).toContain(`${total}.0 МБ`);
+
+      await fireEvent.click(view.getAllByRole("button", { name: "Переместить вправо" })[0]);
+      await vi.advanceTimersByTimeAsync(130);
+      await settle();
+      expect(spy).toHaveBeenCalledTimes(3);
+      await fireEvent.click(view.container.querySelector<HTMLButtonElement>(".actions button.primary")!);
+      await settle();
+      expect(spy.mock.calls.slice(3).map(([file]) => files.indexOf(file))).toEqual(missing);
+      expect(onsend.mock.calls[0][0].map((file) => file.name)).toEqual(["1.jpg", "0.jpg", "2.jpg"]);
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("evicts oldest non-current cached variants beyond 24 MiB while preserving active variants", async () => {
     vi.useFakeTimers();
     const calls: Array<{ name: string; quality: number }> = [];
@@ -632,8 +787,7 @@ describe("SendFiles image compression controls", () => {
       await settle();
       expect(calls).toHaveLength(4);
 
-      // Switch to quality=80 and verify quality=60 was evicted when total exceeded 24 MiB,
-      // then switch back to quality=60 -> must re-encode at least the evicted variant.
+      // Switching again leaves just the current output files and the older sizes.
       const chip80 = [...document.querySelectorAll<HTMLButtonElement>(".quality-chips button.chip")].find(
         (c) => c.textContent?.trim() === "80%",
       )!;
@@ -650,11 +804,18 @@ describe("SendFiles image compression controls", () => {
       expect(calls).toHaveLength(beforeSubmitCalls);
       expect(onsend).toHaveBeenCalledTimes(1);
 
-      // Switching back to quality=60 must re-encode because those non-current variants were evicted.
+      // An old size is enough for the estimate. Only a real submission needs the files.
       await fireEvent.click(chip60);
       await vi.advanceTimersByTimeAsync(130);
       await settle();
-      expect(calls.length).toBeGreaterThan(beforeSubmitCalls);
+      expect(calls).toHaveLength(beforeSubmitCalls);
+      await fireEvent.click(sendBtn);
+      await settle();
+      expect(calls.slice(beforeSubmitCalls)).toEqual([
+        { name: "one.png", quality: 60 },
+        { name: "two.png", quality: 60 },
+      ]);
+      expect(onsend).toHaveBeenCalledTimes(2);
     } finally {
       reencodeSpy.mockRestore();
       vi.useRealTimers();

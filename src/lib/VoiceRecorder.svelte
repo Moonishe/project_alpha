@@ -3,6 +3,8 @@
   import { api, formatDuration } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
   import Icon from "./Icon.svelte";
+  import { mediaKeyBlocked } from "./mediaOverlay";
+  import { rangeFill } from "./rangeFill";
 
   /**
    * The voice-note panel that replaces the chat footer while recording.
@@ -46,7 +48,9 @@
   let seconds = $state(0);
   /** 0..1, the current loudness, for the pulsing icon. */
   let level = $state(0);
-  let bars = $state<number[]>(RESTING_BARS);
+  // The meter has a fixed number of bars. Update their heights in place so
+  // unchanged bars keep their styles without reconciling a new array.
+  const bars = $state(RESTING_BARS.slice());
   let error = $state("");
 
   let recorder: MediaRecorder | null = null;
@@ -59,38 +63,112 @@
   let frame = 0;
   let timer = 0;
   const chunks: Blob[] = [];
+  let reviewBlob: Blob | null = null;
+  let reviewUrl = $state<string | null>(null);
+  let reviewAudio = $state<HTMLAudioElement>();
+  let reviewPlaying = $state(false);
+  let reviewPosition = $state(0);
+  let reviewDuration = $state(0);
+  let reviewError = $state("");
+  const effectiveReviewDuration = $derived(reviewDuration > 0 ? reviewDuration : seconds);
+
+  function releaseReviewAudio() {
+    if (reviewAudio) {
+      try { reviewAudio.pause(); } catch { /* ignore */ }
+      reviewAudio.removeAttribute("src");
+      try { reviewAudio.load(); } catch { /* ignore */ }
+    }
+    if (reviewUrl?.startsWith("blob:")) {
+      URL.revokeObjectURL(reviewUrl);
+    }
+    reviewUrl = null;
+    reviewBlob = null;
+    reviewPlaying = false;
+    reviewPosition = 0;
+    reviewDuration = 0;
+    reviewError = "";
+  }
+
+  function toggleReviewPlayback() {
+    if (!reviewAudio || !reviewUrl) return;
+    reviewError = "";
+    if (reviewAudio.paused) {
+      void reviewAudio.play().catch(() => {
+        reviewPlaying = false;
+        reviewError = "Не удалось прослушать запись";
+      });
+    } else {
+      reviewAudio.pause();
+    }
+  }
+
+  function seekReview(nextSec: number) {
+    if (!Number.isFinite(nextSec)) return;
+    const clamped = Math.max(0, nextSec);
+    reviewPosition = clamped;
+    if (reviewAudio) {
+      reviewAudio.currentTime = clamped;
+    }
+  }
 
   function stopPulse() {
     cancelAnimationFrame(frame);
     // AnalyserNode keeps the input alive; drop it so the mic light goes out.
-    analyser?.disconnect();
-    audio?.close().catch(() => {});
+    try { analyser?.disconnect(); } catch { /* The graph may already be detached. */ }
+    try { void audio?.close().catch(() => {}); } catch { /* Device was lost. */ }
     analyser = null;
     audio = null;
     level = 0;
-    bars = RESTING_BARS;
+    for (let i = 0; i < WAVE_BARS; i++) bars[i] = RESTING_BARS[i];
   }
 
   function releaseStream() {
-    stream?.getTracks().forEach((track) => track.stop());
+    const tracks = stream?.getTracks() ?? [];
     stream = null;
+    for (const track of tracks) {
+      track.onended = null;
+      try { track.stop(); } catch { /* Continue releasing other tracks. */ }
+    }
   }
 
   /** Releases the microphone and timers. Does NOT mark the panel disposed:
    * the 10-minute auto-stop lands here too, and its ready-to-send state must
    * keep working. Only unmount (or a fatal start error) sets `disposed`. */
   function teardown() {
+    clearInterval(timer);
     stopPulse();
     if (recorder) {
       // Detach even when a stop is already in flight: its queued onstop must
       // not reach a cancelled/unmounted panel (a send after unmount).
       recorder.onstop = null;
       recorder.ondataavailable = null;
-      if (recorder.state !== "inactive") recorder.stop();
+      recorder.onerror = null;
+      try {
+        if (recorder.state !== "inactive") recorder.stop();
+      } catch { /* Even a failed encoder must release the microphone below. */ }
     }
     recorder = null;
     releaseStream();
-    clearInterval(timer);
+  }
+
+  function cancel() {
+    disposed = true;
+    pending = null;
+    teardown();
+    releaseReviewAudio();
+    chunks.length = 0;
+    oncancel();
+  }
+
+  function recordingFailed() {
+    pending = null;
+    sent = false;
+    recording = false;
+    error = "Запись голосового прервана.";
+    disposed = true;
+    teardown();
+    releaseReviewAudio();
+    chunks.length = 0;
   }
 
   /** Stops the recording, leaving the ready-to-send state behind. */
@@ -108,9 +186,7 @@
     try {
       recorder.stop();
     } catch {
-      recording = false;
-      pending = null;
-      teardown();
+      recordingFailed();
     }
   }
 
@@ -122,7 +198,9 @@
       pending = "send";
       stop();
     } else {
-      onsend(new Blob(chunks, { type }));
+      const blob = reviewBlob ?? new Blob(chunks, { type });
+      releaseReviewAudio();
+      onsend(blob);
     }
   }
 
@@ -134,7 +212,9 @@
       pending = "dictate";
       stop();
     } else {
-      ondictate(new Blob(chunks, { type }));
+      const blob = reviewBlob ?? new Blob(chunks, { type });
+      releaseReviewAudio();
+      ondictate(blob);
     }
   }
 
@@ -193,19 +273,27 @@
       recorder.onstop = () => {
         recording = false;
         teardown();
+        if (disposed) return;
+        if (chunks.length === 0) {
+          pending = null;
+          error = "Запись пуста. Попробуйте ещё раз.";
+          return;
+        }
         if (pending === "send") onsend(new Blob(chunks, { type }));
         else if (pending === "dictate" && ondictate) ondictate(new Blob(chunks, { type }));
+        else {
+          releaseReviewAudio();
+          reviewBlob = new Blob(chunks, { type });
+          reviewDuration = seconds;
+          reviewPosition = 0;
+          if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+            reviewUrl = URL.createObjectURL(reviewBlob);
+          }
+        }
       };
       // An encoder failure mid-recording is fatal: surface it like a start
       // error instead of pulsing forever against a dead recorder.
-      recorder.onerror = () => {
-        pending = null;
-        sent = false;
-        recording = false;
-        error = "Запись голосового прервана.";
-        disposed = true;
-        teardown();
-      };
+      recorder.onerror = recordingFailed;
       recorder.start(1000);
       ready = true;
 
@@ -239,6 +327,10 @@
             typeof node.getByteFrequencyData === "function"
               ? new Uint8Array(node.frequencyBinCount)
               : null;
+          const samples = freq ?? data;
+          const usable = freq ? Math.max(WAVE_BARS, Math.floor(freq.length * 0.25)) : data.length;
+          const step = Math.max(1, Math.floor(usable / WAVE_BARS));
+          const divisor = freq ? 200 : 60;
           let lastPulseMs = 0;
           const pulse = () => {
             const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -255,37 +347,19 @@
               sum += centered * centered;
             }
             level = Math.min(1, Math.sqrt(sum / data.length) / 64);
-            if (freq) {
-              node.getByteFrequencyData(freq);
-              const usable = Math.max(WAVE_BARS, Math.floor(freq.length * 0.25));
-              const step = Math.max(1, Math.floor(usable / WAVE_BARS));
-              const next = new Array<number>(WAVE_BARS);
-              for (let i = 0; i < WAVE_BARS; i++) {
-                let peak = 0;
-                const start = i * step;
-                const end = Math.min(freq.length, start + step);
-                for (let j = start; j < end; j++) {
-                  if (freq[j] > peak) peak = freq[j];
-                }
-                const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
-                next[i] = Math.max(floor, Math.min(1, peak / 200));
+            if (freq) node.getByteFrequencyData(freq);
+            for (let i = 0; i < WAVE_BARS; i++) {
+              let peak = 0;
+              const start = i * step;
+              const end = Math.min(samples.length, start + step);
+              for (let j = start; j < end; j++) {
+                const amp = freq ? samples[j] : Math.abs(samples[j] - 128);
+                if (amp > peak) peak = amp;
               }
-              bars = next;
-            } else {
-              const step = Math.max(1, Math.floor(data.length / WAVE_BARS));
-              const next = new Array<number>(WAVE_BARS);
-              for (let i = 0; i < WAVE_BARS; i++) {
-                let peak = 0;
-                const start = i * step;
-                const end = Math.min(data.length, start + step);
-                for (let j = start; j < end; j++) {
-                  const amp = Math.abs(data[j] - 128);
-                  if (amp > peak) peak = amp;
-                }
-                const floor = 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55));
-                next[i] = Math.max(floor, Math.min(1, peak / 60));
-              }
-              bars = next;
+              // The decorative floor never exceeds 0.36.
+              const height = Math.min(1, peak / divisor);
+              bars[i] = height >= 0.36 ? height :
+                Math.max(height, 0.24 + 0.12 * Math.abs(Math.sin(nowMs * 0.005 + i * 0.55)));
             }
             frame = requestAnimationFrame(pulse);
           };
@@ -295,9 +369,9 @@
         stopPulse();
       }
 
-      const began = Date.now();
+      const began = performance.now();
       timer = window.setInterval(() => {
-        seconds = Math.floor((Date.now() - began) / 1000);
+        seconds = Math.floor((performance.now() - began) / 1000);
         if (seconds >= MAX_SECONDS) stop();
       }, 250);
     } catch {
@@ -309,10 +383,9 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.stopPropagation();
-      oncancel();
-    }
+    if (event.key !== "Escape" || mediaKeyBlocked(event)) return;
+    event.stopImmediatePropagation();
+    cancel();
   }
 
   onMount(() => {
@@ -321,6 +394,7 @@
       disposed = true;
       pending = null;
       teardown();
+      releaseReviewAudio();
     };
   });
 </script>
@@ -336,7 +410,7 @@
   {#if error}
     <p class="error" role="alert">{error}</p>
     <span class="spacer"></span>
-    <button class="ghost recorder-action" use:squish={{ scale: 0.94 }} onclick={oncancel}><Icon name="close" size={15} tone="solid" />Закрыть</button>
+    <button class="ghost recorder-action" use:squish={{ scale: 0.94 }} onclick={cancel}><Icon name="close" size={15} tone="solid" />Закрыть</button>
   {:else}
     <span
       class="mic"
@@ -348,19 +422,95 @@
     >
       <Icon name="mic" size={18} tone="solid" animate={false} />
     </span>
-    <span class="time">{formatDuration(seconds)}</span>
+    <span class="time">{formatDuration(micState === "ready" && (reviewPlaying || reviewPosition > 0) ? reviewPosition : seconds)}</span>
     {#if micState === "recording"}
       <span class="dot" aria-hidden="true"></span>
     {/if}
-    <div class="wave" aria-hidden="true">
-      {#each bars as bar, i (i)}
-        <span class="wave-bar" style:transform="scaleY({bar.toFixed(3)})"></span>
-      {/each}
-    </div>
+    {#if micState === "ready"}
+      <div class="review-player">
+        <button
+          type="button"
+          class="ghost recorder-action review-toggle"
+          use:squish={{ scale: 0.94 }}
+          aria-label={reviewPlaying ? "Пауза" : "Прослушать запись"}
+          title={reviewPlaying ? "Пауза" : "Прослушать запись"}
+          disabled={!reviewUrl}
+          onclick={toggleReviewPlayback}
+        >
+          <Icon name={reviewPlaying ? "pause" : "play"} size={15} tone="solid" filled />
+        </button>
+        <input
+          type="range"
+          class="os-range review-range"
+          min="0"
+          max={Math.max(0.1, effectiveReviewDuration)}
+          step="0.05"
+          value={reviewPosition}
+          disabled={!reviewUrl}
+          aria-label="Перемотка записи"
+          aria-valuetext={`${formatDuration(reviewPosition)} из ${formatDuration(effectiveReviewDuration)}`}
+          use:rangeFill={[reviewPosition, Math.max(0.1, effectiveReviewDuration)]}
+          oninput={(e) => seekReview(e.currentTarget.valueAsNumber)}
+        />
+        {#if reviewError}
+          <span class="review-error" role="status">{reviewError}</span>
+        {/if}
+        {#if reviewUrl}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <audio
+            class="review-audio"
+            bind:this={reviewAudio}
+            src={reviewUrl}
+            preload="metadata"
+            onloadedmetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) reviewDuration = d;
+            }}
+            ontimeupdate={(e) => {
+              reviewPosition = e.currentTarget.currentTime;
+            }}
+            onplay={() => {
+              reviewPlaying = true;
+              reviewError = "";
+            }}
+            onpause={() => {
+              reviewPlaying = false;
+            }}
+            onended={() => {
+              reviewPlaying = false;
+              reviewPosition = 0;
+              if (reviewAudio) reviewAudio.currentTime = 0;
+            }}
+            onerror={() => {
+              reviewPlaying = false;
+              reviewError = "Не удалось прослушать запись";
+            }}
+          ></audio>
+        {/if}
+      </div>
+    {:else}
+      <div class="wave" aria-hidden="true">
+        {#each RESTING_BARS as _, i (i)}
+          <span class="wave-bar" style:transform="scaleY({bars[i].toFixed(3)})"></span>
+        {/each}
+      </div>
+    {/if}
     <span class="recorder-actions">
-      <button class="ghost recorder-action" use:squish={{ scale: 0.94 }} onclick={oncancel}><Icon name="close" size={15} tone="solid" />Отмена</button>
+      <button type="button" class="ghost recorder-action" use:squish={{ scale: 0.94 }} onclick={cancel}><Icon name="close" size={15} tone="solid" />Отмена</button>
+      {#if micState === "recording"}
+        <button
+          type="button"
+          class="ghost recorder-action"
+          use:squish={{ scale: 0.94 }}
+          disabled={sent || !ready}
+          aria-label="Остановить запись"
+          title="Остановить запись и прослушать"
+          onclick={stop}
+        ><span class="stop-glyph" aria-hidden="true"></span>Стоп</button>
+      {/if}
       {#if ondictate}
         <button
+          type="button"
           class="ghost recorder-action"
           use:squish={{ scale: 0.94 }}
           disabled={sent || (recording && !ready)}
@@ -369,6 +519,7 @@
         ><Icon name="transcript" size={15} tone="solid" />Текст</button>
       {/if}
       <button
+        type="button"
         class="primary recorder-action"
         use:squish={{ scale: 0.94 }}
         disabled={sent || (recording && !ready)}
@@ -512,6 +663,55 @@
     background: color-mix(in srgb, var(--accent) 82%, var(--text));
     transform-origin: center;
     transition: transform 70ms linear;
+  }
+
+  .review-player {
+    flex: 1 1 120px;
+    min-width: 96px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .review-toggle {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 50%;
+  }
+
+  .review-range {
+    flex: 1;
+    min-width: 48px;
+    --range-thumb: 14px;
+    height: 26px;
+  }
+
+  .review-range::-webkit-slider-runnable-track {
+    height: 4px;
+  }
+
+  .review-range::-webkit-slider-thumb {
+    height: 14px;
+    margin-top: -5px;
+  }
+
+  .review-audio {
+    display: none;
+  }
+
+  .review-error {
+    color: var(--danger);
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    white-space: nowrap;
+  }
+
+  .stop-glyph {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    background: var(--danger);
+    flex: none;
   }
 
   .spacer {

@@ -1,8 +1,8 @@
 <script lang="ts">
-  import Icon from "./Icon.svelte";
+  import { tick } from "svelte";
+  import CodeBlock from "./CodeBlock.svelte";
   import type { Entity } from "./ipc";
   import type { LinkOpenRequest } from "./linkGuard";
-  import { tokenizeCodeBlock } from "./codeHighlight";
   import { extractCurrencyMatches } from "./currencyLens";
   import { openCurrencyPopover } from "./currencyPopoverState.svelte";
   import { autoLinkEntities, allowedLinkHref, groupCurrencyRuns, groupPieces, type Piece } from "./richText";
@@ -10,6 +10,8 @@
   import { settings } from "./settings.svelte";
   import { sanitizeTextWithEntities } from "./textSanitize";
   import Avatar from "./Avatar.svelte";
+  import SpoilerOverlay from "./SpoilerOverlay.svelte";
+  import { extractMath } from "./mathMarkup";
 
   export type MentionAvatarInfo = {
     peerId: number;
@@ -47,6 +49,7 @@
   } = $props();
 
   let revealed = $state<Set<number>>(new Set());
+  let rootEl = $state<HTMLSpanElement>();
 
   $effect(() => {
     void text;
@@ -62,8 +65,17 @@
       : { text, entities };
     const cleanText = clean.text;
     const spans: Entity[] = clean.entities.length > 0 ? clean.entities : autoLinkEntities(cleanText);
+    // Currency detection also accepts trailing "$"; reserve complete formulas
+    // before it can split $x^2$ into text plus a "2$" currency button.
+    let mathOffset = 0;
+    const mathRanges = settings.renderLatex ? extractMath(cleanText).flatMap((segment) => {
+      const start = mathOffset;
+      mathOffset += segment.text.length;
+      return segment.mathml ? [{ start, end: mathOffset }] : [];
+    }) : [];
     const rawMatches = settings.currencyLensEnabled ? extractCurrencyMatches(cleanText) : [];
     const currencyMatches = rawMatches.filter((m) => {
+      if (mathRanges.some((range) => range.start < m.end && range.end > m.start)) return false;
       for (const span of spans) {
         const spanStart = clampTo(span.offset, cleanText.length);
         const spanEnd = clampTo(span.offset + span.length, cleanText.length);
@@ -132,6 +144,7 @@
             break;
           default:
             piece.styles.add(span.kind);
+            if (span.kind === "pre") piece.language = span.target;
             if (oncopyurl && (span.kind === "code" || span.kind === "pre")) {
               const url = whole.trim();
               if (/^https?:\/\/[^\s]+$/i.test(url) && URL.canParse(url)) piece.copyUrl = url;
@@ -211,9 +224,18 @@
     return "#";
   }
 
-  function reveal(piece: Piece) {
+  function reveal(piece: Piece, restoreFocus = false) {
     if (piece.spoiler < 0 || revealed.has(piece.spoiler)) return;
-    revealed = new Set([...revealed, piece.spoiler]);
+    const spoilerId = piece.spoiler;
+    revealed = new Set([...revealed, spoilerId]);
+    if (restoreFocus && (piece.link || piece.copyUrl || piece.styles.has("pre"))) {
+      void tick().then(() => {
+        const target = rootEl?.querySelector<HTMLElement>(
+          `a[data-spoiler-id="${spoilerId}"], button[data-spoiler-id="${spoilerId}"]`,
+        );
+        target?.focus({ preventScroll: true });
+      });
+    }
   }
 
   function classes(piece: Piece): string {
@@ -223,6 +245,14 @@
   }
 </script>
 
+{#snippet plainText(value: string, enabled = true)}
+  {#if enabled && settings.renderLatex}
+    {#each extractMath(value) as segment, i (i)}
+      {#if segment.mathml}<span class:math-display={segment.display} class="math-formula" title={segment.text}>{@html segment.mathml}</span>{:else}{segment.text}{/if}
+    {/each}
+  {:else}{value}{/if}
+{/snippet}
+
 {#snippet pieceView(piece: Piece)}
   {@const visible = piece.spoiler < 0 || revealed.has(piece.spoiler)}
   {@const copyUrl = piece.copyUrl}
@@ -231,7 +261,9 @@
     <button
       type="button"
       class="copy-url {classes(piece)}"
+      dir={piece.styles.has("code") || piece.styles.has("pre") ? "ltr" : undefined}
       data-copy-url={copyUrl}
+      data-spoiler-id={piece.spoiler >= 0 ? piece.spoiler : undefined}
       onclick={(event) => oncopyurl?.(copyUrl, event)}
     >{outText}</button>
   {:else if piece.link && visible}
@@ -240,6 +272,7 @@
       href={hrefFor(piece)}
       class="{classes(piece)}{mentionAva ? " mention-with-ava" : ""}"
       draggable="false"
+      data-spoiler-id={piece.spoiler >= 0 ? piece.spoiler : undefined}
       data-mention-username={piece.link.kind === "mention" ? piece.link.value : undefined}
       data-mention-id={piece.link.kind === "mentionId" ? piece.link.value : undefined}
       onclick={(event) => follow(event, piece)}
@@ -249,27 +282,14 @@
         if (event.button === 1) follow(event, piece);
       }}>{#if mentionAva}<span class="mention-ava-chip" aria-hidden="true"><Avatar peerId={mentionAva.peerId} photoId={mentionAva.photoId} title={mentionAva.title} size={15} {slot} /></span>{/if}{outText}</a
     >
-  {:else if piece.styles.has("pre") && settings.codeSyntaxHighlight && visible}
-    <span class={classes(piece)}>
-      <button
-        type="button"
-        class="pre-copy-btn"
-        aria-label="Копировать код"
-        title="Копировать код"
-        onclick={(event) => {
-          event.stopPropagation();
-          void navigator.clipboard?.writeText?.(piece.text).catch(() => {});
-        }}
-      >
-        <Icon name="copy" size={13} tone="solid" />
-      </button>
-      {#each tokenizeCodeBlock(outText) as tok, idx (idx)}{#if tok.kind === "plain"}{tok.text}{:else}<span class="tok-{tok.kind}">{tok.text}</span>{/if}{/each}
-    </span>
+  {:else if piece.styles.has("pre") && visible}
+    <CodeBlock text={outText} language={piece.language} spoilerId={piece.spoiler >= 0 ? piece.spoiler : undefined} />
   {:else if piece.styles.size > 0}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <span
       class={classes(piece)}
-      onclick={() => reveal(piece)}
+      dir={piece.styles.has("code") || piece.styles.has("pre") ? "ltr" : undefined}
+      onclick={(event) => reveal(piece, document.activeElement === event.currentTarget)}
       role={piece.spoiler >= 0 ? "button" : undefined}
       tabindex={piece.spoiler >= 0 ? 0 : undefined}
       aria-label={piece.spoiler >= 0 && !revealed.has(piece.spoiler) ? "Скрытый текст, нажмите чтобы открыть" : undefined}
@@ -277,17 +297,17 @@
       onkeydown={(event) => {
         if ((event.key === "Enter" || event.key === " ") && piece.spoiler >= 0) {
           event.preventDefault();
-          reveal(piece);
+          reveal(piece, true);
         }
-      }}>{#if piece.spoiler >= 0 && !revealed.has(piece.spoiler)}<span aria-hidden="true">{outText}</span>{:else}{outText}{/if}</span
+      }}>{#if piece.spoiler >= 0 && !revealed.has(piece.spoiler)}<span class="spoiler-copy" aria-hidden="true">{outText}</span>{:else}{@render plainText(outText, !piece.styles.has("code") && !piece.styles.has("pre"))}{/if}{#if piece.spoiler >= 0}<SpoilerOverlay active={!revealed.has(piece.spoiler)} revealed={revealed.has(piece.spoiler)} />{/if}</span
     >
   {:else}
-    {outText}
+    {@render plainText(outText)}
   {/if}
 {/snippet}
 
 {#snippet renderPieces(pieces: Piece[])}
-  {#each groupCurrencyRuns(pieces) as run}
+  {#each groupCurrencyRuns(pieces) as run, r (r)}
     {#if run.currency}
       <button
         type="button"
@@ -296,17 +316,17 @@
           event.stopPropagation();
           openCurrencyPopover([run.currency!], event.currentTarget.getBoundingClientRect(), 0);
         }}
-      >{#each run.pieces as piece}{@render pieceView(piece)}{/each}</button>
+      >{#each run.pieces as piece, p (p)}{@render pieceView(piece)}{/each}</button>
     {:else}
-      {#each run.pieces as piece}{@render pieceView(piece)}{/each}
+      {#each run.pieces as piece, p (p)}{@render pieceView(piece)}{/each}
     {/if}
   {/each}
 {/snippet}
 
-<span class="rich">
-  {#each blocks as block}
+<span class="rich" dir="auto" bind:this={rootEl}>
+  {#each blocks as block, b (b)}
     {#if block.quote}
-      <span class="quote">
+      <span class="quote" dir="auto">
         {@render renderPieces(block.pieces)}
       </span>
     {:else}
@@ -320,6 +340,20 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     unicode-bidi: isolate;
+  }
+
+  .math-formula {
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  .math-display {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    margin-block: 6px;
+    padding-block: 2px;
+    scrollbar-width: thin;
   }
 
   .mention-with-ava {
@@ -369,6 +403,8 @@
     box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 10%, transparent);
     font-family: "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
     font-size: 0.92em;
+    direction: ltr;
+    unicode-bidi: isolate;
   }
 
   .pre {
@@ -381,61 +417,6 @@
     overflow-x: auto;
     max-width: 100%;
     scrollbar-width: thin;
-  }
-
-  .pre-copy-btn {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    border: 0;
-    background: color-mix(in srgb, currentColor 12%, transparent);
-    color: inherit;
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    opacity: 0.55;
-    transition: opacity 140ms ease;
-  }
-
-  .pre:hover .pre-copy-btn,
-  .pre-copy-btn:focus-visible {
-    opacity: 1;
-  }
-
-  .tok-kw {
-    color: #c084fc;
-  }
-  .tok-str {
-    color: #4ade80;
-  }
-  .tok-num {
-    color: #fb923c;
-  }
-  .tok-cmt {
-    opacity: 0.55;
-    font-style: italic;
-  }
-  .tok-fn {
-    color: #60a5fa;
-  }
-  :global(:root[data-theme="light"]) .tok-kw {
-    color: #7e22ce;
-  }
-  :global(:root[data-theme="light"]) .tok-str {
-    color: #15803d;
-  }
-  :global(:root[data-theme="light"]) .tok-num {
-    color: #c2410c;
-  }
-  :global(:root[data-theme="light"]) .tok-cmt {
-    color: var(--text-dim);
-    opacity: 0.85;
-  }
-  :global(:root[data-theme="light"]) .tok-fn {
-    color: #1d4ed8;
   }
 
   .copy-url {
@@ -468,6 +449,8 @@
   }
 
   .spoiler {
+    position: relative;
+    isolation: isolate;
     border-radius: 4px;
     background: var(--text-dim);
     color: transparent;
@@ -482,25 +465,13 @@
     outline-offset: 2px;
   }
 
-  .spoiler:not(.shown) {
-    background-color: color-mix(in srgb, var(--text-dim) 58%, transparent);
-    background-image: linear-gradient(
-      120deg,
-      color-mix(in srgb, currentColor 8%, transparent) 0%,
-      transparent 55%,
-      color-mix(in srgb, currentColor 10%, transparent) 100%
-    );
-    animation: spoiler-sparkle 2.4s ease-in-out infinite;
+  .spoiler-copy {
+    position: relative;
+    z-index: 1;
   }
 
-  @keyframes spoiler-sparkle {
-    0%,
-    100% {
-      opacity: 0.72;
-    }
-    50% {
-      opacity: 1;
-    }
+  .spoiler:not(.shown) {
+    background-color: color-mix(in srgb, var(--text-dim) 58%, transparent);
   }
 
   .spoiler.shown {
@@ -510,19 +481,6 @@
     user-select: text;
     animation: none;
     will-change: auto;
-  }
-
-  :global(:root[data-eco="true"]) .spoiler:not(.shown),
-  :global(:root[data-hq="false"]) .spoiler:not(.shown),
-  :global(:root[data-reduced-motion="true"]) .spoiler:not(.shown),
-  :global(:root[data-bg-idle="true"]) .spoiler:not(.shown) {
-    animation: none;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .spoiler:not(.shown) {
-      animation: none;
-    }
   }
 
   .hashtag,

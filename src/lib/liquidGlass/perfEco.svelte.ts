@@ -8,6 +8,7 @@
 import { pageVisible } from "../viewport.svelte";
 import { evictUnreferencedAvatars } from "../ipc";
 import { evictAllGlass, refreshAllGlass } from "./optics";
+import { notifyMotionPolicyChange } from "./motionPolicy";
 import { pauseAllSprings } from "./spring";
 import { pauseAllOverscrolls } from "./overscroll";
 
@@ -23,6 +24,7 @@ function applyEcoState(): void {
   const nextBgIdle = rustBgIdle;
   const nextSuspended = nextEco || nextBgIdle;
   const wasEco = currentEco;
+  const wasBgIdle = currentBgIdle;
   const wasSuspended = currentSuspended;
 
   currentEco = nextEco;
@@ -38,6 +40,9 @@ function applyEcoState(): void {
   if (nextSuspended && !wasSuspended) {
     pauseAllSprings();
     pauseAllOverscrolls();
+  }
+  if (nextEco !== wasEco || nextBgIdle !== wasBgIdle || nextSuspended !== wasSuspended) {
+    notifyMotionPolicyChange();
   }
   // Only evict glass SVG filters and avatars when the window is actually hidden
   // or minimized (`eco`). Doing this on mere Alt+Tab (`bg-idle`) causes visible
@@ -111,6 +116,7 @@ export function initPerfEco(): () => void {
       document.documentElement.dataset.eco = "false";
       document.documentElement.dataset.bgIdle = "false";
     }
+    notifyMotionPolicyChange();
     if (wasEco) {
       refreshAllGlass();
     }

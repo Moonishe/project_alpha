@@ -21,6 +21,12 @@ export type PluginDlpPrompt = {
   pluginName: string;
   action: PluginDlpAction;
   findings: DlpFinding[];
+  /** Epoch timestamp (ms) after which the prompt expires and fails closed to `"deny"`. */
+  expiresAt?: number;
+  /** Marked true once the prompt times out or is cancelled so stale decisions cannot take effect. */
+  expired?: boolean;
+  /** Aborted when the prompt times out (`"expired"`) or its handler unregisters (`"cancelled"`). */
+  signal?: AbortSignal;
 };
 
 function maskPreview(raw: string): string {
@@ -208,8 +214,19 @@ type DlpResolver = (prompt: PluginDlpPrompt) => Promise<PluginDlpDecision>;
 let promptSeq = 0;
 let activeHandler: DlpResolver | null = null;
 
-const DLP_PROMPT_TIMEOUT_MS = 60_000;
+export const DLP_PROMPT_TIMEOUT_MS = 60_000;
 const pendingDlpCancels = new Set<() => void>();
+
+/** Returns true once a DLP prompt has timed out or been cancelled and can no longer be approved. */
+export function isDlpPromptExpired(
+  prompt: Pick<PluginDlpPrompt, "expired" | "signal" | "expiresAt">,
+): boolean {
+  return Boolean(
+    prompt.expired ||
+      prompt.signal?.aborted ||
+      (typeof prompt.expiresAt === "number" && Date.now() >= prompt.expiresAt),
+  );
+}
 
 /** Registers the UI handler (e.g. Main.svelte modal) that resolves DLP prompts. */
 export function registerPluginDlpHandler(handler: DlpResolver | null): void {
@@ -231,7 +248,7 @@ export async function checkPluginOutboundDlp(
   pluginName: string,
   action: PluginDlpAction,
   text: string,
-): Promise<{ decision: PluginDlpDecision; findings: DlpFinding[] }> {
+): Promise<{ decision: PluginDlpDecision; findings: DlpFinding[]; expired?: boolean }> {
   // Fail closed on oversized outbound payloads so padding past MAX_SCAN_CHARS
   // can never sneak an unexamined suffix past DLP without prompting.
   if (text.length > MAX_SCAN_CHARS) {
@@ -245,12 +262,16 @@ export async function checkPluginOutboundDlp(
   if (!handler) {
     return { decision: "deny", findings };
   }
+  const controller = new AbortController();
   const prompt: PluginDlpPrompt = {
     id: ++promptSeq,
     pluginId,
     pluginName,
     action,
     findings,
+    expiresAt: Date.now() + DLP_PROMPT_TIMEOUT_MS,
+    expired: false,
+    signal: controller.signal,
   };
   let timer: ReturnType<typeof setTimeout> | null = null;
   let cancelPending: (() => void) | null = null;
@@ -262,15 +283,31 @@ export async function checkPluginOutboundDlp(
         settled = true;
         resolve(value);
       };
-      cancelPending = () => done("deny");
+      const expire = (reason: "expired" | "cancelled") => {
+        if (settled) return;
+        prompt.expired = true;
+        if (!controller.signal.aborted) {
+          controller.abort(reason);
+        }
+        done("deny");
+      };
+      cancelPending = () => expire("cancelled");
       pendingDlpCancels.add(cancelPending);
-      timer = setTimeout(() => done("deny"), DLP_PROMPT_TIMEOUT_MS);
+      timer = setTimeout(() => expire("expired"), DLP_PROMPT_TIMEOUT_MS);
       Promise.resolve()
         .then(() => handler(prompt))
-        .then((res) => done(res))
+        .then((res) => {
+          if (isDlpPromptExpired(prompt)) {
+            prompt.expired = true;
+            if (!controller.signal.aborted) controller.abort("expired");
+            done("deny");
+            return;
+          }
+          done(res);
+        })
         .catch(() => done("deny"));
     });
-    return { decision, findings };
+    return { decision, findings, expired: Boolean(prompt.expired) };
   } finally {
     if (timer !== null) clearTimeout(timer);
     if (cancelPending) pendingDlpCancels.delete(cancelPending);

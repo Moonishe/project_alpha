@@ -1,10 +1,19 @@
 import { forgetMediaUrls } from "./ipc";
+import { clearFailedOutgoing } from "./failedOutgoing.svelte";
 import { clearEvictedMediaCache } from "./messageMediaCache.svelte";
 import { clearP2pKeysForSlot } from "./p2pCrypto";
 import { clearRecentChats } from "./recentChats";
 import { clearSettingsPresetsSlot } from "./settingsPresets";
 import { clearTextPreviewCache } from "./TextFilePreview.svelte";
 import { clearLookerSlot } from "./theLooker.svelte";
+import { ACTIVITY_PREFIX } from "./activityCalendar";
+import { clearInlineBotHistory } from "./inlineBotQuery";
+import { clearPanelPlayerPool } from "./panelPlayerPool.svelte";
+import { clearOwedState } from "./owedTracker";
+import { clearQuickChatsBarSlot } from "./settings.svelte";
+import { clearBlockedPeersSlot } from "./moderation.svelte";
+import { clearHistoryFlights } from "./historyFlight";
+import { clearEphemeralSlot } from "./welcomeMessages.svelte";
 
 const DRAFTS_KEYS = ["project_alpha.drafts", "kyus.drafts"] as const;
 const RECENT_FORWARDS_PREFIXES = ["project_alpha.recentForwards.v1:", "kyus.recentForwards.v1:"] as const;
@@ -68,6 +77,7 @@ export function clearSlotWebData(slot: string): boolean {
         localStorage.removeItem(`${prefix}${slot}`);
       }
       const matchPrefixes = [
+        ACTIVITY_PREFIX + slot + ":",
         ...CHAT_ORDER_PREFIXES.map((p) => `${p}${slot}:`),
         ...MIRROR_PREFIXES.map((p) => `${p}${slot}:`),
       ];
@@ -91,9 +101,17 @@ export function clearSlotWebData(slot: string): boolean {
     () => clearRecentChats(slot),
     () => clearSettingsPresetsSlot(slot),
     () => clearP2pKeysForSlot(slot),
+    () => clearInlineBotHistory(slot),
+    () => clearOwedState(slot),
+    () => clearQuickChatsBarSlot(slot),
+    () => clearPanelPlayerPool(slot),
     () => forgetMediaUrls(slot),
     () => clearEvictedMediaCache(slot),
     () => clearTextPreviewCache(slot),
+    () => clearFailedOutgoing(slot),
+    () => clearBlockedPeersSlot(slot),
+    () => clearHistoryFlights(slot),
+    () => clearEphemeralSlot(slot),
   ];
   for (const step of cleanupSteps) {
     try {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import { describeError } from "./ipc";
   import { squish } from "./liquidGlass";
@@ -8,6 +8,9 @@
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { saveSettings, settings as prefs } from "./settings.svelte";
   import { sanitizeDisplayLabel } from "./textSanitize";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
 
   let {
     slot,
@@ -18,6 +21,7 @@
   } = $props();
 
   let box = $state<HTMLDivElement>();
+  let searchInput = $state<HTMLInputElement>();
   let invoker: HTMLElement | null = null;
   let loading = $state(true);
   let errorText = $state("");
@@ -31,7 +35,7 @@
   const nonBotItems = $derived(
     prefs.hideBotsInBlacklist ? items.filter((p) => !p.isBot) : items,
   );
-  const normalizedQuery = $derived(query.trim().toLowerCase());
+  const normalizedQuery = $derived(query.trim().replace(/^@/, "").toLowerCase());
   const visibleItems = $derived(
     normalizedQuery
       ? nonBotItems.filter(
@@ -43,12 +47,22 @@
       : nonBotItems,
   );
 
+  const PRIORITY_OVERLAY_SELECTOR =
+    ".lock-overlay, .security-curtain, .hidden-pin-backdrop, [role='alertdialog']";
+
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    box?.focus();
+    if (!document.querySelector(PRIORITY_OVERLAY_SELECTOR)) box?.focus();
     return () => {
       destroyed = true;
-      if (invoker?.isConnected) invoker.focus();
+      const active = document.activeElement;
+      if (
+        invoker?.isConnected &&
+        (!active || active === document.body || box?.contains(active)) &&
+        !document.querySelector(PRIORITY_OVERLAY_SELECTOR)
+      ) {
+        invoker.focus();
+      }
     };
   });
 
@@ -79,21 +93,57 @@
     if (busyId !== null) return;
     const reqSlot = slot;
     const gen = loadGen;
+    const prevIndex = visibleItems.findIndex((p) => p.id === peer.id);
+    const activeBefore = document.activeElement;
+    const shouldRestoreFocus =
+      !activeBefore || activeBefore === document.body || (box?.contains(activeBefore) ?? false);
+    let unblocked = false;
     busyId = peer.id;
     try {
       await setPeerBlocked(reqSlot, peer.id, false);
       if (!destroyed && gen === loadGen && slot === reqSlot) {
         items = items.filter((p) => p.id !== peer.id);
+        unblocked = true;
         showToast("Пользователь разблокирован");
       }
     } catch (err) {
       if (!destroyed && gen === loadGen && slot === reqSlot) showToast(describeError(err), "error");
     } finally {
-      if (!destroyed && gen === loadGen && slot === reqSlot) busyId = null;
+      if (!destroyed && gen === loadGen && slot === reqSlot) {
+        busyId = null;
+        if (unblocked && shouldRestoreFocus) {
+          await tick();
+          if (
+            destroyed ||
+            gen !== loadGen ||
+            slot !== reqSlot ||
+            masked ||
+            document.querySelector(PRIORITY_OVERLAY_SELECTOR) ||
+            overlayAboveDrawerOpen(box)
+          ) {
+            return;
+          }
+          const activeNow = document.activeElement;
+          if (activeNow && activeNow !== document.body && !box?.contains(activeNow)) return;
+          const remaining = visibleItems;
+          const neighbor = remaining[Math.min(Math.max(prevIndex, 0), remaining.length - 1)];
+          const targetBtn =
+            (neighbor
+              ? box?.querySelector<HTMLButtonElement>(
+                  `.bu-row[data-peer-id="${neighbor.id}"] .bu-unblock-btn:not(:disabled)`,
+                )
+              : null) ??
+            box?.querySelector<HTMLButtonElement>(".bu-unblock-btn:not(:disabled)") ??
+            searchInput ??
+            box;
+          targetBtn?.focus({ preventScroll: true });
+        }
+      }
     }
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape" && !event.repeat) {
       if (overlayAboveDrawerOpen(box)) return;
       event.preventDefault();
@@ -122,7 +172,7 @@
     <header class="bu-head">
       <div class="bu-title-row">
         <h2>Чёрный список</h2>
-        <span class="bu-count-pill">{nonBotItems.length}</span>
+        {#if !masked}<span class="bu-count-pill">{nonBotItems.length}</span>{/if}
       </div>
       <button
         type="button"
@@ -135,11 +185,15 @@
       </button>
     </header>
 
+    {#if masked}
+      <p class="dim">Чёрный список скрыт в режиме стримера</p>
+    {:else}
     <div class="bu-toolbar">
       <input
         type="search"
         class="bu-search"
         placeholder="Поиск по имени, @username или ID"
+        bind:this={searchInput}
         bind:value={query}
       />
       <label class="bu-bot-toggle">
@@ -194,7 +248,7 @@
       {:else}
         {#each visibleItems as peer (peer.id)}
           {@const label = sanitizeDisplayLabel(peer.name) || `ID ${peer.id}`}
-          <div class="bu-row">
+          <div class="bu-row" data-peer-id={peer.id}>
             <div class="bu-avatar" class:bot={peer.isBot} aria-hidden="true">
               {peer.isBot ? "🤖" : label.slice(0, 1).toUpperCase()}
             </div>
@@ -212,7 +266,12 @@
             <button
               type="button"
               class="bu-unblock-btn"
-              disabled={busyId === peer.id || peer.canUnblock === false}
+              disabled={busyId !== null || peer.canUnblock === false}
+              aria-label={busyId === peer.id
+                ? `Разблокировка ${label}`
+                : peer.canUnblock === false
+                  ? `Разблокировка недоступна для ${label}`
+                  : `Разблокировать ${label}`}
               title={peer.canUnblock === false ? "Невозможно разблокировать: нет данных о пользователе" : undefined}
               onclick={() => void unblock(peer)}
               use:squish={{ scale: 0.96 }}
@@ -223,6 +282,7 @@
         {/each}
       {/if}
     </div>
+    {/if}
   </div>
 </div>
 

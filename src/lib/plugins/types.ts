@@ -75,7 +75,10 @@ export type PluginScanReport = {
   validationError: string | null;
 };
 
-export type PluginSettingItem =
+/** Show an item while another control has the requested value, including its default. */
+export type PluginSettingCondition = { key: string; equals: string | number | boolean };
+
+export type PluginSettingItem = { when?: PluginSettingCondition } & (
   | { type: "header"; text: string }
   | { type: "divider" }
   | { type: "text"; text: string; subtext?: string }
@@ -84,9 +87,25 @@ export type PluginSettingItem =
   | { type: "textarea"; key: string; text: string; placeholder?: string; rows?: number; default?: string }
   | { type: "select"; key: string; text: string; options: { value: string; label: string }[]; default?: string }
   | { type: "slider"; key: string; text: string; min: number; max: number; step?: number; default?: number }
-  | { type: "button"; id: string; text: string; danger?: boolean };
+  | { type: "button"; id: string; text: string; danger?: boolean }
+);
 
 export type PluginMenuLocation = "message" | "chat_header" | "drawer";
+
+/** Conditions are evaluated by the client, without invoking a plugin when a menu opens. */
+export type PluginMenuContext = {
+  chatKind: "user" | "group" | "channel";
+  outgoing?: boolean;
+  kind?: string;
+  hasText?: boolean;
+};
+
+export type PluginMenuWhen = {
+  chatKinds?: PluginMenuContext["chatKind"][];
+  kinds?: string[];
+  outgoing?: boolean;
+  hasText?: boolean;
+};
 
 export type PluginMenuRegistration = {
   pluginId: string;
@@ -95,6 +114,9 @@ export type PluginMenuRegistration = {
   label: string;
   icon?: string;
   danger?: boolean;
+  when?: PluginMenuWhen;
+  /** Fixed client operation. No message content is delivered to the plugin. */
+  hostAction?: "copySingleLine";
 };
 
 export type SendMessageHookCtx = {
@@ -148,6 +170,9 @@ export type RenderMessageHookResult = {
 };
 
 export type PluginMenuActionCtx = {
+  location?: PluginMenuLocation;
+  kind?: string;
+  outgoing?: boolean;
   peerId?: number;
   messageId?: number;
   chatKind?: "user" | "group" | "channel";

@@ -1,8 +1,12 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { liquidGlass } from "./liquidGlass";
-  import { closeHoldDescription, holdDescriptionState } from "./holdDescriptionState.svelte";
-  import { computeHoldPopoverLayout, type HoldDescriptionPayload } from "./holdDescription";
+  import {
+    closeHoldDescription,
+    computeHoldPopoverLayout,
+    holdDescriptionState,
+    type HoldDescriptionPayload,
+  } from "./holdDescriptionState.svelte";
 
   let {
     item,

@@ -52,6 +52,28 @@ function pushUniqueKey<T>(
 type KeyStore = Record<string, StoredPeerKeys>;
 
 const memoryFallback = new Map<string, string>();
+type QueuedKeyOfferIntent =
+  | { kind: "own-offer"; ownPubSpki: string; seenInQueue?: boolean }
+  | { kind: "reply"; ownPubSpki: string; peerPubSpki: string; seenInQueue?: boolean };
+const queuedKeyIntents = new Map<string, QueuedKeyOfferIntent>();
+const p2pStateListeners = new Set<(slot: string, peerId: number | null) => void>();
+
+function notifyP2pState(slot: string, peerId: number | null): void {
+  for (const listener of [...p2pStateListeners]) {
+    try {
+      listener(slot, peerId);
+    } catch {
+      // Keep notifying other listeners.
+    }
+  }
+}
+
+export function subscribeP2pState(cb: (slot: string, peerId: number | null) => void): () => void {
+  p2pStateListeners.add(cb);
+  return () => {
+    p2pStateListeners.delete(cb);
+  };
+}
 const KEY_PREFIX = "project_alpha-p2p:key:v1:";
 const INK_PREFIX = "project_alpha-ink:v1:";
 const CAPSULE_PREFIX = "project_alpha-capsule:v1:";
@@ -324,6 +346,11 @@ export function clearP2pKeysForSlot(slot: string): boolean {
   if (!slot) return true;
   storeEpoch += 1;
   slotWipeGeneration.set(slot, (slotWipeGeneration.get(slot) ?? 0) + 1);
+  const slotPrefix = `${slot}:`;
+  for (const key of [...queuedKeyIntents.keys()]) {
+    if (key.startsWith(slotPrefix)) queuedKeyIntents.delete(key);
+  }
+  notifyP2pState(slot, null);
   const { store, storageReadFailed } = readStoreWithStatus();
   if (storageReadFailed) {
     // Do not overwrite localStorage with an empty snapshot (which could erase
@@ -372,6 +399,8 @@ export function _resetP2pVaultStateForTest(): void {
   pendingVaultDeleteSeq.clear();
   wipedSlotTombstones.clear();
   memoryFallback.delete(STORAGE_KEY);
+  queuedKeyIntents.clear();
+  p2pStateListeners.clear();
 }
 
 function toB64Url(bytes: Uint8Array): string {
@@ -702,35 +731,191 @@ export async function createKeyOffer(
   return `${KEY_PREFIX}${entry.ownPubSpki}`;
 }
 
-export function markOwnKeyOfferSent(slot: string, peerId: number): void {
+export function markOwnKeyOfferSent(
+  slot: string,
+  peerId: number,
+  expectedOwnPubSpki?: string,
+): boolean {
   const store = readStore();
   const key = peerStorageKey(slot, peerId);
   const current = store[key];
-  if (!current) return;
+  if (!current) return false;
+  if (expectedOwnPubSpki !== undefined && current.ownPubSpki !== expectedOwnPubSpki) return false;
   store[key] = {
     ...current,
     ownOfferDelivered: true,
   };
   writeStore(store);
+  const queued = queuedKeyIntents.get(key);
+  if (queued && (!expectedOwnPubSpki || queued.ownPubSpki === expectedOwnPubSpki)) {
+    queuedKeyIntents.delete(key);
+  }
+  notifyP2pState(slot, peerId);
+  return true;
 }
 
-export function markKeyOfferReplySent(slot: string, peerId: number, peerPubKey: string): void {
+export function markKeyOfferReplySent(
+  slot: string,
+  peerId: number,
+  peerPubKey: string,
+  expectedOwnPubSpki?: string,
+): boolean {
   const store = readStore();
   const key = peerStorageKey(slot, peerId);
   const current = store[key];
-  if (!current) return;
+  if (!current) return false;
+  if (expectedOwnPubSpki !== undefined && current.ownPubSpki !== expectedOwnPubSpki) return false;
+  if (current.peerPubSpki !== peerPubKey) return false;
   store[key] = {
     ...current,
     ownOfferDelivered: true,
     replySentToPeerPub: peerPubKey,
   };
   writeStore(store);
+  const queued = queuedKeyIntents.get(key);
+  if (queued && (!expectedOwnPubSpki || queued.ownPubSpki === expectedOwnPubSpki)) {
+    queuedKeyIntents.delete(key);
+  }
+  notifyP2pState(slot, peerId);
+  return true;
+}
+
+export function markKeyOfferQueued(
+  slot: string,
+  peerId: number,
+  ownPubSpki: string,
+  peerPubSpki?: string,
+): void {
+  const key = peerStorageKey(slot, peerId);
+  const current = readStore()[key];
+  if (!current || current.ownPubSpki !== ownPubSpki || current.ownOfferDelivered) return;
+  const previous = queuedKeyIntents.get(key);
+  const seenInQueue = previous?.ownPubSpki === ownPubSpki && previous.seenInQueue === true;
+  if (peerPubSpki !== undefined) {
+    if (current.peerPubSpki !== peerPubSpki) return;
+    queuedKeyIntents.set(key, { kind: "reply", ownPubSpki, peerPubSpki, seenInQueue });
+  } else {
+    queuedKeyIntents.set(key, { kind: "own-offer", ownPubSpki, seenInQueue });
+  }
+  notifyP2pState(slot, peerId);
+}
+
+export function clearQueuedKeyOffer(
+  slot: string,
+  peerId: number,
+  expectedOwnPubSpki?: string,
+): void {
+  const key = peerStorageKey(slot, peerId);
+  const queued = queuedKeyIntents.get(key);
+  if (!queued) return;
+  if (expectedOwnPubSpki !== undefined && queued.ownPubSpki !== expectedOwnPubSpki) return;
+  queuedKeyIntents.delete(key);
+  notifyP2pState(slot, peerId);
+}
+
+export function hasQueuedKeyOffer(slot: string, peerId: number): boolean {
+  const key = peerStorageKey(slot, peerId);
+  const queued = queuedKeyIntents.get(key);
+  if (!queued) return false;
+  const current = readStore()[key];
+  if (!current || current.ownPubSpki !== queued.ownPubSpki || current.ownOfferDelivered) {
+    queuedKeyIntents.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function hasQueuedKeyReply(slot: string, peerId: number, peerPubKey: string): boolean {
+  const key = peerStorageKey(slot, peerId);
+  const queued = queuedKeyIntents.get(key);
+  if (!queued) return false;
+  const current = readStore()[key];
+  if (
+    !current ||
+    current.ownPubSpki !== queued.ownPubSpki ||
+    current.peerPubSpki !== peerPubKey ||
+    current.ownOfferDelivered ||
+    current.replySentToPeerPub === peerPubKey
+  ) {
+    if (!current || current.ownPubSpki !== queued.ownPubSpki || current.ownOfferDelivered) {
+      queuedKeyIntents.delete(key);
+    }
+    return false;
+  }
+  return queued.kind === "own-offer" || queued.peerPubSpki === peerPubKey;
+}
+
+export function syncQueuedKeyOfferWithOutbox(
+  slot: string,
+  peerId: number,
+  rows: readonly { label: string }[],
+  forceReconcile = false,
+): void {
+  const key = peerStorageKey(slot, peerId);
+  const queued = queuedKeyIntents.get(key);
+  // A durable submission can outlive both Chat and its in-memory intent.
+  // Match only the current account's own key, never infer a delivery here.
+  const current = !queued && rows.length ? readStore()[key] : undefined;
+  const ownPubSpki = queued?.ownPubSpki ?? current?.ownPubSpki;
+  if (!ownPubSpki) return;
+  const stillQueued = rows.some((row) => {
+    if (!hasP2pEnvelopePrefix(row.label)) return false;
+    const env = parseP2pEnvelope(row.label);
+    return env?.kind === "key" && env.pubKey === ownPubSpki;
+  });
+  if (!queued) {
+    if (stillQueued && current && !current.ownOfferDelivered) {
+      queuedKeyIntents.set(key, { kind: "own-offer", ownPubSpki, seenInQueue: true });
+      notifyP2pState(slot, peerId);
+    }
+    return;
+  }
+  if (stillQueued) {
+    queued.seenInQueue = true;
+    return;
+  }
+  if (queued.seenInQueue || forceReconcile) {
+    queuedKeyIntents.delete(key);
+    notifyP2pState(slot, peerId);
+  }
+}
+
+export function reconcileDeliveredP2pMessages(
+  slot: string,
+  messages: readonly { peerId: number; outgoing: boolean; text: string; deleted?: boolean }[],
+): boolean {
+  let updated = false;
+  for (const msg of messages) {
+    if (!msg.outgoing || msg.deleted || !hasP2pEnvelopePrefix(msg.text)) continue;
+    const env = parseP2pEnvelope(msg.text);
+    if (!env || env.kind !== "key") continue;
+    const key = peerStorageKey(slot, msg.peerId);
+    const current = readStore()[key];
+    if (!current || current.ownPubSpki !== env.pubKey) continue;
+    const queued = queuedKeyIntents.get(key);
+    if (
+      queued &&
+      queued.kind === "reply" &&
+      queued.ownPubSpki === env.pubKey &&
+      current.peerPubSpki === queued.peerPubSpki
+    ) {
+      if (markKeyOfferReplySent(slot, msg.peerId, queued.peerPubSpki, env.pubKey)) {
+        updated = true;
+      }
+    } else if (!current.ownOfferDelivered || queued?.ownPubSpki === env.pubKey) {
+      if (markOwnKeyOfferSent(slot, msg.peerId, env.pubKey)) {
+        updated = true;
+      }
+    }
+  }
+  return updated;
 }
 
 export function hasPendingKeyReply(slot: string, peerId: number, peerPubKey: string): boolean {
   const entry = readStore()[peerStorageKey(slot, peerId)];
   if (!entry || !entry.ownPubSpki) return false;
   if (entry.peerPubSpki !== peerPubKey) return false;
+  if (hasQueuedKeyReply(slot, peerId, peerPubKey)) return false;
   return !entry.ownOfferDelivered && entry.replySentToPeerPub !== peerPubKey;
 }
 

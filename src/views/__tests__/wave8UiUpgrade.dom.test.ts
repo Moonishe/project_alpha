@@ -91,8 +91,10 @@ describe("Wave 8 UI upgrade — Main.svelte", () => {
 
     const actions = [...(emptyCard?.querySelectorAll("button.empty-action") ?? [])];
     expect(actions).toHaveLength(3);
-    expect(actions.map((b) => b.textContent?.trim())).toEqual([
-      "Быстрый переход (Ctrl+/)",
+    expect(actions[0].getAttribute("aria-keyshortcuts")).toBe("Control+/ Control+Shift+K");
+    expect(actions[0].querySelector("kbd")?.textContent).toBe("Ctrl+/");
+    expect(actions.map((b) => b.querySelector(":scope > span")?.textContent?.trim())).toEqual([
+      "Быстрый переход",
       "Избранное",
       "Настройки",
     ]);
@@ -228,7 +230,7 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
     expect(document.querySelector(".to-reactions")).toBeNull();
   });
 
-  it("reveals .format-bar on composer selection, wraps Bold with ** keeping focus, and hides on collapse or Escape", async () => {
+  it("reveals .composer-selection-menu on composer selection, wraps Bold with ** keeping focus, and hides on collapse or Escape", async () => {
     mountChat({ cached: [makeMessage(1)] });
     await settle(12);
 
@@ -236,13 +238,13 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
     textarea.focus();
     await fireEvent.input(textarea, { target: { value: "hello world" } });
     await settle();
-    expect(document.querySelector(".format-bar")).toBeNull();
+    expect(document.querySelector(".composer-selection-menu")).toBeNull();
 
-    // Select "world" -> .format-bar appears.
+    // Select "world" -> .composer-selection-menu appears.
     textarea.setSelectionRange(6, 11);
     await fireEvent(textarea, new Event("select", { bubbles: true }));
     await settle();
-    expect(document.querySelector(".format-bar")).not.toBeNull();
+    expect(document.querySelector(".composer-selection-menu")).not.toBeNull();
 
     // Click Bold -> wraps with ** and preserves textarea focus.
     const boldBtn = screen.getByRole("button", { name: "Жирный" });
@@ -253,21 +255,22 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
     expect(textarea.selectionStart).toBe(8);
     expect(textarea.selectionEnd).toBe(13);
 
-    // Collapsing selection hides .format-bar.
+    // Collapsing selection hides .composer-selection-menu.
     textarea.setSelectionRange(8, 8);
     await fireEvent(textarea, new Event("select", { bubbles: true }));
     await settle();
-    expect(document.querySelector(".format-bar")).toBeNull();
+    expect(document.querySelector(".composer-selection-menu")).toBeNull();
 
-    // Re-select and press Escape -> hides .format-bar.
+    // Re-select and press Escape -> hides .composer-selection-menu.
     textarea.setSelectionRange(8, 13);
     await fireEvent(textarea, new Event("select", { bubbles: true }));
     await settle();
-    expect(document.querySelector(".format-bar")).not.toBeNull();
+    expect(document.querySelector(".composer-selection-menu")).not.toBeNull();
 
-    pressKey({ key: "Escape", code: "Escape" });
+    await fireEvent.keyDown(textarea, { key: "Escape", code: "Escape" });
+    flushSync();
     await settle();
-    expect(document.querySelector(".format-bar")).toBeNull();
+    expect(document.querySelector(".composer-selection-menu")).toBeNull();
   });
 
   it("shows .audio-mini-player when active voice scrolls off-screen, cycles playbackRate, and stops on Close", async () => {
@@ -300,13 +303,36 @@ describe("Wave 8 UI upgrade — Chat.svelte", () => {
     expect(document.querySelector(".audio-mini-player")).toBeNull();
     expect(waveform()?.getAttribute("data-playing")).toBe("true");
 
+    const inlineAudio = document.querySelector("audio")!;
+    expect(inlineAudio).not.toBeNull();
+    inlineAudio.currentTime = 6.25;
     // Scroll message 1 off-screen -> .audio-mini-player appears.
     await scrollTo(scroller, 2000);
     const miniPlayer = document.querySelector(".audio-mini-player");
     expect(miniPlayer).not.toBeNull();
 
-    const audioEl = miniPlayer!.querySelector<HTMLAudioElement>("audio")!;
-    expect(audioEl).not.toBeNull();
+    const audioEl = document.querySelector("audio")!;
+    expect.soft(audioEl === inlineAudio).toBe(true);
+    expect.soft(audioEl.currentTime).toBe(6.25);
+    expect.soft(callsOf("message_file")).toHaveLength(1);
+
+    // The top chrome ignores pointer events. A full player must escape it.
+    const overlays = document.createElement("div");
+    overlays.className = "app-overlays-root";
+    document.body.append(overlays);
+    const expand = miniPlayer!.querySelector<HTMLButtonElement>('[aria-label="Полный аудиоплеер"]')!;
+    expand.focus();
+    expand.click();
+    await settle();
+    const modal = document.querySelector<HTMLElement>(".fap-modal")!;
+    expect(modal).not.toBeNull();
+    expect.soft(overlays.contains(modal)).toBe(true);
+    expect.soft(modal.textContent).not.toContain("Текст песни");
+    pressKey({ key: "Escape" });
+    await settle();
+    expect.soft(document.querySelector(".fap-modal")).toBeNull();
+    expect.soft(document.activeElement === expand).toBe(true);
+    overlays.remove();
 
     const speedBtn = miniPlayer!.querySelector<HTMLButtonElement>("button.amp-speed")!;
     expect(speedBtn.textContent?.trim()).toBe("1×");

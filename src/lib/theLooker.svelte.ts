@@ -37,25 +37,34 @@ const ACTIVE_ACTION_LABELS: Record<Exclude<LookerAction, "message" | "read">, st
 };
 
 const slotUsers = new Map<string, Map<number, LookerEntry[]>>();
+/** Active-expiry index keyed by `${slotKey}:${userId}:${peerId}` -> expiry timestamp (ms). */
+const activeExpiries = new Map<string, number>();
 let lookerVersion = $state(0);
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 let expiryTargetMs = 0;
+let expiryBatchPending = false;
 
 function normalizeSlot(slot: string | undefined): string {
   return typeof slot === "string" ? slot.trim() : "";
 }
 
+function expiryKey(slotKey: string, userId: number, peerId: number): string {
+  return `${slotKey}:${userId}:${peerId}`;
+}
+
+function isActiveAction(action: LookerAction): boolean {
+  return action !== "message" && action !== "read";
+}
+
 function scheduleNextExpiry(): void {
   const now = Date.now();
   let soonest = Infinity;
-  for (const users of slotUsers.values()) {
-    for (const entries of users.values()) {
-      for (const entry of entries) {
-        if (entry.action === "message" || entry.action === "read") continue;
-        const exp = entry.at + ACTIVE_WINDOW_MS;
-        if (exp > now && exp < soonest) soonest = exp;
-      }
+  for (const [key, exp] of activeExpiries) {
+    if (exp <= now) {
+      activeExpiries.delete(key);
+      continue;
     }
+    if (exp < soonest) soonest = exp;
   }
   if (soonest === Infinity) {
     if (expiryTimer !== null) {
@@ -75,6 +84,16 @@ function scheduleNextExpiry(): void {
     lookerVersion += 1;
     scheduleNextExpiry();
   }, delay);
+}
+
+function requestExpiryRecompute(): void {
+  if (expiryBatchPending) return;
+  expiryBatchPending = true;
+  queueMicrotask(() => {
+    if (!expiryBatchPending) return;
+    expiryBatchPending = false;
+    scheduleNextExpiry();
+  });
 }
 
 /**
@@ -111,9 +130,12 @@ export function recordLookerEvent(
     action: entry.action,
     at: entry.at,
   };
-  const updated = [nextEntry, ...existing.filter((item) => item.peerId !== entry.peerId)]
-    .sort((a, b) => b.at - a.at)
-    .slice(0, MAX_CHATS_PER_USER);
+  const sorted = [nextEntry, ...existing.filter((item) => item.peerId !== entry.peerId)]
+    .sort((a, b) => b.at - a.at);
+  for (let i = MAX_CHATS_PER_USER; i < sorted.length; i += 1) {
+    activeExpiries.delete(expiryKey(slotKey, userId, sorted[i].peerId));
+  }
+  const updated = sorted.slice(0, MAX_CHATS_PER_USER);
 
   // Re-insert so the user moves to the tail (most recently used) for LRU trimming.
   if (users.has(userId)) {
@@ -122,13 +144,23 @@ export function recordLookerEvent(
     while (users.size >= MAX_USERS_PER_SLOT) {
       const oldestUserId = users.keys().next().value;
       if (oldestUserId === undefined) break;
+      const evicted = users.get(oldestUserId);
+      if (evicted) {
+        for (const item of evicted) {
+          activeExpiries.delete(expiryKey(slotKey, oldestUserId, item.peerId));
+        }
+      }
       users.delete(oldestUserId);
     }
   }
   users.set(userId, updated);
   lookerVersion += 1;
-  if (nextEntry.action !== "message" && nextEntry.action !== "read") {
-    scheduleNextExpiry();
+  const key = expiryKey(slotKey, userId, nextEntry.peerId);
+  if (isActiveAction(nextEntry.action)) {
+    activeExpiries.set(key, nextEntry.at + ACTIVE_WINDOW_MS);
+    requestExpiryRecompute();
+  } else if (activeExpiries.delete(key)) {
+    requestExpiryRecompute();
   }
 }
 
@@ -159,7 +191,9 @@ export function retractLookerEvent(
     users.set(userId, next);
   }
   lookerVersion += 1;
-  scheduleNextExpiry();
+  if (activeExpiries.delete(expiryKey(slotKey, userId, peerId))) {
+    requestExpiryRecompute();
+  }
 }
 
 /**
@@ -221,16 +255,26 @@ export function formatLookerStatus(entry: LookerEntry, nowMs = Date.now()): stri
  */
 export function clearLookerSlot(slot?: string): void {
   if (slot === undefined) {
+    activeExpiries.clear();
+    expiryBatchPending = false;
     if (slotUsers.size > 0) {
       slotUsers.clear();
       lookerVersion += 1;
-      scheduleNextExpiry();
     }
+    scheduleNextExpiry();
     return;
   }
   const slotKey = normalizeSlot(slot);
   if (slotKey && slotUsers.delete(slotKey)) {
+    const prefix = `${slotKey}:`;
+    for (const key of activeExpiries.keys()) {
+      if (key.startsWith(prefix)) activeExpiries.delete(key);
+    }
     lookerVersion += 1;
-    scheduleNextExpiry();
+    requestExpiryRecompute();
   }
+}
+
+export function getLookerActiveExpiryCount(): number {
+  return activeExpiries.size;
 }

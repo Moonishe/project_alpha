@@ -7,6 +7,8 @@ export type Piece = {
   /** What a click does, if anything. */
   link?: { kind: "url" | "mention" | "mentionId" | "email" | "phone"; value: string; label?: string };
   copyUrl?: string;
+  /** Telegram's fenced-code language, carried in Entity.target for pre. */
+  language?: string;
   spoiler: number;
   currency?: CurrencyMatch;
 };

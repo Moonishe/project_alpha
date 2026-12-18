@@ -4,7 +4,7 @@ export const ICON_PACKS = ["default", "nothing", "upixel", "hellas"] as const;
 export type IconPack = (typeof ICON_PACKS)[number];
 
 export const ICON_PACK_OPTIONS: readonly { id: IconPack; label: string; caption: string }[] = [
-  { id: "default", label: "Стандартные", caption: "Мягкий контур" },
+  { id: "default", label: "Альфа", caption: "Открытый контур и срезанные углы" },
   { id: "nothing", label: "NOTHING", caption: "Геометричный контур" },
   { id: "upixel", label: "UPixel", caption: "Пиксельная сетка" },
   { id: "hellas", label: "Эллада", caption: "Античная чеканка и орнамент" },

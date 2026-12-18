@@ -20,6 +20,12 @@ describe("codeHighlight & stripZalgo", () => {
     expect(tokens).toEqual([{ kind: "plain", text: big }]);
   });
 
+  it("reuses cached immutable tokens without allocating a copy on cache hits", () => {
+    const first = tokenizeCodeBlock("const cached = 1", "js");
+    const second = tokenizeCodeBlock("const cached = 1", "js");
+    expect(second).toBe(first);
+  });
+
   it("strips excessive Zalgo combining marks while preserving normal accents and variation selectors", () => {
     const zalgo = "H\u0301\u0302\u0303\u0304\u0305e";
     expect(stripZalgo(zalgo)).toBe("H\u0301\u0302e");

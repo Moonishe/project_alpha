@@ -3,11 +3,21 @@
 </script>
 
 <script lang="ts">
+  import { rangeFill } from "./rangeFill";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import Avatar from "./Avatar.svelte";
+  import { screenMask } from "./streamer";
+  const mask = screenMask();
+  const masked = $derived(mask.enabled());
+
   import HoldDescriptionPopover from "./HoldDescriptionPopover.svelte";
   import GlassColorPicker from "./GlassColorPicker.svelte";
   import SettingsAccordionCard from "./SettingsAccordionCard.svelte";
+  import TelegramAppearance from "./TelegramAppearance.svelte";
+  import WallpaperPattern from "./WallpaperPattern.svelte";
+  import StorageRing from "./StorageRing.svelte";
+  import type { CacheBreakdown, CacheCategory } from "./ipc";
+  import { autoArchiveSummaryText, type AutoArchiveResult } from "./autoArchiver";
   import Icon, { type IconName } from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
@@ -27,8 +37,9 @@
   resolveAdaptiveGradientForGlass,
 } from "./adaptiveGradient";
   import { desktopAppearance, isWindowsDesktop, normalizeHexAccent } from "./desktopAppearance";
-  import { api, formatFileSize, type AccountInfo, type AppSettings, type FilterBatchResponse, type FilterPresetPack, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
+  import { api, describeError, effectivePrivacy, forgetMediaUrls, formatFileSize, type AccountInfo, type AccountPrivacyProfile, type AppSettings, type FilterBatchResponse, type FilterPresetPack, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
   import NetworkSettingsSection from "./NetworkSettingsSection.svelte";
+import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSections, jumpToSettingsMatch, normalizeSettingsText, settingsSectionForMutation, settingsSectionsToIndexForTab, settingsSearchHint, settingsTabsToRender } from "./settingsSearch";
   import PrivacySecuritySection from "./PrivacySecuritySection.svelte";
   import TranslationSettingsSection from "./TranslationSettingsSection.svelte";
   import BlockedUsersModal from "./BlockedUsersModal.svelte";
@@ -61,8 +72,14 @@
     applyTextSize,
     applyVisualSettings,
     bubblePctToPx,
+    deriveCustomAccentTokens,
     exportSettingsJson,
+    editGroqKey,
+    groqKeyVaultState,
+    retryGroqKeyVaultSave,
     importSettingsJson,
+    SETTINGS_BACKUP_MAX_BYTES,
+    BACKUP_SIZE_ERROR,
     listDensityPctToMetrics,
     listDensityToPct,
     normalizeHexColor,
@@ -73,6 +90,9 @@
     pctToListDensity,
     pctToTextSize,
     saveSettings,
+    saveSettingsOnly,
+    flushSettings,
+    settingsStorage,
     saveSettingsDebounced,
     settings as prefs,
     type AccentPalette,
@@ -136,6 +156,7 @@
     | "unlimitedPins"
     | "showSeconds"
     | "lazyAccounts"
+    | "autoMuteNewChats"
     | "shredBeforeDelete"
     | "translationKeepMarkdown"
     | "disableLinkPreviews"
@@ -147,7 +168,9 @@
 
   let regexPacks = $state<FilterPresetPack[]>([]);
   let regexPacksLoaded = $state(false);
-  let regexCustomText = $state("");
+  let regexPacksLoading = $state(false);
+  let regexPacksError = $state(false);
+  let regexCustomText = $state((prefs.adRegexCustom ?? []).join("\n"));
   let regexProbeText = $state("");
   let regexProbeResult = $state<FilterBatchResponse | null>(null);
   let regexProbeBusy = $state(false);
@@ -162,16 +185,29 @@
   );
 
   async function ensureRegexPacks() {
-    if (regexPacksLoaded) return;
-    regexCustomText = (prefs.adRegexCustom ?? []).join("\n");
+    if (regexPacksLoaded || regexPacksLoading) return;
+    regexPacksLoading = true;
+    regexPacksError = false;
     try {
       const packs = await api.filterPresetPacks();
       if (!modalAlive) return;
+      if (!Array.isArray(packs)) {
+        regexPacksError = true;
+        return;
+      }
       regexPacks = packs;
       regexPacksLoaded = true;
     } catch {
-      if (modalAlive) regexPacks = [];
+      if (modalAlive) regexPacksError = true;
+    } finally {
+      if (modalAlive) regexPacksLoading = false;
     }
+  }
+
+  function invalidateRegexProbe() {
+    regexProbeGen += 1;
+    regexProbeBusy = false;
+    regexProbeResult = null;
   }
 
   function toggleRegexPreset(packId: string, enabled: boolean) {
@@ -179,7 +215,7 @@
     if (enabled) set.add(packId);
     else set.delete(packId);
     prefs.adRegexPresets = Array.from(set);
-    regexProbeResult = null;
+    invalidateRegexProbe();
     saveSettings();
   }
 
@@ -197,7 +233,7 @@
   }
 
   function scheduleRegexCustomCommit() {
-    regexProbeResult = null;
+    invalidateRegexProbe();
     if (regexCustomTimer !== null) clearTimeout(regexCustomTimer);
     regexCustomTimer = setTimeout(() => {
       regexCustomTimer = null;
@@ -208,6 +244,7 @@
   let regexProbeGen = 0;
 
   async function runRegexProbe() {
+    if (regexProbeBusy) return;
     commitRegexCustom();
     const gen = ++regexProbeGen;
     if (!regexProbeText.trim()) {
@@ -222,7 +259,11 @@
         prefs.adRegexCustom ?? [],
         [regexProbeText],
       );
-      if (gen === regexProbeGen) regexProbeResult = next;
+      if (gen !== regexProbeGen) return;
+      if (!next || !Array.isArray(next.matches) || !Array.isArray(next.errors)) {
+        throw new Error("Не удалось проверить правила");
+      }
+      regexProbeResult = next;
     } catch (err) {
       if (gen === regexProbeGen) {
         showToast(err instanceof Error ? err.message : String(err), "error");
@@ -261,6 +302,10 @@
       if (gen === systemAccentGen) syncingDwmAccent = false;
     }
   }
+
+  type ToggleKey = {
+    [K in keyof typeof prefs]-?: (typeof prefs)[K] extends boolean ? K : never;
+  }[keyof typeof prefs];
 
   const SAVER = [
     {
@@ -350,6 +395,9 @@
     { id: "mono", label: "Монохром" },
   ];
 
+  let undoTelegramAppearance = $state<(() => void) | null>(null);
+  const sendModifier = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+
   const CHAT_HEADER_STYLE_OPTIONS: { id: ChatHeaderStyle; label: string }[] = [
     { id: "capsule", label: "Капсулы (iOS)" },
     { id: "bar", label: "Полоса" },
@@ -362,9 +410,28 @@
     { id: "off", label: "Выкл" },
   ];
 
-  function applyPrivacyPreset(preset: "normal" | "stealth" | "max") {
+  type PrivacyPresetId = "normal" | "stealth" | "max";
+  let pendingPrivacyPreset = $state<Exclude<PrivacyPresetId, "normal"> | null>(null);
+
+  function requestPrivacyPreset(preset: PrivacyPresetId) {
+    if (preset === "normal") {
+      pendingPrivacyPreset = null;
+      applyPrivacyPreset("normal");
+      return;
+    }
+    pendingPrivacyPreset = pendingPrivacyPreset === preset ? null : preset;
+  }
+
+  function confirmPrivacyPreset() {
+    if (!pendingPrivacyPreset) return;
+    const chosen = pendingPrivacyPreset;
+    pendingPrivacyPreset = null;
+    applyPrivacyPreset(chosen);
+  }
+
+  function applyPrivacyPreset(preset: PrivacyPresetId) {
     const plan: Record<
-      "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats" | "shredBeforeDelete",
+      "ghostRead" | "ghostTyping" | "ghostOnline" | "ghostStories" | "saveDeleted" | "saveTtl" | "cacheRemovedChats" | "shredBeforeDelete",
       boolean
     > =
       preset === "normal"
@@ -372,6 +439,7 @@
             ghostRead: false,
             ghostTyping: false,
             ghostOnline: false,
+            ghostStories: false,
             saveDeleted: false,
             saveTtl: false,
             cacheRemovedChats: false,
@@ -382,6 +450,7 @@
               ghostRead: true,
               ghostTyping: true,
               ghostOnline: true,
+              ghostStories: false,
               saveDeleted: true,
               saveTtl: false,
               cacheRemovedChats: true,
@@ -391,26 +460,23 @@
               ghostRead: true,
               ghostTyping: true,
               ghostOnline: true,
+              ghostStories: false,
               saveDeleted: true,
               saveTtl: true,
               cacheRemovedChats: true,
               shredBeforeDelete: true,
             };
     for (const [key, value] of Object.entries(plan) as [keyof typeof plan, boolean][]) {
+      if (key === "ghostStories" && preset !== "normal") continue;
       if (effectiveGhostSetting(key) !== value) {
         optimisticGhostValues = { ...optimisticGhostValues, [key]: value };
         ontoggleSetting(key, value);
       }
     }
     if (preset !== "normal") {
-      ghostOpen = true;
+      setPrivacyOpen("ghost", true);
     }
   }
-
-  let accessOpen = $state(false);
-  let protectionOpen = $state(false);
-  let allowlistOpen = $state(false);
-  let adblockDetailsOpen = $state(false);
 
   const ACCORDION_STORAGE_KEY = "pa.settings.sections.v1";
   const DEFAULT_SECTION_OPEN: Record<string, boolean> = {
@@ -494,7 +560,7 @@
   const activeTabAnyOpen = $derived.by(() => {
     const keys = TAB_SECTION_KEYS[activeTab];
     if (activeTab === "privacy") {
-      return ghostOpen || accessOpen || protectionOpen;
+      return privacyOpen.ghost || privacyOpen.access || privacyOpen.protection;
     }
     return keys.some((k) => Boolean(sectionOpen[k]));
   });
@@ -502,9 +568,9 @@
   function toggleAllSectionsInActiveTab() {
     const expand = !activeTabAnyOpen;
     if (activeTab === "privacy") {
-      ghostOpen = expand;
-      accessOpen = expand;
-      protectionOpen = expand;
+      privacyOpen.ghost = expand;
+      privacyOpen.access = expand;
+      privacyOpen.protection = expand;
       return;
     }
     for (const k of TAB_SECTION_KEYS[activeTab]) {
@@ -640,7 +706,8 @@
     onopenwhatsnew,
     privacy,
     autostart,
-    cacheBytes,
+    autostartBusy = false,
+    cacheBytes = $bindable(),
     clearingMedia,
     filterDate,
     filterBusy,
@@ -695,6 +762,7 @@
     onopenwhatsnew?: () => void;
     privacy: AppSettings | null;
     autostart: boolean;
+    autostartBusy?: boolean;
     cacheBytes: number | null;
     clearingMedia: boolean;
     filterDate: string | null;
@@ -711,7 +779,7 @@
     ontoggleSetting: (key: SettingKey, value: boolean, event?: Event) => void;
     onsetDownloadBoost?: (level: number) => void;
     onsetCaptureProtection?: (mode: 0 | 1 | 2) => void;
-    ontoggleAutostart: () => void;
+    ontoggleAutostart: (target: boolean) => void;
     onclearMedia: () => void;
     onrefreshFilter: () => void;
     onresetFilter: () => void;
@@ -726,7 +794,7 @@
     onopenCleaner: () => void;
     onopenmirror?: () => void;
     onopenPlugins?: () => void;
-    onrunautoarchive?: () => Promise<number>;
+    onrunautoarchive?: () => Promise<AutoArchiveResult>;
     onrefreshDialogs: () => void;
     oncheckSessionDevice?: () => Promise<SessionDeviceInfo>;
     scamRegistryCount?: number;
@@ -743,8 +811,10 @@
   let pinDraft = $state("");
   let panicDraft = $state("");
   let passcodeBusy = $state(false);
+  let confirmDisablePasscode = $state(false);
   let ghostScope = $state<"global" | "account">("global");
   let securitySubTab = $state<"passcode" | "hidden">("passcode");
+  let ghostMasterBusy = $state(false);
   const ghostOverrideCount = $derived(Object.keys(privacy?.accountPrivacy ?? {}).length);
 
   async function savePinSettings(event: Event) {
@@ -779,8 +849,9 @@
       }
       pinDraft = "";
       panicDraft = "";
+      confirmDisablePasscode = false;
       onpasscodeChanged?.(next);
-      showToast("Код-пароль удалён");
+      showToast("Код-пароль отключён");
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -815,11 +886,88 @@
     }
   });
   let tabDir = $state<1 | -1>(1);
+  let enteringTab = $state(true);
+  const draftOwner = $derived(`${accountSlot}:${me.id}`);
+  const draftPanels = $state({ translation: false, network: false });
+  function retainEditedPanel(event: Event) {
+    const target = event.target instanceof Element
+      ? event.target
+      : event.target instanceof Node
+        ? event.target.parentElement
+        : null;
+    const section = target?.closest<HTMLElement>(".stage-section");
+    if (section) invalidateSettingsSearchSection(section);
+    // Only keep the form component. Never copy unsaved credentials into a store.
+    const key = target?.closest<HTMLElement>("[data-search-key]")?.dataset.searchKey;
+    if (key === "tools-translation") draftPanels.translation = true;
+    if (key === "memory-network") draftPanels.network = true;
+  }
   let searchQuery = $state("");
-  const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
+  let searchInput = $state<HTMLInputElement>();
+  function clearSearch() {
+    searchQuery = "";
+    searchInput?.focus();
+  }
+  const normalizedQuery = $derived(normalizeSettingsText(searchQuery));
   const isSearching = $derived(normalizedQuery.length > 0);
+  let searchProbeTab = $state<SettingsTab | null>(null);
+  let searchMatchedTabs = $state<SettingsTab[]>([]);
+  let searchScanning = $state(false);
+  let searchMutationRevision = $state(0);
+  let searchGeneration = 0;
+  // Searchable labels are stable for the account's lifetime. Keep one compact
+  // text index per tab so subsequent queries only mount tabs with actual hits.
+  let searchSectionIndex = new Map<SettingsTab, string[]>();
+  let searchIndexedSectionOwners = new WeakMap<HTMLElement, SettingsTab>();
+  function clearSettingsSearchIndex() {
+    searchSectionIndex.clear();
+    searchIndexedSectionOwners = new WeakMap();
+  }
+  function invalidateSettingsSearchSection(section: HTMLElement) {
+    const owner = searchIndexedSectionOwners.get(section) ?? settingsTabForSection(section);
+    if (owner) searchSectionIndex.delete(owner);
+    else clearSettingsSearchIndex();
+    // If an input changes while inactive tabs are still being probed, restart
+    // the scan so its final result cannot be committed from a stale snapshot.
+    if (normalizedQuery && searchScanning) searchMutationRevision += 1;
+  }
+  function settingsTabForSection(section: HTMLElement): SettingsTab | null {
+    const keys = new Set([...section.querySelectorAll<HTMLElement>("[data-search-key]")]
+      .map((element) => element.dataset.searchKey)
+      .filter((key): key is string => Boolean(key)));
+    return TABS.find(({ id }) => TAB_SECTION_KEYS[id].some((key) => keys.has(key)))?.id ?? null;
+  }
+  function cacheSettingsTabIndex(tab: SettingsTab, container: HTMLElement, sections: readonly HTMLElement[]) {
+    const contained = sections.filter((section) => container.contains(section));
+    const index = indexSettingsSections(container, contained);
+    searchSectionIndex.set(tab, index);
+    for (const section of contained) searchIndexedSectionOwners.set(section, tab);
+    return index;
+  }
+  function settingsIndexedSectionOwner(section: HTMLElement, tab: SettingsTab): boolean {
+    return searchIndexedSectionOwners.get(section) === tab || settingsTabForSection(section) === tab;
+  }
+  function invalidateSettingsSearchIndex(event: Event) {
+    const target = event.target instanceof Element
+      ? event.target
+      : event.target instanceof Node
+        ? event.target.parentElement
+        : null;
+    const section = target?.closest<HTMLElement>(".stage-section");
+    if (section) invalidateSettingsSearchSection(section);
+  }
+  const mountedSearchTabs = $derived.by(() => {
+    const retainedTabs: SettingsTab[] = [];
+    if (draftPanels.translation) retainedTabs.push("tools");
+    if (draftPanels.network) retainedTabs.push("memory");
+    return settingsTabsToRender(activeTab, isSearching, searchProbeTab, searchMatchedTabs, retainedTabs);
+  });
+  function shouldRenderTab(tab: SettingsTab) {
+    return mountedSearchTabs.includes(tab);
+  }
   const activeTabMeta = $derived(TABS.find((t) => t.id === activeTab) ?? TABS[0]);
   const railDisplayName = $derived.by(() => {
+    if (masked) return "Мой аккаунт";
     const clean = sanitizeDisplayLabel(me.name).trim();
     if (!clean || /^[?\uFFFD\u25A1\u25A0\s]+$/u.test(clean)) {
       return me.username ? `@${me.username}` : `ID ${me.id}`;
@@ -881,7 +1029,7 @@
       .join(" · ") || "Базовые",
   );
   const toolsSendingPill = $derived(
-    `${prefs.undoSendEnabled ? `Отмена ${prefs.undoSendSeconds}с` : "Отмена выкл"} · ${prefs.autoArchiveEnabled ? "Архив вкл" : "Архив выкл"}`,
+    `${prefs.undoSendEnabled ? `Отмена ${prefs.undoSendSeconds}с` : "Отмена выкл"} · ${privacy?.autoMuteNewChats ? "Без звука" : prefs.autoArchiveEnabled ? "Архив вкл" : "Архив выкл"}`,
   );
   const toolsTranslationPill = $derived(
     `${(privacy?.translationProvider || "google").toUpperCase()} · ${(privacy?.translationTargetLang || "ru").toUpperCase()}`,
@@ -899,6 +1047,41 @@
   const memoryStoragePill = $derived(
     cacheBytes === null ? "Кэш …" : `Кэш: ${formatFileSize(cacheBytes)}`,
   );
+  let storageBreakdown = $state<CacheBreakdown | null>(null);
+  let storageBreakdownFailed = $state(false);
+  let storageRequest = 0;
+  $effect(() => {
+    const slot = accountSlot;
+    const visible = activeTab === "memory" || (!searchScanning && searchMatchedTabs.includes("memory")) || draftPanels.network;
+    if (!visible || clearingMedia) return;
+    let cancelled = false;
+    const request = ++storageRequest;
+    storageBreakdown = null;
+    storageBreakdownFailed = false;
+    api.cacheBreakdown(slot || undefined).then((value) => {
+      if (!cancelled && request === storageRequest) storageBreakdown = value;
+    }).catch(() => {
+      if (!cancelled && request === storageRequest) storageBreakdownFailed = true;
+    });
+    return () => { cancelled = true; };
+  });
+  async function clearStorageCategories(categories: CacheCategory[]) {
+    const slot = accountSlot;
+    const request = ++storageRequest;
+    const before = storageBreakdown;
+    const fresh = await api.clearCacheCategories(categories, slot || undefined);
+    forgetMediaUrls(slot || undefined);
+    if (slot !== accountSlot || request !== storageRequest) return;
+    storageBreakdown = fresh;
+    storageBreakdownFailed = false;
+    // The legacy row also includes shared picker thumbnails. Subtract only
+    // the account bytes just removed so that its size remains consistent.
+    if (before && cacheBytes !== null) {
+      const beforeClearable = before.totalBytes - before.dbBytes - before.antiDeleteBytes;
+      const afterClearable = fresh.totalBytes - fresh.dbBytes - fresh.antiDeleteBytes;
+      cacheBytes = Math.max(0, cacheBytes - Math.max(0, beforeClearable - afterClearable));
+    }
+  }
   const memoryMediaPill = $derived(
     `${prefs.stripMediaMetadata ? "EXIF: очистка" : "EXIF: сохр."} · JPEG ${prefs.defaultJpegQuality}%`,
   );
@@ -906,7 +1089,62 @@
     DEVICE_PRESETS.find((p) => p.id === devicePreset)?.label ?? (deviceModelDraft.trim() || "Свой"),
   );
 
+  function onVisualRadioKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+      event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
+    const previous = event.key === "ArrowLeft" || event.key === "ArrowUp";
+    const next = event.key === "ArrowRight" || event.key === "ArrowDown";
+    if (!previous && !next && event.key !== "Home" && event.key !== "End") return;
+    const current = event.currentTarget;
+    if (!(current instanceof HTMLButtonElement) || current.disabled || current.closest("[inert]")) return;
+    const group = current.closest('[role="radiogroup"]');
+    if (!group) return;
+    const options = [...group.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)')];
+    const index = options.indexOf(current);
+    if (index < 0) return;
+    const dest = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1
+      : (index + (previous ? -1 : 1) + options.length) % options.length;
+    event.preventDefault();
+    event.stopPropagation();
+    options[dest].focus();
+    if (dest !== index) options[dest].click();
+  }
+
+  function onNestedTabKeydown<T extends string>(
+    event: KeyboardEvent,
+    tabs: readonly T[],
+    current: T,
+    select: (next: T) => void,
+    idPrefix: string,
+  ) {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    ) {
+      return;
+    }
+    const idx = tabs.indexOf(current);
+    if (idx === -1) return;
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx === -1) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const nextId = tabs[nextIdx];
+    select(nextId);
+    document.getElementById(`${idPrefix}-${nextId}`)?.focus();
+  }
+
   function onTabKeydown(event: KeyboardEvent, current: SettingsTab) {
+    if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
     const idx = TABS.findIndex((t) => t.id === current);
     if (idx === -1) return;
     const prevKey = compactLayout ? "ArrowLeft" : "ArrowUp";
@@ -944,26 +1182,55 @@
   }
   let hubStageEl = $state<HTMLDivElement>();
   let searchMatchCount = $state(0);
+  let searchHint = $state("");
+
+  async function jumpToMatch(backwards = false) {
+    const container = hubStageEl;
+    const q = normalizedQuery;
+    if (!q || !container || !searchMatchCount || searchScanning) return;
+    searchInput?.focus({ preventScroll: true });
+    if (jumpToSettingsMatch(container, q, backwards)) return;
+    // An explicit jump may reopen a match the user previously collapsed.
+    const { count, open } = filterSettingsSections(container, q);
+    searchMatchCount = count;
+    searchOpenKeys = { ...searchOpenKeys, ...open };
+    await tick();
+    if (container === hubStageEl && q === normalizedQuery) jumpToSettingsMatch(container, q, backwards);
+  }
   let showGroqKey = $state(false);
   let autoArchiveRunning = $state(false);
+  let autoArchiveSeq = 0;
   let autoArchiveSummary = $state<string | null>(null);
   let checkingSessionDevice = $state(false);
   let sessionDeviceReport = $state<SessionDeviceInfo | null>(null);
   let sessionDeviceError = $state<string | null>(null);
   let sessionDeviceSeq = 0;
-  let optimisticGhostValues = $state<
-    Partial<
-      Record<
-        "ghostRead" | "ghostTyping" | "ghostOnline" | "saveDeleted" | "saveTtl" | "cacheRemovedChats" | "shredBeforeDelete",
-        boolean
-      >
-    >
-  >({});
+  type GhostSettingKey =
+    | "ghostRead"
+    | "ghostTyping"
+    | "ghostOnline"
+    | "ghostStories"
+    | "saveDeleted"
+    | "saveTtl"
+    | "cacheRemovedChats"
+    | "shredBeforeDelete";
+
+  let optimisticGhostValues = $state<Partial<Record<GhostSettingKey, boolean>>>({});
 
   $effect(() => {
     void accountSlot;
     void me.id;
+    clearSettingsSearchIndex();
+    searchMatchedTabs = [];
+    searchProbeTab = null;
+    draftPanels.translation = false;
+    draftPanels.network = false;
+    pendingPrivacyPreset = null;
+    confirmDisablePasscode = false;
     sessionDeviceSeq += 1;
+    autoArchiveSeq += 1;
+    autoArchiveRunning = false;
+    autoArchiveSummary = null;
     sessionDeviceReport = null;
     sessionDeviceError = null;
     checkingSessionDevice = false;
@@ -974,9 +1241,55 @@
     optimisticGhostValues = {};
   });
 
-  function effectiveGhostSetting(key: keyof typeof optimisticGhostValues): boolean {
+  function effectiveGhostSetting(key: GhostSettingKey): boolean {
     return key in optimisticGhostValues ? Boolean(optimisticGhostValues[key]) : Boolean(privacy?.[key]);
   }
+  function hasActiveAccountGhost(profile: AccountPrivacyProfile | null | undefined): boolean {
+    if (!profile) return false;
+    return Boolean(
+      profile.ghostRead ||
+        profile.ghostTyping ||
+        profile.ghostOnline ||
+        profile.saveDeleted ||
+        profile.saveTtl ||
+        profile.cacheRemovedChats,
+    );
+  }
+  const currentAccountHasOverride = $derived(
+    Boolean(accountSlot && privacy?.accountPrivacy && accountSlot in privacy.accountPrivacy),
+  );
+  const currentAccountProfile = $derived(effectivePrivacy(privacy, accountSlot));
+  const activeOverrideSlots = $derived(
+    Object.entries(privacy?.accountPrivacy ?? {})
+      .filter(([, profile]) => hasActiveAccountGhost(profile))
+      .map(([slot]) => slot),
+  );
+  const otherActiveOverrideCount = $derived(
+    activeOverrideSlots.filter((slot) => slot !== accountSlot).length,
+  );
+  const globalOnlyGhostOn = $derived(
+    Boolean(
+      effectiveGhostSetting("ghostStories") ||
+        effectiveGhostSetting("shredBeforeDelete") ||
+        prefs.theLookerEnabled,
+    ),
+  );
+  const globalGhostOn = $derived(
+    Boolean(
+      effectiveGhostSetting("ghostRead") ||
+        effectiveGhostSetting("ghostTyping") ||
+        effectiveGhostSetting("ghostOnline") ||
+        effectiveGhostSetting("ghostStories") ||
+        effectiveGhostSetting("saveDeleted") ||
+        effectiveGhostSetting("saveTtl") ||
+        effectiveGhostSetting("cacheRemovedChats") ||
+        effectiveGhostSetting("shredBeforeDelete") ||
+        prefs.theLookerEnabled,
+    ),
+  );
+  const currentAccountOverrideActive = $derived(
+    currentAccountHasOverride && hasActiveAccountGhost(currentAccountProfile),
+  );
   let scamBusy = $state(false);
   let scamStatus = $state<string | null>(null);
   let scamFileInput = $state<HTMLInputElement>();
@@ -985,23 +1298,19 @@
   let currencyBusy = $state(false);
 
   const ghostMasterOn = $derived(
-    Boolean(
-      effectiveGhostSetting("ghostRead") ||
-        effectiveGhostSetting("ghostTyping") ||
-        effectiveGhostSetting("ghostOnline") ||
-        effectiveGhostSetting("saveDeleted") ||
-        effectiveGhostSetting("saveTtl") ||
-        effectiveGhostSetting("cacheRemovedChats") ||
-        effectiveGhostSetting("shredBeforeDelete") ||
-        prefs.theLookerEnabled,
-    ),
+    currentAccountHasOverride
+      ? Boolean(currentAccountOverrideActive || globalOnlyGhostOn)
+      : globalGhostOn,
   );
+  // Privacy sections are local to this dialog. Searching must not overwrite
+  // their normal expansion or the stored state of the other tabs.
   // svelte-ignore state_referenced_locally
-  let ghostOpen = $state(
-    Boolean(
+  const privacyOpen = $state({
+    ghost: Boolean(
       privacy?.ghostRead ||
         privacy?.ghostTyping ||
         privacy?.ghostOnline ||
+        privacy?.ghostStories ||
         privacy?.saveDeleted ||
         privacy?.saveTtl ||
         privacy?.cacheRemovedChats ||
@@ -1009,11 +1318,104 @@
         prefs.theLookerEnabled ||
         Object.keys(privacy?.accountPrivacy ?? {}).length > 0,
     ),
-  );
+    access: false,
+    protection: false,
+    allowlist: false,
+    adblock: false,
+  });
+  const expanded = $derived(isSearching ? {
+    ghost: !!searchOpenKeys.ghost,
+    access: !!searchOpenKeys.access,
+    protection: !!searchOpenKeys.protection,
+    allowlist: !!searchOpenKeys.allowlist,
+    adblock: !!searchOpenKeys.adblock,
+  } : privacyOpen);
 
-  function toggleGhostMaster(enabled: boolean) {
+  function setPrivacyOpen(key: keyof typeof privacyOpen, open: boolean) {
+    if (isSearching) searchOpenKeys[key] = open;
+    else privacyOpen[key] = open;
+    if (key === "access" && !open) {
+      confirmDisablePasscode = false;
+    }
+  }
+
+  function togglePrivacySection(key: keyof typeof privacyOpen) {
+    setPrivacyOpen(key, !expanded[key]);
+  }
+
+  async function toggleGhostMaster(enabled: boolean) {
+    if (ghostMasterBusy) return;
+    pendingPrivacyPreset = null;
+    if (currentAccountHasOverride && accountSlot) {
+      const base = currentAccountProfile ?? {
+        ghostRead: false,
+        ghostTyping: false,
+        ghostOnline: false,
+        markReadAfterSend: false,
+        saveDeleted: false,
+        saveTtl: false,
+        cacheRemovedChats: false,
+        spoilerChatIds: [],
+      };
+      if (enabled) {
+        setPrivacyOpen("ghost", true);
+        ghostScope = "account";
+        if (!currentAccountOverrideActive && !globalOnlyGhostOn) {
+          ghostMasterBusy = true;
+          try {
+            const nextProfile: AccountPrivacyProfile = {
+              ...base,
+              ghostRead: true,
+              ghostTyping: true,
+              ghostOnline: true,
+            };
+            const updated = await api.setAccountPrivacy(accountSlot, nextProfile);
+            onprivacyUpdated?.(updated);
+          } catch (err) {
+            showToast(describeError(err), "error");
+          } finally {
+            ghostMasterBusy = false;
+          }
+        }
+        return;
+      }
+      ghostMasterBusy = true;
+      try {
+        if (currentAccountOverrideActive || base.markReadAfterSend) {
+          const nextProfile: AccountPrivacyProfile = {
+            ...base,
+            ghostRead: false,
+            ghostTyping: false,
+            ghostOnline: false,
+            markReadAfterSend: false,
+            saveDeleted: false,
+            saveTtl: false,
+            cacheRemovedChats: false,
+          };
+          const updated = await api.setAccountPrivacy(accountSlot, nextProfile);
+          onprivacyUpdated?.(updated);
+        }
+        for (const key of ["ghostStories", "shredBeforeDelete"] as const) {
+          if (effectiveGhostSetting(key)) {
+            optimisticGhostValues = { ...optimisticGhostValues, [key]: false };
+            ontoggleSetting(key, false);
+          }
+        }
+        if (prefs.theLookerEnabled) {
+          prefs.theLookerEnabled = false;
+          saveSettings();
+        }
+        setPrivacyOpen("ghost", false);
+      } catch (err) {
+        showToast(describeError(err), "error");
+      } finally {
+        ghostMasterBusy = false;
+      }
+      return;
+    }
+
     if (enabled) {
-      ghostOpen = true;
+      setPrivacyOpen("ghost", true);
       if (!effectiveGhostSetting("ghostRead") && !effectiveGhostSetting("ghostTyping") && !effectiveGhostSetting("ghostOnline")) {
         optimisticGhostValues = {
           ...optimisticGhostValues,
@@ -1027,11 +1429,12 @@
       }
       return;
     }
-    ghostOpen = false;
+    setPrivacyOpen("ghost", false);
     for (const key of [
       "ghostRead",
       "ghostTyping",
       "ghostOnline",
+      "ghostStories",
       "saveDeleted",
       "saveTtl",
       "cacheRemovedChats",
@@ -1137,8 +1540,9 @@
   }
 
   let customHexDraft = $state(prefs.customAccentColor);
+  let editingHex = $state(false);
   $effect(() => {
-    customHexDraft = prefs.customAccentColor;
+    if (!editingHex) customHexDraft = prefs.customAccentColor;
   });
 
   function setCustomAccentColor(rawHex: string, persist = true, fromSystemSync = false) {
@@ -1256,15 +1660,16 @@
 
   async function triggerAutoArchive() {
     if (!onrunautoarchive || autoArchiveRunning) return;
+    const seq = ++autoArchiveSeq;
     autoArchiveRunning = true;
     autoArchiveSummary = null;
     try {
-      const count = await onrunautoarchive();
-      autoArchiveSummary = count > 0 ? `Архивировано чатов: ${count}` : "Подходящих чатов не найдено";
+      const result = await onrunautoarchive();
+      if (modalAlive && seq === autoArchiveSeq) autoArchiveSummary = autoArchiveSummaryText(result);
     } catch {
-      autoArchiveSummary = "Не удалось выполнить архивацию";
+      if (modalAlive && seq === autoArchiveSeq) autoArchiveSummary = "Не удалось выполнить архивацию";
     } finally {
-      autoArchiveRunning = false;
+      if (modalAlive && seq === autoArchiveSeq) autoArchiveRunning = false;
     }
   }
 
@@ -1275,38 +1680,87 @@
   let includeBackupTheme = $state(true);
   $effect(() => {
     void me.id;
+    void masked;
     phoneRevealed = false;
   });
 
+  const backupSlot = $derived(accountSlot || String(me.id));
+  let backupGeneration = 0;
+  let savedRequest = 0;
+  let savedBackupBusy = $state<"save" | "load" | null>(null);
+
+  function startBackupAction() {
+    backupStatus = "";
+    if (savedBackupBusy === "load") savedBackupBusy = null;
+    return ++backupGeneration;
+  }
+
+  function currentBackup(gen: number) {
+    return modalAlive && gen === backupGeneration;
+  }
+
+  function prepareBackup() {
+    if (regexCustomTimer !== null) commitRegexCustom();
+  }
+
   async function handleExportSettingsBackup() {
-    const json = exportSettingsJson(includeBackupTheme, theme);
-    backupDraft = json;
+    const gen = startBackupAction();
+    prepareBackup();
     try {
-      await navigator.clipboard?.writeText?.(json);
+      backupDraft = exportSettingsJson(includeBackupTheme, theme, backupSlot);
+    } catch (err) {
+      backupStatus = err instanceof Error ? err.message : "Не удалось создать копию";
+      return;
+    }
+    const manual = "Скопируйте JSON из поля вручную";
+    try {
+      if (!navigator.clipboard?.writeText) {
+        backupStatus = manual;
+        return;
+      }
+      await navigator.clipboard.writeText(backupDraft);
+      if (!currentBackup(gen)) return;
       backupStatus = "Настройки экспортированы и скопированы в буфер";
       showToast("Настройки скопированы", "ok");
     } catch {
-      backupStatus = "JSON готов ниже для копирования";
+      if (currentBackup(gen)) backupStatus = manual;
     }
   }
 
   function handleImportSettingsBackup(raw = backupDraft) {
+    startBackupAction();
     try {
-      applyBackupTheme(importSettingsJson(raw));
-      backupStatus = "Настройки импортированы";
-      showToast("Настройки импортированы", "ok");
+      applyBackupTheme(importSettingsJson(raw, { slot: backupSlot }));
+      backupStatus = settingsStorage.failed ? "Настройки применены, но не сохранены" : "Настройки импортированы";
+      if (!settingsStorage.failed) showToast("Настройки импортированы", "ok");
     } catch (err) {
       backupStatus = err instanceof Error ? err.message : "Ошибка импорта настроек";
     }
   }
 
   function applyBackupTheme(restored: typeof theme | undefined) {
+    // Includes presets and cloud imports. An earlier editor timer must not undo the import.
+    if (regexCustomTimer !== null) clearTimeout(regexCustomTimer);
+    regexCustomTimer = null;
+    regexCustomText = (prefs.adRegexCustom ?? []).join("\n");
+    invalidateRegexProbe();
+    systemAccentGen++;
+    syncingDwmAccent = false;
     if (restored && restored !== theme) ontoggleTheme();
   }
 
-  let presets = $state<SettingsPreset[]>(listSettingsPresets());
+  let presets = $state<SettingsPreset[]>([]);
   let presetNameDraft = $state("");
-  let savedBackupBusy = $state(false);
+  $effect(() => {
+    void me.id;
+    presets = listSettingsPresets(backupSlot);
+    presetNameDraft = "";
+    backupDraft = "";
+    backupStatus = "";
+    backupGeneration++;
+    savedRequest++;
+    savedBackupBusy = null;
+  });
 
   const ROUND_SIZE_LABELS: Record<RoundVideoSize, string> = {
     default: "240px",
@@ -1322,10 +1776,25 @@
     mute: "Без звука",
   };
 
+  let notifyPreviewBusy = $state(false);
+
+  async function previewCustomNotification() {
+    if (notifyPreviewBusy || !prefs.customNotifications) return;
+    notifyPreviewBusy = true;
+    try {
+      await api.notifyPopupPreview();
+    } catch {
+      showToast("Не удалось показать тестовое уведомление", "error");
+    } finally {
+      notifyPreviewBusy = false;
+    }
+  }
+
   function handleSavePreset() {
     try {
-      saveSettingsPreset(presetNameDraft, theme);
-      presets = listSettingsPresets();
+      prepareBackup();
+      saveSettingsPreset(presetNameDraft, theme, backupSlot);
+      presets = listSettingsPresets(backupSlot);
       presetNameDraft = "";
       showToast("Пресет настроек сохранён", "ok");
     } catch (err) {
@@ -1335,7 +1804,8 @@
 
   function handleApplyPreset(id: string) {
     try {
-      const applied = applySettingsPreset(id, applyBackupTheme);
+      startBackupAction();
+      const applied = applySettingsPreset(id, applyBackupTheme, backupSlot);
       showToast(`Применён пресет «${applied.name}»`, "ok");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Ошибка применения пресета", "error");
@@ -1343,8 +1813,12 @@
   }
 
   function handleDeletePreset(id: string) {
-    presets = deleteSettingsPreset(id);
-    showToast("Пресет удалён", "ok");
+    try {
+      presets = deleteSettingsPreset(id, backupSlot);
+      showToast("Пресет удалён", "ok");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Ошибка удаления пресета", "error");
+    }
   }
 
   let modalAlive = true;
@@ -1355,6 +1829,7 @@
     if (regexCustomTimer !== null) {
       commitRegexCustom();
     }
+    flushSettings();
     if (previewAtmTimer !== null) {
       clearTimeout(previewAtmTimer);
       previewAtmTimer = null;
@@ -1363,34 +1838,39 @@
 
   async function handleSavePresetToSavedMessages() {
     if (savedBackupBusy) return;
-    const targetSlot = accountSlot || String(me.id);
+    const gen = startBackupAction();
+    const request = ++savedRequest;
+    const targetSlot = backupSlot;
     const targetMeId = me.id;
-    savedBackupBusy = true;
+    savedBackupBusy = "save";
     try {
-      const payload = buildSavedMessagesBackupPayload(presetNameDraft || "project_alpha", includeBackupTheme, theme);
+      prepareBackup();
+      const payload = buildSavedMessagesBackupPayload(presetNameDraft || "project_alpha", includeBackupTheme, theme, targetSlot);
       await api.sendMessage(targetMeId, payload, null, targetSlot, { plain: true });
-      if (!modalAlive || me.id !== targetMeId || (accountSlot && accountSlot !== targetSlot)) return;
+      if (!currentBackup(gen)) return;
       backupStatus = "Пресет отправлен в «Избранное» (без секретных ключей)";
       showToast("Пресет сохранён в «Избранное»", "ok");
     } catch (err) {
-      if (modalAlive && me.id === targetMeId && (!accountSlot || accountSlot === targetSlot)) {
+      if (currentBackup(gen)) {
         backupStatus = err instanceof Error ? err.message : "Не удалось сохранить в «Избранное»";
       }
     } finally {
-      if (modalAlive) savedBackupBusy = false;
+      if (modalAlive && request === savedRequest) savedBackupBusy = null;
     }
   }
 
   async function handleLoadPresetFromSavedMessages() {
     if (savedBackupBusy) return;
-    const targetSlot = accountSlot || String(me.id);
+    const gen = startBackupAction();
+    const request = ++savedRequest;
+    const targetSlot = backupSlot;
     const targetMeId = me.id;
-    savedBackupBusy = true;
+    savedBackupBusy = "load";
     try {
       const found = (await Promise.all(
         [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map((tag) => api.searchChat(targetMeId, tag, targetSlot)),
       )).flat().sort((left, right) => right.id - left.id);
-      if (!modalAlive || me.id !== targetMeId || (accountSlot && accountSlot !== targetSlot)) return;
+      if (!currentBackup(gen)) return;
       let parsed: { name: string; json: string } | null = null;
       for (const m of found) {
         if (!m.text.includes(SAVED_PRESET_TAG) && !m.text.includes(LEGACY_SAVED_PRESET_TAG)) continue;
@@ -1405,34 +1885,36 @@
         backupStatus = "В «Избранном» не найдено сохранённых пресетов project_alpha";
         return;
       }
-      applyBackupTheme(importSettingsJson(parsed.json));
+      applyBackupTheme(importSettingsJson(parsed.json, { slot: targetSlot }));
       backupStatus = `Загружен пресет «${parsed.name}» из «Избранного»`;
       showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
     } catch (err) {
-      if (modalAlive && me.id === targetMeId && (!accountSlot || accountSlot === targetSlot)) {
+      if (currentBackup(gen)) {
         backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
       }
     } finally {
-      if (modalAlive) savedBackupBusy = false;
+      if (modalAlive && request === savedRequest) savedBackupBusy = null;
     }
   }
-
-  let settingsImportSeq = 0;
 
   async function handleImportSettingsFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = "";
     if (!file) return;
-    if (file.size > 5 * 1024 * 1024) {
-      showToast("Файл настроек слишком большой (максимум 5 МБ)", "error");
+    const gen = startBackupAction();
+    if (file.size > SETTINGS_BACKUP_MAX_BYTES) {
+      backupStatus = BACKUP_SIZE_ERROR;
       return;
     }
-    const seq = ++settingsImportSeq;
-    const raw = await file.text();
-    if (!modalAlive || seq !== settingsImportSeq) return;
-    backupDraft = raw;
-    handleImportSettingsBackup(raw);
+    try {
+      const raw = await file.text();
+      if (!currentBackup(gen)) return;
+      backupDraft = raw;
+      handleImportSettingsBackup(raw);
+    } catch {
+      if (currentBackup(gen)) backupStatus = "Не удалось прочитать файл настроек";
+    }
   }
 
   async function copyAccountText(text: string, label: string, event?: MouseEvent) {
@@ -1480,15 +1962,10 @@
     const nextIdx = TABS.findIndex((t) => t.id === next);
     tabDir = nextIdx >= prevIdx ? 1 : -1;
     activeTab = next;
+    enteringTab = true;
     void tick().then(() => {
       if (hubStageEl) hubStageEl.scrollTop = 0;
       railSpring?.sync(railEl?.querySelector<HTMLElement>(".rail-tab.on") ?? null);
-      if (compactLayout) {
-        railEl?.querySelector<HTMLElement>(".rail-tab.on")?.scrollIntoView({
-          inline: "nearest",
-          block: "nearest",
-        });
-      }
     });
   }
 
@@ -1496,29 +1973,30 @@
   let railEl = $state<HTMLDivElement>();
   let railPillEl = $state<HTMLSpanElement>();
   let railSpring: ReturnType<typeof createPillSpring> | null = null;
-  let compactLayout = $state(
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(max-width: 740px)").matches
-      : false,
+  let hubWidth = $state(typeof window === "undefined" ? 904 : window.innerWidth);
+  // The floating settings window resizes independently of the main WebView.
+  let hubHeight = $state(typeof window === "undefined" ? 684 : window.innerHeight);
+  const compactLayout = $derived(
+    hubWidth <= 740 || hubHeight < 490 || (prefs.textScalePct >= 150 && hubHeight < 780),
   );
   let invoker: HTMLElement | null = null;
-
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
-
-    let mq: MediaQueryList | null = null;
-    const onMedia = (e: MediaQueryListEvent) => {
-      compactLayout = e.matches;
+  const stage = hubStageEl;
+  stage?.addEventListener("click", invalidateSettingsSearchIndex);
+    const measure = () => {
+      hubWidth = box?.clientWidth || window.innerWidth;
+      hubHeight = box?.clientHeight || window.innerHeight;
     };
-    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-      mq = window.matchMedia("(max-width: 740px)");
-      compactLayout = mq.matches;
-      mq.addEventListener("change", onMedia);
-    }
-
+    measure();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    if (observer && box) observer.observe(box);
+    else window.addEventListener("resize", measure);
     return () => {
-      mq?.removeEventListener("change", onMedia);
+      stage?.removeEventListener("click", invalidateSettingsSearchIndex);
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
       if (invoker?.isConnected) invoker.focus();
     };
   });
@@ -1565,62 +2043,170 @@
   $effect(() => {
     const container = hubStageEl;
     const q = normalizedQuery;
+    void searchMutationRevision;
+    // A new account replaces both draft forms, even if the query is unchanged.
+    void draftOwner;
+    void activeTab;
     if (!container) return;
-    const sections = container.querySelectorAll<HTMLElement>(".stage-section");
+    container.scrollTop = 0;
+    container.querySelector("[data-search-hit]")?.removeAttribute("data-search-hit");
+    const generation = ++searchGeneration;
     if (!q) {
-      for (const section of sections) section.style.display = "";
-      searchMatchCount = sections.length;
-      searchOpenKeys = {};
-      for (const details of container.querySelectorAll<HTMLDetailsElement>(
-        'details[data-search-opened="1"]',
-      )) {
-        details.open = false;
-        delete details.dataset.searchOpened;
-      }
+      searchProbeTab = null;
+      searchMatchedTabs = [];
+      searchScanning = false;
+      const result = filterSettingsSections(container, q);
+      searchMatchCount = result.count;
+      searchOpenKeys = result.open;
+      searchHint = "";
       return;
     }
-    for (const details of container.querySelectorAll<HTMLDetailsElement>(
-      'details[data-search-opened="1"]',
-    )) {
-      details.open = false;
-      delete details.dataset.searchOpened;
+
+    let cancelled = false;
+    searchScanning = true;
+    searchMatchCount = 0;
+    searchHint = "";
+    searchProbeTab = null;
+    // Reuse indexed tabs immediately. Only tabs not yet indexed need a one-at-
+    // a-time mount; matching tabs are mounted once the scan has finished.
+    const matches = new Set<SettingsTab>();
+    for (const tab of TABS.map(({ id }) => id)) {
+      if (tab === activeTab) continue;
+      const index = searchSectionIndex.get(tab);
+      if (index && countIndexedSettingsSections(index, q) > 0) matches.add(tab);
     }
-    let count = 0;
-    const nextOpen: Record<string, boolean> = {};
-    for (const section of sections) {
-      const notesText = [...section.querySelectorAll<HTMLElement>("[data-search-notes]")]
-        .map((el) => el.dataset.searchNotes ?? "")
-        .join(" ");
-      const text = `${section.textContent ?? ""} ${notesText}`.toLowerCase();
-      const match = text.includes(q);
-      section.style.display = match ? "" : "none";
-      if (!match) continue;
-      count++;
-      for (const block of section.querySelectorAll<HTMLElement>("[data-search-key]")) {
-        const blockNotes = [
-          block.dataset.searchNotes ?? "",
-          ...[...block.querySelectorAll<HTMLElement>("[data-search-notes]")].map(
-            (el) => el.dataset.searchNotes ?? "",
-          ),
-        ].join(" ");
-        const blockText = `${block.textContent ?? ""} ${blockNotes}`.toLowerCase();
-        if (blockText.includes(q)) {
-          nextOpen[block.dataset.searchKey!] = true;
-          if (block instanceof HTMLDetailsElement && !block.open) {
-            block.open = true;
-            block.dataset.searchOpened = "1";
-          }
+    const needsProbe = TABS.some(({ id }) => id !== activeTab && !searchSectionIndex.has(id));
+    if (needsProbe) {
+      searchMatchedTabs = [];
+    }
+    let scanTimer: ReturnType<typeof setTimeout> | null = null;
+    // Hold descriptions arrive after mount. Add newly found cards without
+    // changing scroll or reopening cards the user collapsed in the meantime.
+    const observer = new MutationObserver((entries) => {
+      if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery || searchScanning) return;
+      const changedSections = new Set<HTMLElement>();
+      for (const { target } of entries) {
+        const section = settingsSectionForMutation(target);
+        if (section && container.contains(section)) changedSections.add(section);
+      }
+      if (!changedSections.size) return;
+
+      const changedTabs = new Set<SettingsTab>();
+      for (const section of changedSections) {
+        const owner = searchIndexedSectionOwners.get(section) ?? settingsTabForSection(section);
+        if (owner) changedTabs.add(owner);
+      }
+      for (const tab of changedTabs) {
+        const tabSections = [...container.querySelectorAll<HTMLElement>(".stage-panel > .stage-section")]
+          .filter((section) => settingsIndexedSectionOwner(section, tab));
+        const index = cacheSettingsTabIndex(tab, container, tabSections);
+        if (countIndexedSettingsSections(index, q) > 0) matches.add(tab);
+        else matches.delete(tab);
+      }
+
+      for (const section of changedSections) {
+        const wasHidden = section.style.display === "none";
+        const stillMatches = countIndexedSettingsSections(indexSettingsSections(container, [section]), q) > 0;
+        if (wasHidden && stillMatches) {
+          const more = filterSettingsSections(container, q, true, [section]);
+          searchOpenKeys = { ...more.open, ...searchOpenKeys };
+        } else if (!wasHidden && !stillMatches) {
+          section.style.display = "none";
         }
       }
+
+      searchMatchCount = [...container.querySelectorAll<HTMLElement>(".stage-panel > .stage-section")]
+        .filter((section) => section.style.display !== "none").length;
+      // A selector can reveal its dependent controls without a new query.
+      searchHint = searchMatchCount === 1 ? settingsSearchHint(container, q) : "";
+    });
+
+    const scanTabs = async () => {
+      const directSections = () => [...container.querySelectorAll<HTMLElement>(".stage-panel > .stage-section")];
+      // Let old hit tabs unmount before indexing; otherwise their sections would
+      // be accidentally attributed to whichever tab happens to be active.
+      await tick();
+      if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
+      const activeSections = directSections().filter((section) => {
+        const translation = section.querySelector('[data-search-key="tools-translation"]');
+        const network = section.querySelector('[data-search-key="memory-network"]');
+        if (translation && activeTab !== "tools") return false;
+        if (network && activeTab !== "memory") return false;
+        return true;
+      });
+      const activeIndex = cacheSettingsTabIndex(activeTab, container, activeSections);
+      if (countIndexedSettingsSections(activeIndex, q) > 0) matches.add(activeTab);
+      for (const tab of TABS.map(({ id }) => id)) {
+        if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
+        if (tab === activeTab) continue;
+        const cached = searchSectionIndex.get(tab);
+        if (cached) continue;
+        const before = new Set(directSections());
+        searchProbeTab = tab;
+        await tick();
+        if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
+        const mountedSections = directSections();
+        const probeSections = settingsSectionsToIndexForTab(
+          tab,
+          mountedSections.filter((section) => !before.has(section)),
+          mountedSections,
+        );
+        const index = cacheSettingsTabIndex(tab, container, probeSections);
+        if (countIndexedSettingsSections(index, q) > 0) matches.add(tab);
+        searchProbeTab = null;
+        await tick();
+      }
+      if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
+      searchMatchedTabs = [...matches].filter((tab) => tab !== activeTab);
+      searchProbeTab = null;
+      await tick();
+      if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
+      const result = filterSettingsSections(container, q);
+      searchMatchCount = result.count;
+      searchOpenKeys = result.open;
+      searchHint = result.count === 1 ? settingsSearchHint(container, q) : "";
+      searchScanning = false;
+      await tick();
+      if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
+      observer.observe(container, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["data-search-notes", "aria-label", "title", "placeholder"],
+      });
+    };
+    if (needsProbe) {
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        void scanTabs();
+      }, 110);
+    } else {
+      void scanTabs();
     }
-    searchOpenKeys = nextOpen;
-    searchMatchCount = count;
+    return () => {
+      cancelled = true;
+      if (scanTimer !== null) clearTimeout(scanTimer);
+      observer.disconnect();
+    };
   });
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (
+      (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
+      (event.code === "KeyF" || event.key.toLowerCase() === "f")
+    ) {
+      if (heldDesc || blockedModalOpen || confirmSignOut || overlayAboveDrawerOpen(box)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      searchInput?.focus();
+      searchInput?.select();
+      return;
+    }
     if (event.key === "Escape" && !event.repeat) {
       // Yield Escape to top-priority security/DLP dialogs mounted above SettingsModal.
-      if (document.querySelector(".lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box")) return;
+      if (document.querySelector(".security-curtain, .lock-overlay, .hidden-pin-backdrop, .dlp-overlay, .dlp-box")) return;
       if (heldDesc) {
         event.preventDefault();
         event.stopPropagation();
@@ -1642,13 +2228,28 @@
         oncancelSignOut();
         return;
       }
-      if (overlayAboveDrawerOpen()) return;
+      if (pendingPrivacyPreset) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        pendingPrivacyPreset = null;
+        return;
+      }
+      if (confirmDisablePasscode) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        confirmDisablePasscode = false;
+        return;
+      }
+      if (overlayAboveDrawerOpen(box)) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      onclose();
+      if (searchQuery) clearSearch();
+      else onclose();
     } else if (event.key === "Tab") {
-      if (overlayAboveDrawerOpen()) return;
+      if (overlayAboveDrawerOpen(box)) return;
       trapFocusInContainer(event, box);
     }
   }
@@ -1656,6 +2257,63 @@
   function commitVisual() {
     saveSettings();
   }
+
+  const BUILTIN_BUBBLE_OUT: Record<Theme, Record<Exclude<AccentPalette, "custom">, string>> = {
+    dark: {
+      glacier: "#23354f",
+      emerald: "#1b5e46",
+      violet: "#4c3582",
+      amber: "#6b4416",
+      rose: "#702944",
+      graphite: "#363c44",
+    },
+    light: {
+      glacier: "#d9e7f8",
+      emerald: "#3cae7e",
+      violet: "#9d80ef",
+      amber: "#e09234",
+      rose: "#e46c92",
+      graphite: "#8a99aa",
+    },
+  };
+
+  function parseColorRgb(color: string): [number, number, number] | null {
+    const hex = normalizeHexAccent(color);
+    if (!hex) return null;
+    const n = Number.parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  function relativeLuminance(rgb: [number, number, number]): number {
+    const linear = rgb.map((channel) => {
+      const s = Math.max(0, Math.min(255, channel)) / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+  }
+
+  function wcagContrastRatio(a: [number, number, number], b: [number, number, number]): number {
+    const l1 = relativeLuminance(a);
+    const l2 = relativeLuminance(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function readableBubbleInk(fillColor: string, fallbackTheme: Theme): string {
+    const rgb = parseColorRgb(fillColor);
+    if (!rgb) return fallbackTheme === "light" ? "#06121f" : "#ffffff";
+    const darkInk: [number, number, number] = [6, 18, 31]; // #06121f
+    const lightInk: [number, number, number] = [255, 255, 255]; // #ffffff
+    return wcagContrastRatio(rgb, darkInk) >= wcagContrastRatio(rgb, lightInk) ? "#06121f" : "#ffffff";
+  }
+
+  const outgoingPreviewBubbleHex = $derived.by(() => {
+    if (prefs.accentPalette === "custom") {
+      return deriveCustomAccentTokens(prefs.customAccentColor, theme).bubbleOut;
+    }
+    return BUILTIN_BUBBLE_OUT[theme][prefs.accentPalette] ?? BUILTIN_BUBBLE_OUT[theme].glacier;
+  });
+
+  const outgoingPreviewInk = $derived(readableBubbleInk(outgoingPreviewBubbleHex, theme));
 
   const iconGradient = $derived(
     prefs.iconGradients[theme] ?? resolveDefaultIconGradient(theme, $desktopAppearance.accent),
@@ -1804,12 +2462,44 @@
 
 <svelte:window onkeydowncapture={onkeydown} />
 
+{#snippet settingSwitch(key: ToggleKey, save = saveSettings)}
+  <input
+    type="checkbox"
+    class="sr-only-input"
+    checked={prefs[key]}
+    onchange={(event) => {
+      prefs[key] = event.currentTarget.checked;
+      save();
+    }}
+  />
+  <span class="os-switch" class:on={prefs[key]} aria-hidden="true"></span>
+{/snippet}
+
+{#snippet saverOption(option: (typeof SAVER)[number], compact = false)}
+  <label
+    class="pref-row"
+    class:compact
+    use:holdDescription={{
+      title: option.title,
+      text: option.note,
+      onshow: (p) => (heldDesc = p),
+    }}
+  >
+    <span class="pref-copy">
+      <span class="pref-title">{option.title}</span>
+      <span class="pref-note">{option.note}</span>
+    </span>
+    {@render settingSwitch(option.key)}
+  </label>
+{/snippet}
+
 <div class="settings-overlay">
   <div class="backdrop modal-backdrop" onclick={onclose} role="presentation"></div>
   <div
-    class="modal glass-panel-static settings-hub"
+    class="modal glass-panel-static glass-sheet settings-hub"
     class:show-notes={showNotes}
     class:searching={isSearching}
+    class:compact-layout={compactLayout}
     role="dialog"
     aria-modal="true"
     aria-label={mode === "saver" ? "Экономия памяти" : "Настройки"}
@@ -1833,7 +2523,16 @@
           type="text"
           role="searchbox"
           class="hub-search-input"
-          placeholder="Поиск по настройкам…"
+          placeholder={compactLayout ? "Поиск" : "Поиск по настройкам…"}
+          aria-keyshortcuts="Control+f Meta+f Enter Shift+Enter"
+          onkeydown={(event) => {
+            if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+                event.ctrlKey || event.metaKey || event.altKey || !searchMatchCount || overlayAboveDrawerOpen(box)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            jumpToMatch(event.shiftKey);
+          }}
+          bind:this={searchInput}
           aria-label="Поиск по настройкам"
           bind:value={searchQuery}
         />
@@ -1843,7 +2542,7 @@
             class="hub-search-clear"
             aria-label="Очистить поиск"
             use:squish={{ dragPull: true, scale: 0.94 }}
-            onclick={() => (searchQuery = "")}
+            onclick={clearSearch}
           >
             <Icon name="close" size={14} />
           </button>
@@ -1888,6 +2587,12 @@
       </button>
     </header>
 
+    {#if settingsStorage.failed}
+      <div class="storage-warning" role="alert">
+        <span>Не удалось сохранить настройки. Изменения действуют до закрытия приложения.</span>
+        <button type="button" class="ghost" onclick={flushSettings}>Повторить сохранение</button>
+      </div>
+    {/if}
     <div class="hub-body">
       <aside class="hub-sidebar">
         <button
@@ -1904,7 +2609,7 @@
           </span>
           <span class="rail-profile-copy">
             <span class="rail-profile-name">{railDisplayName}</span>
-            <span class="rail-profile-sub">{me.username ? "@" + me.username : "ID " + me.id}</span>
+            <span class="rail-profile-sub">{masked ? "Режим стримера" : me.username ? "@" + me.username : "ID " + me.id}</span>
           </span>
         </button>
         <div
@@ -1924,13 +2629,15 @@
               aria-selected={activeTab === tab.id}
               tabindex={activeTab === tab.id ? 0 : -1}
               class="rail-tab"
+              title={tab.label}
+              aria-label={tab.label}
               class:on={activeTab === tab.id}
               use:squish={{ scale: 0.97 }}
               onkeydown={(e) => onTabKeydown(e, tab.id)}
               onclick={() => selectTab(tab.id)}
             >
               <span class="rail-ico cat-badge tone-{tab.tone}" aria-hidden="true">
-                <Icon name={tab.icon} size={14} strokeWidth={1.85} />
+                <Icon name={tab.icon} size={compactLayout ? 20 : 17} strokeWidth={1.85} />
               </span>
               <span class="rail-label">{tab.label}</span>
             </button>
@@ -1959,6 +2666,8 @@
 
     <div
       class="hub-stage"
+      aria-busy={searchScanning}
+      data-search-tabs={mountedSearchTabs.join(" ")}
       id="settings-tabpanel"
       role="tabpanel"
       aria-labelledby={isSearching ? undefined : `settings-tab-${activeTab}`}
@@ -1968,16 +2677,26 @@
         if (heldDesc) heldDesc = null;
       }}
     >
-      {#key isSearching ? "search" : activeTab}
         <div
           class="stage-panel"
           class:compact={compactLayout}
+          class:entering={enteringTab}
+          onanimationend={(event) => { if (event.target === event.currentTarget) enteringTab = false; }}
+          oninput={retainEditedPanel}
+          onchange={retainEditedPanel}
           style:--dir={tabDir}
         >
           {#if isSearching}
-            <div class="search-status" role="status" aria-live="polite">
-              Найдено: {searchMatchCount}
+            <div class="search-summary">
+              <span class="search-status" role="status" aria-live="polite">{searchScanning ? "Ищем настройки…" : "Найдено разделов — " + searchMatchCount}</span>
+              {#if searchMatchCount > 0}
+                <button type="button" class="ghost search-jump" title="Enter — следующее совпадение, Shift + Enter — предыдущее"
+                  aria-label="Перейти к совпадению" disabled={searchScanning} onclick={() => jumpToMatch()}>
+                  <Icon name="arrow-down" size={14} /> <span>Перейти</span>
+                </button>
+              {/if}
             </div>
+            {#if searchHint}<p class="search-hint">{searchHint}</p>{/if}
           {:else}
             <div class="stage-hero">
               <span class="cat-badge lg tone-{activeTabMeta.tone}" aria-hidden="true">
@@ -1990,17 +2709,18 @@
               <button
                 type="button"
                 class="stage-fold-btn"
+                aria-label={activeTabAnyOpen ? "Свернуть все разделы вкладки" : "Развернуть все разделы вкладки"}
                 title={activeTabAnyOpen ? "Свернуть все разделы вкладки" : "Развернуть все разделы вкладки"}
                 onclick={toggleAllSectionsInActiveTab}
               >
                 <span class="stage-fold-ico" class:collapsed={!activeTabAnyOpen} aria-hidden="true">
                   <Icon name="chevron-down" size={13} />
                 </span>
-                <span>{activeTabAnyOpen ? "Свернуть все" : "Развернуть все"}</span>
+                <span class="stage-fold-label">{activeTabAnyOpen ? "Свернуть все" : "Развернуть все"}</span>
               </button>
             </div>
           {/if}
-          {#if isSearching || activeTab === "privacy"}
+  {#if shouldRenderTab("privacy")}
             <div class="stage-section">
               <div class="card-group">
                 <div class="pref-row wrap ghost-master-row">
@@ -2009,75 +2729,171 @@
                       <Icon name="ghost" size={16} />
                     </span>
                     <span class="pref-title">Ghost Мод</span>
-                    <span class="ghost-status-pill" class:on={ghostMasterOn}>
-                      {ghostMasterOn ? "Активен" : "Выкл"}
+                    <span
+                      class="ghost-status-pill"
+                      class:on={ghostMasterOn}
+                      class:warn={!ghostMasterOn && otherActiveOverrideCount > 0}
+                    >
+                      {ghostMasterOn
+                        ? "Активен"
+                        : otherActiveOverrideCount > 0
+                          ? "Выкл (есть др. аккаунты)"
+                          : "Выкл"}
                     </span>
+                    {#if currentAccountHasOverride}
+                      <button
+                        type="button"
+                        class="ghost-scope-pill"
+                        onclick={() => {
+                          ghostScope = "account";
+                          setPrivacyOpen("ghost", true);
+                        }}
+                      >
+                        Профиль аккаунта
+                      </button>
+                    {/if}
+                    {#if effectiveGhostSetting("ghostStories")}
+                      <span class="ghost-scope-pill subtle">Stories</span>
+                    {/if}
+                    {#if otherActiveOverrideCount > 0}
+                      <button
+                        type="button"
+                        class="ghost-scope-pill warn"
+                        onclick={() => {
+                          ghostScope = "account";
+                          setPrivacyOpen("ghost", true);
+                        }}
+                      >
+                        Другие аккаунты: {otherActiveOverrideCount}
+                      </button>
+                    {/if}
                   </div>
                   <div class="ghost-master-controls">
                     <div class="privacy-presets" role="group" aria-label="Профили приватности">
                       <button
                         type="button"
                         class="preset-chip"
-                        class:on={!privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline && !privacy?.saveDeleted && !privacy?.saveTtl}
+                        class:on={!privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline && !privacy?.ghostStories && !privacy?.saveDeleted && !privacy?.saveTtl}
                         use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => applyPrivacyPreset("normal")}
+                        onclick={() => requestPrivacyPreset("normal")}
                       >Обычный</button>
                       <button
                         type="button"
                         class="preset-chip"
                         class:on={Boolean(privacy?.ghostRead && privacy?.ghostTyping && privacy?.ghostOnline && privacy?.saveDeleted && !privacy?.saveTtl)}
+                        aria-expanded={pendingPrivacyPreset === "stealth"}
                         use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => applyPrivacyPreset("stealth")}
+                        onclick={() => requestPrivacyPreset("stealth")}
                       >Скрытный</button>
                       <button
                         type="button"
                         class="preset-chip"
                         class:on={Boolean(privacy?.ghostRead && privacy?.ghostTyping && privacy?.ghostOnline && privacy?.saveDeleted && privacy?.saveTtl && privacy?.shredBeforeDelete)}
+                        aria-expanded={pendingPrivacyPreset === "max"}
                         use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => applyPrivacyPreset("max")}
+                        onclick={() => requestPrivacyPreset("max")}
                       >Максимум</button>
                     </div>
                     <button
                       type="button"
                       class="ghost-chevron-btn"
-                      aria-expanded={ghostOpen || Boolean(searchOpenKeys["ghost"])}
-                      aria-label={ghostOpen || Boolean(searchOpenKeys["ghost"]) ? "Свернуть Ghost Мод" : "Развернуть Ghost Мод"}
-                      onclick={() => {
-                        if (normalizedQuery) {
-                          const next = !(ghostOpen || Boolean(searchOpenKeys["ghost"]));
-                          ghostOpen = next;
-                          searchOpenKeys = { ...searchOpenKeys, ghost: next };
-                        } else {
-                          ghostOpen = !ghostOpen;
-                        }
-                      }}
+                      aria-expanded={expanded.ghost}
+                      aria-label={expanded.ghost ? "Свернуть Ghost Мод" : "Развернуть Ghost Мод"}
+                      data-search-notes="Свернуть Ghost Мод Развернуть Ghost Мод"
+                      onclick={() => togglePrivacySection("ghost")}
                     >
-                      <span class="ghost-chevron-ico" class:open={ghostOpen || Boolean(searchOpenKeys["ghost"])} aria-hidden="true">
+                      <span class="ghost-chevron-ico" class:open={expanded.ghost} aria-hidden="true">
                         <Icon name="chevron-down" size={14} />
                       </span>
                     </button>
-                    <label class="ghost-master-switch" aria-label="Включить Ghost Мод">
+                    <label
+                      class="ghost-master-switch"
+                      aria-label="Включить Ghost Мод"
+                      title={currentAccountHasOverride
+                        ? "Переключает профиль Ghost Мода текущего аккаунта и скрытие Stories"
+                        : "Переключает общие настройки Ghost Мода и скрытие Stories"}
+                    >
                       <input
                         type="checkbox"
                         class="sr-only-input"
                         checked={ghostMasterOn}
-                        onchange={(event) => toggleGhostMaster(event.currentTarget.checked)}
+                        disabled={ghostMasterBusy}
+                        aria-describedby={currentAccountHasOverride || otherActiveOverrideCount > 0 ? "ghost-master-scope-note" : undefined}
+                        onchange={(event) => void toggleGhostMaster(event.currentTarget.checked)}
                       />
                       <span class="os-switch" class:on={ghostMasterOn} aria-hidden="true"></span>
                     </label>
                   </div>
                 </div>
 
-                <div class="smooth-collapse" class:open={ghostOpen || Boolean(searchOpenKeys["ghost"])} data-search-key="ghost">
+                {#if currentAccountHasOverride || otherActiveOverrideCount > 0}
+                  <div class="ghost-scope-banner" id="ghost-master-scope-note" role="status">
+                    {#if currentAccountHasOverride}
+                      <span>
+                        Для текущего аккаунта действует индивидуальный профиль: главный переключатель управляет им и общими флагами (Stories, TheLooker).
+                        {#if otherActiveOverrideCount > 0}
+                          У других аккаунтов ({otherActiveOverrideCount}) сохраняются отдельные профили.
+                        {/if}
+                      </span>
+                    {:else}
+                      <span>
+                        Главный переключатель управляет общими настройками. У {otherActiveOverrideCount} других аккаунтов действуют индивидуальные профили.
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if pendingPrivacyPreset}
+                  <div class="preset-confirm-box" role="region" aria-label="Подтверждение профиля приватности">
+                    <div class="preset-confirm-title">
+                      {pendingPrivacyPreset === "stealth"
+                        ? "Применить профиль «Скрытный»?"
+                        : "Применить профиль «Максимум»?"}
+                    </div>
+                    <p class="preset-confirm-desc">
+                      Профиль изменит общие настройки Ghost Мода (проверка и блокировка выполняются в Rust):
+                    </p>
+                    <ul class="preset-confirm-list">
+                      <li><strong>Невидимка:</strong> отключит отправку прочтений, «печатает…» и статуса онлайн.</li>
+                      <li><strong>Локальное сохранение:</strong> включит сохранение удалённых сообщений собеседников и кэширование удалённых чатов на этом устройстве.</li>
+                      {#if pendingPrivacyPreset === "max"}
+                        <li><strong>Исчезающие медиа:</strong> включит локальное сохранение фото и видео с таймером (View-Once).</li>
+                        <li><strong>Перезапись сообщений:</strong> перед удалением ваших сообщений «у всех» приложение будет заменять их текст короткими символами.</li>
+                      {/if}
+                    </ul>
+                    {#if currentAccountHasOverride}
+                      <p class="preset-confirm-note">
+                        Для текущего аккаунта задан индивидуальный профиль — пресет изменит общие настройки по умолчанию и не перезапишет профиль аккаунта.
+                      </p>
+                    {/if}
+                    <p class="preset-confirm-warn">
+                      Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
+                    </p>
+                    <div class="preset-confirm-actions">
+                      <button type="button" class="ghost" onclick={() => (pendingPrivacyPreset = null)}>
+                        Отмена
+                      </button>
+                      <button type="button" class="primary" onclick={confirmPrivacyPreset}>
+                        Применить «{pendingPrivacyPreset === "stealth" ? "Скрытный" : "Максимум"}»
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+
+                <div class="smooth-collapse" class:open={expanded.ghost} data-search-key="ghost" inert={!expanded.ghost}>
                   <div class="smooth-collapse-inner">
                     <div class="scope-bar-row">
-                      <div class="scope-bar" role="tablist" aria-label="Область Ghost Мода">
+                      <div class="scope-bar" role="tablist" aria-label="Область Ghost Мода" aria-orientation="horizontal">
                         <button
                           type="button"
                           role="tab"
+                          id="ghost-scope-tab-global"
                           class="scope-tab"
                           class:on={ghostScope === "global"}
                           aria-selected={ghostScope === "global"}
+                          aria-controls="ghost-scope-panel-global"
+                          tabindex={ghostScope === "global" ? 0 : -1}
+                          onkeydown={(e) => onNestedTabKeydown(e, ["global", "account"] as const, ghostScope, (next) => (ghostScope = next), "ghost-scope-tab")}
                           onclick={() => (ghostScope = "global")}
                         >
                           Общие настройки
@@ -2085,9 +2901,13 @@
                         <button
                           type="button"
                           role="tab"
+                          id="ghost-scope-tab-account"
                           class="scope-tab"
                           class:on={ghostScope === "account"}
                           aria-selected={ghostScope === "account"}
+                          aria-controls="ghost-scope-panel-account"
+                          tabindex={ghostScope === "account" ? 0 : -1}
+                          onkeydown={(e) => onNestedTabKeydown(e, ["global", "account"] as const, ghostScope, (next) => (ghostScope = next), "ghost-scope-tab")}
                           onclick={() => (ghostScope = "account")}
                         >
                           <span>По аккаунтам</span>
@@ -2098,6 +2918,7 @@
                       </div>
                     </div>
                     {#if ghostScope === "global" || isSearching}
+                      <div role="tabpanel" id="ghost-scope-panel-global" aria-labelledby="ghost-scope-tab-global">
                       <div class="ghost-subhead">Режим невидимки</div>
                     <div class="pref-grid-3">
                       <label class="pref-row compact">
@@ -2256,6 +3077,8 @@
                           type="checkbox"
                           class="sr-only-input"
                           aria-label="Сохранять исчезающие медиа"
+                          data-search-notes={privacy?.saveTtl ? undefined : "Авто-сохранение View-Once в Downloads/project_alpha/View Once"}
+                          data-search-hint="Настройка загрузки View-Once доступна при сохранении исчезающих медиа."
                           checked={privacy?.saveTtl ?? false}
                           onchange={(event) => ontoggleSetting("saveTtl", event.currentTarget.checked, event)}
                         />
@@ -2329,6 +3152,47 @@
                     <div class="pref-grid-2">
                       <label class="pref-row compact">
                         <span class="pref-copy">
+                          <span class="pref-title">Кастомные уведомления</span>
+                          <span class="pref-note">Всплывающие карточки в стиле приложения вместо системных Windows</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          aria-label="Кастомные уведомления"
+                          checked={prefs.customNotifications}
+                          onchange={(event) => {
+                            prefs.customNotifications = event.currentTarget.checked;
+                            saveSettings();
+                          }}
+                        />
+                        <span class="os-switch" class:on={prefs.customNotifications} aria-hidden="true"></span>
+                      </label>
+                      <div class="pref-row compact notification-preview-row">
+                        <span class="pref-copy">
+                          <span class="pref-title">Предпросмотр карточки</span>
+                          <span class="pref-note">
+                            {prefs.customNotifications
+                              ? "Показывает тестовое всплывающее уведомление"
+                              : "Включите кастомные уведомления, чтобы проверить"}
+                          </span>
+                        </span>
+                        <div class="pref-actions">
+                          <button
+                            type="button"
+                            class="ghost notify-preview-btn"
+                            disabled={!prefs.customNotifications || notifyPreviewBusy}
+                            title={prefs.customNotifications
+                              ? "Показать тестовое уведомление"
+                              : "Включите кастомные уведомления, чтобы проверить"}
+                            onclick={previewCustomNotification}
+                          >
+                            <Icon name="bell" size={14} tone="solid" />
+                            <span>Проверить</span>
+                          </button>
+                        </div>
+                      </div>
+                      <label class="pref-row compact">
+                        <span class="pref-copy">
                           <span class="pref-title">Без задержки уведомлений</span>
                           <span class="pref-note">Мгновенно показывает системное уведомление при свёрнутом окне</span>
                         </span>
@@ -2344,7 +3208,7 @@
                         />
                         <span class="os-switch" class:on={prefs.zeroNotifyDelay} aria-hidden="true"></span>
                       </label>
-                      <div class="pref-row compact">
+                      <div class="pref-row compact notification-sound-row">
                         <span class="pref-copy">
                           <span class="pref-title">Звук уведомлений</span>
                           <span class="pref-note">Лёгкий встроенный сигнал Web Audio (0 МБ в простое)</span>
@@ -2390,12 +3254,14 @@
                       />
                       <span class="os-switch" class:on={prefs.theLookerEnabled} aria-hidden="true"></span>
                     </label>
+                      </div>
                     {/if}
                     {#if ghostScope === "account" || isSearching}
-                      <div class="scope-body">
+                      <div class="scope-body" role="tabpanel" id="ghost-scope-panel-account" aria-labelledby="ghost-scope-tab-account">
                         <PrivacySecuritySection
                           section="ghost"
                           embedded={true}
+                          searchOnly={searchScanning && activeTab !== "privacy"}
                           {privacy}
                           {accounts}
                           activeSlot={accountSlot}
@@ -2416,16 +3282,16 @@
                   class="pref-row wrap ghost-master-row accordion-head-row"
                   role="button"
                   tabindex="0"
-                  aria-expanded={accessOpen || Boolean(searchOpenKeys["access"])}
+                  aria-expanded={expanded.access}
                   onclick={(e) => {
                     if ((e.target as HTMLElement | null)?.closest("button, input, label, select")) return;
-                    accessOpen = !accessOpen;
+                    togglePrivacySection("access");
                   }}
                   onkeydown={(e) => {
                     if ((e.target as HTMLElement | null)?.closest("button, input, label, select")) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      accessOpen = !accessOpen;
+                      togglePrivacySection("access");
                     }
                   }}
                 >
@@ -2442,27 +3308,32 @@
                     <button
                       type="button"
                       class="ghost-chevron-btn"
-                      aria-expanded={accessOpen || Boolean(searchOpenKeys["access"])}
-                      aria-label={accessOpen || Boolean(searchOpenKeys["access"]) ? "Свернуть Доступ и приватность" : "Развернуть Доступ и приватность"}
-                      onclick={() => (accessOpen = !accessOpen)}
+                      aria-expanded={expanded.access}
+                      aria-label={expanded.access ? "Свернуть Доступ и приватность" : "Развернуть Доступ и приватность"}
+                      data-search-notes="Свернуть Доступ и приватность Развернуть Доступ и приватность"
+                      onclick={() => togglePrivacySection("access")}
                     >
-                      <span class="ghost-chevron-ico" class:open={accessOpen || Boolean(searchOpenKeys["access"])} aria-hidden="true">
+                      <span class="ghost-chevron-ico" class:open={expanded.access} aria-hidden="true">
                         <Icon name="chevron-down" size={14} />
                       </span>
                     </button>
                   </div>
                 </div>
 
-                <div class="smooth-collapse" class:open={accessOpen || Boolean(searchOpenKeys["access"])} data-search-key="access">
+                <div class="smooth-collapse" class:open={expanded.access} data-search-key="access" inert={!expanded.access}>
                   <div class="smooth-collapse-inner">
                 <div class="scope-bar-row">
-                  <div class="scope-bar" role="tablist" aria-label="Режим защиты доступа">
+                  <div class="scope-bar" role="tablist" aria-label="Режим защиты доступа" aria-orientation="horizontal">
                     <button
                       type="button"
                       role="tab"
+                      id="access-tab-passcode"
                       class="scope-tab"
                       class:on={securitySubTab === "passcode"}
                       aria-selected={securitySubTab === "passcode"}
+                      aria-controls="access-panel-passcode"
+                      tabindex={securitySubTab === "passcode" ? 0 : -1}
+                      onkeydown={(e) => onNestedTabKeydown(e, ["passcode", "hidden"] as const, securitySubTab, (next) => { securitySubTab = next; if (next !== "passcode") confirmDisablePasscode = false; }, "access-tab")}
                       onclick={() => (securitySubTab = "passcode")}
                     >
                       <span>Код-пароль входа</span>
@@ -2473,10 +3344,17 @@
                     <button
                       type="button"
                       role="tab"
+                      id="access-tab-hidden"
                       class="scope-tab"
                       class:on={securitySubTab === "hidden"}
                       aria-selected={securitySubTab === "hidden"}
-                      onclick={() => (securitySubTab = "hidden")}
+                      aria-controls="access-panel-hidden"
+                      tabindex={securitySubTab === "hidden" ? 0 : -1}
+                      onkeydown={(e) => onNestedTabKeydown(e, ["passcode", "hidden"] as const, securitySubTab, (next) => { securitySubTab = next; if (next !== "passcode") confirmDisablePasscode = false; }, "access-tab")}
+                      onclick={() => {
+                        securitySubTab = "hidden";
+                        confirmDisablePasscode = false;
+                      }}
                     >
                       <span>Скрытые аккаунты (PIN)</span>
                       {#if securityStatus?.hasPin}
@@ -2487,6 +3365,7 @@
                 </div>
 
                 {#if securitySubTab === "passcode" || isSearching}
+                  <div role="tabpanel" id="access-panel-passcode" aria-labelledby="access-tab-passcode">
                   <form class="sec-embedded-form" onsubmit={savePinSettings}>
                     <div class="pref-row">
                       <span class="pref-copy">
@@ -2517,13 +3396,39 @@
                             type="button"
                             class="ghost danger"
                             disabled={passcodeBusy}
-                            onclick={removePinSettings}
+                            aria-expanded={confirmDisablePasscode}
+                            onclick={() => (confirmDisablePasscode = true)}
                           >
-                            Удалить
+                            Отключить код-пароль
                           </button>
                         </div>
                       {/if}
                     </div>
+                    {#if passcodeState.enabled && confirmDisablePasscode}
+                      <div class="passcode-confirm-box" role="region" aria-label="Подтверждение отключения код-пароля">
+                        <p class="passcode-confirm-text">
+                          Отключить защиту код-паролем? Приложение перестанет запрашивать PIN при запуске и при автоблокировке.{passcodeState.hasPanicCode ? " Настроенный код паники также будет удалён." : ""}
+                        </p>
+                        <div class="inline-row">
+                          <button
+                            type="button"
+                            class="ghost"
+                            disabled={passcodeBusy}
+                            onclick={() => (confirmDisablePasscode = false)}
+                          >
+                            Отмена
+                          </button>
+                          <button
+                            type="button"
+                            class="danger"
+                            disabled={passcodeBusy}
+                            onclick={removePinSettings}
+                          >
+                            {passcodeBusy ? "Отключение…" : "Подтвердить отключение"}
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
                     <div class="pref-grid-2">
                       <label class="pref-stack">
                         <span class="pref-title">{passcodeState.enabled ? "Новый PIN" : "PIN (4–32 символа)"}</span>
@@ -2588,13 +3493,15 @@
                       </div>
                     </div>
                   </form>
+                  </div>
                 {/if}
 
                 {#if securitySubTab === "hidden" || isSearching}
-                  <div class="scope-body">
+                  <div class="scope-body" role="tabpanel" id="access-panel-hidden" aria-labelledby="access-tab-hidden">
                     <PrivacySecuritySection
                       section="security"
                       embedded={true}
+                      searchOnly={searchScanning && activeTab !== "privacy"}
                       {privacy}
                       {accounts}
                       activeSlot={accountSlot}
@@ -2617,10 +3524,7 @@
                     aria-label="Режим стримера"
                     checked={prefs.streamerMode || (privacy?.streamerMode ?? false)}
                     onchange={(event) => {
-                      const on = event.currentTarget.checked;
-                      prefs.streamerMode = on;
-                      saveSettings();
-                      ontoggleSetting("streamerMode", on, event);
+                      ontoggleSetting("streamerMode", event.currentTarget.checked, event);
                     }}
                   />
                   <span class="os-switch" class:on={prefs.streamerMode || (privacy?.streamerMode ?? false)} aria-hidden="true"></span>
@@ -2699,16 +3603,16 @@
                   class="pref-row wrap ghost-master-row accordion-head-row"
                   role="button"
                   tabindex="0"
-                  aria-expanded={protectionOpen || Boolean(searchOpenKeys["protection"])}
+                  aria-expanded={expanded.protection}
                   onclick={(e) => {
                     if ((e.target as HTMLElement | null)?.closest("button, input, label, select")) return;
-                    protectionOpen = !protectionOpen;
+                    togglePrivacySection("protection");
                   }}
                   onkeydown={(e) => {
                     if ((e.target as HTMLElement | null)?.closest("button, input, label, select")) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      protectionOpen = !protectionOpen;
+                      togglePrivacySection("protection");
                     }
                   }}
                 >
@@ -2736,7 +3640,7 @@
                         use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => {
                           applyShieldPreset("basic");
-                          protectionOpen = true;
+                          setPrivacyOpen("protection", true);
                         }}
                       >Базовая</button>
                       <button
@@ -2746,7 +3650,7 @@
                         use:squish={{ dragPull: true, scale: 0.94 }}
                         onclick={() => {
                           applyShieldPreset("strict");
-                          protectionOpen = true;
+                          setPrivacyOpen("protection", true);
                         }}
                       >Строгая</button>
                       <button
@@ -2760,18 +3664,19 @@
                     <button
                       type="button"
                       class="ghost-chevron-btn"
-                      aria-expanded={protectionOpen || Boolean(searchOpenKeys["protection"])}
-                      aria-label={protectionOpen || Boolean(searchOpenKeys["protection"]) ? "Свернуть Защиту" : "Развернуть Защиту"}
-                      onclick={() => (protectionOpen = !protectionOpen)}
+                      aria-expanded={expanded.protection}
+                      aria-label={expanded.protection ? "Свернуть Защиту" : "Развернуть Защиту"}
+                      data-search-notes="Свернуть Защиту Развернуть Защиту"
+                      onclick={() => togglePrivacySection("protection")}
                     >
-                      <span class="ghost-chevron-ico" class:open={protectionOpen || Boolean(searchOpenKeys["protection"])} aria-hidden="true">
+                      <span class="ghost-chevron-ico" class:open={expanded.protection} aria-hidden="true">
                         <Icon name="chevron-down" size={14} />
                       </span>
                     </button>
                   </div>
                 </div>
 
-                <div class="smooth-collapse" class:open={protectionOpen || Boolean(searchOpenKeys["protection"])} data-search-key="protection">
+                <div class="smooth-collapse" class:open={expanded.protection} data-search-key="protection" inert={!expanded.protection}>
                   <div class="smooth-collapse-inner">
                 <div class="shield-subhead">Ссылки и трекинг</div>
                 <div class="pref-grid-2">
@@ -2806,48 +3711,21 @@
                       <span class="pref-title">Очищать ссылки перед отправкой</span>
                       <span class="pref-note">Удаляет трекинг-метки из ссылок в исходящих сообщениях</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.cleanUrlsOnSend}
-                      onchange={(event) => {
-                        prefs.cleanUrlsOnSend = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.cleanUrlsOnSend} aria-hidden="true"></span>
+                    {@render settingSwitch("cleanUrlsOnSend")}
                   </label>
                   <label class="pref-row compact">
                     <span class="pref-copy">
                       <span class="pref-title">Очищать метаданные фото (EXIF / GPS)</span>
                       <span class="pref-note">Без перекодирования удаляет EXIF, GPS и XMP из JPEG, PNG и WebP</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.stripMediaMetadata}
-                      onchange={(event) => {
-                        prefs.stripMediaMetadata = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.stripMediaMetadata} aria-hidden="true"></span>
+                    {@render settingSwitch("stripMediaMetadata")}
                   </label>
                   <label class="pref-row compact">
                     <span class="pref-copy">
                       <span class="pref-title">Автообновление при запуске Telegram</span>
                       <span class="pref-note">Подтягивает свежие правила очистки ссылок при старте</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.autoUpdateTrackingFilter}
-                      onchange={(event) => {
-                        prefs.autoUpdateTrackingFilter = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.autoUpdateTrackingFilter} aria-hidden="true"></span>
+                    {@render settingSwitch("autoUpdateTrackingFilter")}
                   </label>
                 </div>
 
@@ -2887,7 +3765,7 @@
                   }}
                 >
                   <span class="pref-copy">
-                    <span class="pref-title">Фильтр трекинга{filterDate ? ` от ${filterDate}` : ""}</span>
+                    <span class="pref-title" data-search-notes="фильтр трекеров">Фильтр трекинга{filterDate ? ` от ${filterDate}` : ""}</span>
                     <span class="pref-note">База AdGuard URL Tracking Protection для очистки адресов</span>
                   </span>
                   <span class="pref-actions">
@@ -2904,15 +3782,15 @@
                   <button
                     type="button"
                     class="pref-details-summary"
-                    aria-expanded={allowlistOpen || Boolean(searchOpenKeys["allowlist"])}
-                    onclick={() => (allowlistOpen = !allowlistOpen)}
+                    aria-expanded={expanded.allowlist}
+                    onclick={() => togglePrivacySection("allowlist")}
                   >
                     <span>Разрешённые домены ({prefs.linkGuardAllowlist.length})</span>
-                    <span class="pref-details-chevron" class:open={allowlistOpen || Boolean(searchOpenKeys["allowlist"])} aria-hidden="true">
+                    <span class="pref-details-chevron" class:open={expanded.allowlist} aria-hidden="true">
                       <Icon name="arrow-down" size={14} />
                     </span>
                   </button>
-                  <div class="smooth-collapse" class:open={allowlistOpen || Boolean(searchOpenKeys["allowlist"])} data-search-key="allowlist">
+                  <div class="smooth-collapse" class:open={expanded.allowlist} data-search-key="allowlist" inert={!expanded.allowlist}>
                     <div class="smooth-collapse-inner">
                       <div class="pref-stack compact-stack">
                         {#if prefs.linkGuardAllowlist.length > 0}
@@ -2951,16 +3829,7 @@
                     <span class="pref-title">Скрывать рекламные посты в каналах</span>
                     <span class="pref-note">Фильтрует рекламные публикации по словам и ссылкам</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.adBlockEnabled}
-                    onchange={(event) => {
-                      prefs.adBlockEnabled = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.adBlockEnabled} aria-hidden="true"></span>
+                  {@render settingSwitch("adBlockEnabled")}
                 </label>
 
                 <details class="pref-details regex-filter-box" ontoggle={(e) => { if (e.currentTarget.open) void ensureRegexPacks(); }}>
@@ -2971,7 +3840,14 @@
                   </summary>
                   <div class="regex-filter-body">
                     <p class="pref-note">Линейный движок Rust regex (защита от ReDoS). Скрытые сообщения остаются доступными по кнопке раскрытия.</p>
-                    {#if regexPacks.length > 0}
+                    {#if regexPacksLoading}
+                      <span class="pref-note" role="status">Загрузка наборов правил…</span>
+                    {:else if regexPacksError}
+                      <div class="inline-row">
+                        <span class="regex-probe-err" role="alert">Не удалось загрузить наборы правил</span>
+                        <button type="button" class="ghost regex-retry" onclick={() => void ensureRegexPacks()}>Повторить</button>
+                      </div>
+                    {:else if regexPacks.length > 0}
                       <div class="pref-grid-2">
                         {#each regexPacks as pack (pack.id)}
                           {@const activePack = (prefs.adRegexPresets ?? []).includes(pack.id)}
@@ -3014,7 +3890,12 @@
                         aria-label="Проверить текст на совпадение с regex-правилами"
                         placeholder="Проверить текст на совпадение…"
                         bind:value={regexProbeText}
-                        onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runRegexProbe(); } }}
+                        oninput={invalidateRegexProbe}
+                        onkeydown={(e) => {
+                          if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat) return;
+                          e.preventDefault();
+                          void runRegexProbe();
+                        }}
                       />
                       <button type="button" class="ghost compact-reset" disabled={regexProbeBusy} onclick={() => void runRegexProbe()} use:squish>
                         {regexProbeBusy ? "Проверка…" : "Тест"}
@@ -3022,7 +3903,7 @@
                     </div>
                     {#if regexProbeResult}
                       {@const hit = regexProbeResult.matches[0]}
-                      <div class="regex-probe-out" class:matched={hit?.matched}>
+                      <div class="regex-probe-out" role="status" class:matched={hit?.matched}>
                         {#if hit?.matched}
                           Совпадение: <code>{hit.rule}</code>{hit.packId ? ` (${hit.packId})` : ""}
                         {:else}
@@ -3042,15 +3923,15 @@
                   <button
                     type="button"
                     class="pref-details-summary"
-                    aria-expanded={adblockDetailsOpen || Boolean(searchOpenKeys["adblock"])}
-                    onclick={() => (adblockDetailsOpen = !adblockDetailsOpen)}
+                    aria-expanded={expanded.adblock}
+                    onclick={() => togglePrivacySection("adblock")}
                   >
                     <span>Ключевые слова и белый список ({prefs.adBlockWhitelist.length})</span>
-                    <span class="pref-details-chevron" class:open={adblockDetailsOpen || Boolean(searchOpenKeys["adblock"])} aria-hidden="true">
+                    <span class="pref-details-chevron" class:open={expanded.adblock} aria-hidden="true">
                       <Icon name="arrow-down" size={14} />
                     </span>
                   </button>
-                  <div class="smooth-collapse" class:open={adblockDetailsOpen || Boolean(searchOpenKeys["adblock"])} data-search-key="adblock">
+                  <div class="smooth-collapse" class:open={expanded.adblock} data-search-key="adblock" inert={!expanded.adblock}>
                     <div class="smooth-collapse-inner">
                       <div class="pref-stack compact-stack">
                         <label for="adblock-keywords" class="pref-title">Ключевые слова фильтра</label>
@@ -3103,16 +3984,7 @@
                     <span class="pref-title">Проверять локальную базу мошенников</span>
                     <span class="pref-note">Сверяет ссылки и контакты с офлайн-реестром угроз</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.scamRegistryEnabled}
-                    onchange={(event) => {
-                      prefs.scamRegistryEnabled = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.scamRegistryEnabled} aria-hidden="true"></span>
+                  {@render settingSwitch("scamRegistryEnabled")}
                 </label>
 
                 {#if scamRegistryCount !== undefined || onimportScamRegistry || onclearScamRegistry}
@@ -3185,16 +4057,7 @@
                   </label>
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Скрывать ботов в чёрном списке</span><span class="pref-note">Скрывает сообщения и упоминания заблокированных ботов</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.hideBotsInBlacklist}
-                      onchange={(event) => {
-                        prefs.hideBotsInBlacklist = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.hideBotsInBlacklist} aria-hidden="true"></span>
+                    {@render settingSwitch("hideBotsInBlacklist")}
                   </label>
                   <div class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Список заблокированных</span><span class="pref-note">Управление локальным чёрным списком пользователей и ботов</span></span>
@@ -3213,7 +4076,9 @@
               </div>
             </div>
           {/if}
-          {#if isSearching || activeTab === "appearance"}
+  {#if shouldRenderTab("appearance")}
+            <TelegramAppearance {theme} bind:undo={undoTelegramAppearance} />
+            <WallpaperPattern {theme} />
             <div class="stage-section">
               <div
                 class="preview-stage"
@@ -3337,16 +4202,7 @@
                     <span class="pref-title">Высококачественные текстуры</span>
                     <span class="pref-note">Размытие в реальном времени, линзы и световые контуры</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.highQuality}
-                    onchange={(event) => {
-                      prefs.highQuality = event.currentTarget.checked;
-                      commitVisual();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.highQuality} aria-hidden="true"></span>
+                  {@render settingSwitch("highQuality", commitVisual)}
                 </label>
 
               <div class="sec-divider-head">Режим стекла</div>
@@ -3357,6 +4213,8 @@
                     type="button"
                     role="radio"
                     aria-checked={prefs.glassTier === tier.id}
+                    tabindex={prefs.glassTier === tier.id ? 0 : -1}
+                    onkeydown={onVisualRadioKeydown}
                     disabled={!prefs.highQuality}
                     class="tier-row"
                     class:selected={prefs.glassTier === tier.id}
@@ -3396,6 +4254,8 @@
                     <input
                       id="glass-transparency-pct"
                       class="os-range"
+                      use:rangeFill={prefs.glassTransparency}
+                      aria-valuetext="{prefs.glassTransparency}%"
                       type="range"
                       min="0"
                       max="100"
@@ -3464,6 +4324,8 @@
                     <input
                       id="glass-glare-pct"
                       class="os-range"
+                      use:rangeFill={prefs.glassGlareIntensity}
+                      aria-valuetext="{prefs.glassGlareIntensity}%"
                       type="range"
                       min="0"
                       max="100"
@@ -3490,16 +4352,7 @@
                       <span class="pref-title">Стекло в цвет собеседника</span>
                       <span class="pref-note">Мягкое тонирование шапки, плеера и поля ввода</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.peerTintedGlass}
-                      onchange={(event) => {
-                        prefs.peerTintedGlass = event.currentTarget.checked;
-                        commitVisual();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.peerTintedGlass} aria-hidden="true"></span>
+                    {@render settingSwitch("peerTintedGlass", commitVisual)}
                   </label>
 
                   <label class="pref-row compact">
@@ -3507,16 +4360,7 @@
                       <span class="pref-title">Акцентный фон профиля</span>
                       <span class="pref-note">Подсветка панели профиля и карточек в цвет аватарки</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.profileAccentBackground}
-                      onchange={(event) => {
-                        prefs.profileAccentBackground = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.profileAccentBackground} aria-hidden="true"></span>
+                    {@render settingSwitch("profileAccentBackground", saveSettingsOnly)}
                   </label>
                 </div>
 
@@ -3528,6 +4372,8 @@
                       type="button"
                       role="radio"
                       aria-checked={prefs.atmosphere === atm.id}
+                      tabindex={prefs.atmosphere === atm.id ? 0 : -1}
+                      onkeydown={onVisualRadioKeydown}
                       class="atm-pill"
                       class:on={prefs.atmosphere === atm.id}
                       use:squish={{ dragPull: true, scale: 0.94 }}
@@ -3577,7 +4423,8 @@
                     style:background={prefs.accentPalette === "custom" ? prefs.customAccentColor : undefined}
                     aria-hidden="true"
                   ></span>
-                  <span class="palette-label">Свой цвет</span>
+                  <span class="palette-label" data-search-notes={prefs.accentPalette === "custom" ? undefined : "Выбрать свой цвет акцента HEX цвет акцента HEX-код цвета"}
+                      data-search-hint="Для ввода HEX-кода выберите «Свой цвет».">Свой цвет</span>
                 </button>
               </div>
               {#if prefs.accentPalette === "custom"}
@@ -3597,7 +4444,8 @@
                     spellcheck="false"
                     aria-label="HEX цвет акцента"
                     oninput={(e) => handleCustomHexInput(e.currentTarget.value)}
-                    onblur={() => (customHexDraft = prefs.customAccentColor)}
+                    onfocus={() => (editingHex = true)}
+                    onblur={() => (editingHex = false)}
                   />
                   <div class="custom-quick-row">
                     {#each CUSTOM_QUICK_COLORS as hex (hex)}
@@ -3656,6 +4504,8 @@
                       type="button"
                       role="radio"
                       aria-checked={prefs.iconTint === opt.id}
+                      tabindex={prefs.iconTint === opt.id ? 0 : -1}
+                      onkeydown={onVisualRadioKeydown}
                       class:on={prefs.iconTint === opt.id}
                       use:squish={{ scale: 0.96 }}
                       onclick={() => {
@@ -3674,6 +4524,8 @@
                     type="button"
                     role="radio"
                     aria-checked={prefs.iconPack === pack.id}
+                    tabindex={prefs.iconPack === pack.id ? 0 : -1}
+                    onkeydown={onVisualRadioKeydown}
                     data-icon-pack={pack.id}
                     class="icon-pack-card"
                     class:on={prefs.iconPack === pack.id}
@@ -3836,7 +4688,7 @@
                 </div>
               </div>
               {#if isWindowsDesktop()}
-                <div class="acc-inner-pad">
+                <div class="acc-inner-pad" data-search-notes="Предпросмотр трея Windows Трей Windows">
                   {#if isSectionOpen("appearance-icons")}
                     <TrayIconPreview />
                   {/if}
@@ -3864,6 +4716,8 @@
                     <input
                       id="bubble-radius-pct"
                       class="os-range"
+                      use:rangeFill={prefs.bubbleRadiusPct}
+                      aria-valuetext="{prefs.bubbleRadiusPct}% ({bubblePctToPx(prefs.bubbleRadiusPct).outer} px)"
                       type="range"
                       min="0"
                       max="100"
@@ -3918,6 +4772,8 @@
                     <input
                       id="avatar-radius-pct"
                       class="os-range"
+                      use:rangeFill={prefs.avatarRadiusPct}
+                      aria-valuetext="{prefs.avatarRadiusPct}%"
                       type="range"
                       min="0"
                       max="50"
@@ -3956,30 +4812,12 @@
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Убрать хвосты пузырей</span><span class="pref-note">Делает углы всех пузырей сообщений симметричными</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.hideBubbleTails}
-                      onchange={(event) => {
-                        prefs.hideBubbleTails = event.currentTarget.checked;
-                        commitVisual();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.hideBubbleTails} aria-hidden="true"></span>
+                    {@render settingSwitch("hideBubbleTails", commitVisual)}
                   </label>
 
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Карандаш вместо «изменено»</span><span class="pref-note">Заменяет текстовую пометку «изменено» компактной иконкой</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.replaceEditedWithIcon}
-                      onchange={(event) => {
-                        prefs.replaceEditedWithIcon = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.replaceEditedWithIcon} aria-hidden="true"></span>
+                    {@render settingSwitch("replaceEditedWithIcon")}
                   </label>
                 </div>
 
@@ -3988,16 +4826,7 @@
                     <span class="pref-title">Широкие посты в каналах</span>
                     <span class="pref-note">Увеличивает максимальную ширину постов и подложек в каналах</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.wideChannelPosts}
-                    onchange={(event) => {
-                      prefs.wideChannelPosts = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.wideChannelPosts} aria-hidden="true"></span>
+                  {@render settingSwitch("wideChannelPosts")}
                 </label>
                 <div class="pref-row">
                   <span class="pref-copy">
@@ -4025,6 +4854,8 @@
                     <span class="pref-note">{prefs.stickerSizePx}px</span>
                   </span>
                   <input
+                    use:rangeFill={prefs.stickerSizePx}
+                    aria-valuetext="{prefs.stickerSizePx} px"
                     type="range"
                     class="os-range"
                     min="120"
@@ -4064,6 +4895,8 @@
                         type="button"
                         role="radio"
                         aria-checked={prefs.pressStyle === styleId}
+                        tabindex={prefs.pressStyle === styleId ? 0 : -1}
+                        onkeydown={onVisualRadioKeydown}
                         class:on={prefs.pressStyle === styleId}
                         use:squish={{ scale: 0.94 }}
                         onclick={() => {
@@ -4085,6 +4918,8 @@
                         type="button"
                         role="radio"
                         aria-checked={prefs.animSpeed === speedId}
+                        tabindex={prefs.animSpeed === speedId ? 0 : -1}
+                        onkeydown={onVisualRadioKeydown}
                         class:on={prefs.animSpeed === speedId}
                         use:squish={{ scale: 0.94 }}
                         onclick={() => {
@@ -4113,42 +4948,15 @@
                 {/if}
                 <label class="pref-row">
                   <span class="pref-copy"><span class="pref-title">Живой блик за курсором</span><span class="pref-note">Подсвечивает карточки и кнопки мягким бликом при наведении</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.glassTouchShine}
-                    onchange={(event) => {
-                      prefs.glassTouchShine = event.currentTarget.checked;
-                      commitVisual();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.glassTouchShine} aria-hidden="true"></span>
+                  {@render settingSwitch("glassTouchShine", commitVisual)}
                 </label>
                 <label class="pref-row">
                   <span class="pref-copy"><span class="pref-title">Стеклянная рамка выделения</span><span class="pref-note">Добавляет светящуюся окантовку выделенным сообщениям</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.glassSelectionFrame}
-                    onchange={(event) => {
-                      prefs.glassSelectionFrame = event.currentTarget.checked;
-                      commitVisual();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.glassSelectionFrame} aria-hidden="true"></span>
+                  {@render settingSwitch("glassSelectionFrame", commitVisual)}
                 </label>
                 <label class="pref-row">
                   <span class="pref-copy"><span class="pref-title">Стеклянная волна при нажатии</span><span class="pref-note">Лёгкий акцентный отклик на клик (автоматически скрывается в Эко и при снижении движения)</span></span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.touchRippleFx}
-                    onchange={(event) => {
-                      prefs.touchRippleFx = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.touchRippleFx} aria-hidden="true"></span>
+                  {@render settingSwitch("touchRippleFx")}
                 </label>
 
               <div class="sec-divider-head">Интерфейс, тема и текст</div>
@@ -4161,6 +4969,8 @@
                         type="button"
                         role="radio"
                         aria-checked={prefs.chatHeaderStyle === opt.id}
+                        tabindex={prefs.chatHeaderStyle === opt.id ? 0 : -1}
+                        onkeydown={onVisualRadioKeydown}
                         class="chip-pill"
                         class:on={prefs.chatHeaderStyle === opt.id}
                         use:squish={{ dragPull: true, scale: 0.94 }}
@@ -4181,16 +4991,7 @@
                       <span class="pref-title">Счётчик непрочитанных в шапке</span>
                       <span class="pref-note">Показывает число непрочитанных чатов на кнопке «Назад»</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.chatHeaderUnreadBadge}
-                      onchange={(event) => {
-                        prefs.chatHeaderUnreadBadge = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.chatHeaderUnreadBadge} aria-hidden="true"></span>
+                    {@render settingSwitch("chatHeaderUnreadBadge")}
                   </label>
 
                   <label class="pref-row compact">
@@ -4198,28 +4999,23 @@
                       <span class="pref-title">Анимация открытия чата</span>
                       <span class="pref-note">Плавный переход при переключении между диалогами</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.chatEnterAnim}
-                      onchange={(event) => {
-                        prefs.chatEnterAnim = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.chatEnterAnim} aria-hidden="true"></span>
+                    {@render settingSwitch("chatEnterAnim")}
                   </label>
                 </div>
 
                 <div class="pref-stack">
                   <span class="pref-title">Пружинящий скролл</span>
                   <span class="pref-note">Эластичная отдача вверху и внизу ленты сообщений</span>
-                  <div class="chip-row" role="radiogroup" aria-label="Пружинящий скролл">
+                  <div class="chip-row" role="radiogroup" aria-label="Пружинящий скролл"
+                    data-search-notes={prefs.overscrollPreset === "off" ? "Отскок пружины Зум глубины" : undefined}
+                    data-search-hint="Сначала выберите режим пружинящего скролла.">
                     {#each OVERSCROLL_PRESET_OPTIONS as opt (opt.id)}
                       <button
                         type="button"
                         role="radio"
                         aria-checked={prefs.overscrollPreset === opt.id}
+                        tabindex={prefs.overscrollPreset === opt.id ? 0 : -1}
+                        onkeydown={onVisualRadioKeydown}
                         class="chip-pill"
                         class:on={prefs.overscrollPreset === opt.id}
                         use:squish={{ dragPull: true, scale: 0.94 }}
@@ -4241,16 +5037,7 @@
                         <span class="pref-title">Отскок пружины</span>
                         <span class="pref-note">Упругий возврат при перетягивании границы списка</span>
                       </span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        checked={prefs.overscrollBounce}
-                        onchange={(event) => {
-                          prefs.overscrollBounce = event.currentTarget.checked;
-                          saveSettings();
-                        }}
-                      />
-                      <span class="os-switch" class:on={prefs.overscrollBounce} aria-hidden="true"></span>
+                      {@render settingSwitch("overscrollBounce")}
                     </label>
 
                     <label class="pref-row compact">
@@ -4258,16 +5045,7 @@
                         <span class="pref-title">Зум глубины</span>
                         <span class="pref-note">Лёгкое масштабирование ленты во время перетягивания</span>
                       </span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        checked={prefs.overscrollZoom}
-                        onchange={(event) => {
-                          prefs.overscrollZoom = event.currentTarget.checked;
-                          saveSettings();
-                        }}
-                      />
-                      <span class="os-switch" class:on={prefs.overscrollZoom} aria-hidden="true"></span>
+                      {@render settingSwitch("overscrollZoom")}
                     </label>
                   </div>
                 {/if}
@@ -4275,19 +5053,11 @@
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
                     <span class="pref-copy">
-                      <span class="pref-title">Плавная прокрутка колёсиком</span>
+                      <span class="pref-title" data-search-notes={prefs.smoothWheelScroll ? undefined : "Скорость прокрутки Скорость плавной прокрутки колёсиком"}
+                        data-search-hint="Скорость регулируется при включённой плавной прокрутке колёсиком.">Плавная прокрутка колёсиком</span>
                       <span class="pref-note">Мягкая инерция для колеса мыши без влияния на тачпад</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.smoothWheelScroll}
-                      onchange={(event) => {
-                        prefs.smoothWheelScroll = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.smoothWheelScroll} aria-hidden="true"></span>
+                    {@render settingSwitch("smoothWheelScroll")}
                   </label>
 
                   {#if prefs.smoothWheelScroll}
@@ -4297,6 +5067,8 @@
                         <span class="pref-note">{prefs.smoothWheelSpeed.toFixed(2)}×</span>
                       </div>
                       <input
+                        use:rangeFill={prefs.smoothWheelSpeed}
+                        aria-valuetext="{prefs.smoothWheelSpeed.toFixed(2)}×"
                         type="range"
                         class="os-range"
                         min="0.5"
@@ -4316,19 +5088,11 @@
                 <div class="pref-grid-2">
                   <label class="pref-row compact" class:pref-span-full={!prefs.photoPickerPlus}>
                     <span class="pref-copy">
-                      <span class="pref-title">Быстрый медиа-пикер</span>
+                      <span class="pref-title" data-search-notes={prefs.photoPickerPlus ? undefined : "Плашка даты при скролле"}
+                        data-search-hint="Плашка даты доступна при включённом быстром медиа-пикере.">Быстрый медиа-пикер</span>
                       <span class="pref-note">Улучшенная галерея с плавной прокруткой и выбором фото</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.photoPickerPlus}
-                      onchange={(event) => {
-                        prefs.photoPickerPlus = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.photoPickerPlus} aria-hidden="true"></span>
+                    {@render settingSwitch("photoPickerPlus")}
                   </label>
 
                   {#if prefs.photoPickerPlus}
@@ -4337,22 +5101,13 @@
                         <span class="pref-title">Плашка даты при скролле</span>
                         <span class="pref-note">Показывает дату просматриваемых фото поверх галереи</span>
                       </span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        checked={prefs.photoPickerDatePill}
-                        onchange={(event) => {
-                          prefs.photoPickerDatePill = event.currentTarget.checked;
-                          saveSettings();
-                        }}
-                      />
-                      <span class="os-switch" class:on={prefs.photoPickerDatePill} aria-hidden="true"></span>
+                      {@render settingSwitch("photoPickerDatePill")}
                     </label>
                   {/if}
                 </div>
                 <label class="pref-row">
                   <span class="pref-copy">
-                    <span class="pref-title">Ночной режим</span>
+                    <span class="pref-title" data-search-notes="тёмная тема светлая тема">Ночной режим</span>
                     <span class="pref-note">Переключает тёмную и светлую тему оформления</span>
                   </span>
                   <input
@@ -4384,6 +5139,8 @@
                     <input
                       id="text-scale-pct"
                       class="os-range"
+                      use:rangeFill={prefs.textScalePct}
+                      aria-valuetext="{prefs.textScalePct}%"
                       type="range"
                       min="0"
                       max="200"
@@ -4422,7 +5179,7 @@
               open={isSectionOpen("appearance-typing")}
               ontoggle={() => toggleSection("appearance-typing")}
             >
-                <div class="pref-stack">
+                <div class="pref-stack" data-search-notes="Тип сообщения для предпросмотра Входящее Исходящее Повторить">
                   {#if isSectionOpen("appearance-typing")}
                     <NeuralTypingPreview config={prefs.neuralTyping} />
                   {/if}
@@ -4521,6 +5278,8 @@
                         <input
                           id="neural-cps"
                           class="os-range"
+                          use:rangeFill={prefs.neuralTyping.cps}
+                          aria-valuetext="{prefs.neuralTyping.cps} симв/с"
                           type="range"
                           min="15"
                           max="120"
@@ -4538,6 +5297,8 @@
                         <input
                           id="neural-glow"
                           class="os-range"
+                          use:rangeFill={prefs.neuralTyping.glow}
+                          aria-valuetext="{Math.round(prefs.neuralTyping.glow * 100)}%"
                           type="range"
                           min="0"
                           max="1"
@@ -4664,7 +5425,7 @@
                 </details>
             </SettingsAccordionCard>
           {/if}
-          {#if isSearching || activeTab === "interface"}
+  {#if shouldRenderTab("interface")}
             <SettingsAccordionCard
               id="interface-folders"
               searchKey="interface-folders"
@@ -4684,6 +5445,8 @@
                       type="button"
                       role="radio"
                       aria-checked={prefs.folderPosition === "side"}
+                      tabindex={prefs.folderPosition === "side" ? 0 : -1}
+                      onkeydown={onVisualRadioKeydown}
                       class="layout-card"
                       class:on={prefs.folderPosition === "side"}
                       use:squish={{ scale: 0.97 }}
@@ -4710,6 +5473,8 @@
                       type="button"
                       role="radio"
                       aria-checked={prefs.folderPosition === "top"}
+                      tabindex={prefs.folderPosition === "top" ? 0 : -1}
+                      onkeydown={onVisualRadioKeydown}
                       class="layout-card"
                       class:on={prefs.folderPosition === "top"}
                       use:squish={{ scale: 0.97 }}
@@ -4740,16 +5505,7 @@
                     <span class="pref-title">Учитывать чаты без звука в счётчиках папок</span>
                     <span class="pref-note">Добавляет замьюченные чаты в бейдж непрочитанных папки</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.countMutedInFolders}
-                    onchange={(event) => {
-                      prefs.countMutedInFolders = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.countMutedInFolders} aria-hidden="true"></span>
+                  {@render settingSwitch("countMutedInFolders")}
                 </label>
 
               <div class="sec-divider-head">Список диалогов и собеседники</div>
@@ -4773,6 +5529,8 @@
                     <input
                       id="list-density-pct"
                       class="os-range"
+                      use:rangeFill={prefs.listDensityPct}
+                      aria-valuetext="{listDensityPctToMetrics(prefs.listDensityPct).rowHeight} px"
                       type="range"
                       min="0"
                       max="100"
@@ -4791,6 +5549,8 @@
                           type="button"
                           role="radio"
                           aria-checked={opt.checked}
+                          tabindex={opt.checked ? 0 : -1}
+                          onkeydown={onVisualRadioKeydown}
                           class="chip-pill"
                           class:on={opt.checked}
                           use:squish={{ scale: 0.96 }}
@@ -4808,16 +5568,7 @@
                     <span class="pref-title">Виджет дней рождений</span>
                     <span class="pref-note">Показывает баннер ближайших дней рождений контактов</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.showBirthdaysPill}
-                    onchange={(event) => {
-                      prefs.showBirthdaysPill = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.showBirthdaysPill} aria-hidden="true"></span>
+                  {@render settingSwitch("showBirthdaysPill")}
                 </label>
 
                 <label class="pref-row">
@@ -4825,16 +5576,7 @@
                     <span class="pref-title">Кольца «Ждут ответа»</span>
                     <span class="pref-note">Мягкое кольцо вокруг аватара в личных чатах, прочитанных без ответа (скрыто в режиме стримера)</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.showOwedRings}
-                    onchange={(event) => {
-                      prefs.showOwedRings = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.showOwedRings} aria-hidden="true"></span>
+                  {@render settingSwitch("showOwedRings", saveSettingsOnly)}
                 </label>
 
                 <div class="ghost-subhead">Личные чаты</div>
@@ -4844,16 +5586,7 @@
                       <span class="pref-title">Аватар собеседника в ЛС</span>
                       <span class="pref-note">Отображает аватар собеседника рядом с его сообщениями</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.avatarInDm}
-                      onchange={(event) => {
-                        prefs.avatarInDm = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.avatarInDm} aria-hidden="true"></span>
+                    {@render settingSwitch("avatarInDm")}
                   </label>
 
                   <label class="pref-row compact" class:dimmed={!prefs.avatarInDm}>
@@ -4879,9 +5612,9 @@
             <SettingsAccordionCard
               id="interface-messages"
               searchKey="interface-messages"
-              searchNotes="сообщения метаданные антиспам спам флуд txt md код калькулятор математика секунды пересылка дата опросы закрепления прочтение счётчик упоминания аватары реакции"
+              searchNotes="отправка сообщения клавиша отправки отправлять по enter ctrl+enter cmd+enter перенос строки клавиатура метаданные антиспам спам флуд txt md код калькулятор математика секунды пересылка дата опросы закрепления прочтение счётчик упоминания аватары реакции"
               title="Сообщения, метаданные и антиспам"
-              subtitle="Спам/флуд, реакции, упоминания и превью кода"
+              subtitle="Клавиша отправки, фильтры спама, реакции и упоминания"
               icon="chat"
               tone="indigo"
               pill={`Активно: ${interfaceMessagesActiveCount}`}
@@ -4889,6 +5622,29 @@
               open={isSectionOpen("interface-messages")}
               ontoggle={() => toggleSection("interface-messages")}
             >
+                <div class="pref-stack">
+                  <span class="pref-title" id="send-shortcut-label">Клавиша отправки</span>
+                  <div class="segmented undo-modes" role="radiogroup" aria-labelledby="send-shortcut-label" aria-describedby="send-shortcut-note">
+                    {#each [false, true] as modified (modified)}
+                      <label class="undo-mode-option">
+                        <input
+                          type="radio"
+                          class="sr-only-input"
+                          name="send-shortcut"
+                          checked={prefs.sendWithCtrlEnter === modified}
+                          onchange={() => {
+                            prefs.sendWithCtrlEnter = modified;
+                            saveSettingsOnly();
+                          }}
+                        />
+                        <span>{modified ? sendModifier + " + Enter" : "Enter"}</span>
+                      </label>
+                    {/each}
+                  </div>
+                  <span class="pref-note" id="send-shortcut-note">
+                    {prefs.sendWithCtrlEnter ? "Enter и Shift + Enter переводят строку" : "Для новой строки нажмите Shift + Enter"}
+                  </span>
+                </div>
                 <div class="ghost-subhead">Фильтры спама и флуда</div>
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
@@ -4896,16 +5652,7 @@
                       <span class="pref-title">Схлопывать одинаковый спам (×N)</span>
                       <span class="pref-note">Объединяет повторяющиеся подряд сообщения в одну строку</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.antiSpamCollapse}
-                      onchange={(event) => {
-                        prefs.antiSpamCollapse = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.antiSpamCollapse} aria-hidden="true"></span>
+                    {@render settingSwitch("antiSpamCollapse")}
                   </label>
 
                   <label class="pref-row compact">
@@ -4913,16 +5660,7 @@
                       <span class="pref-title">Умное схлопывание флуда (+N)</span>
                       <span class="pref-note">Группирует серии однотипных сообщений от одного автора</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.smartFloodCollapse}
-                      onchange={(event) => {
-                        prefs.smartFloodCollapse = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.smartFloodCollapse} aria-hidden="true"></span>
+                    {@render settingSwitch("smartFloodCollapse")}
                   </label>
                 </div>
 
@@ -4970,16 +5708,7 @@
                       <span class="pref-title">Предпросмотр .txt / .md / кода в чате</span>
                       <span class="pref-note">Показывает содержимое текстовых файлов внутри пузыря</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.inlineTextPreview}
-                      onchange={(event) => {
-                        prefs.inlineTextPreview = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.inlineTextPreview} aria-hidden="true"></span>
+                    {@render settingSwitch("inlineTextPreview")}
                   </label>
 
                   <label class="pref-row compact">
@@ -4987,16 +5716,7 @@
                       <span class="pref-title">Вычисления в поле ввода (2+2=)</span>
                       <span class="pref-note">Подставляет результат выражения после знака «=»</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.inlineMathEnabled}
-                      onchange={(event) => {
-                        prefs.inlineMathEnabled = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.inlineMathEnabled} aria-hidden="true"></span>
+                    {@render settingSwitch("inlineMathEnabled")}
                   </label>
                 </div>
 
@@ -5071,16 +5791,7 @@
                       <span class="pref-title">Дата прочтения под временем отправки</span>
                       <span class="pref-note">Показывает точное время прочтения вашего сообщения</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.showReadTimeUnderMessage}
-                      onchange={(event) => {
-                        prefs.showReadTimeUnderMessage = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.showReadTimeUnderMessage} aria-hidden="true"></span>
+                    {@render settingSwitch("showReadTimeUnderMessage")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5088,16 +5799,7 @@
                       <span class="pref-title">Счётчик пересылок</span>
                       <span class="pref-note">Отображает количество пересылок сообщения в каналах</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.showForwardCount}
-                      onchange={(event) => {
-                        prefs.showForwardCount = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.showForwardCount} aria-hidden="true"></span>
+                    {@render settingSwitch("showForwardCount")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5105,16 +5807,7 @@
                       <span class="pref-title">Аватары в @упоминаниях</span>
                       <span class="pref-note">Мини-аватар для известных контактов из кэша (без запросов к сети)</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.showMentionAvatars}
-                      onchange={(event) => {
-                        prefs.showMentionAvatars = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.showMentionAvatars} aria-hidden="true"></span>
+                    {@render settingSwitch("showMentionAvatars")}
                   </label>
 
                   <div class="pref-row compact pref-span-full">
@@ -5168,16 +5861,7 @@
                       <span class="pref-title">Определять устройство кружка</span>
                       <span class="pref-note">Показывает iOS/Android-бейдж на видеосообщениях</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.roundClientBadge}
-                      onchange={(event) => {
-                        prefs.roundClientBadge = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.roundClientBadge} aria-hidden="true"></span>
+                    {@render settingSwitch("roundClientBadge")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5185,16 +5869,7 @@
                       <span class="pref-title">Подробный отчёт устройства кружка</span>
                       <span class="pref-note">Добавляет детали кодека и устройства в меню кружка</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.roundClientDetails}
-                      onchange={(event) => {
-                        prefs.roundClientDetails = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.roundClientDetails} aria-hidden="true"></span>
+                    {@render settingSwitch("roundClientDetails")}
                   </label>
                 </div>
 
@@ -5231,16 +5906,7 @@
                     <span class="pref-title">Плавающие кружки поверх окон</span>
                     <span class="pref-note">Закрепляет видеосообщение поверх чата при прокрутке</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.floatingRoundVideo}
-                    onchange={(event) => {
-                      prefs.floatingRoundVideo = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.floatingRoundVideo} aria-hidden="true"></span>
+                  {@render settingSwitch("floatingRoundVideo")}
                 </label>
 
                 <div class="smooth-collapse" class:open={prefs.floatingRoundVideo || isSearching}>
@@ -5253,6 +5919,8 @@
                       <input
                         id="floating-round-scale"
                         class="os-range"
+                        use:rangeFill={prefs.floatingRoundScale}
+                        aria-valuetext="{prefs.floatingRoundScale}%"
                         type="range"
                         min="100"
                         max="200"
@@ -5276,16 +5944,7 @@
                       <span class="pref-title">Кнопка «Локальные» в списке чатов</span>
                       <span class="pref-note">Показывает быстрый доступ к локальным подпискам</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.localChannelsBarButton}
-                      onchange={(event) => {
-                        prefs.localChannelsBarButton = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.localChannelsBarButton} aria-hidden="true"></span>
+                    {@render settingSwitch("localChannelsBarButton")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5293,16 +5952,7 @@
                       <span class="pref-title">Кнопка подписки в шапке канала</span>
                       <span class="pref-note">Позволяет следить за каналом без официальной подписки</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.localChannelsJoinButton}
-                      onchange={(event) => {
-                        prefs.localChannelsJoinButton = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.localChannelsJoinButton} aria-hidden="true"></span>
+                    {@render settingSwitch("localChannelsJoinButton")}
                   </label>
                 </div>
 
@@ -5313,16 +5963,7 @@
                       <span class="pref-title">Автопроверка обновлений</span>
                       <span class="pref-note">Периодически запрашивает новые посты локальных каналов</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.localChannelsAutoCheck}
-                      onchange={(event) => {
-                        prefs.localChannelsAutoCheck = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.localChannelsAutoCheck} aria-hidden="true"></span>
+                    {@render settingSwitch("localChannelsAutoCheck")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5330,16 +5971,7 @@
                       <span class="pref-title">Уведомлять о новых постах</span>
                       <span class="pref-note">Отправляет уведомление при выходе новых записей</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.localChannelsNotify}
-                      onchange={(event) => {
-                        prefs.localChannelsNotify = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.localChannelsNotify} aria-hidden="true"></span>
+                    {@render settingSwitch("localChannelsNotify")}
                   </label>
                 </div>
 
@@ -5373,19 +6005,11 @@
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
                     <span class="pref-copy">
-                      <span class="pref-title">Показывать быструю панель</span>
+                      <span class="pref-title" data-search-notes={prefs.quickChatsBarEnabled ? undefined : "Названия чатов в доке"}
+                        data-search-hint="Названия чатов в доке доступны, когда включена быстрая панель.">Показывать быструю панель</span>
                       <span class="pref-note">Закреплённые чаты над перепиской (Alt+1..9, СКМ — рядом)</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.quickChatsBarEnabled}
-                      onchange={(event) => {
-                        prefs.quickChatsBarEnabled = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.quickChatsBarEnabled} aria-hidden="true"></span>
+                    {@render settingSwitch("quickChatsBarEnabled")}
                   </label>
 
                   {#if prefs.quickChatsBarEnabled}
@@ -5394,16 +6018,7 @@
                         <span class="pref-title">Названия чатов в доке</span>
                         <span class="pref-note">Выключите для компактного ряда одних аватарок</span>
                       </span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        checked={prefs.quickChatsBarShowNames}
-                        onchange={(event) => {
-                          prefs.quickChatsBarShowNames = event.currentTarget.checked;
-                          saveSettings();
-                        }}
-                      />
-                      <span class="os-switch" class:on={prefs.quickChatsBarShowNames} aria-hidden="true"></span>
+                      {@render settingSwitch("quickChatsBarShowNames")}
                     </label>
                   {/if}
                 </div>
@@ -5414,16 +6029,7 @@
                     <span class="pref-title">Включить радар пинг-слов</span>
                     <span class="pref-note">Подсветка сообщений, падежи и защита от подмены букв</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.keywordRadarEnabled}
-                    onchange={(event) => {
-                      prefs.keywordRadarEnabled = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.keywordRadarEnabled} aria-hidden="true"></span>
+                  {@render settingSwitch("keywordRadarEnabled")}
                 </label>
 
                 <label class="pref-stack">
@@ -5444,29 +6050,11 @@
                 <div class="pref-grid-2">
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Авто-детект моего имени/ника</span><span class="pref-note">Автоматически добавляет ваше имя и @username в радар</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.keywordRadarAutoSelf}
-                      onchange={(event) => {
-                        prefs.keywordRadarAutoSelf = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.keywordRadarAutoSelf} aria-hidden="true"></span>
+                    {@render settingSwitch("keywordRadarAutoSelf")}
                   </label>
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Пробивать мьют уведомлений</span><span class="pref-note">Показывать уведомление при совпадении даже в чатах без звука</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.keywordRadarBreakMute}
-                      onchange={(event) => {
-                        prefs.keywordRadarBreakMute = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.keywordRadarBreakMute} aria-hidden="true"></span>
+                    {@render settingSwitch("keywordRadarBreakMute")}
                   </label>
                 </div>
             </SettingsAccordionCard>
@@ -5486,7 +6074,8 @@
                 <div class="ghost-subhead">Быстрые действия</div>
                 <div class="pref-stack">
                   <div class="range-head">
-                    <span class="pref-title">Быстрые иконки в шапке меню</span>
+                    <span class="pref-title" data-search-notes={prefs.contextQuickActions.length < 2 ? "Порядок быстрых иконок Сдвинуть вправо Сдвинуть влево" : undefined}
+                      data-search-hint="Для изменения порядка выберите хотя бы две быстрые иконки.">Быстрые иконки в шапке меню</span>
                     <span class="pref-note">{prefs.contextQuickActions.length} / 5</span>
                   </div>
                   <span class="pref-note">Кнопки быстрого действия вверху контекстного меню</span>
@@ -5656,6 +6245,7 @@
                     <button
                       type="button"
                       class="preview-outgoing"
+                      style:color={outgoingPreviewInk}
                       aria-label="Исходящее сообщение в предпросмотре"
                       onclick={(event) => { if (event.detail === 0) doubleTapPreview = "outgoing"; }}
                       ondblclick={() => { doubleTapPreview = "outgoing"; }}
@@ -5672,16 +6262,7 @@
                       <span class="pref-title">Фильтр Zalgo и краш-символов</span>
                       <span class="pref-note">Блокирует Cuneiform/Arabic-краш, bidi, Zalgo и невидимый флуд</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.zalgoFilter}
-                      onchange={(event) => {
-                        prefs.zalgoFilter = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.zalgoFilter} aria-hidden="true"></span>
+                    {@render settingSwitch("zalgoFilter")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5689,44 +6270,27 @@
                       <span class="pref-title">Пауза анимаций при прокрутке</span>
                       <span class="pref-note">Снижает нагрузку на GPU при быстром скролле</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.pauseAnimationsOnScroll}
-                      onchange={(event) => {
-                        prefs.pauseAnimationsOnScroll = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.pauseAnimationsOnScroll} aria-hidden="true"></span>
+                    {@render settingSwitch("pauseAnimationsOnScroll")}
                   </label>
 
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Подсветка синтаксиса кода</span><span class="pref-note">Выделяет ключевые слова, строки и код в сообщениях</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.codeSyntaxHighlight}
-                      onchange={(event) => {
-                        prefs.codeSyntaxHighlight = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.codeSyntaxHighlight} aria-hidden="true"></span>
+                    {@render settingSwitch("codeSyntaxHighlight")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Рендерить формулы LaTeX</span><span class="pref-note">Показывает формулы в сообщениях; неподдерживаемые команды остаются текстом</span></span>
+                    {@render settingSwitch("renderLatex")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Подсветка разметки в редакторе</span><span class="pref-note">Выделяет Markdown, ссылки и формулы при вводе сообщения</span></span>
+                    {@render settingSwitch("composerMarkdownHighlight")}
                   </label>
 
                   <label class="pref-row compact">
                     <span class="pref-copy"><span class="pref-title">Панель статусов (PillStack)</span><span class="pref-note">Компактная стопка плашек закреплённых и активных событий</span></span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.showPillStack}
-                      onchange={(event) => {
-                        prefs.showPillStack = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.showPillStack} aria-hidden="true"></span>
+                    {@render settingSwitch("showPillStack")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5734,16 +6298,7 @@
                       <span class="pref-title">Прятать шапку чата при прокрутке</span>
                       <span class="pref-note">Сворачивает шапку вверх в компактную плашку</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.collapseHeaderOnScroll}
-                      onchange={(event) => {
-                        prefs.collapseHeaderOnScroll = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.collapseHeaderOnScroll} aria-hidden="true"></span>
+                    {@render settingSwitch("collapseHeaderOnScroll")}
                   </label>
 
                   <label class="pref-row compact">
@@ -5751,16 +6306,7 @@
                       <span class="pref-title">Шкала времени в чатах</span>
                       <span class="pref-note">Правый ползунок навигации с датами и закрепами</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.chatTimelineScrubber}
-                      onchange={(event) => {
-                        prefs.chatTimelineScrubber = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.chatTimelineScrubber} aria-hidden="true"></span>
+                    {@render settingSwitch("chatTimelineScrubber")}
                   </label>
 
                   <label class="pref-row compact pref-span-full">
@@ -5768,31 +6314,22 @@
                       <span class="pref-title">Глушить системные звуки при записи</span>
                       <span class="pref-note">Приглушает звук Windows на время записи голосовых</span>
                     </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs.muteSystemOnRecord}
-                      onchange={(event) => {
-                        prefs.muteSystemOnRecord = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs.muteSystemOnRecord} aria-hidden="true"></span>
+                    {@render settingSwitch("muteSystemOnRecord")}
                   </label>
                 </div>
             </SettingsAccordionCard>
           {/if}
-          {#if isSearching || activeTab === "tools"}
+  {#if shouldRenderTab("tools")}
             <SettingsAccordionCard
               id="tools-sending"
               searchKey="tools-sending"
-              searchNotes="отмена отправки задержка отозвать автоархив архивация архивировать неактивные чаты"
-              title="Отправка и автоархив"
-              subtitle="Пауза отмены и автоархивация старых чатов"
+              searchNotes="отмена отправки задержка отозвать автоархив архивация архивировать неактивные чаты автоматическая беззвучка новые чаты каналы уведомления"
+              title="Отправка и автоматизация"
+              subtitle="Отмена отправки, уведомления новых чатов и автоархив"
               icon="clock"
               tone="blue"
               pill={toolsSendingPill}
-              pillActive={prefs.undoSendEnabled || prefs.autoArchiveEnabled}
+              pillActive={prefs.undoSendEnabled || prefs.autoArchiveEnabled || (privacy?.autoMuteNewChats ?? false)}
               open={isSectionOpen("tools-sending")}
               ontoggle={() => toggleSection("tools-sending")}
             >
@@ -5802,16 +6339,7 @@
                     <span class="pref-title">Включить отмену отправки</span>
                     <span class="pref-note">Даёт паузу или отзывает сообщение после отправки</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.undoSendEnabled}
-                    onchange={(event) => {
-                      prefs.undoSendEnabled = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.undoSendEnabled} aria-hidden="true"></span>
+                  {@render settingSwitch("undoSendEnabled")}
                 </label>
 
                 <div class="pref-grid-2">
@@ -5823,6 +6351,8 @@
                     <input
                       id="undo-send-sec"
                       class="os-range"
+                      use:rangeFill={prefs.undoSendSeconds}
+                      aria-valuetext="{prefs.undoSendSeconds} с"
                       type="range"
                       min="1"
                       max="60"
@@ -5863,6 +6393,20 @@
                     </span>
                   </div>
                 </div>
+              <div class="sec-divider-head">Новые чаты</div>
+                <label class="pref-row auto-mute-row" class:enabled={privacy?.autoMuteNewChats ?? false}>
+                  <span class="pref-copy">
+                    <span class="pref-title">Новые чаты без звука</span>
+                    <span class="pref-note">Автоматически выключает уведомления у новых личных чатов, групп и каналов. Существующие чаты сохраняют свои настройки. Начинает работать после первой полной загрузки списка чатов.</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={privacy?.autoMuteNewChats ?? false}
+                    onchange={(event) => ontoggleSetting("autoMuteNewChats", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.autoMuteNewChats ?? false} aria-hidden="true"></span>
+                </label>
               <div class="sec-divider-bar">
                 <span class="sec-divider-head">Автоархив</span>
                 <button
@@ -5879,19 +6423,10 @@
                   <span class="pref-copy">
                     <span class="pref-title">Автоматический архив</span>
                     {#if autoArchiveSummary}
-                      <span class="pref-note">{autoArchiveSummary}</span>
+                      <span class="pref-note" role="status">{autoArchiveSummary}</span>
                     {/if}
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.autoArchiveEnabled}
-                    onchange={(event) => {
-                      prefs.autoArchiveEnabled = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.autoArchiveEnabled} aria-hidden="true"></span>
+                  {@render settingSwitch("autoArchiveEnabled")}
                 </label>
 
                 <div class="smooth-collapse" class:open={prefs.autoArchiveEnabled || Boolean(searchOpenKeys["auto-archive"])} data-search-key="auto-archive">
@@ -5903,73 +6438,28 @@
                     <div class="pref-grid-2">
                       <label class="pref-row compact">
                         <span class="pref-copy"><span class="pref-title">Только личные чаты</span><span class="pref-note">Архивировать только диалоги 1 на 1</span></span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          checked={prefs.autoArchiveOnlyPrivate}
-                          onchange={(event) => {
-                            prefs.autoArchiveOnlyPrivate = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.autoArchiveOnlyPrivate} aria-hidden="true"></span>
+                        {@render settingSwitch("autoArchiveOnlyPrivate")}
                       </label>
 
                       <label class="pref-row compact">
                         <span class="pref-copy"><span class="pref-title">Беззвучные чаты</span><span class="pref-note">Переносить в архив чаты с отключёнными уведомлениями</span></span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          checked={prefs.autoArchiveMuted}
-                          onchange={(event) => {
-                            prefs.autoArchiveMuted = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.autoArchiveMuted} aria-hidden="true"></span>
+                        {@render settingSwitch("autoArchiveMuted")}
                       </label>
 
                       <label class="pref-row compact">
                         <span class="pref-copy"><span class="pref-title">Не из контактов</span><span class="pref-note">Архивировать переписки с людьми не из контактов</span></span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          checked={prefs.autoArchiveNonContacts}
-                          onchange={(event) => {
-                            prefs.autoArchiveNonContacts = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.autoArchiveNonContacts} aria-hidden="true"></span>
+                        {@render settingSwitch("autoArchiveNonContacts")}
                       </label>
 
                       <label class="pref-row compact">
                         <span class="pref-copy"><span class="pref-title">Боты</span><span class="pref-note">Переносить диалоги с ботами в архив автоматически</span></span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          checked={prefs.autoArchiveBots}
-                          onchange={(event) => {
-                            prefs.autoArchiveBots = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.autoArchiveBots} aria-hidden="true"></span>
+                        {@render settingSwitch("autoArchiveBots")}
                       </label>
                     </div>
 
                     <label class="pref-row compact">
                       <span class="pref-copy"><span class="pref-title">Неактивные чаты</span><span class="pref-note">Архивировать чаты без новых сообщений дольше порога</span></span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        checked={prefs.autoArchiveInactive}
-                        onchange={(event) => {
-                          prefs.autoArchiveInactive = event.currentTarget.checked;
-                          saveSettings();
-                        }}
-                      />
-                      <span class="os-switch" class:on={prefs.autoArchiveInactive} aria-hidden="true"></span>
+                      {@render settingSwitch("autoArchiveInactive")}
                     </label>
 
                     <div class="pref-row compact wrap">
@@ -6026,40 +6516,25 @@
                     <div class="pref-grid-2">
                       <label class="pref-row compact">
                         <span class="pref-copy"><span class="pref-title">Не трогать закреплённые</span><span class="pref-note">Исключает закреплённые диалоги из автоархивации</span></span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          checked={prefs.autoArchiveSkipPinned}
-                          onchange={(event) => {
-                            prefs.autoArchiveSkipPinned = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.autoArchiveSkipPinned} aria-hidden="true"></span>
+                        {@render settingSwitch("autoArchiveSkipPinned")}
                       </label>
 
                       <label class="pref-row compact">
                         <span class="pref-copy"><span class="pref-title">Не трогать с непрочитанными</span><span class="pref-note">Оставляет во входящих чаты с непрочитанными</span></span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          checked={prefs.autoArchiveSkipUnread}
-                          onchange={(event) => {
-                            prefs.autoArchiveSkipUnread = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.autoArchiveSkipUnread} aria-hidden="true"></span>
+                        {@render settingSwitch("autoArchiveSkipUnread")}
                       </label>
                     </div>
                   </div>
                 </div>
             </SettingsAccordionCard>
 
+          {/if}
+  {#if shouldRenderTab("tools") || draftPanels.translation}
             <SettingsAccordionCard
               id="tools-translation"
+              hidden={!isSearching && activeTab !== "tools"}
               searchKey="tools-translation"
-              searchNotes="перевод переводчик язык автоперевод deepl google lingva словарь"
+              searchNotes="перевод переводчик язык автоперевод deepl google lingva словарь настройки перевода"
               title="Переводчик сообщений"
               subtitle="Автоперевод, выбор движка, исключения и локальный кэш"
               icon="languages"
@@ -6070,14 +6545,19 @@
               open={isSectionOpen("tools-translation")}
               ontoggle={() => toggleSection("tools-translation")}
             >
-              <TranslationSettingsSection
-                {privacy}
-                {onprivacyUpdated}
-                ontoggleSetting={(k, v, e) => ontoggleSetting(k as SettingKey, v, e)}
-                onclearCache={() => api.clearTranslationsCache(accountSlot || undefined)}
-              />
+              {#key draftOwner}
+                <TranslationSettingsSection
+                  {privacy}
+                  open={isSectionOpen("tools-translation")}
+                  {onprivacyUpdated}
+                  ontoggleSetting={(k, v, e) => ontoggleSetting(k as SettingKey, v, e)}
+                  onclearCache={() => api.clearTranslationsCache(accountSlot || undefined)}
+                />
+              {/key}
             </SettingsAccordionCard>
 
+          {/if}
+  {#if shouldRenderTab("tools")}
             <SettingsAccordionCard
               id="tools-media"
               searchKey="tools-media"
@@ -6104,8 +6584,7 @@
                       spellcheck="false"
                       autocomplete="off"
                       oninput={(event) => {
-                        prefs.groqApiKey = event.currentTarget.value.trim();
-                        saveSettings();
+                        editGroqKey(event.currentTarget.value);
                       }}
                     />
                     <button
@@ -6119,6 +6598,19 @@
                       <span>{showGroqKey ? "Скрыть" : "Показать"}</span>
                     </button>
                   </div>
+                  {#if groqKeyVaultState.error}
+                    <div class="inline-row" role="alert">
+                      <span class="pref-note">Не удалось сохранить ключ в хранилище: {groqKeyVaultState.error}</span>
+                      <button
+                        type="button"
+                        class="ghost"
+                        disabled={groqKeyVaultState.saving}
+                        onclick={() => void retryGroqKeyVaultSave()}
+                      >
+                        Повторить
+                      </button>
+                    </div>
+                  {/if}
                 </div>
 
                 <div class="pref-grid-2">
@@ -6167,16 +6659,7 @@
                     <span class="pref-title">Подсвечивать цены в сообщениях</span>
                     <span class="pref-note">Превращает суммы в кликабельные чипы с пересчётом валют</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.currencyLensEnabled}
-                    onchange={(event) => {
-                      prefs.currencyLensEnabled = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.currencyLensEnabled} aria-hidden="true"></span>
+                  {@render settingSwitch("currencyLensEnabled")}
                 </label>
                 <div class="pref-row compact">
                   <span class="pref-copy">
@@ -6226,16 +6709,7 @@
                     <span class="pref-title">Умные превью ссылок (Better Previews)</span>
                     <span class="pref-note">При отправке подменяет домены X, TikTok, Reddit, Instagram и Pixiv на зеркала с богатым предпросмотром</span>
                   </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={prefs.betterPreviews}
-                    onchange={(event) => {
-                      prefs.betterPreviews = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.betterPreviews} aria-hidden="true"></span>
+                  {@render settingSwitch("betterPreviews")}
                 </label>
                 <div class="pref-row compact">
                   <span class="pref-copy">
@@ -6332,8 +6806,12 @@
               </div>
             </SettingsAccordionCard>
           {/if}
-          {#if isSearching || activeTab === "memory"}
+  {#if shouldRenderTab("memory")}
             <div class="stage-section">
+              {#key accountSlot}
+                <StorageRing bytes={cacheBytes} breakdown={storageBreakdown} failed={storageBreakdownFailed}
+                  disabled={clearingMedia} onclear={clearStorageCategories} />
+              {/key}
               <div class="card-group">
                 <div
                   class="pref-row"
@@ -6368,69 +6846,24 @@
             >
                 <div class="pref-grid-2">
                   {#each SAVER.slice(0, 4) as option (option.key)}
-                    <label
-                      class="pref-row compact"
-                      use:holdDescription={{
-                        title: option.title,
-                        text: option.note,
-                        onshow: (p) => (heldDesc = p),
-                      }}
-                    >
-                      <span class="pref-copy">
-                        <span class="pref-title">{option.title}</span>
-                        <span class="pref-note">{option.note}</span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        checked={prefs[option.key]}
-                        onchange={(event) => {
-                          prefs[option.key] = event.currentTarget.checked;
-                          saveSettings();
-                        }}
-                      />
-                      <span class="os-switch" class:on={prefs[option.key]} aria-hidden="true"></span>
-                    </label>
+                    {@render saverOption(option, true)}
                   {/each}
                 </div>
-
                 {#each SAVER.slice(4) as option (option.key)}
-                  <label
-                    class="pref-row"
-                    use:holdDescription={{
-                      title: option.title,
-                      text: option.note,
-                      onshow: (p) => (heldDesc = p),
-                    }}
-                  >
-                    <span class="pref-copy">
-                      <span class="pref-title">{option.title}</span>
-                      <span class="pref-note">{option.note}</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      class="sr-only-input"
-                      checked={prefs[option.key]}
-                      onchange={(event) => {
-                        prefs[option.key] = event.currentTarget.checked;
-                        saveSettings();
-                      }}
-                    />
-                    <span class="os-switch" class:on={prefs[option.key]} aria-hidden="true"></span>
-                  </label>
+                  {@render saverOption(option)}
                 {/each}
 
                 <label
                   class="pref-row"
                   use:holdDescription={{
                     title: "Неактивные аккаунты без фонового соединения",
-                    text: "Экономит память и трафик. Непрочитанное пересчитывается из кэша раз в минуту; уведомления приходят только для подключённого аккаунта. Применяется при следующем запуске.",
+                    text: "Экономит память и трафик. При включении фоновые соединения неактивных аккаунтов закрываются сразу. Уведомления приходят только для подключённого аккаунта. При выключении остальные аккаунты подключаются снова.",
                     onshow: (p) => (heldDesc = p),
                   }}
                 >
                   <span class="pref-copy">
                     <span class="pref-title">Неактивные аккаунты без фонового соединения</span>
-                    <span class="pref-note">Отключает фоновый трафик неактивных слотов до переключения</span>
+                    <span class="pref-note">Настройка применяется сразу. Уведомления будут приходить только для активного аккаунта.</span>
                   </span>
                   <input
                     type="checkbox"
@@ -6489,8 +6922,11 @@
                 {/if}
             </SettingsAccordionCard>
 
+          {/if}
+  {#if shouldRenderTab("memory") || draftPanels.network}
             <SettingsAccordionCard
               id="memory-network"
+              hidden={!isSearching && activeTab !== "memory"}
               searchKey="memory-network"
               searchNotes="сеть прокси socks5 mtproto dd ee fake tls webproxy https wss doh dns vpn ws-proxy tg-ws-proxy ротация авто-выбор загрузка exe скрипты архивы инспектор сети"
               title="Сеть, прокси и DoH"
@@ -6529,9 +6965,17 @@
                   </div>
                 </div>
               </div>
-              <NetworkSettingsSection {privacy} onupdated={onprivacyUpdated} />
+              {#key draftOwner}
+                <NetworkSettingsSection
+                  {privacy}
+                  onupdated={onprivacyUpdated}
+                  searchOnly={searchScanning && activeTab !== "memory"}
+                />
+              {/key}
             </SettingsAccordionCard>
 
+          {/if}
+  {#if shouldRenderTab("memory")}
             <SettingsAccordionCard
               id="memory-launch"
               searchKey="memory-launch"
@@ -6554,7 +6998,8 @@
                     type="checkbox"
                     class="sr-only-input"
                     checked={autostart}
-                    onchange={ontoggleAutostart}
+                    disabled={autostartBusy}
+                    onchange={(event) => ontoggleAutostart(event.currentTarget.checked)}
                   />
                   <span class="os-switch" class:on={autostart} aria-hidden="true"></span>
                 </label>
@@ -6582,6 +7027,8 @@
                     <input
                       id="default-jpeg-quality"
                       class="os-range"
+                      use:rangeFill={prefs.defaultJpegQuality}
+                      aria-valuetext="{prefs.defaultJpegQuality}%"
                       type="range"
                       min="10"
                       max="100"
@@ -6612,14 +7059,14 @@
                 </div>
             </SettingsAccordionCard>
           {/if}
-          {#if isSearching || activeTab === "account"}
+  {#if shouldRenderTab("account")}
             <div class="stage-section">
               <div class="account-badge">
                 <Avatar peerId={me.id} photoId={me.photoId} title={me.name} size={40} />
                 <div class="account-meta">
                   <div class="account-title-row">
-                    <span class="account-title">{sanitizeDisplayLabel(me.name)}</span>
-                    {#if Number.isSafeInteger(me.id) && me.id > 0}
+                    <span class="account-title">{masked ? "Мой аккаунт" : sanitizeDisplayLabel(me.name)}</span>
+                    {#if !masked && Number.isSafeInteger(me.id) && me.id > 0}
                       <button
                         type="button"
                         class="account-id-pill"
@@ -6629,7 +7076,7 @@
                       >{me.id}</button>
                     {/if}
                   </div>
-                  {#if me.username || me.phone}
+                  {#if !masked && (me.username || me.phone)}
                     <div class="account-contact-row">
                       {#if me.username}
                         <button
@@ -6697,7 +7144,7 @@
                     <button
                       type="button"
                       class="ghost compact-reset"
-                      disabled={updater.isBusy}
+                      disabled={!updater.canCheck}
                       onclick={() => void updater.check(false)}
                     >
                       {updater.state.kind === "checking" ? "Проверка…" : "Проверить"}
@@ -6709,14 +7156,18 @@
                   {#if updater.state.kind === "available"}
                     {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
                     <div class="updater-inline-status" role="status">
-                      <span>Доступна {verLabel}</span>
-                      <button
-                        type="button"
-                        class="primary compact-reset"
-                        onclick={() => void updater.startDownload(true)}
-                      >
-                        Обновить
-                      </button>
+                      <span>Доступна {verLabel}{updater.state.release.manualOnly ? "" : " · после загрузки приложение перезапустится"}</span>
+                      {#if updater.state.release.manualOnly}
+                        <span>Обновите приложение через менеджер пакетов или GitHub Releases.</span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="primary compact-reset"
+                          onclick={() => void updater.startDownload(true)}
+                        >
+                          Обновить и перезапустить
+                        </button>
+                      {/if}
                     </div>
                   {:else if updater.state.kind === "downloading"}
                     {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
@@ -6725,26 +7176,42 @@
                         ? Math.min(100, Math.round((updater.state.receivedBytes / updater.state.totalBytes) * 100))
                         : null}
                     <div class="updater-inline-status" role="status">
-                      <span>Загрузка {verLabel}{pct !== null ? ` · ${pct}%` : "…"}</span>
+                      <span>Загрузка {verLabel}{pct !== null ? ` · ${pct}%` : "…"}{updater.state.cancelError ? "" : " · перезапуск после загрузки"}</span>
+                      <button
+                        type="button"
+                        class="ghost compact-reset"
+                        disabled={updater.state.cancelPending}
+                        onclick={() => void updater.cancelDownload()}
+                      >
+                        {updater.state.cancelPending ? "Отменяем…" : updater.state.cancelError ? "Повторить отмену" : "Отменить загрузку"}
+                      </button>
                     </div>
+                    {#if updater.state.cancelError}
+                      <div class="updater-inline-status error" role="alert">
+                        Не удалось отменить загрузку. Автоустановка отключена для этой загрузки.
+                      </div>
+                    {/if}
                   {:else if updater.state.kind === "verifying"}
                     <div class="updater-inline-status" role="status">
-                      <span>{updater.state.step === "drafts" ? "Сохранение черновиков…" : "Проверка подписи…"}</span>
+                      <span>{updater.state.step === "drafts" ? "Сохранение черновиков перед перезапуском…" : "Проверка подписи перед перезапуском…"}</span>
                     </div>
                   {:else if updater.state.kind === "waiting_recording"}
                     <div class="updater-inline-status" role="status">
-                      <span>Ждём окончания записи голосового…</span>
+                      <span>После обработки голосового сообщения приложение перезапустится.</span>
+                      <button type="button" class="ghost compact-reset" onclick={() => updater.postponeInstall()}>
+                        Позже
+                      </button>
                     </div>
                   {:else if updater.state.kind === "ready_to_install"}
                     {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
                     <div class="updater-inline-status" role="status">
-                      <span>Готово · {verLabel}</span>
+                      <span>Готово · {verLabel} · потребуется перезапуск</span>
                       <button
                         type="button"
                         class="primary compact-reset"
                         onclick={() => void updater.installNow()}
                       >
-                        Установить
+                        Перезапустить и установить
                       </button>
                     </div>
                   {:else if updater.state.kind === "installing"}
@@ -6904,7 +7371,7 @@
                 <label class="pref-row compact">
                   <span class="pref-copy">
                     <span class="pref-title">Оформление в копии</span>
-                    <span class="pref-note">Включает тему, цвета и визуальные параметры; ключи API не входят</span>
+                    <span class="pref-note">Сохранить тему, цвета и анимацию. Ключи API в копию не входят.</span>
                   </span>
                   <input type="checkbox" class="sr-only-input" bind:checked={includeBackupTheme} />
                   <span class="os-switch" class:on={includeBackupTheme} aria-hidden="true"></span>
@@ -6929,6 +7396,7 @@
                   </div>
                 </div>
                 <div class="ghost-subhead">Импорт JSON</div>
+                <span class="pref-note">Файл до 512 КБ. Быстрые чаты восстановятся только для текущего аккаунта.</span>
                 <div class="pref-stack">
                   <textarea
                     class="os-input"
@@ -6936,6 +7404,7 @@
                     placeholder="JSON настроек…"
                     aria-label="JSON настроек"
                     bind:value={backupDraft}
+                    oninput={startBackupAction}
                   ></textarea>
                   <div class="pref-actions">
                     <button type="button" class="ghost" disabled={!backupDraft.trim()} use:squish={{ dragPull: true, scale: 0.94 }} onclick={() => handleImportSettingsBackup()}>
@@ -6952,20 +7421,20 @@
                     <button
                       type="button"
                       class="ghost"
-                      disabled={savedBackupBusy}
+                      disabled={savedBackupBusy !== null}
                       use:squish={{ dragPull: true, scale: 0.94 }}
                       onclick={() => void handleSavePresetToSavedMessages()}
                     >
-                      {savedBackupBusy ? "Выполняется…" : "Сохранить в «Избранное»"}
+                      {savedBackupBusy === "save" ? "Сохраняем…" : "Сохранить в «Избранное»"}
                     </button>
                     <button
                       type="button"
                       class="ghost"
-                      disabled={savedBackupBusy}
+                      disabled={savedBackupBusy !== null}
                       use:squish={{ dragPull: true, scale: 0.94 }}
                       onclick={() => void handleLoadPresetFromSavedMessages()}
                     >
-                      Загрузить из «Избранного»
+                      {savedBackupBusy === "load" ? "Загружаем…" : "Загрузить из «Избранного»"}
                     </button>
                   </div>
                 </div>
@@ -6995,10 +7464,10 @@
                     <div class="pref-row compact">
                       <span class="pref-title">{preset.name}</span>
                       <div class="pref-actions">
-                        <button type="button" class="ghost" onclick={() => handleApplyPreset(preset.id)}>
+                        <button type="button" class="ghost" aria-label={`Применить пресет «${preset.name}»`} onclick={() => handleApplyPreset(preset.id)}>
                           Применить
                         </button>
-                        <button type="button" class="ghost danger" onclick={() => handleDeletePreset(preset.id)}>
+                        <button type="button" class="ghost danger" aria-label={`Удалить пресет «${preset.name}»`} onclick={() => handleDeletePreset(preset.id)}>
                           Удалить
                         </button>
                       </div>
@@ -7027,7 +7496,6 @@
             <p class="dim search-empty">По запросу «{searchQuery.trim()}» ничего не найдено</p>
           {/if}
         </div>
-      {/key}
     </div>
   </div>
   {#if blockedModalOpen}
@@ -7052,7 +7520,6 @@
     position: absolute;
     inset: 0;
     background: var(--scrim);
-    animation: settings-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) ease both;
   }
 
   .settings-hub {
@@ -7069,30 +7536,13 @@
     border-radius: var(--radius-sheet);
     border: 1px solid var(--contour-edge, var(--hairline));
     box-shadow: var(--glass-shadow);
-    background: color-mix(in srgb, var(--glass-panel-solid) 96%, transparent);
+    --glass-sheet-min: 0.79;
     color: var(--text);
     font-size: var(--fs-md);
-    animation: settings-hub-in var(--dur-modal, 220ms) var(--ease-out-expo) both;
   }
 
   :global(:root[data-theme="light"]) .settings-hub {
-    background: color-mix(in srgb, var(--glass-panel-solid) 98%, transparent);
-  }
-
-  @keyframes settings-backdrop-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-
-  @keyframes settings-hub-in {
-    from {
-      opacity: 0;
-      transform: translateY(10px) scale(0.975);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
+    --glass-sheet-min: 0.84;
   }
 
   .hub-head {
@@ -7235,6 +7685,37 @@
     white-space: nowrap;
   }
 
+  .search-summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .search-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    min-height: 30px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    border-radius: 16px;
+  }
+
+  .search-hint {
+    margin: 0;
+    color: var(--text);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    overflow-wrap: anywhere;
+  }
+
+  .hub-stage :global([data-search-hit]) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    background-color: color-mix(in srgb, var(--accent) 13%, transparent);
+  }
+
   .search-status {
     display: flex;
     align-items: center;
@@ -7269,6 +7750,19 @@
     background: rgb(255 255 255 / 14%);
     border-color: rgb(255 255 255 / 20%);
     color: var(--text);
+  }
+
+  .storage-warning {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    padding: 8px 16px;
+    max-height: 32%;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    color: var(--text);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
   }
 
   .hub-body {
@@ -7443,6 +7937,7 @@
 
   .stage-hero {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 13px;
     padding: 13px 15px;
@@ -7452,7 +7947,8 @@
   }
 
   .stage-hero-copy {
-    flex: 1 1 auto;
+    flex: 1 1 min(65%, calc(200px * var(--text-scale, var(--scale, 1))));
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -7461,6 +7957,7 @@
 
   .stage-fold-btn {
     flex: none;
+    margin-inline-start: auto;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -7577,7 +8074,7 @@
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
     text-align: left;
-    transition: color 160ms ease;
+    transition: color var(--dur-ui) var(--ease-ui);
   }
 
   .rail-tab:hover {
@@ -7605,14 +8102,13 @@
     stroke-width: 1.8;
     stroke-linecap: round;
     stroke-linejoin: round;
-    transition: color 160ms ease, filter 160ms ease;
+    transition: color var(--dur-ui) var(--ease-ui), filter var(--dur-ui) var(--ease-ui);
   }
 
   .rail-label {
     min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
   }
 
   .hub-stage {
@@ -7630,16 +8126,13 @@
     gap: 16px;
     min-width: 0;
     container: settings-stage / inline-size;
-    animation: stage-enter-y calc(185ms * var(--anim-speed-scale, 1)) var(--ease-out-expo) both;
   }
 
-  :global(:root[data-reduced-motion="true"]) .backdrop,
-  :global(:root[data-reduced-motion="true"]) .settings-hub,
-  :global(:root[data-reduced-motion="true"]) .stage-panel {
-    animation: none !important;
+  .stage-panel.entering {
+    animation: stage-enter-y var(--dur-reveal) var(--ease-out-expo) backwards;
   }
 
-  .stage-panel.compact {
+  .stage-panel.compact.entering {
     animation-name: stage-enter-x;
   }
 
@@ -7674,6 +8167,7 @@
 
   .search-empty {
     margin: 24px 0;
+    overflow-wrap: anywhere;
     text-align: center;
     font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
   }
@@ -7729,6 +8223,50 @@
     min-height: 44px;
   }
 
+  .auto-mute-row {
+    transition: background-color calc(140ms * var(--anim-speed-scale, 1)) ease-out;
+  }
+
+  .auto-mute-row.enabled {
+    background-color: color-mix(in srgb, var(--accent) 5%, transparent);
+  }
+
+  .auto-mute-row:focus-within {
+    background-color: color-mix(in srgb, var(--accent) 8%, transparent);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .auto-mute-row:hover {
+      background-color: color-mix(in srgb, var(--accent) 8%, transparent);
+    }
+  }
+
+  .auto-mute-row .os-switch {
+    transition:
+      background-color calc(140ms * var(--anim-speed-scale, 1)) ease-out,
+      box-shadow calc(140ms * var(--anim-speed-scale, 1)) ease-out;
+  }
+
+  .auto-mute-row .os-switch::after {
+    transition:
+      transform calc(150ms * var(--anim-speed-scale, 1)) var(--ease-out-expo),
+      box-shadow calc(140ms * var(--anim-speed-scale, 1)) ease-out;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .auto-mute-row,
+  :global(:root[data-reduced-motion="true"]) .auto-mute-row .os-switch,
+  :global(:root[data-reduced-motion="true"]) .auto-mute-row .os-switch::after {
+    transition: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .auto-mute-row,
+    .auto-mute-row .os-switch,
+    .auto-mute-row .os-switch::after {
+      transition: none !important;
+    }
+  }
+
   .pref-row.wrap {
     flex-wrap: wrap;
     cursor: default;
@@ -7758,7 +8296,7 @@
 
   .range-control-row .os-range {
     flex: 1;
-    min-width: 140px;
+    min-width: min(140px, 100%);
   }
 
   .double-tap-preview {
@@ -7778,7 +8316,7 @@
 
   .double-tap-preview .preview-outgoing {
     background: var(--bubble-out);
-    color: var(--bubble-out-text, #fff);
+    color: var(--text);
   }
 
   .double-tap-preview:not(.without-tail) .preview-incoming {
@@ -7912,7 +8450,7 @@
   }
 
   .pref-details[open] > :not(summary) {
-    animation: pref-details-in calc(var(--dur-reveal, 180ms) * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: pref-details-in var(--dur-reveal) var(--ease-out-expo) backwards;
   }
 
   @keyframes pref-details-in {
@@ -8025,6 +8563,29 @@
     max-width: 100%;
   }
 
+  .notification-sound-row { flex-wrap: wrap; }
+  .notification-sound-row .pref-copy { flex: 1 1 12em; }
+  .notification-sound-row .pref-actions {
+    margin-inline-start: auto;
+    flex-wrap: nowrap;
+  }
+  .notification-sound-row .os-select {
+    flex-shrink: 1;
+    max-width: min(18em, 100% - 24px);
+  }
+  .notification-preview-row { flex-wrap: wrap; }
+  .notification-preview-row .pref-copy { flex: 1 1 11em; }
+  .notification-preview-row .pref-actions {
+    margin-inline-start: auto;
+    flex-wrap: nowrap;
+  }
+  .notify-preview-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
   .pref-actions.end {
     justify-content: flex-end;
   }
@@ -8043,15 +8604,10 @@
     max-width: 100%;
   }
 
-  @media (max-width: 520px) {
-    .hub-notes-label {
-      display: none;
-    }
+  .compact-layout .hub-notes-label { display: none; }
+  .compact-layout .hub-notes-btn { padding: 4px 8px; }
 
-    .hub-notes-btn {
-      padding: 4px 8px;
-    }
-
+  @container settings-stage (max-width: 38em) {
     .pref-row {
       flex-wrap: wrap;
     }
@@ -8068,7 +8624,7 @@
   }
 
   .flex-input {
-    flex: 1;
+    flex: 1 1 min(11em, 100%);
     min-width: 0;
   }
 
@@ -8903,7 +9459,7 @@
       color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
     border: 1px solid rgb(255 255 255 / 11%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-    animation: stage-enter-y 160ms var(--ease-out-expo) both;
+    animation: stage-enter-y var(--dur-ui) var(--ease-out-expo) backwards;
   }
 
   .custom-color-pick {
@@ -9308,7 +9864,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    flex: 1;
+    flex: 1 1 min(12em, 100%);
     min-width: 0;
   }
 
@@ -9504,13 +10060,16 @@
 
   .range-head {
     display: flex;
+    flex-wrap: wrap;
+    font-variant-numeric: tabular-nums;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
   }
 
   .os-number {
-    width: 70px;
+    width: max(70px, 6ch);
+    max-width: 100%;
     padding: 4px 8px;
     border-radius: var(--radius-control);
     border: 1px solid var(--field-border);
@@ -10101,6 +10660,98 @@
     border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   }
 
+  .ghost-status-pill.warn {
+    color: var(--warning-fg, #f1d38a);
+    background: var(--warning-bg, #4a3a17);
+    border-color: var(--warning-border, #7a5c22);
+  }
+
+  .ghost-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    cursor: pointer;
+  }
+
+  .ghost-scope-pill.subtle {
+    cursor: default;
+    color: var(--text-dim);
+    background: rgb(255 255 255 / 6%);
+    border-color: rgb(255 255 255 / 12%);
+  }
+
+  .ghost-scope-pill.warn {
+    color: var(--warning-fg, #f1d38a);
+    background: var(--warning-bg, #4a3a17);
+    border-color: var(--warning-border, #7a5c22);
+  }
+
+  .ghost-scope-banner {
+    padding: 8px var(--row-pad-x, 12px);
+    border-top: 1px solid var(--hairline);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+
+  .preset-confirm-box,
+  .passcode-confirm-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0 var(--row-pad-x, 12px) 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-control, 10px);
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--hairline));
+    background: color-mix(in srgb, var(--bg-input) 84%, transparent);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
+  }
+
+  .passcode-confirm-box {
+    border-color: color-mix(in srgb, var(--danger) 40%, var(--hairline));
+    background: color-mix(in srgb, var(--danger) 8%, var(--bg-input));
+  }
+
+  .preset-confirm-title {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .preset-confirm-desc,
+  .preset-confirm-note,
+  .preset-confirm-warn,
+  .passcode-confirm-text {
+    margin: 0;
+    color: var(--text-dim);
+  }
+
+  .preset-confirm-warn {
+    color: var(--danger);
+  }
+
+  .preset-confirm-list {
+    margin: 0;
+    padding-inline-start: 1.25em;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: var(--text);
+  }
+
+  .preset-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
   .ghost-master-controls {
     display: inline-flex;
     align-items: center;
@@ -10270,7 +10921,6 @@
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1.25;
     color: var(--text-dim);
-    opacity: 0.74;
   }
 
   .settings-hub :global([data-has-hold-desc="true"]) {
@@ -10361,75 +11011,113 @@
     background: rgb(15 23 42 / 12%);
   }
 
-  @media (max-width: 740px) {
-    .rail-hold-hint {
-      display: none;
+  @media (max-height: 560px), (max-width: 520px) {
+    .settings-overlay { padding: 8px; }
+    .settings-hub {
+      width: min(calc(904px * var(--ui-scale, 1)), 100vw - 16px);
+      height: min(calc(684px * var(--ui-scale, 1)), 100vh - 16px);
+      max-width: calc(100vw - 16px);
+      max-height: calc(100vh - 16px);
     }
-    .hub-head {
-      flex-wrap: wrap;
-      gap: 8px;
-    }
+  }
 
-    .hub-search {
-      order: 3;
-      flex: 1 0 100%;
-      max-width: none;
-      margin-left: 0;
-    }
-
-    .hub-body {
-      flex-direction: column;
-    }
-
-    .hub-sidebar {
-      width: 100%;
-      padding: 6px 10px;
-      border-right: none;
-      border-bottom: 1px solid var(--hairline);
-    }
-
-    .rail-profile,
-    .rail-foot {
-      display: none;
-    }
-
-    .hub-rail {
-      width: 100%;
-      flex-direction: row;
-      overflow-x: auto;
-      overflow-y: hidden;
-      padding: 2px 0;
-      scrollbar-width: none;
-    }
-
-    .hub-rail::-webkit-scrollbar {
-      display: none;
-    }
-
-    .rail-tab {
-      width: auto;
-      flex-shrink: 0;
-      white-space: nowrap;
-      padding: 8px 12px;
-    }
-
-    .hub-stage {
-      padding: 10px 12px 12px;
-    }
-
-    .icon-pack-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
+  /* Use the same measured window size for layout, keyboard navigation and pill animation. */
+  .compact-layout .hub-head {
+    gap: 7px;
+    padding: 8px 10px;
+  }
+  .compact-layout .hub-head-brand h2,
+  .compact-layout .rail-label,
+  .compact-layout .stage-fold-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .compact-layout .hub-search {
+    flex: 1 1 auto;
+    max-width: none;
+    margin-left: 0;
+  }
+  .compact-layout .hub-search-input {
+    height: max(34px, 1.6em);
+    padding-block: 1px;
+  }
+  .compact-layout .hub-deeplink-btn,
+  .compact-layout .sheet-close-btn,
+  .compact-layout .hub-notes-btn {
+    min-width: 34px;
+    min-height: 34px;
+    justify-content: center;
+  }
+  .compact-layout .hub-body { flex-direction: column; }
+  .compact-layout .hub-sidebar {
+    flex-direction: row;
+    align-items: center;
+    width: 100%;
+    padding: 3px 8px;
+    border-right: none;
+    border-bottom: 1px solid var(--hairline);
+    gap: 5px;
+  }
+  .compact-layout .rail-profile,
+  .compact-layout .rail-hold-hint,
+  .compact-layout .rail-theme-copy,
+  .compact-layout .stage-hero > .cat-badge,
+  .compact-layout .stage-hero-sub { display: none; }
+  .compact-layout .rail-foot {
+    padding: 0 0 0 5px;
+    border-top: 0;
+    border-left: 1px solid var(--hairline);
+  }
+  .compact-layout .rail-theme-btn {
+    padding: 4px;
+    border-color: transparent;
+    background: transparent;
+  }
+  .compact-layout .rail-theme-btn:hover { background: var(--bg-hover); }
+  .compact-layout .hub-rail {
+    flex-direction: row;
+    padding: 3px;
+    min-width: 0;
+    overflow: visible;
+  }
+  .compact-layout .rail-tab {
+    flex: 1 1 0;
+    justify-content: center;
+    padding: 4px 0;
+    min-width: 0;
+  }
+  .compact-layout .rail-ico {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+  .compact-layout .hub-stage { padding: 8px 10px 12px; }
+  .compact-layout .stage-panel { gap: 10px; }
+  .compact-layout .stage-hero {
+    background: transparent;
+    border: none;
+    padding: 0 2px;
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+  .compact-layout .stage-hero-title {
+    font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));
+  }
+  .compact-layout .stage-fold-btn {
+    width: 34px;
+    height: 34px;
+    justify-content: center;
+    padding: 0;
+  }
+  @container settings-stage (max-width: 36em) {
+    .icon-pack-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .layout-picker,
     .tier-list,
-    .action-grid {
-      grid-template-columns: 1fr;
-    }
-
-    :global(:root[data-theme="light"]) .hub-rail {
-      border-bottom-color: rgb(15 23 42 / 9%);
-    }
+    .action-grid { grid-template-columns: 1fr; }
   }
 
   :global(:root[data-eco="true"]) .preview-atm-fade,
@@ -10438,15 +11126,13 @@
     animation: none !important;
   }
 
-  :global(:root[data-reduced-motion="true"]) .backdrop,
-  :global(:root[data-reduced-motion="true"]) .settings-hub,
-  :global(:root[data-reduced-motion="true"]) .custom-palette-bar,
-  :global(:root[data-reduced-motion="true"]) .stage-panel,
-  :global(:root[data-reduced-motion="true"]) .preview-atm-fade,
-  :global(:root[data-reduced-motion="true"]) .pref-details[open] > :not(summary) {
-    animation: none !important;
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"]))
+    :is(.custom-palette-bar, .stage-panel, .preview-atm-fade),
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .pref-details[open] > :not(summary) {
+    animation-duration: 0s !important;
   }
 
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"])) :is(.rail-tab, .rail-ico),
   :global(:root[data-reduced-motion="true"]) .smooth-collapse,
   :global(:root[data-reduced-motion="true"]) .ghost-chevron-ico,
   :global(:root[data-reduced-motion="true"]) .pref-details-chevron,
@@ -10456,13 +11142,14 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .backdrop,
-    .settings-hub,
+    .preview-atm-fade {
+      animation: none !important;
+    }
+
     .custom-palette-bar,
     .stage-panel,
-    .preview-atm-fade,
     .pref-details[open] > :not(summary) {
-      animation: none !important;
+      animation-duration: 0s !important;
     }
 
     .smooth-collapse,
@@ -10500,14 +11187,18 @@
     resize: vertical;
   }
 
+  .regex-probe-row input { flex: 1 1 10em; min-width: 0; }
   .regex-probe-row {
+    flex-wrap: wrap;
     display: flex;
     gap: 8px;
     align-items: center;
   }
 
+  .regex-probe-out,
+  .regex-probe-err { overflow-wrap: anywhere; }
   .regex-probe-out {
-    font-size: 12px;
+    font-size: var(--fs-sm);
     padding: 6px 10px;
     border-radius: 10px;
     background: var(--bg-input);
@@ -10520,7 +11211,7 @@
   }
 
   .regex-probe-err {
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     color: var(--danger);
   }
 </style>
