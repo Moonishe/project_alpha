@@ -172,6 +172,36 @@
             </button>
           </div>
         </article>
+      {:else if release.layout === "feature" && release.hero === "craft-and-speed"}
+        <article class="release-hero release-hero--craft" data-testid="whats-new-hero">
+          <div class="release-hero__copy">
+            <span class="release-hero__badge">Эллада 0.003 · Агора</span>
+            <h3>Инлайн-боты, формулы, AI-редактор и облегчённый движок</h3>
+            <p>
+              Крупное обновление возможностей чата и настроек: быстрый композер с живым форматированием, умная очистка памяти и сниженный расход ОЗУ.
+            </p>
+          </div>
+          <div class="craft-chips" aria-label="Ключевые новинки 0.003">
+            <span class="craft-chip"><Icon name="at" size={14} /> Инлайн-боты</span>
+            <span class="craft-chip"><Icon name="edit" size={14} /> Замена медиа</span>
+            <span class="craft-chip"><Icon name="code" size={14} /> LaTeX и 30+ языков</span>
+            <span class="craft-chip"><Icon name="zap" size={14} /> AI-саммари</span>
+            <span class="craft-chip"><Icon name="database" size={14} /> Кружок кэша</span>
+            <span class="craft-chip"><Icon name="palette" size={14} /> Обои и спойлеры</span>
+          </div>
+          <div class="release-hero__footer">
+            <button
+              type="button"
+              class="release-hero__cta"
+              data-testid="whats-new-open-appearance"
+              use:squish={{ scale: 0.96 }}
+              onclick={onOpenAppearance}
+            >
+              <Icon name="palette" size={15} tone="solid" />
+              <span>Открыть оформление</span>
+            </button>
+          </div>
+        </article>
       {/if}
 
       {#if release.highlights.length > 0}
@@ -538,6 +568,25 @@
   .release-hero__footer {
     display: flex;
     justify-content: flex-end;
+  }
+
+  .craft-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .craft-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised));
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 550;
   }
 
   .release-hero__cta {

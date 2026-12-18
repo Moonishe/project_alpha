@@ -412,7 +412,7 @@ const DEFAULTS: Stored = {
   glassTier: "realistic",
   glassTransparency: 65,
   atmosphere: "aurora",
-  chatWallpaperPattern: "doodles",
+  chatWallpaperPattern: "none",
   chatWallpaperOpacity: WALLPAPER_DEFAULT_OPACITY,
   chatWallpaperCustom: "",
   folderPosition: "side",

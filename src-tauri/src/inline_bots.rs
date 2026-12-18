@@ -110,6 +110,15 @@ pub(crate) fn forget_slot(slot: &str) {
     });
 }
 
+/// Releases idle cached inline-bot pages and bot lookups during memory trims.
+pub(crate) fn clear_cache() {
+    let mut state = state().lock().unwrap_or_else(|p| p.into_inner());
+    state.bots.clear();
+    state.bots.shrink_to_fit();
+    state.pages.clear();
+    state.pages.shrink_to_fit();
+}
+
 fn account_gone() -> UiError {
     UiError::new("ACCOUNT_GONE", "the account was logged out")
 }

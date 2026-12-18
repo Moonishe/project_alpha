@@ -16,9 +16,9 @@ use std::{
     time::Instant,
 };
 
-pub const MAX_WARM_CHATS: usize = 6;
-pub const WARM_MESSAGES: usize = 30;
-const MAX_WARM_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_WARM_CHATS: usize = 3;
+pub const WARM_MESSAGES: usize = 20;
+const MAX_WARM_BYTES: usize = 512 * 1024;
 type Key = (String, u64, i64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,11 @@ impl OfflineWarmup {
         self.jobs.remove(slot);
         self.entries.retain(|entry| entry.key.0 != slot);
         self.bytes = self.entries.iter().map(|entry| entry.bytes).sum();
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.bytes = 0;
     }
     fn insert(
         &mut self,
@@ -370,24 +375,24 @@ mod tests {
         for peer in 1..=MAX_WARM_CHATS as i64 {
             insert(&mut cache, &db, "111", 1, peer);
         }
-        assert!(cache.get("111", 1, 1, &db, 30).is_some());
+        assert!(cache.get("111", 1, 1, &db, WARM_MESSAGES).is_some());
         insert(&mut cache, &db, "111", 1, 7);
         assert!(
-            cache.get("111", 1, 2, &db, 30).is_none(),
+            cache.get("111", 1, 2, &db, WARM_MESSAGES).is_none(),
             "least recently used chat is evicted"
         );
         assert_eq!(cache.entries.len(), MAX_WARM_CHATS);
         assert!(cache.bytes <= MAX_WARM_BYTES);
-        assert!(cache.get("222", 1, 1, &db, 30).is_none());
-        assert!(cache.get("111", 2, 1, &db, 30).is_none());
+        assert!(cache.get("222", 1, 1, &db, WARM_MESSAGES).is_none());
+        assert!(cache.get("111", 2, 1, &db, WARM_MESSAGES).is_none());
         let reopened = store::open(root.join("account.sqlite")).unwrap();
-        assert!(cache.get("111", 1, 1, &reopened, 30).is_none());
+        assert!(cache.get("111", 1, 1, &reopened, WARM_MESSAGES).is_none());
         db.lock()
             .unwrap()
             .execute("INSERT INTO dc_home (dc_id) VALUES (7)", [])
             .unwrap();
         assert!(
-            cache.get("111", 1, 7, &db, 30).is_none(),
+            cache.get("111", 1, 7, &db, WARM_MESSAGES).is_none(),
             "writes on the shared writer invalidate snapshots"
         );
         drop(db);
@@ -399,7 +404,7 @@ mod tests {
         let (root, db) = file_db("external-write");
         let mut cache = OfflineWarmup::default();
         insert(&mut cache, &db, "111", 1, 7);
-        assert!(cache.get("111", 1, 7, &db, 30).is_some());
+        assert!(cache.get("111", 1, 7, &db, WARM_MESSAGES).is_some());
 
         // Round-robin reader-local data_version values are not comparable.
         // Sampling both counters from the shared writer must still see this
@@ -408,7 +413,7 @@ mod tests {
         external
             .execute("INSERT INTO dc_home (dc_id) VALUES (8)", [])
             .unwrap();
-        assert!(cache.get("111", 1, 7, &db, 30).is_none());
+        assert!(cache.get("111", 1, 7, &db, WARM_MESSAGES).is_none());
 
         drop(external);
         drop(db);
@@ -435,8 +440,11 @@ mod tests {
         cache.jobs.insert("111".into(), (1, Arc::new(())));
         cache.forget_slot("111");
         assert!(!cache.jobs.contains_key("111"));
-        assert!(cache.get("111", 1, 1, &db, 30).is_none());
-        assert!(cache.get("222", 1, 1, &db, 30).is_some());
+        assert!(cache.get("111", 1, 1, &db, WARM_MESSAGES).is_none());
+        assert!(cache.get("222", 1, 1, &db, WARM_MESSAGES).is_some());
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
         drop(db);
         let _ = std::fs::remove_dir_all(root);
     }

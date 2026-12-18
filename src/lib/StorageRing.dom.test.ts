@@ -73,4 +73,24 @@ describe("StorageRing", () => {
     await fireEvent.click(view.container.querySelector(".clear-category")!);
     expect(onclear).toHaveBeenCalledTimes(2);
   });
+
+  it("supports clicking ring slices directly, multi-select, and select-all clearable categories", async () => {
+    const onclear = vi.fn().mockResolvedValue(undefined);
+    const view = render(StorageRing, { props: { bytes: 850, breakdown, onclear } });
+    flushSync();
+
+    // Clicking ring segments toggles selection directly.
+    await fireEvent.click(view.container.querySelector('[data-category="photosBytes"]')!);
+    await fireEvent.click(view.container.querySelector('[data-category="audioBytes"]')!);
+    const clear = view.container.querySelector<HTMLButtonElement>(".clear-category")!;
+    expect(clear.disabled).toBe(false);
+    await fireEvent.click(clear);
+    expect(onclear).toHaveBeenCalledWith(["photos", "audio"]);
+
+    // "Выбрать всё" selects every clearable category and never includes locked db/antiDelete.
+    onclear.mockClear();
+    await fireEvent.click(view.getByRole("button", { name: "Выбрать всё" }));
+    await fireEvent.click(clear);
+    expect(onclear).toHaveBeenCalledWith(["photos", "videos", "audio", "stickers", "documents", "avatars"]);
+  });
 });

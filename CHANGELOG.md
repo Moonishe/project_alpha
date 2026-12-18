@@ -6,7 +6,8 @@
 
 ---
 
-## Unreleased
+## `0.003` (`v0.0.3-unstable.1`) — «Агора»
+**Календарь Эллады:** Олимпиада I · Боэдромион (*Ὀλυμπιὰς Αʹ · Βοηδρομιών*)
 
 ### Новые функции и визуальный лоск
 - **Инлайн-боты в композере (`@gif`, `@vid`, `@pic`, `@vote`…):** полноценный `messages.getInlineBotResults` / `messages.sendInlineBotResult` в Rust (`inline_bots.rs`) с оверлеем `InlineBotOverlay`, кэшем превью по SHA-256 и проверкой MIME/размера.

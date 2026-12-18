@@ -15518,13 +15518,17 @@
     justify-content: center;
     pointer-events: none;
     transition:
-      opacity calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui),
-      transform calc(140ms * var(--anim-speed-scale, 1)) var(--ease-out-expo);
+      opacity calc(175ms * var(--anim-speed-scale, 1)) var(--ease-out-expo),
+      transform calc(175ms * var(--anim-speed-scale, 1)) var(--ease-out-expo);
   }
 
   .send-ico.hidden {
     opacity: 0;
-    transform: scale(0.86);
+    transform: scale(0.55) rotate(-26deg);
+  }
+
+  .send-ico.plane.hidden {
+    transform: scale(0.55) rotate(24deg);
   }
 
   .send:disabled {

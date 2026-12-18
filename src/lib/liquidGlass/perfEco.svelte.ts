@@ -89,6 +89,23 @@ export function initPerfEco(): () => void {
     }
   }
 
+  const healOnInteraction = () => {
+    if (disposed || typeof document === "undefined" || document.visibilityState !== "visible") return;
+    if (!rustBgIdle && !rustMinimized) return;
+    rustBgIdle = false;
+    rustMinimized = false;
+    applyEcoState();
+  };
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("focus", healOnInteraction, { passive: true });
+    window.addEventListener("pointerdown", healOnInteraction, { passive: true, capture: true });
+    unlisteners.push(() => {
+      window.removeEventListener("focus", healOnInteraction);
+      window.removeEventListener("pointerdown", healOnInteraction, true);
+    });
+  }
+
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     void register("project_alpha:eco", (value) => {
       rustMinimized = value;

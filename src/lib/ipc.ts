@@ -1707,7 +1707,7 @@ export type SavedGifItem = {
   height: number;
 };
 
-const PICKER_THUMB_LIMIT = 256;
+const PICKER_THUMB_LIMIT = 128;
 export async function pickerMediaAnimation(docId: string, slot = currentAccountSlot): Promise<{ url: string; kind: "tgs" | "webm" | "mp4" } | null> {
   const result = await invoke<[string, string] | null>("picker_media_animation", { slot, docId });
   if (!result || !["tgs", "webm", "mp4"].includes(result[1])) return null;
@@ -2857,7 +2857,7 @@ export function hasOwnMessageIds(peerId: number): boolean {
 // Picture paths are resolved once per session; the files live on disk and the
 // map only holds short URL strings. A small LRU prevents a long session from
 // retaining every avatar and thumbnail forever.
-const IMAGE_URL_LIMIT = 256;
+const IMAGE_URL_LIMIT = 128;
 const imageUrls = new Map<string, Promise<string>>();
 const stickerUrlOwners = new WeakMap<Promise<string>, string>();
 
@@ -2988,6 +2988,11 @@ export function evictUnreferencedAvatars(): number {
     evicted += 1;
   }
   pickerThumbUrls.clear();
+  while (imageUrls.size > 32) {
+    const oldest = imageUrls.keys().next().value;
+    if (oldest === undefined) break;
+    imageUrls.delete(oldest);
+  }
   return evicted;
 }
 

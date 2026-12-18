@@ -778,6 +778,8 @@ fn show_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    let _ = window.emit("project_alpha:eco", false);
+    let _ = window.emit("project_alpha:bg-idle", false);
     crate::mem::wake();
     #[cfg(windows)]
     {

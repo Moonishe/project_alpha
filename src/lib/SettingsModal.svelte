@@ -1962,8 +1962,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const nextIdx = TABS.findIndex((t) => t.id === next);
     tabDir = nextIdx >= prevIdx ? 1 : -1;
     activeTab = next;
-    enteringTab = true;
+    enteringTab = false;
     void tick().then(() => {
+      enteringTab = true;
       if (hubStageEl) hubStageEl.scrollTop = 0;
       railSpring?.sync(railEl?.querySelector<HTMLElement>(".rail-tab.on") ?? null);
     });
@@ -7520,6 +7521,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     position: absolute;
     inset: 0;
     background: var(--scrim);
+    animation: settings-backdrop-in calc(170ms * var(--anim-speed-scale, 1)) ease backwards;
   }
 
   .settings-hub {
@@ -7539,6 +7541,23 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     --glass-sheet-min: 0.79;
     color: var(--text);
     font-size: var(--fs-md);
+    animation: settings-hub-in var(--dur-modal, 220ms) var(--ease-out-expo) backwards;
+  }
+
+  @keyframes settings-backdrop-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes settings-hub-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.975);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   :global(:root[data-theme="light"]) .settings-hub {

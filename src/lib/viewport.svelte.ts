@@ -34,11 +34,15 @@ if (typeof document !== "undefined") {
   const update = () => {
     visibleState = document.visibilityState === "visible";
   };
+  const wakeIfHidden = () => {
+    if (!visibleState && document.visibilityState === "visible") visibleState = true;
+  };
   update();
   document.addEventListener("visibilitychange", update);
   if (typeof window !== "undefined") {
     window.addEventListener("focus", update, { passive: true });
     window.addEventListener("pageshow", update, { passive: true });
+    window.addEventListener("pointerdown", wakeIfHidden, { passive: true, capture: true });
   }
 }
 

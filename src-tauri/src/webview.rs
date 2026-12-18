@@ -128,9 +128,8 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     }
     let generation = advance_focus_generation();
     if focused {
-        if BLUR_LOW.swap(false, Ordering::SeqCst) {
-            let _ = window.emit("project_alpha:bg-idle", false);
-        }
+        BLUR_LOW.store(false, Ordering::SeqCst);
+        let _ = window.emit("project_alpha:bg-idle", false);
         return;
     }
     if LOW.load(Ordering::SeqCst) {

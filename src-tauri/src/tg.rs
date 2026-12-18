@@ -7579,6 +7579,20 @@ impl Accounts {
         crate::net::hysteria2::prune_closed_connections();
         crate::local_channels::prune_idle_refresh_locks();
         crate::stickers::clear_picker_cache();
+        crate::ai_tools::clear_cache();
+        crate::inline_bots::clear_cache();
+        self.offline_warmup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        {
+            let mut breakdowns = self
+                .storage_breakdowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            breakdowns.clear();
+            breakdowns.shrink_to_fit();
+        }
         let _ = tauri::async_runtime::spawn_blocking(move || store::shrink_dbs(&dbs)).await;
     }
 

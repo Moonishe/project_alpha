@@ -1,6 +1,6 @@
 [package]
 name = "project_alpha"
-version = "0.0.2-unstable.1"
+version = "0.0.3-unstable.1"
 description = "Ultralight Telegram desktop client"
 authors = ["Timon2306"]
 license = "MIT"

@@ -6013,12 +6013,13 @@
             aria-checked={theme === "dark"}
             aria-label="Ночной режим"
             title={`Ночной режим · ${THEME_LABEL[theme]}`}
+            use:squish={{ scale: 0.95 }}
             onclick={toggleTheme}
           >
             <ThemeGlyph {theme} size={18} />
             <span class="theme-label">{THEME_LABEL[theme]}</span>
           </button>
-          <button type="button" class="drawer-close" aria-label="Закрыть меню" title="Закрыть меню · Esc" onclick={closeOverlays}>
+          <button type="button" class="drawer-close" aria-label="Закрыть меню" title="Закрыть меню · Esc" use:squish={{ scale: 0.92 }} onclick={closeOverlays}>
             <Icon name="close" size={17} />
           </button>
         </div>
@@ -6192,6 +6193,7 @@
         <button
           type="button"
           class="drawer-nav-item"
+          use:squish={{ scale: 0.97 }}
           onclick={() => {
             closeOverlays();
             contactsOpen = true;
@@ -6203,6 +6205,7 @@
         <button
           type="button"
           class="drawer-nav-item"
+          use:squish={{ scale: 0.97 }}
           onclick={() => {
             closeOverlays();
             openQuickSwitcher();
@@ -6217,6 +6220,7 @@
           class="drawer-nav-item drawer-more-toggle"
           aria-expanded={drawerMoreOpen}
           aria-controls={drawerMoreOpen ? "drawer-more-group" : undefined}
+          use:squish={{ scale: 0.97 }}
           onclick={() => setDrawerMore(!drawerMoreOpen)}
         >
           <Icon name="more" size={20} strokeWidth={2.8} class="menu-ico" tone="solid" />

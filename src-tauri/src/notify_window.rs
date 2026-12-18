@@ -37,7 +37,7 @@ pub const POPUP_DEFAULT_HEIGHT_LOGICAL: f64 = 128.0;
 pub const POPUP_MARGIN_LOGICAL: f64 = 16.0;
 pub const MAX_VISIBLE_ITEMS: usize = 4;
 pub const MAX_AVATAR_BYTES: usize = 256 * 1024;
-const IDLE_DESTROY_SECS: u64 = 45;
+const IDLE_DESTROY_SECS: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

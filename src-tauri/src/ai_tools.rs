@@ -53,6 +53,15 @@ pub(crate) fn forget_slot(slot: &str) {
         .retain(|entry| entry.key.0 != slot);
 }
 
+/// Releases cached summaries during idle/minimize memory trims.
+pub(crate) fn clear_cache() {
+    if let Some(cache) = SUMMARIES.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 fn cache_summary(
     tg: &Telegram,
     slot: &str,

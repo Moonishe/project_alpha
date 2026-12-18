@@ -20,7 +20,7 @@ export interface ChangelogEntry {
     readonly ancientGreek: string;
   };
   readonly layout: "feature" | "compact";
-  readonly hero?: "adaptive-gradient";
+  readonly hero?: "adaptive-gradient" | "craft-and-speed";
   readonly highlights: readonly ChangelogHighlight[];
   readonly changes?: readonly string[];
 }
@@ -31,6 +31,37 @@ export const LAST_SEEN_VERSION_KEY = "project_alpha.lastSeenVersion";
 let sessionSeenVersion: string | null = null;
 
 export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
+  "0.003": {
+    version: "0.003",
+    semver: "0.0.3-unstable.1",
+    title: "Агора",
+    calendar: {
+      russian: "Олимпиада I · Боэдромион",
+      ancientGreek: "Ὀλυμπιὰς Αʹ · Βοηδρομιών",
+    },
+    layout: "feature",
+    hero: "craft-and-speed",
+    highlights: [
+      {
+        title: "Инлайн-боты, edit_media и AI-инструменты",
+        text: "Ищите гифки и медиа через @gif/@vid/@pic прямо в композере, заменяйте фото и файлы в отправленных сообщениях и сокращайте длинные посты в 1 клик.",
+      },
+      {
+        title: "Кольцевая память, обои и экономия ОЗУ",
+        text: "Удобный кружок кэша с мультивыбором категорий, паттерновые и пользовательские обои, спойлеры с частицами, SQLite WAL-пул и сниженный расход памяти.",
+      },
+    ],
+    changes: [
+      "Инлайн-боты в композере (@gif, @vid, @pic, @vote…) с быстрой сеткой превью и отправкой результатов.",
+      "Замена медиа в уже отправленных сообщениях (фото, видео/GIF, файлы и элементы альбомов) без удаления сообщения.",
+      "LaTeX-формулы ($...$ / $$...$$) на MathML и лёгкая подсветка кода на 30+ языках с кнопкой копирования.",
+      "Официальные AI-инструменты Telegram: саммари длинных сообщений и AI-редактура текста в композере (строго opt-in).",
+      "Всплывающая панель форматирования выделенного текста, живая подсветка Markdown и настройка превью ссылок в 1 клик.",
+      "Увеличенная интерактивная кольцевая диаграмма кэша с кликабельными секторами, мультивыбором и защитой БД/удалённых медиа.",
+      "Паттерновые и загружаемые обои чата (PNG/SVG в IndexedDB), спойлеры с частицами и строка «кто прочитал» в группах.",
+      "Двухпоточный пул чтения SQLite WAL, агрессивная очистка кэшей при простое, возврат плавных анимаций и самовосстановление после Alt+Tab.",
+    ],
+  },
   "0.002": {
     version: "0.002",
     semver: "0.0.2-unstable.1",

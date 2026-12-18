@@ -18,7 +18,7 @@ export class DialogMediaPreloader {
 
   update(targets: readonly MediaPreloadTarget[], enabled: boolean) {
     if (this.disposed) return;
-    this.desired = new Map(enabled ? targets.slice(0, 18).map(target => [keyOf(target), target]) : []);
+    this.desired = new Map(enabled ? targets.slice(0, 6).map(target => [keyOf(target), target]) : []);
     for (const [key, controller] of this.active) {
       if (!this.desired.has(key)) controller.abort();
     }
