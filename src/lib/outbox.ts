@@ -93,8 +93,8 @@ export class OutboxConfirmations {
 export type QueueEntry = { id: number; label: string; error: string | null; sending: boolean };
 export type OutboxReceipt = { queued: boolean; messages: Message[] };
 type Scope = { slot: string; peerId: number; topicId: number | null };
-type Attachment = { token: string; name: string; size: number; asPhoto: boolean; video: string };
-type FileEntry = { file: File; token: string; asPhoto: boolean; video: string };
+type Attachment = { token: string; name: string; size: number; asPhoto: boolean; video: string; spoiler?: boolean };
+type FileEntry = { file: File; token: string; asPhoto: boolean; video: string; spoiler?: boolean };
 type FileGroup = { caption: string; files: Attachment[] };
 type Submission =
   | { kind: "text"; body: string; silent: boolean; linkPreview?: LinkPreviewOptions }
@@ -119,9 +119,9 @@ export const outboxApi = {
     const groups: FileGroup[] = [];
     for (const group of entries) {
       const files: Attachment[] = [];
-      for (const { file, token, asPhoto, video } of group) {
+      for (const { file, token, asPhoto, video, spoiler } of group) {
         await stageFile(file, token, scope.slot, lifecycleGeneration);
-        files.push({ token, name: file.name || "Файл", size: file.size, asPhoto, video });
+        files.push({ token, name: file.name || "Файл", size: file.size, asPhoto, video, ...(spoiler !== undefined ? { spoiler } : {}) });
       }
       groups.push({ caption: groups.length === 0 ? caption : "", files });
     }

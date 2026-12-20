@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
-    sync::{Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock, Weak,
+    },
 };
 
 const MAX_TEXT: usize = 32_768;
@@ -42,6 +45,7 @@ struct CacheEntry {
     bytes: usize,
 }
 static SUMMARIES: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
+static SUMMARY_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// Retires account-local text summaries when their account lifecycle ends.
@@ -55,6 +59,7 @@ pub(crate) fn forget_slot(slot: &str) {
 
 /// Releases cached summaries during idle/minimize memory trims.
 pub(crate) fn clear_cache() {
+    SUMMARY_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     if let Some(cache) = SUMMARIES.get() {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
@@ -62,10 +67,27 @@ pub(crate) fn clear_cache() {
     }
 }
 
+#[cfg(test)]
 fn cache_summary(
     tg: &Telegram,
     slot: &str,
     generation: u64,
+    entry: CacheEntry,
+) -> Result<(), UiError> {
+    cache_summary_at_epoch(
+        tg,
+        slot,
+        generation,
+        SUMMARY_CACHE_EPOCH.load(Ordering::Acquire),
+        entry,
+    )
+}
+
+fn cache_summary_at_epoch(
+    tg: &Telegram,
+    slot: &str,
+    generation: u64,
+    epoch: u64,
     entry: CacheEntry,
 ) -> Result<(), UiError> {
     let guard = tg.slot_generation_guard(slot, generation);
@@ -75,6 +97,9 @@ fn cache_summary(
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if SUMMARY_CACHE_EPOCH.load(Ordering::Acquire) != epoch {
+                return;
+            }
             cache.push_back(entry);
             while cache.len() > MAX_CACHE
                 || cache.iter().map(|entry| entry.bytes).sum::<usize>() > MAX_CACHE_BYTES
@@ -218,6 +243,7 @@ pub async fn summarize_message(
         }
         return Ok(result);
     }
+    let cache_epoch = SUMMARY_CACHE_EPOCH.load(Ordering::Acquire);
     let _permit = REQUESTS
         .try_acquire()
         .map_err(|_| UiError::new("AI_BUSY", "Дождитесь предыдущего запроса"))?;
@@ -261,10 +287,11 @@ pub async fn summarize_message(
     let bytes = serde_json::to_vec(&result)
         .map_err(UiError::internal)?
         .len();
-    cache_summary(
+    cache_summary_at_epoch(
         &tg,
         &handles.slot,
         handles.generation,
+        cache_epoch,
         CacheEntry {
             key,
             db: std::sync::Arc::downgrade(&handles.db),

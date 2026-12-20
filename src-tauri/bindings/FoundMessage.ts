@@ -3,6 +3,6 @@ import type { MessageRow } from "./MessageRow";
 import type { PeerSummary } from "./PeerSummary";
 
 /**
- * A message found by the global search, with the chat it is in.
+ * A message found by global search, paired with its chat.
  */
 export type FoundMessage = { message: MessageRow, peer: PeerSummary, };

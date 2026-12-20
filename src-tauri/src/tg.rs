@@ -835,6 +835,10 @@ pub struct Accounts {
     /// by the account set; entries die with their slot's lifecycle bump
     /// (logout and adopt alike).
     reaction_state: RwLock<HashMap<(String, u64), Arc<ReactionStateCache>>>,
+    /// Monotonic generation for the process-wide reaction cache. A RAM trim
+    /// advances it before clearing the map so an RPC that was already in
+    /// flight cannot publish its stale result after the trim.
+    reaction_cache_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic ID of every new full-resync generation.
     pub dialog_generation: std::sync::atomic::AtomicU64,
     /// Thumbnail/avatar/emoji downloads: a wide pool, independent of files.
@@ -2012,6 +2016,7 @@ impl Accounts {
             dialog_cursor: std::sync::Mutex::new(std::collections::HashMap::new()),
             local_db_locks: std::sync::Mutex::new(HashMap::new()),
             reaction_state: RwLock::new(HashMap::new()),
+            reaction_cache_epoch: std::sync::atomic::AtomicU64::new(0),
             dialog_generation: std::sync::atomic::AtomicU64::new(0),
             thumb_downloads: Arc::new(Semaphore::new(PARALLEL_THUMBS)),
             file_downloads: Arc::new(Semaphore::new(PARALLEL_FILES)),
@@ -2873,6 +2878,12 @@ impl Accounts {
     }
 
     pub async fn refresh_subscription_by_id(&self, id: &str) -> Result<crate::settings::AppSettings, UiError> {
+        if !self.settings.network_allowed() {
+            return Err(UiError::new(
+                "NETWORK_BLOCKED",
+                "Сеть отключена настройками безопасности",
+            ));
+        }
         let snap = self.settings.snapshot();
         let before_route = self.net.current_route_signature(&snap);
         let sub = snap
@@ -2911,6 +2922,12 @@ impl Accounts {
     }
 
     pub async fn refresh_due_subscriptions(&self, force: bool) -> Result<crate::settings::AppSettings, UiError> {
+        if !self.settings.network_allowed() {
+            return Err(UiError::new(
+                "NETWORK_BLOCKED",
+                "Сеть отключена настройками безопасности",
+            ));
+        }
         let snap = self.settings.snapshot();
         let before_route = self.net.current_route_signature(&snap);
         let now = SystemTime::now()
@@ -3275,6 +3292,9 @@ impl Accounts {
     /// add a lock, leader-drop handling and cleanup paths to a cache that is
     /// already bounded and idempotent.
     pub(crate) async fn reaction_state(&self, handles: &Handles) -> Option<Arc<ReactionStateCache>> {
+        let cache_epoch = self
+            .reaction_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let key = (handles.slot.clone(), handles.generation);
         let entry = {
             let cache = self.reaction_state.read();
@@ -3323,9 +3343,14 @@ impl Accounts {
             let lifecycle = self.slot_lifecycle.read();
             let current_gen = lifecycle.get(&handles.slot).copied().unwrap_or(0);
             if current_gen == handles.generation {
-                self.reaction_state
-                    .write()
-                    .insert(key, Arc::clone(&state));
+                let mut cache = self.reaction_state.write();
+                if self
+                    .reaction_cache_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == cache_epoch
+                {
+                    cache.insert(key, Arc::clone(&state));
+                }
             }
         }
         Some(state)
@@ -4220,12 +4245,26 @@ impl Accounts {
                     let config_dir = self.config_dir.clone();
                     let settings = Arc::clone(&self.settings);
                     let security = Arc::clone(&self.security);
+                    let app = self.app.get().cloned();
                     let slot_owned = slot.clone();
                     match tauri::async_runtime::spawn_blocking(move || {
                         crate::profile_migration::exclude_slot_from_migration(
                             &config_dir,
                             &slot_owned,
                         )?;
+                        if let Some(app) = app {
+                            use tauri::Manager;
+                            if let Some(vault) = app.try_state::<crate::vault::SecretVault>() {
+                                if let Err(err) = vault.wipe_slot(&slot_owned) {
+                                    tracing::error!(
+                                        slot = %slot_owned,
+                                        "panic wipe could not clear SecretVault entries for absent slot: {}",
+                                        err.message
+                                    );
+                                    return Err(err);
+                                }
+                            }
+                        }
                         settings.forget_account_settings(&slot_owned)?;
                         security.remove_wiped_hidden_slots(std::slice::from_ref(&slot_owned))
                     })
@@ -4835,6 +4874,7 @@ impl Accounts {
         crate::cleaner::cleaner_cancel(Some(slot));
         crate::media_stream::forget_slot(slot);
         crate::local_channels::forget_slot(slot);
+        crate::actions::forget_search_cursors_for_slot(slot);
         if let Some(app) = self.app.get() {
             use tauri::Manager;
             if let Some(profile_media) = app.try_state::<crate::profile_media::ProfileMedia>() {
@@ -6836,6 +6876,25 @@ impl Accounts {
         })
         .await
         .map_err(UiError::internal)??;
+        if let Some(app) = self.app.get().cloned() {
+            let slot_owned = slot.to_owned();
+            tauri::async_runtime::spawn_blocking(move || {
+                use tauri::Manager;
+                if let Some(vault) = app.try_state::<crate::vault::SecretVault>() {
+                    if let Err(err) = vault.wipe_slot(&slot_owned) {
+                        tracing::error!(
+                            slot = %slot_owned,
+                            "failed wiping SecretVault entries for slot: {}",
+                            err.message
+                        );
+                        return Err(err);
+                    }
+                }
+                Ok::<_, UiError>(())
+            })
+            .await
+            .map_err(UiError::internal)??;
+        }
         if clear_hidden_on_erase {
             let security = Arc::clone(&self.security);
             let slot_owned = slot.to_owned();
@@ -7571,6 +7630,8 @@ impl Accounts {
             session.shrink_memory();
         }
         {
+            self.reaction_cache_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let mut reactions = self.reaction_state.write();
             reactions.clear();
             reactions.shrink_to_fit();
@@ -12501,6 +12562,7 @@ mod tests {
             deleted: false,
             deleted_at: None,
             media_path: None,
+            media_identity: None,
             ephemeral: false,
             stripped: None,
             fwd_name: String::new(),
@@ -13435,6 +13497,21 @@ mod tests {
         let g2 = Telegram::next_subscription_refresh_gen(&sub);
         assert!(!Telegram::is_latest_subscription_refresh_gen(&sub, g1));
         assert!(Telegram::is_latest_subscription_refresh_gen(&sub, g2));
+    }
+
+    #[tokio::test]
+    async fn subscription_refresh_fails_closed_when_network_blocked() {
+        let dir = tree("sub-refresh-fail-closed");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("settings.json"), b"{corrupt").unwrap();
+        let tg = Telegram::new(config, dir.join("data"), dir.join("cache"));
+        assert!(!tg.settings.network_allowed());
+        let err_by_id = tg.refresh_subscription_by_id("sub-1").await.unwrap_err();
+        assert_eq!(err_by_id.code, "NETWORK_BLOCKED");
+        let err_due = tg.refresh_due_subscriptions(true).await.unwrap_err();
+        assert_eq!(err_due.code, "NETWORK_BLOCKED");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

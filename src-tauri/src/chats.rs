@@ -154,6 +154,7 @@ fn forget_cursor(
 async fn fetch_dialog_page(
     iter: &mut grammers_client::client::DialogIter,
     preserve_removed: bool,
+    defaults: crate::store::chats::DefaultNotifyMutes,
 ) -> Result<(Vec<DialogRow>, bool), UiError> {
     let mut rows = Vec::with_capacity(DIALOG_PAGE);
     let mut done = false;
@@ -162,7 +163,7 @@ async fn fetch_dialog_page(
             // Official clients hide groups that no longer exist as such. With
             // chat caching on, they are kept instead — archived, readable.
             Ok(Some(dialog)) if is_defunct(&dialog) && !preserve_removed => {}
-            Ok(Some(dialog)) => rows.push(dialog_row(&dialog)),
+            Ok(Some(dialog)) => rows.push(dialog_row(&dialog, defaults)),
             Ok(None) => {
                 done = true;
                 break;
@@ -426,12 +427,21 @@ pub async fn load_dialogs(
                 generation: dialog_gen,
             }
         })?;
+    let notify_defaults = if reset {
+        fetch_default_notify_mutes(&client, &db).await
+    } else {
+        db.lock()
+            .map(|conn| crate::store::chats::default_notify_mutes(&conn))
+            .unwrap_or_default()
+    };
     let page = load_dialogs_with_cursor(
         tg,
         &db,
         &account_slot,
         cursor_arc,
-        |iter, preserve_removed| Box::pin(fetch_dialog_page(iter, preserve_removed)),
+        |iter, preserve_removed| {
+            Box::pin(fetch_dialog_page(iter, preserve_removed, notify_defaults))
+        },
     )
     .await?;
     if page.start == 0 {
@@ -3118,6 +3128,7 @@ pub(crate) async fn save_file(
                 let _ = std::fs::remove_file(&partial);
                 return Err(UiError::from(err));
             }
+            mark_downloaded_file_motw(&path);
             Ok::<_, UiError>(path)
         })
         .await
@@ -3221,7 +3232,9 @@ pub(crate) async fn save_file(
             let result = check_cached_export_denial(&db, peer_id, message_id)
                 .and_then(|_| std::fs::rename(&partial, &path).map_err(UiError::from));
             let _ = std::fs::remove_file(&reservation);
-            if result.is_err() {
+            if result.is_ok() {
+                mark_downloaded_file_motw(&path);
+            } else {
                 let _ = std::fs::remove_file(&partial);
             }
             result
@@ -3367,6 +3380,7 @@ pub(crate) async fn save_rich_document(
             let _ = std::fs::remove_file(&partial);
         }
         renamed?;
+        mark_downloaded_file_motw(&path);
         Ok(path_string(path))
     })
     .await
@@ -3438,6 +3452,52 @@ async fn rich_document_media(
     Ok(source.map(|media| (media, name)))
 }
 
+const DANGEROUS_MEDIA_EXTS: &[&str] = &[
+    "exe", "lnk", "scr", "bat", "cmd", "ps1", "hta", "vbs", "js", "msi", "com", "pif", "cpl",
+    "reg", "jar",
+];
+
+fn is_dangerous_media_ext(ext: &str) -> bool {
+    let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+    DANGEROUS_MEDIA_EXTS.contains(&lower.as_str())
+}
+
+fn defuse_media_extension(name: String, kind: &str, ext: Option<&str>) -> String {
+    if !matches!(
+        kind,
+        "audio" | "voice" | "video" | "round" | "gif" | "photo" | "sticker"
+    ) {
+        return name;
+    }
+    let has_dangerous_ext = name
+        .rsplit_once('.')
+        .is_some_and(|(_, current_ext)| is_dangerous_media_ext(current_ext));
+    if !has_dangerous_ext {
+        return name;
+    }
+    let safe_ext = ext
+        .map(|e| e.trim_matches(|c: char| c.is_whitespace() || c == '.'))
+        .filter(|e| {
+            !e.is_empty()
+                && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                && !is_dangerous_media_ext(e)
+        })
+        .unwrap_or("bin");
+    format!("{name}.{safe_ext}")
+}
+
+#[cfg(windows)]
+fn mark_downloaded_file_motw(path: &Path) {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    if let Err(err) = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+        tracing::debug!(path = %path.display(), %err, "could not write Zone.Identifier MOTW stream");
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_downloaded_file_motw(_path: &Path) {}
+
 /// A safe file name: the sender's name with characters Windows refuses
 /// replaced, reserved device names defused, and the component capped so a
 /// long name cannot overflow the filesystem limit. Falls back to a made-up
@@ -3468,6 +3528,7 @@ fn file_name(original: &str, kind: &str, ext: Option<&str>, message_id: i32) -> 
     if is_windows_reserved(&cleaned) {
         cleaned = format!("_{cleaned}");
     }
+    let cleaned = defuse_media_extension(cleaned, kind, ext);
     cap_file_name(&cleaned, 255)
 }
 
@@ -3705,7 +3766,66 @@ const MEDIA_FILTERS: [(&str, tl::enums::MessagesFilter); 7] = [
 
 pub(crate) fn mute_until_ts(settings: &tl::enums::PeerNotifySettings) -> i64 {
     let tl::enums::PeerNotifySettings::Settings(settings) = settings;
+    if settings.silent == Some(true) {
+        return i32::MAX as i64;
+    }
     settings.mute_until.map(i64::from).unwrap_or(0).max(0)
+}
+
+/// Computes the effective mute expiration timestamp for a peer, honoring:
+/// 1. Explicit `silent == Some(true)` -> muted (`i32::MAX`)
+/// 2. Explicit `mute_until == Some(ts)` -> `ts` (`0` = explicit unmute, never overridden by global default)
+/// 3. Explicit `silent == Some(false)` with no `mute_until` -> unmuted (`0`)
+/// 4. Inherited empty settings (`silent == None && mute_until == None`) -> account default for `kind`
+pub(crate) fn effective_mute_until(
+    settings: &tl::enums::PeerNotifySettings,
+    kind: &str,
+    defaults: crate::store::chats::DefaultNotifyMutes,
+) -> i64 {
+    let tl::enums::PeerNotifySettings::Settings(s) = settings;
+    if s.silent == Some(true) {
+        return i32::MAX as i64;
+    }
+    if let Some(ts) = s.mute_until {
+        return i64::from(ts).max(0);
+    }
+    if s.silent.is_some() {
+        return 0;
+    }
+    defaults.for_kind(kind).max(0)
+}
+
+async fn fetch_default_notify_mutes(
+    client: &grammers_client::Client,
+    db: &Db,
+) -> crate::store::chats::DefaultNotifyMutes {
+    let cached = db
+        .lock()
+        .map(|conn| crate::store::chats::default_notify_mutes(&conn))
+        .unwrap_or_default();
+    let mut next = cached;
+    for (scope, peer) in [
+        ("users", tl::enums::InputNotifyPeer::InputNotifyUsers),
+        ("chats", tl::enums::InputNotifyPeer::InputNotifyChats),
+        ("broadcasts", tl::enums::InputNotifyPeer::InputNotifyBroadcasts),
+    ] {
+        if let Ok(settings) = client
+            .invoke(&tl::functions::account::GetNotifySettings { peer })
+            .await
+        {
+            let ts = mute_until_ts(&settings);
+            match scope {
+                "users" => next.users = ts,
+                "chats" => next.chats = ts,
+                "broadcasts" => next.broadcasts = ts,
+                _ => {}
+            }
+            if let Ok(conn) = db.lock() {
+                let _ = crate::store::chats::set_default_notify_mute(&conn, scope, ts);
+            }
+        }
+    }
+    next
 }
 
 fn is_muted(settings: &tl::enums::PeerNotifySettings) -> bool {
@@ -4180,7 +4300,17 @@ pub fn peer_summary(peer: Option<&Peer>) -> PeerSummary {
     }
 }
 
-fn dialog_row(dialog: &Dialog) -> DialogRow {
+fn dialog_row(
+    dialog: &Dialog,
+    notify_defaults: crate::store::chats::DefaultNotifyMutes,
+) -> DialogRow {
+    let kind_name = match dialog.peer() {
+        Peer::User(u) if u.is_self() => "saved",
+        Peer::User(_) => "user",
+        Peer::Group(_) => "group",
+        Peer::Channel(_) => "channel",
+        _ => "group",
+    };
     let (
         unread,
         unread_mark,
@@ -4192,17 +4322,24 @@ fn dialog_row(dialog: &Dialog) -> DialogRow {
         muted,
         mute_until,
     ) = match &dialog.raw {
-        tl::enums::Dialog::Dialog(raw) => (
-            raw.unread_count,
-            raw.unread_mark,
-            raw.pinned,
-            raw.folder_id == Some(ARCHIVE_FOLDER),
-            raw.read_outbox_max_id,
-            raw.read_inbox_max_id,
-            raw.unread_reactions_count,
-            is_muted(&raw.notify_settings),
-            mute_until_ts(&raw.notify_settings),
-        ),
+        tl::enums::Dialog::Dialog(raw) => {
+            let effective = effective_mute_until(&raw.notify_settings, kind_name, notify_defaults);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or_default();
+            (
+                raw.unread_count,
+                raw.unread_mark,
+                raw.pinned,
+                raw.folder_id == Some(ARCHIVE_FOLDER),
+                raw.read_outbox_max_id,
+                raw.read_inbox_max_id,
+                raw.unread_reactions_count,
+                effective > now,
+                effective,
+            )
+        }
         _ => (0, false, false, false, 0, 0, 0, false, 0),
     };
     // Chat caching keeps a defunct group in the list, but out of the way:
@@ -4573,6 +4710,10 @@ pub async fn peer_presence(
 pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
     let msg_media = message.media();
     let info = media::describe_media(message, msg_media.as_ref(), false);
+    let media_identity = match &message.raw {
+        tl::enums::Message::Message(raw) => media::stable_media_identity(raw.media.as_ref()),
+        _ => None,
+    };
     let (image_w, image_h) = info
         .image
         .as_ref()
@@ -4662,6 +4803,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         deleted: false,
         deleted_at: None,
         media_path: None,
+        media_identity,
         // Self-destructing (TTL / view-once) media: the chip in the UI tells
         // the user why the picture behaves differently.
         ephemeral: msg_media.as_ref().is_some_and(media::is_ephemeral),
@@ -5739,6 +5881,7 @@ pub(crate) fn raw_message_row(
                 deleted: false,
                 deleted_at: None,
                 media_path: None,
+                media_identity: None,
                 ephemeral: false,
                 stripped: None,
                 fwd_name: String::new(),
@@ -5881,6 +6024,7 @@ pub(crate) fn raw_message_row(
         deleted: false,
         deleted_at: None,
         media_path: None,
+        media_identity: media::stable_media_identity(m.media.as_ref()),
         ephemeral,
         stripped,
         fwd_name,
@@ -6078,6 +6222,8 @@ pub struct BirthdayEntry {
 }
 
 const BIRTHDAY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+static BIRTHDAY_CACHE_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 type BirthdayCacheMap =
     std::collections::HashMap<String, (u64, std::time::Instant, Vec<BirthdayEntry>)>;
@@ -6096,8 +6242,10 @@ pub fn clear_birthday_cache(slot: &str) {
 
 /// Clears every slot's cached birthday entries (called from memory-shrink passes).
 pub fn clear_all_birthday_caches() {
+    BIRTHDAY_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.clear();
+    cache.shrink_to_fit();
 }
 
 /// Fetches contact birthdays from Telegram's `contacts.getBirthdays` with a 6h
@@ -6123,6 +6271,7 @@ pub async fn upcoming_birthdays(
     }
 
     let request = tl::functions::contacts::GetBirthdays {};
+    let cache_epoch = BIRTHDAY_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let tl::enums::contacts::ContactBirthdays::Birthdays(found) =
         match handles.client.invoke(&request).await {
             Ok(res) => res,
@@ -6185,14 +6334,16 @@ pub async fn upcoming_birthdays(
     let generation_guard = tg.slot_generation_guard(&slot, generation);
     let inserted = generation_guard.run_if_current(|| {
         let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(
-            slot,
-            (
-                generation,
-                std::time::Instant::now(),
-                cached_entries,
-            ),
-        );
+        if BIRTHDAY_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == cache_epoch {
+            cache.insert(
+                slot,
+                (
+                    generation,
+                    std::time::Instant::now(),
+                    cached_entries,
+                ),
+            );
+        }
     });
     if inserted.is_none() {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -7329,6 +7480,30 @@ mod save_tests {
         assert_eq!(file_name("a/b:c?.zip", "document", None, 7), "a_b_c_.zip");
         assert_eq!(file_name("  ", "photo", Some("jpg"), 7), "photo_7.jpg");
         assert_eq!(file_name("", "document", None, 9), "file_9.bin");
+    }
+
+    #[test]
+    fn dangerous_extensions_on_non_document_media_are_defused() {
+        for (input, kind, ext, expected) in [
+            ("note.mp3.exe", "audio", Some("mp3"), "note.mp3.exe.mp3"),
+            ("clip.mp4.LNK", "video", Some("mp4"), "clip.mp4.LNK.mp4"),
+            ("voice.ogg.scr", "voice", None, "voice.ogg.scr.bin"),
+            ("anim.gif.bat", "gif", Some("gif"), "anim.gif.bat.gif"),
+            ("pic.jpg.ps1", "photo", Some("jpg"), "pic.jpg.ps1.jpg"),
+            ("st.webp.cmd", "sticker", Some("webp"), "st.webp.cmd.webp"),
+            ("round.mp4.js", "round", Some("mp4"), "round.mp4.js.mp4"),
+            ("x.hta", "photo", Some("exe"), "x.hta.bin"),
+            ("song.mp3", "audio", Some("mp3"), "song.mp3"),
+            ("clip.mp4", "video", Some("mp4"), "clip.mp4"),
+            ("installer.exe", "document", Some("exe"), "installer.exe"),
+            ("script.ps1", "file", None, "script.ps1"),
+        ] {
+            assert_eq!(
+                file_name(input, kind, ext, 7),
+                expected,
+                "case ({input}, {kind}, {ext:?})"
+            );
+        }
     }
 
     #[test]
@@ -8934,6 +9109,7 @@ mod read_outbox_tests {
             deleted: false,
             deleted_at: None,
             media_path: None,
+            media_identity: None,
             ephemeral: false,
             stripped: None,
             fwd_name: String::new(),
@@ -10021,6 +10197,7 @@ mod dialog_cursor_tests {
                     deleted: false,
                     deleted_at: None,
                     media_path: None,
+                    media_identity: None,
                     ephemeral: false,
                     stripped: None,
                     fwd_name: String::new(),
@@ -10657,5 +10834,50 @@ mod dialog_cursor_tests {
                 "kind={kind} must preserve stripped"
             );
         }
+    }
+
+    #[test]
+    fn effective_mute_until_handles_silent_and_global_defaults() {
+        use grammers_client::tl;
+        let make_settings = |silent: Option<bool>, mute_until: Option<i32>| {
+            tl::enums::PeerNotifySettings::Settings(tl::types::PeerNotifySettings {
+                show_previews: None,
+                silent,
+                mute_until,
+                ios_sound: None,
+                android_sound: None,
+                other_sound: None,
+                stories_muted: None,
+                stories_hide_sender: None,
+                stories_ios_sound: None,
+                stories_android_sound: None,
+                stories_other_sound: None,
+            })
+        };
+        let defaults = crate::store::chats::DefaultNotifyMutes {
+            users: 0,
+            chats: 2_000_000_000,
+            broadcasts: 2_100_000_000,
+        };
+
+        // Explicit silent: Some(true) mutes even when mute_until is absent.
+        let silent_only = make_settings(Some(true), None);
+        assert_eq!(super::mute_until_ts(&silent_only), i32::MAX as i64);
+        assert_eq!(super::effective_mute_until(&silent_only, "user", defaults), i32::MAX as i64);
+
+        // Empty per-chat settings inherit account-wide default for that peer kind.
+        let inherit = make_settings(None, None);
+        assert_eq!(super::effective_mute_until(&inherit, "group", defaults), 2_000_000_000);
+        assert_eq!(super::effective_mute_until(&inherit, "channel", defaults), 2_100_000_000);
+        assert_eq!(super::effective_mute_until(&inherit, "user", defaults), 0);
+
+        // Explicit per-chat unmute (mute_until: Some(0)) MUST NOT be overridden by global mute.
+        let explicit_unmute = make_settings(None, Some(0));
+        assert_eq!(super::effective_mute_until(&explicit_unmute, "group", defaults), 0);
+        assert_eq!(super::effective_mute_until(&explicit_unmute, "channel", defaults), 0);
+
+        // Explicit silent: Some(false) without mute_until also stays unmuted.
+        let explicit_not_silent = make_settings(Some(false), None);
+        assert_eq!(super::effective_mute_until(&explicit_not_silent, "group", defaults), 0);
     }
 }

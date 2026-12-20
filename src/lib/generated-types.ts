@@ -11,11 +11,26 @@ export type AccountInfo = { slot: string, userId: number, name: string, username
  */
 online: boolean, };
 
+/**
+ * Partial atomic update for a single account's privacy profile.
+ * Only `Some(...)` fields are modified; `None` fields and `spoiler_chat_ids`
+ * are preserved from the latest committed state under the settings write lock.
+ */
+export type AccountPrivacyPatch = { ghostRead?: boolean, ghostTyping?: boolean, ghostOnline?: boolean, markReadAfterSend?: boolean, saveDeleted?: boolean, saveTtl?: boolean, cacheRemovedChats?: boolean, };
+
 export type AccountPrivacyProfile = { ghostRead: boolean, ghostTyping: boolean, ghostOnline: boolean, markReadAfterSend: boolean, saveDeleted: boolean, saveTtl: boolean, cacheRemovedChats: boolean, spoilerChatIds: Array<number>, };
 
 export type ActivityFilters = { channelAds: boolean, keywords: string, presetIds: Array<string>, customRules: Array<string>, };
 
 export type AddLocalChannelResult = { channel: LocalChannelRow, softWarning: boolean, };
+
+export type AdminLogEntry = { id: number, date: number, actorId: number, actorName: string, actionKind: string, summary: string, };
+
+export type AdminLogPage = { entries: Array<AdminLogEntry>, nextMaxId: number | null, hasMore: boolean, };
+
+export type AdminMember = { userId: number, name: string, username: string | null, rank: string | null, isCreator: boolean, canEdit: boolean, rights: Array<string>, };
+
+export type AdminMembersPage = { items: Array<AdminMember>, nextOffset: number | null, hasMore: boolean, totalCount: number, };
 
 export type AiComposeMode = { "kind": "proofread" } | { "kind": "tone", "value": string } | { "kind": "emojify" } | { "kind": "translate", "value": string };
 
@@ -230,6 +245,8 @@ export type ChannelStatus = { joined: boolean, canPost: boolean, isPublic: boole
 
 export type ChatActivityDay = { date: string, count: number, messageId: number, topicId?: number, };
 
+export type ChatPermissionsSnapshot = { canViewAdmins: boolean, canViewAdminLog: boolean, canSendPolls: boolean, canPinMessages: boolean, canDeleteMessages: boolean, canBanUsers: boolean, isCreator: boolean, isAdmin: boolean, };
+
 export type CleanerProgress = { peerId: number, scanned: number, deleted: number, total: number, done: boolean, cancelled: boolean, error: string | null, };
 
 /**
@@ -369,6 +386,22 @@ include: Array<number>,
  */
 pinnedPeers: Array<number>, exclude: Array<number>, };
 
+export type FolderMembershipChange = { peerId: number, beforeInclude: Array<number>, afterInclude: Array<number>, beforeExclude: Array<number>, afterExclude: Array<number>, };
+
+export type FolderMembershipInput = { folderId: number, peerIds: Array<number>, operation: MembershipOperation, };
+
+export type FolderMembershipPreview = { token: string, slot: string, generation: number, selfId: number, folderId: number, peerIds: Array<number>, excludedIds: Array<number>, };
+
+export type FolderMembershipResult = { slot: string, generation: number, folderId: number,
+/**
+ * Only IDs verified in the readback, never the requested count.
+ */
+confirmedIds: Array<number>, unchangedIds: Array<number>, delta: Array<FolderMembershipChange>, undoToken: string | null,
+/**
+ * A transport/readback failure must not be retried blindly.
+ */
+uncertain: boolean, };
+
 export type ForumCursor = { offsetDate: number, offsetId: number, offsetTopic: number, };
 
 export type ForumHistoryPage = { messages: Array<MessageRow>, nextBeforeId: number | null, };
@@ -398,11 +431,20 @@ export type ForwardResult = { rows: Array<MessageRow>, skipped: number, forwarde
 export type FoundChat = { id: number, kind: "user" | "saved" | "group" | "channel", title: string, photoId: string | null, };
 
 /**
- * A message found by the global search, with the chat it is in.
+ * A message found by global search, paired with its chat.
  */
 export type FoundMessage = { message: MessageRow, peer: PeerSummary, };
 
 export type GithubLookupResult = { kind: string, title: string, subtitle: string, bio: string, url: string, language: string, primaryMetricLabel: string, primaryMetricValue: number, secondaryMetricLabel: string, secondaryMetricValue: number, tertiaryMetricLabel: string, tertiaryMetricValue: number, };
+
+/**
+ * Partial atomic update for global default privacy flags.
+ * Only `Some(...)` fields are modified under the settings write lock as a single
+ * save and revision increment. Per-account overrides (`account_privacy`),
+ * `ghost_stories`, `spoiler_chat_ids`, and unrelated `AppSettings` fields are
+ * never touched.
+ */
+export type GlobalPrivacyPatch = { ghostRead?: boolean, ghostTyping?: boolean, ghostOnline?: boolean, markReadAfterSend?: boolean, saveDeleted?: boolean, saveTtl?: boolean, cacheRemovedChats?: boolean, shredBeforeDelete?: boolean, };
 
 /**
  * One member row returned by the `@all` group/supergroup scanner.
@@ -466,6 +508,8 @@ export type MediaCount = { kind: "photo" | "video" | "file" | "audio" | "link" |
  * governed by anti-delete retention; revision metadata never owns files.
  */
 export type MediaRevision = { kind: string, fileName: string, fileSize: number, imageW: number, imageH: number, duration: number, spoiler: boolean, };
+
+export type MembershipOperation = "add" | "remove";
 
 export type MessageDetailsExport = { schemaVersion: number, peerId: string, messageId: number, senderId: string | null, sentAt: number, forwardedFromSentAt: number | null, deletionObservedAt: number | null, serverEditedAt: number | null, forwards: number | null, views: number | null, media: MessageMediaDetailsExport | null, };
 
@@ -780,11 +824,30 @@ export type RoundWindowCommand = { command: string, value: number | null, sessio
 
 export type RoundWindowSession = { sessionId: string | null, peerId: number, messageId: number, slot: string | null, src: string, title: string, playing: boolean, muted: boolean, volume: number, positionSec: number, durationSec: number, playbackRate: number, scale: number, };
 
+export type SavedSourceItem = { peerId: number, title: string, kind: string, hiddenAuthor: boolean, topMessageId: number, lastDate: number, lastText: string, unreadCount: number, pinned: boolean, tags: Array<string>, };
+
+export type SavedSourcesPage = { items: Array<SavedSourceItem>, nextCursor: string | null, hasMore: boolean, availableTags: Array<string>, };
+
 export type ScamRegistryEntry = { userId: string, sourceId: string, evidenceUrl: string, expiresAt: number, };
 
 export type ScamRegistryMatch = { userId: string, sourceId: string, evidenceUrl: string, expiresAt: number, };
 
 export type ScamRegistryStatus = { entryCount: number, updatedAt: number | null, };
+
+export type ScheduledMessageItem = { id: number, peerId: number, date: number, text: string, kind: string, fileName: string | null, };
+
+/**
+ * A page of chat-search results. `next_cursor` is opaque to the frontend and
+ * is bound to the account lifecycle, peer and query that created it.
+ */
+export type SearchChatPage = { messages: Array<MessageRow>, nextCursor: string | null, hasMore: boolean, };
+
+/**
+ * A page of global-search results. The cursor keeps the Telegram iterator
+ * alive, including its offset rate and offset peer, which cannot be expressed
+ * by grammers' public global-search builder methods.
+ */
+export type SearchGlobalPage = { messages: Array<FoundMessage>, nextCursor: string | null, hasMore: boolean, };
 
 export type SecurityStatus = { hasPin: boolean, hasPanicPin: boolean, revealed: boolean, hiddenSlots: Array<string>, safeSlot: string | null, autoHideTimeoutSec: number, hideNotifications: boolean, hideSettingsWhenMasked: boolean, };
 

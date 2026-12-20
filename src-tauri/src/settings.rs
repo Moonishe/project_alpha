@@ -234,6 +234,71 @@ pub struct AccountPrivacyProfile {
     pub spoiler_chat_ids: Vec<i64>,
 }
 
+/// Partial atomic update for a single account's privacy profile.
+/// Only `Some(...)` fields are modified; `None` fields and `spoiler_chat_ids`
+/// are preserved from the latest committed state under the settings write lock.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct AccountPrivacyPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ghost_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ghost_typing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ghost_online: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mark_read_after_send: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub save_deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub save_ttl: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cache_removed_chats: Option<bool>,
+}
+
+/// Partial atomic update for global default privacy flags.
+/// Only `Some(...)` fields are modified under the settings write lock as a single
+/// save and revision increment. Per-account overrides (`account_privacy`),
+/// `ghost_stories`, `spoiler_chat_ids`, and unrelated `AppSettings` fields are
+/// never touched.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct GlobalPrivacyPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ghost_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ghost_typing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ghost_online: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mark_read_after_send: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub save_deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub save_ttl: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cache_removed_chats: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shred_before_delete: Option<bool>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -679,6 +744,38 @@ impl Settings {
         let mut current = self.ensure_loaded_locked(&mut cached);
         current.set_value(key, value)?;
         self.persist(&mut current, cached)?;
+        Ok(current)
+    }
+
+    /// Atomically applies only the `Some(...)` privacy fields of `patch` to the
+    /// global default settings under the write lock with a single save and
+    /// revision bump. Per-account overrides, `ghost_stories`, per-chat spoiler
+    /// exceptions, and unrelated settings are preserved untouched.
+    pub fn patch_global_privacy(
+        &self,
+        patch: GlobalPrivacyPatch,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        let mut touched = false;
+        for (key, value) in [
+            ("ghostRead", patch.ghost_read),
+            ("ghostTyping", patch.ghost_typing),
+            ("ghostOnline", patch.ghost_online),
+            ("markReadAfterSend", patch.mark_read_after_send),
+            ("saveDeleted", patch.save_deleted),
+            ("saveTtl", patch.save_ttl),
+            ("cacheRemovedChats", patch.cache_removed_chats),
+            ("shredBeforeDelete", patch.shred_before_delete),
+        ] {
+            if let Some(v) = value {
+                current.set_value(key, v)?;
+                touched = true;
+            }
+        }
+        if touched {
+            self.persist(&mut current, cached)?;
+        }
         Ok(current)
     }
 
@@ -1206,6 +1303,45 @@ impl Settings {
             profile.spoiler_chat_ids.sort_unstable();
             profile.spoiler_chat_ids.dedup();
         }
+        current.account_privacy.insert(slot.to_owned(), profile);
+        self.persist(&mut current, cached)?;
+        Ok(current)
+    }
+
+    /// Atomically applies only the `Some(...)` boolean fields of `patch` to
+    /// `slot`'s effective privacy profile under the settings write lock.
+    /// Unmentioned fields and per-chat spoiler exceptions are preserved.
+    pub fn patch_account_privacy(
+        &self,
+        slot: &str,
+        patch: AccountPrivacyPatch,
+    ) -> Result<AppSettings, UiError> {
+        crate::tg::validate_slot(slot)?;
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        let mut profile = Self::effective_profile(&current, slot);
+        if let Some(v) = patch.ghost_read {
+            profile.ghost_read = v;
+        }
+        if let Some(v) = patch.ghost_typing {
+            profile.ghost_typing = v;
+        }
+        if let Some(v) = patch.ghost_online {
+            profile.ghost_online = v;
+        }
+        if let Some(v) = patch.mark_read_after_send {
+            profile.mark_read_after_send = v;
+        }
+        if let Some(v) = patch.save_deleted {
+            profile.save_deleted = v;
+        }
+        if let Some(v) = patch.save_ttl {
+            profile.save_ttl = v;
+        }
+        if let Some(v) = patch.cache_removed_chats {
+            profile.cache_removed_chats = v;
+        }
+        current.spoiler_chats_by_slot.remove(slot);
         current.account_privacy.insert(slot.to_owned(), profile);
         self.persist(&mut current, cached)?;
         Ok(current)
@@ -2779,6 +2915,233 @@ mod tests {
         assert_eq!(saved.spoiler_chat_ids, vec![1001, 1002, 1003]);
         assert!(!updated.spoiler_chats_by_slot.contains_key("slot1"));
 
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_account_privacy_preserves_unmentioned_fields_and_spoilers() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-settings-privacy-patch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        settings.set("ghostRead", true).unwrap();
+        settings.set("ghostTyping", true).unwrap();
+        settings.set("ghostOnline", true).unwrap();
+        settings.set("saveDeleted", true).unwrap();
+        settings.toggle_spoiler_chat("slot1", 1001, true).unwrap();
+        settings.toggle_spoiler_chat("slot1", 1002, true).unwrap();
+
+        // Simulate a concurrent field-scoped write enabling markReadAfterSend.
+        settings
+            .set_account_privacy(
+                "slot1",
+                AccountPrivacyProfile {
+                    mark_read_after_send: true,
+                    ..AccountPrivacyProfile::default()
+                },
+                Some("markReadAfterSend"),
+            )
+            .unwrap();
+
+        // Apply a patch (e.g. Stealth preset) without markReadAfterSend or saveTtl.
+        // Concurrent markReadAfterSend=true and spoiler chats must survive untouched.
+        let updated = settings
+            .patch_account_privacy(
+                "slot1",
+                AccountPrivacyPatch {
+                    ghost_read: Some(false),
+                    ghost_typing: Some(true),
+                    ghost_online: Some(true),
+                    save_deleted: Some(true),
+                    cache_removed_chats: Some(true),
+                    ..AccountPrivacyPatch::default()
+                },
+            )
+            .unwrap();
+
+        let saved = updated.account_privacy.get("slot1").unwrap();
+        assert!(!saved.ghost_read, "explicit false overrides global true");
+        assert!(saved.ghost_typing);
+        assert!(saved.ghost_online);
+        assert!(
+            saved.mark_read_after_send,
+            "patch must preserve unmentioned mark_read_after_send"
+        );
+        assert!(saved.save_deleted);
+        assert!(!saved.save_ttl);
+        assert!(saved.cache_removed_chats);
+        assert_eq!(saved.spoiler_chat_ids, vec![1001, 1002]);
+        assert!(!updated.spoiler_chats_by_slot.contains_key("slot1"));
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_global_privacy_is_atomic_and_preserves_accounts_stories_and_spoilers() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-settings-global-patch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        settings.set("ghostStories", true).unwrap();
+        settings.set("stripTrackingOnOpen", true).unwrap();
+        settings.set("markReadAfterSend", true).unwrap();
+        settings.toggle_spoiler_chat("slotA", 4201, true).unwrap();
+        let before = settings
+            .patch_account_privacy(
+                "slotA",
+                AccountPrivacyPatch {
+                    ghost_read: Some(false),
+                    ghost_typing: Some(true),
+                    ghost_online: Some(false),
+                    save_deleted: Some(true),
+                    ..AccountPrivacyPatch::default()
+                },
+            )
+            .unwrap();
+        let before_rev = before.revision.unwrap_or(0);
+
+        let updated = settings
+            .patch_global_privacy(GlobalPrivacyPatch {
+                ghost_read: Some(true),
+                ghost_typing: Some(true),
+                ghost_online: Some(true),
+                save_deleted: Some(true),
+                cache_removed_chats: Some(true),
+                shred_before_delete: Some(true),
+                ..GlobalPrivacyPatch::default()
+            })
+            .unwrap();
+
+        assert_eq!(updated.revision.unwrap_or(0), before_rev + 1);
+        assert!(updated.ghost_read);
+        assert!(updated.ghost_typing);
+        assert!(updated.ghost_online);
+        assert!(updated.save_deleted);
+        assert!(updated.cache_removed_chats);
+        assert!(updated.shred_before_delete);
+        // Unmentioned global flags & unrelated settings stay untouched.
+        assert!(updated.mark_read_after_send);
+        assert!(!updated.save_ttl);
+        assert!(updated.ghost_stories);
+        assert!(updated.strip_tracking_on_open);
+        // Per-account overrides & spoiler lists stay untouched.
+        let slot_a = updated.account_privacy.get("slotA").unwrap();
+        assert!(!slot_a.ghost_read);
+        assert!(slot_a.ghost_typing);
+        assert!(!slot_a.ghost_online);
+        assert!(slot_a.save_deleted);
+        assert_eq!(slot_a.spoiler_chat_ids, vec![4201]);
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_global_privacy_noop_and_write_failure_leave_state_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-settings-global-patch-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        let initial = settings.set("ghostRead", false).unwrap();
+        let initial_rev = initial.revision.unwrap_or(0);
+
+        // Empty patch is a clean no-op without bumping revision.
+        let noop = settings
+            .patch_global_privacy(GlobalPrivacyPatch::default())
+            .unwrap();
+        assert_eq!(noop.revision.unwrap_or(0), initial_rev);
+
+        // Replace settings file with a directory to force write failure on Windows/Unix.
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap();
+
+        let err = settings.patch_global_privacy(GlobalPrivacyPatch {
+            ghost_read: Some(true),
+            ghost_typing: Some(true),
+            ghost_online: Some(true),
+            save_deleted: Some(true),
+            ..GlobalPrivacyPatch::default()
+        });
+        assert!(err.is_err());
+
+        let after = settings.get();
+        assert_eq!(after.revision.unwrap_or(0), initial_rev);
+        assert!(!after.ghost_read);
+        assert!(!after.ghost_typing);
+        assert!(!after.ghost_online);
+        assert!(!after.save_deleted);
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_account_privacy_creates_override_without_mutating_global() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-settings-account-create-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        settings.set("ghostRead", true).unwrap();
+        settings.set("ghostTyping", true).unwrap();
+        settings.set("ghostOnline", false).unwrap();
+        settings.set("markReadAfterSend", true).unwrap();
+        settings.set("saveDeleted", true).unwrap();
+
+        // slot_b has NO prior override; patching ghostOnline creates its profile
+        // from the latest effective global values without mutating global flags.
+        let updated = settings
+            .patch_account_privacy(
+                "slot_b",
+                AccountPrivacyPatch {
+                    ghost_online: Some(true),
+                    ..AccountPrivacyPatch::default()
+                },
+            )
+            .unwrap();
+
+        assert!(!updated.ghost_online, "global ghost_online must remain false");
+        assert!(updated.ghost_read);
+        assert!(updated.ghost_typing);
+        assert!(updated.mark_read_after_send);
+        assert!(updated.save_deleted);
+        let slot_b = updated.account_privacy.get("slot_b").unwrap();
+        assert!(slot_b.ghost_read);
+        assert!(slot_b.ghost_typing);
+        assert!(slot_b.ghost_online);
+        assert!(slot_b.mark_read_after_send);
+        assert!(slot_b.save_deleted);
+
+        drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_account_privacy_rejects_invalid_slots() {
+        let dir = std::env::temp_dir().join(format!(
+            "project_alpha-settings-privacy-patch-invalid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = Settings::new(dir.clone());
+        for bad in ["", "..", "a/b", "a\\b", "bad slot"] {
+            assert!(
+                settings
+                    .patch_account_privacy(bad, AccountPrivacyPatch::default())
+                    .is_err(),
+                "expected invalid slot {bad:?} to be rejected"
+            );
+        }
         drop(settings);
         let _ = std::fs::remove_dir_all(&dir);
     }

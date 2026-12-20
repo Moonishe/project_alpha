@@ -997,9 +997,10 @@ pub async fn search_chat(
     slot: Option<String>,
     peer_id: i64,
     query: String,
-) -> Result<Vec<MessageRow>, UiError> {
+    cursor: Option<String>,
+) -> Result<actions::SearchChatPage, UiError> {
     ensure_main_window(&window)?;
-    actions::search_chat(&tg, slot.as_deref(), peer_id, &query, 50).await
+    actions::search_chat_page(&tg, slot.as_deref(), peer_id, &query, 50, cursor.as_deref()).await
 }
 
 #[tauri::command]
@@ -1009,9 +1010,10 @@ pub async fn search_global(
     slot: Option<String>,
     query: String,
     filter: Option<String>,
-) -> Result<Vec<actions::FoundMessage>, UiError> {
+    cursor: Option<String>,
+) -> Result<actions::SearchGlobalPage, UiError> {
     ensure_main_window(&window)?;
-    actions::search_global(&tg, slot.as_deref(), &query, 30, filter.as_deref()).await
+    actions::search_global_page(&tg, slot.as_deref(), &query, 30, filter.as_deref(), cursor.as_deref()).await
 }
 
 #[tauri::command]
@@ -1095,6 +1097,32 @@ pub async fn folders(
 ) -> Result<Vec<chats::Folder>, UiError> {
     ensure_main_window(&window)?;
     chats::folders(&tg, slot.as_deref(), self_id).await
+}
+
+#[tauri::command]
+pub async fn prepare_folder_membership(
+    window: tauri::Window, tg: State<'_, Telegram>, slot: String, self_id: i64,
+    input: crate::folder_membership::FolderMembershipInput,
+) -> Result<crate::folder_membership::FolderMembershipPreview, UiError> {
+    ensure_main_window(&window)?;
+    crate::folder_membership::prepare(&tg, &slot, self_id, input).await
+}
+
+#[tauri::command]
+pub async fn apply_folder_membership(
+    window: tauri::Window, tg: State<'_, Telegram>, slot: String, token: String,
+    confirm_exclusions: bool,
+) -> Result<crate::folder_membership::FolderMembershipResult, UiError> {
+    ensure_main_window(&window)?;
+    crate::folder_membership::execute(&tg, &slot, &token, confirm_exclusions).await
+}
+
+#[tauri::command]
+pub async fn undo_folder_membership(
+    window: tauri::Window, tg: State<'_, Telegram>, slot: String, token: String,
+) -> Result<crate::folder_membership::FolderMembershipResult, UiError> {
+    ensure_main_window(&window)?;
+    crate::folder_membership::undo(&tg, &slot, &token).await
 }
 
 /// Creates or updates a chat folder and returns the refreshed folder list.
@@ -1639,6 +1667,89 @@ fn media_export_folders(app: &tauri::AppHandle, view_once: bool) -> chats::Expor
         documents: app.path().document_dir().ok(),
         view_once,
     }
+}
+
+pub const MAX_LOCAL_PDF_BYTES: usize = 25 * 1024 * 1024;
+
+pub(crate) fn validate_local_pdf_bytes(bytes: &[u8]) -> Result<(), UiError> {
+    if bytes.len() > MAX_LOCAL_PDF_BYTES {
+        return Err(UiError::new(
+            "PDF_TOO_LARGE",
+            "PDF слишком большой для локального просмотра (максимум 25 МБ)",
+        ));
+    }
+    let probe_len = bytes.len().min(1024);
+    let has_header = bytes[..probe_len]
+        .windows(5)
+        .any(|window| window == b"%PDF-");
+    if !has_header {
+        return Err(UiError::new(
+            "PDF_INVALID",
+            "Файл не является корректным PDF (отсутствует заголовок %PDF-)",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_bounded_pdf_file(path: &std::path::Path) -> Result<Vec<u8>, UiError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| {
+        UiError::new("PDF_NOT_FOUND", "Локальный файл PDF недоступен")
+    })?;
+    let meta = file.metadata().map_err(|_| {
+        UiError::new("PDF_READ_FAILED", "Не удалось прочитать метаданные PDF")
+    })?;
+    if !meta.is_file() {
+        return Err(UiError::new("PDF_INVALID", "Объект PDF не является файлом"));
+    }
+    if meta.len() > MAX_LOCAL_PDF_BYTES as u64 {
+        return Err(UiError::new(
+            "PDF_TOO_LARGE",
+            "PDF слишком большой для локального просмотра (максимум 25 МБ)",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LOCAL_PDF_BYTES as u64) as usize);
+    file.take(MAX_LOCAL_PDF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UiError::new("PDF_READ_FAILED", "Не удалось прочитать локальный PDF"))?;
+    validate_local_pdf_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn resolve_validated_pdf_slot(slot: Option<&str>) -> Result<String, UiError> {
+    let raw = slot.unwrap_or("").trim();
+    crate::tg::validate_slot(raw).map_err(|_| {
+        UiError::new("INVALID_SLOT", "Некорректный идентификатор аккаунта")
+    })?;
+    Ok(raw.to_owned())
+}
+
+/// Strictly fetches/reads a Telegram PDF attachment identified only by
+/// `(slot, peer_id, message_id)` — never accepts an arbitrary filesystem path.
+#[tauri::command]
+pub async fn read_local_pdf_bytes(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+    message_id: i32,
+) -> Result<Vec<u8>, UiError> {
+    ensure_main_window(&window)?;
+    let validated_slot = resolve_validated_pdf_slot(slot.as_deref())?;
+    let cached_path = chats::message_file_with_mode(
+        &tg,
+        Some(&validated_slot),
+        peer_id,
+        message_id,
+        false,
+        None,
+        |_| {},
+    )
+    .await?;
+    let path = std::path::PathBuf::from(cached_path);
+    tokio::task::spawn_blocking(move || read_bounded_pdf_file(&path))
+        .await
+        .map_err(UiError::internal)?
 }
 
 /// Saves the attachment to Downloads or Documents/project_alpha and returns its path.
@@ -3421,6 +3532,36 @@ pub async fn set_account_privacy(
 }
 
 #[tauri::command]
+pub async fn patch_global_privacy(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    patch: crate::settings::GlobalPrivacyPatch,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
+    let settings = std::sync::Arc::clone(&tg.settings);
+    let updated = tokio::task::spawn_blocking(move || settings.patch_global_privacy(patch))
+        .await
+        .map_err(UiError::internal)??;
+    Ok(redact_settings_for_ui(&tg, updated))
+}
+
+#[tauri::command]
+pub async fn patch_account_privacy(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+    patch: crate::settings::AccountPrivacyPatch,
+) -> Result<AppSettings, UiError> {
+    ensure_main_window(&window)?;
+    crate::tg::validate_slot(&slot)?;
+    if tg.security.is_slot_hidden_now(&slot) {
+        return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
+    }
+    let updated = tg.settings.patch_account_privacy(&slot, patch)?;
+    Ok(redact_settings_for_ui(&tg, updated))
+}
+
+#[tauri::command]
 pub async fn toggle_account_ghost(
     window: tauri::Window,
     tg: State<'_, Telegram>,
@@ -4281,4 +4422,272 @@ pub async fn inline_bot_result_media(window: tauri::Window, tg: State<'_, Telegr
 pub async fn start_inline_bot(window: tauri::Window, tg: State<'_, Telegram>, slot: String, bot_username: String, start_param: String) -> Result<i64, UiError> {
     ensure_main_window(&window)?;
     crate::inline_bots::start_pm(&tg, &slot, &bot_username, &start_param).await
+}
+
+#[tauri::command]
+pub async fn saved_sources_page(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    cursor: Option<String>,
+    tag: Option<String>,
+    limit: Option<u32>,
+) -> Result<crate::saved_sources::SavedSourcesPage, UiError> {
+    ensure_main_window(&window)?;
+    crate::saved_sources::saved_sources_page(&tg, slot.as_deref(), cursor.as_deref(), tag.as_deref(), limit).await
+}
+
+#[tauri::command]
+pub async fn chat_permissions(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    slot: Option<String>,
+) -> Result<crate::admin_tools::ChatPermissionsSnapshot, UiError> {
+    ensure_main_window(&window)?;
+    crate::admin_tools::chat_permissions(&tg, peer_id, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn chat_admins(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    offset: Option<i32>,
+    limit: Option<i32>,
+    slot: Option<String>,
+) -> Result<crate::admin_tools::AdminMembersPage, UiError> {
+    ensure_main_window(&window)?;
+    crate::admin_tools::chat_admins(&tg, peer_id, offset, limit, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn chat_admin_log(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    query: Option<String>,
+    max_id: Option<i64>,
+    limit: Option<u32>,
+    slot: Option<String>,
+) -> Result<crate::admin_tools::AdminLogPage, UiError> {
+    ensure_main_window(&window)?;
+    crate::admin_tools::chat_admin_log(&tg, peer_id, query.as_deref(), max_id, limit, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn list_scheduled_messages(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    slot: Option<String>,
+) -> Result<Vec<crate::scheduled_queue::ScheduledMessageItem>, UiError> {
+    ensure_main_window(&window)?;
+    crate::scheduled_queue::list_scheduled_messages(&tg, peer_id, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn send_scheduled_now(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    ids: Vec<i32>,
+    slot: Option<String>,
+) -> Result<Vec<i32>, UiError> {
+    ensure_main_window(&window)?;
+    crate::scheduled_queue::send_scheduled_now(&tg, peer_id, ids, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn delete_scheduled_messages(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    ids: Vec<i32>,
+    slot: Option<String>,
+) -> Result<Vec<i32>, UiError> {
+    ensure_main_window(&window)?;
+    crate::scheduled_queue::delete_scheduled_messages(&tg, peer_id, ids, slot.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn reschedule_message(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    peer_id: i64,
+    id: i32,
+    schedule_date: i32,
+    slot: Option<String>,
+) -> Result<crate::scheduled_queue::ScheduledMessageItem, UiError> {
+    ensure_main_window(&window)?;
+    crate::scheduled_queue::reschedule_message(&tg, peer_id, id, schedule_date, slot.as_deref()).await
+}
+
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "vbe", "js", "jse",
+    "wsf", "wsh", "scr", "pif", "lnk", "hta", "reg", "cpl", "app", "command", "sh",
+];
+
+fn validate_downloaded_file_path_in_roots(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, UiError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new("INVALID_PATH", "Путь к файлу не указан"));
+    }
+    if allowed_roots.is_empty() {
+        return Err(UiError::new(
+            "FORBIDDEN",
+            "Открытие файлов вне каталогов загрузок и документов запрещено",
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| UiError::new("NOT_FOUND", "Файл не найден"))?;
+    if !metadata.is_file() {
+        return Err(UiError::new("INVALID_PATH", "Указанный путь не является файлом"));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| UiError::new("NOT_FOUND", "Не удалось проверить путь к файлу"))?;
+    if let Some(ext) = canonical.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if BLOCKED_OPEN_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(UiError::new(
+                "FORBIDDEN",
+                "Открытие исполняемых файлов и скриптов запрещено",
+            ));
+        }
+    }
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(UiError::new(
+            "FORBIDDEN",
+            "Открытие файлов вне каталогов загрузок и документов запрещено",
+        ));
+    }
+    Ok(canonical)
+}
+
+#[tauri::command]
+pub async fn open_downloaded_file(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<(), UiError> {
+    ensure_main_window(&window)?;
+    let folders = media_export_folders(&app, false);
+    let allowed_roots: Vec<std::path::PathBuf> = [folders.downloads, folders.documents]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect();
+    let canonical = validate_downloaded_file_path_in_roots(&path, &allowed_roots)?;
+    tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_path(canonical.to_string_lossy(), None::<&str>)
+        .map_err(|e| UiError::new("OPEN_FAILED", format!("Не удалось открыть файл: {e}")))
+}
+
+#[cfg(test)]
+mod pdf_command_tests {
+    use super::*;
+
+    #[test]
+    fn read_local_pdf_validates_header_size_and_slot() {
+        assert!(validate_local_pdf_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF").is_ok());
+        assert_eq!(
+            validate_local_pdf_bytes(b"not a pdf").unwrap_err().code,
+            "PDF_INVALID"
+        );
+        let mut oversized = b"%PDF-1.4\n".to_vec();
+        oversized.resize(MAX_LOCAL_PDF_BYTES + 1, b' ');
+        assert_eq!(
+            validate_local_pdf_bytes(&oversized).unwrap_err().code,
+            "PDF_TOO_LARGE"
+        );
+        for bad_slot in ["", "..", "../1", "a/b", "a\\b"] {
+            assert_eq!(
+                resolve_validated_pdf_slot(Some(bad_slot)).unwrap_err().code,
+                "INVALID_SLOT"
+            );
+        }
+        assert_eq!(resolve_validated_pdf_slot(Some("1")).unwrap(), "1");
+    }
+
+    #[test]
+    fn open_downloaded_file_validates_path_type_and_blocks_executables() {
+        let base = std::env::temp_dir().join(format!(
+            "project-alpha-open-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let allowed_dir = base.join("downloads");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let allowed_roots = vec![std::fs::canonicalize(&allowed_dir).unwrap()];
+
+        assert_eq!(
+            validate_downloaded_file_path_in_roots("", &allowed_roots)
+                .unwrap_err()
+                .code,
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            validate_downloaded_file_path_in_roots("   ", &allowed_roots)
+                .unwrap_err()
+                .code,
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            validate_downloaded_file_path_in_roots(&allowed_dir.to_string_lossy(), &allowed_roots)
+                .unwrap_err()
+                .code,
+            "INVALID_PATH"
+        );
+        assert_eq!(
+            validate_downloaded_file_path_in_roots(
+                &allowed_dir.join("missing.pdf").to_string_lossy(),
+                &allowed_roots
+            )
+            .unwrap_err()
+            .code,
+            "NOT_FOUND"
+        );
+
+        for ext in ["exe", "BAT", "cmd", "ps1", "vbs", "js", "lnk", "sh", "msi"] {
+            let p = allowed_dir.join(format!("payload.{ext}"));
+            std::fs::write(&p, b"data").unwrap();
+            assert_eq!(
+                validate_downloaded_file_path_in_roots(&p.to_string_lossy(), &allowed_roots)
+                    .unwrap_err()
+                    .code,
+                "FORBIDDEN",
+                "expected .{ext} to be blocked"
+            );
+        }
+
+        let safe = allowed_dir.join("report.pdf");
+        std::fs::write(&safe, b"%PDF-1.4\n%%EOF").unwrap();
+        assert!(validate_downloaded_file_path_in_roots(&safe.to_string_lossy(), &allowed_roots).is_ok());
+
+        // Empty allowed_roots fails closed with FORBIDDEN.
+        assert_eq!(
+            validate_downloaded_file_path_in_roots(&safe.to_string_lossy(), &[])
+                .unwrap_err()
+                .code,
+            "FORBIDDEN"
+        );
+
+        // File outside allowed roots is rejected with FORBIDDEN.
+        let outside_file = outside_dir.join("secret.pdf");
+        std::fs::write(&outside_file, b"%PDF-1.4\n%%EOF").unwrap();
+        assert_eq!(
+            validate_downloaded_file_path_in_roots(&outside_file.to_string_lossy(), &allowed_roots)
+                .unwrap_err()
+                .code,
+            "FORBIDDEN"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

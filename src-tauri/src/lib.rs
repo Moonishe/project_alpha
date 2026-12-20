@@ -1,4 +1,5 @@
 mod actions;
+mod admin_tools;
 mod chat_activity;
 mod chats;
 mod cleaner;
@@ -7,6 +8,7 @@ mod config;
 mod currency;
 mod download;
 mod forum;
+mod folder_membership;
 mod instant_view;
 mod inline_bots;
 mod error;
@@ -26,6 +28,8 @@ pub mod net;
 pub mod net_log;
 pub mod regex_filter;
 mod rich_message;
+mod saved_sources;
+mod scheduled_queue;
 mod signed_gifts;
 mod outbox;
 pub mod plugins;
@@ -38,6 +42,7 @@ pub mod notify_window;
 pub mod scam_registry;
 pub mod security;
 mod service;
+mod search_pagination;
 mod settings;
 mod stickers;
 pub mod stories;
@@ -342,7 +347,9 @@ pub fn run() {
                     interval.tick().await;
                     use tauri::Manager;
                     if let Some(tg) = sub_handle.try_state::<tg::Telegram>() {
-                        let _ = tg.refresh_due_subscriptions(false).await;
+                        if tg.settings.network_allowed() {
+                            let _ = tg.refresh_due_subscriptions(false).await;
+                        }
                     }
                 }
             });
@@ -537,6 +544,16 @@ pub fn run() {
             commands::cancel_download,
             commands::deleted_media_path,
             commands::save_file,
+            commands::read_local_pdf_bytes,
+            commands::open_downloaded_file,
+            commands::saved_sources_page,
+            commands::chat_permissions,
+            commands::chat_admins,
+            commands::chat_admin_log,
+            commands::list_scheduled_messages,
+            commands::send_scheduled_now,
+            commands::delete_scheduled_messages,
+            commands::reschedule_message,
             commands::save_rich_document,
             signed_gifts::quote_signed_gift,
             signed_gifts::confirm_signed_gift,
@@ -571,6 +588,9 @@ pub fn run() {
             commands::set_typing,
             commands::folders,
             commands::save_folder,
+            commands::prepare_folder_membership,
+            commands::apply_folder_membership,
+            commands::undo_folder_membership,
             commands::delete_folder,
             commands::reorder_folders,
             commands::cache_size,
@@ -729,6 +749,8 @@ pub fn run() {
             commands::net_refresh_all_subscriptions,
             commands::net_set_media_route,
             commands::set_account_privacy,
+            commands::patch_global_privacy,
+            commands::patch_account_privacy,
             commands::toggle_account_ghost,
             commands::clear_account_privacy,
             commands::toggle_spoiler_chat,

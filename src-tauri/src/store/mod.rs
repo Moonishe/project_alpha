@@ -178,7 +178,7 @@ where
         .map_err(crate::error::UiError::internal)?
 }
 
-const SCHEMA_VERSION: i64 = 49;
+const SCHEMA_VERSION: i64 = 50;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -1353,6 +1353,16 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch("ALTER TABLE edited_message ADD COLUMN media_json TEXT;")?;
         }
     }
+    if version < 50 {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'media_identity')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN media_identity TEXT;")?;
+        }
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1599,6 +1609,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(column, "message_id");
+    }
+
+    #[test]
+    fn v49_migration_adds_media_identity_without_dropping_cached_media() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages
+                (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                 image_w, image_h, file_name, file_size, playable, reactions,
+                 entities, duration, media_path)
+             VALUES (7, 1, 'Ann', 1, 'caption', 'photo', 0, 0,
+                     640, 480, 'photo.jpg', 120, 0, '[]', '[]', 0, '/kept.jpg')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages DROP COLUMN media_identity;
+             PRAGMA user_version = 49;",
+        )
+        .unwrap();
+
+        ensure_migrated(&mut conn).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let (path, identity): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT media_path, media_identity FROM messages WHERE peer_id = 7 AND id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(path.as_deref(), Some("/kept.jpg"));
+        assert_eq!(identity, None);
     }
 
     #[test]

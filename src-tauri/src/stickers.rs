@@ -69,6 +69,7 @@ struct PickerCache {
 }
 
 static PICKER_CACHE: OnceLock<Mutex<PickerCache>> = OnceLock::new();
+static PICKER_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static PICKER_LRU_SEQ: AtomicU64 = AtomicU64::new(1);
 static PICKER_THUMB_FLIGHTS: OnceLock<crate::download::FlightMap<PickerKey, Option<String>>> =
     OnceLock::new();
@@ -160,6 +161,7 @@ impl PickerCache {
 }
 
 pub fn clear_picker_cache() {
+    PICKER_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     picker_cache().trim();
 }
 
@@ -373,6 +375,7 @@ pub async fn sticker_set_items(
         .map_err(|_| UiError::new("INVALID_STICKER_SET", "invalid sticker set access hash"))?;
     let handles = tg.handles_for(&slot).await?;
     let cache_key = (handles.slot.clone(), handles.generation, id);
+    let cache_epoch = PICKER_CACHE_EPOCH.load(Ordering::Acquire);
     let now = Instant::now();
     let cached_hash = {
         let mut cache = picker_cache();
@@ -399,7 +402,10 @@ pub async fn sticker_set_items(
         }
         PickerDocsResult::Fresh { docs, hash: new_hash } => {
             let out: Vec<StickerItem> = docs.iter().map(map_sticker_doc).collect();
-            picker_cache().insert_set_items(cache_key, out.clone(), new_hash, Instant::now());
+            let mut cache = picker_cache();
+            if PICKER_CACHE_EPOCH.load(Ordering::Acquire) == cache_epoch {
+                cache.insert_set_items(cache_key, out.clone(), new_hash, Instant::now());
+            }
             Ok(out)
         }
     }
@@ -478,6 +484,7 @@ async fn picker_documents_with_hash(
     source: &PickerDocSource,
     hash: i64,
 ) -> Result<PickerDocsResult, UiError> {
+    let cache_epoch = PICKER_CACHE_EPOCH.load(Ordering::Acquire);
     let fetched = crate::download::timed("picker documents", crate::download::METADATA_TIMEOUT, async {
         match source {
             PickerDocSource::StickerSet { id, access_hash } => {
@@ -513,15 +520,20 @@ async fn picker_documents_with_hash(
     let _guard = tg.lock_slot_db(&handles.slot).await;
     media::ensure_account_current(tg, &handles.slot, handles.generation)?;
     let mut out = Vec::with_capacity(docs.len().min(limit));
-    let mut cache = picker_cache();
     for item in docs.into_iter().take(limit) {
         if let tl::enums::Document::Document(doc) = item {
-            let key = (handles.slot.clone(), handles.generation, doc.id);
-            cache.insert(key, picker_entry(&doc, source.clone()));
             out.push(doc);
         }
     }
-    drop(cache);
+    if PICKER_CACHE_EPOCH.load(Ordering::Acquire) == cache_epoch {
+        let mut cache = picker_cache();
+        if PICKER_CACHE_EPOCH.load(Ordering::Acquire) == cache_epoch {
+            for doc in &out {
+                let key = (handles.slot.clone(), handles.generation, doc.id);
+                cache.insert(key, picker_entry(doc, source.clone()));
+            }
+        }
+    }
     Ok(PickerDocsResult::Fresh { docs: out, hash: new_hash })
 }
 

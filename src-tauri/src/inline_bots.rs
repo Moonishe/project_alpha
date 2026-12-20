@@ -13,7 +13,10 @@ use grammers_session::{Session, types::PeerInfo};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ts_rs::TS;
@@ -21,6 +24,7 @@ use ts_rs::TS;
 const MAX_PAGES: usize = 48;
 const RESULT_TTL: Duration = Duration::from_secs(300);
 const MAX_MEDIA: usize = 8 * 1024 * 1024;
+static INLINE_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -112,7 +116,10 @@ pub(crate) fn forget_slot(slot: &str) {
 
 /// Releases idle cached inline-bot pages and bot lookups during memory trims.
 pub(crate) fn clear_cache() {
+    INLINE_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut state = state().lock().unwrap_or_else(|p| p.into_inner());
+    state.lanes.retain(|_, v| v.touched.elapsed() < RESULT_TTL);
+    state.lanes.shrink_to_fit();
     state.bots.clear();
     state.bots.shrink_to_fit();
     state.pages.clear();
@@ -123,34 +130,63 @@ fn account_gone() -> UiError {
     UiError::new("ACCOUNT_GONE", "the account was logged out")
 }
 
-fn cache_bot(tg: &Telegram, handles: &Handles, name: &str, bot: Bot) -> Result<(), UiError> {
+fn publish_at_epoch<T>(expected: u64, observed: u64, publish: impl FnOnce() -> T) -> Option<T> {
+    (expected == observed).then(publish)
+}
+
+fn cache_bot(
+    tg: &Telegram,
+    handles: &Handles,
+    name: &str,
+    cache_epoch: u64,
+    bot: Bot,
+) -> Result<(), UiError> {
     tg.slot_generation_guard(&handles.slot, handles.generation)
         .run_if_current(|| {
             let mut state = state().lock().unwrap_or_else(|p| p.into_inner());
-            state.bots.retain(|_, b| b.expires > Instant::now());
-            if state.bots.len() >= 64 {
-                state.bots.clear();
-            }
-            state.bots.insert(
-                (handles.slot.clone(), handles.generation, name.to_owned()),
-                bot,
-            );
+            publish_at_epoch(
+                cache_epoch,
+                INLINE_CACHE_EPOCH.load(Ordering::Acquire),
+                || {
+                    state.bots.retain(|_, b| b.expires > Instant::now());
+                    if state.bots.len() >= 64 {
+                        state.bots.clear();
+                    }
+                    state.bots.insert(
+                        (handles.slot.clone(), handles.generation, name.to_owned()),
+                        bot,
+                    );
+                },
+            )
         })
-        .ok_or_else(account_gone)
+        .ok_or_else(account_gone)?;
+    Ok(())
 }
 
-fn cache_page(tg: &Telegram, handles: &Handles, page: Page) -> Result<(), UiError> {
+fn cache_page(
+    tg: &Telegram,
+    handles: &Handles,
+    cache_epoch: u64,
+    page: Page,
+) -> Result<(), UiError> {
     let now = Instant::now();
     tg.slot_generation_guard(&handles.slot, handles.generation)
         .run_if_current(|| {
             let mut state = state().lock().unwrap_or_else(|p| p.into_inner());
-            state.pages.retain(|p| p.usable > now);
-            if state.pages.len() >= MAX_PAGES {
-                state.pages.remove(0);
-            }
-            state.pages.push(page);
+            publish_at_epoch(
+                cache_epoch,
+                INLINE_CACHE_EPOCH.load(Ordering::Acquire),
+                || {
+                    state.pages.retain(|p| p.usable > now);
+                    if state.pages.len() >= MAX_PAGES {
+                        state.pages.remove(0);
+                    }
+                    state.pages.push(page);
+                },
+            )
         })
-        .ok_or_else(account_gone)
+        .ok_or_else(account_gone)?;
+    Ok(())
 }
 fn invalid(message: &str) -> UiError {
     UiError::new("INLINE_INVALID", message)
@@ -223,7 +259,12 @@ fn lane_token(
         .ok_or_else(account_gone)?
 }
 
-async fn resolve_bot(tg: &Telegram, handles: &Handles, name: &str) -> Result<Bot, UiError> {
+async fn resolve_bot(
+    tg: &Telegram,
+    handles: &Handles,
+    name: &str,
+    cache_epoch: u64,
+) -> Result<Bot, UiError> {
     let key = (handles.slot.clone(), handles.generation, name.to_owned());
     if let Some(bot) = state()
         .lock()
@@ -280,7 +321,7 @@ async fn resolve_bot(tg: &Telegram, handles: &Handles, name: &str) -> Result<Bot
         .await
         .map_err(UiError::internal)?;
     current(tg, handles)?;
-    cache_bot(tg, handles, &name, bot.clone())?;
+    cache_bot(tg, handles, &name, cache_epoch, bot.clone())?;
     Ok(bot)
 }
 
@@ -421,6 +462,7 @@ pub async fn query(
     let name = username(bot_username)?;
     let handles = tg.connected_handles(slot).await?;
     current(tg, &handles)?;
+    let cache_epoch = INLINE_CACHE_EPOCH.load(Ordering::Acquire);
     let token = lane_token(tg, slot, handles.generation, request_key, sequence)?;
     let cached = state()
         .lock()
@@ -441,7 +483,7 @@ pub async fn query(
         return Ok(page);
     }
     let work = async {
-        let bot = resolve_bot(tg, &handles, &name).await?;
+        let bot = resolve_bot(tg, &handles, &name, cache_epoch).await?;
         let peer = chats::resolve_peer(&handles, peer_id).await?;
         current(tg, &handles)?;
         token.check()?;
@@ -486,6 +528,7 @@ pub async fn query(
         cache_page(
             tg,
             &handles,
+            cache_epoch,
             Page {
                 slot: slot.to_owned(),
                 generation: handles.generation,
@@ -626,7 +669,8 @@ pub async fn start_pm(
     }
     let handles = actions::handles_for_action(tg, Some(slot)).await?;
     current(tg, &handles)?;
-    let bot = resolve_bot(tg, &handles, &username(bot_username)?).await?;
+    let cache_epoch = INLINE_CACHE_EPOCH.load(Ordering::Acquire);
+    let bot = resolve_bot(tg, &handles, &username(bot_username)?, cache_epoch).await?;
     let peer = chats::resolve_peer(&handles, bot.id).await?;
     current(tg, &handles)?;
     let request = tl::functions::messages::StartBot {
@@ -975,8 +1019,12 @@ mod tests {
         assert!(lane_token(&tg, "inline-test-a", 1, "composer", 1).is_err());
     }
 
+    // Serializes tests that mutate global inline cache state and INLINE_CACHE_EPOCH.
+    static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn inline_slot_cleanup_is_scoped_and_blocks_late_cache_writes() {
+        let _guard = TEST_CACHE_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("alpha-inline-cleanup-{}", std::process::id()));
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
         let slot_a_name = format!("inline-cleanup-a-{}", std::process::id());
@@ -1004,8 +1052,11 @@ mod tests {
             expires: Instant::now() + Duration::from_secs(60),
             usable: Instant::now() + RESULT_TTL,
         };
-        cache_page(&tg, &slot_a, page(&slot_a)).unwrap();
-        cache_page(&tg, &slot_b, page(&slot_b)).unwrap();
+        let cache_epoch = INLINE_CACHE_EPOCH.load(Ordering::Acquire);
+        let stale_epoch = cache_epoch.wrapping_add(1);
+        cache_page(&tg, &slot_a, stale_epoch, page(&slot_a)).unwrap();
+        cache_page(&tg, &slot_a, cache_epoch, page(&slot_a)).unwrap();
+        cache_page(&tg, &slot_b, cache_epoch, page(&slot_b)).unwrap();
         let bot = || Bot {
             input: tl::types::InputUser {
                 user_id: 7,
@@ -1015,8 +1066,25 @@ mod tests {
             id: 7,
             expires: Instant::now() + RESULT_TTL,
         };
-        cache_bot(&tg, &slot_a, "gif", bot()).unwrap();
-        cache_bot(&tg, &slot_b, "gif", bot()).unwrap();
+        cache_bot(&tg, &slot_a, "stale", stale_epoch, bot()).unwrap();
+        cache_bot(&tg, &slot_a, "gif", cache_epoch, bot()).unwrap();
+        cache_bot(&tg, &slot_b, "gif", cache_epoch, bot()).unwrap();
+        {
+            let state = state().lock().unwrap();
+            assert_eq!(
+                state
+                    .pages
+                    .iter()
+                    .filter(|cached| cached.slot == slot_a_name)
+                    .count(),
+                1
+            );
+            assert!(!state.bots.contains_key(&(
+                slot_a_name.clone(),
+                slot_a.generation,
+                "stale".to_owned(),
+            )));
+        }
         tg.bump_lifecycle(&slot_a_name);
 
         assert!(token_a.is_cancelled());
@@ -1031,17 +1099,116 @@ mod tests {
             assert!(state.bots.keys().any(|(slot, _, _)| slot == &slot_b_name));
         }
         assert_eq!(
-            cache_page(&tg, &slot_a, page(&slot_a)).unwrap_err().code,
+            cache_page(
+                &tg,
+                &slot_a,
+                INLINE_CACHE_EPOCH.load(Ordering::Acquire),
+                page(&slot_a),
+            )
+            .unwrap_err()
+            .code,
             "ACCOUNT_GONE"
         );
         assert_eq!(
-            cache_bot(&tg, &slot_a, "gif", bot()).unwrap_err().code,
+            cache_bot(
+                &tg,
+                &slot_a,
+                "gif",
+                INLINE_CACHE_EPOCH.load(Ordering::Acquire),
+                bot(),
+            )
+            .unwrap_err()
+            .code,
             "ACCOUNT_GONE"
         );
         assert!(lane_token(&tg, &slot_a_name, slot_a.generation, "composer", 2).is_err());
         let state = state().lock().unwrap();
         assert!(state.pages.iter().all(|cached| cached.slot != slot_a_name));
         assert!(state.bots.keys().all(|(slot, _, _)| slot != &slot_a_name));
+    }
+
+    #[tokio::test]
+    async fn inline_clear_cache_preserves_active_lanes_and_rejects_stale_writes() {
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("alpha-inline-clear-cache-{}", std::process::id()));
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let slot_name = format!("inline-clear-cache-{}", std::process::id());
+        let handles = tg.test_seed_connected_slot(&slot_name, 11).await;
+        let active_token = lane_token(&tg, &slot_name, handles.generation, "composer", 5).unwrap();
+        let expired_token = Arc::new(CancelToken::new());
+        {
+            let mut state = state().lock().unwrap();
+            state.lanes.insert(
+                (slot_name.clone(), handles.generation, "expired".to_owned()),
+                Lane {
+                    sequence: 1,
+                    token: expired_token.clone(),
+                    touched: Instant::now() - RESULT_TTL - Duration::from_secs(1),
+                },
+            );
+        }
+        let make_page = || Page {
+            slot: handles.slot.clone(),
+            generation: handles.generation,
+            peer_id: 7,
+            username: "gif".into(),
+            query: "dogs".into(),
+            offset: "".into(),
+            page: InlineBotPage {
+                query_id: handles.slot.clone(),
+                next_offset: None,
+                gallery: false,
+                switch_pm: None,
+                switch_webview: None,
+                results: Vec::new(),
+            },
+            raw: Vec::new(),
+            expires: Instant::now() + Duration::from_secs(60),
+            usable: Instant::now() + RESULT_TTL,
+        };
+        let make_bot = || Bot {
+            input: tl::types::InputUser {
+                user_id: 7,
+                access_hash: 9,
+            }
+            .into(),
+            id: 7,
+            expires: Instant::now() + RESULT_TTL,
+        };
+        let pre_trim_epoch = INLINE_CACHE_EPOCH.load(Ordering::Acquire);
+        cache_bot(&tg, &handles, "gif", pre_trim_epoch, make_bot()).unwrap();
+        cache_page(&tg, &handles, pre_trim_epoch, make_page()).unwrap();
+
+        clear_cache();
+
+        assert_ne!(INLINE_CACHE_EPOCH.load(Ordering::Acquire), pre_trim_epoch);
+        assert!(!active_token.is_cancelled());
+        assert!(!expired_token.is_cancelled());
+        {
+            let state = state().lock().unwrap();
+            assert!(state.bots.is_empty());
+            assert!(state.pages.is_empty());
+            assert!(state.lanes.contains_key(&(
+                slot_name.clone(),
+                handles.generation,
+                "composer".to_owned(),
+            )));
+            assert!(!state.lanes.contains_key(&(
+                slot_name.clone(),
+                handles.generation,
+                "expired".to_owned(),
+            )));
+        }
+        // Sequence watermark survives clear_cache().
+        assert!(lane_token(&tg, &slot_name, handles.generation, "composer", 4).is_err());
+        assert!(lane_token(&tg, &slot_name, handles.generation, "composer", 5).is_err());
+        // Pre-trim epoch writes return Ok(()) without repopulating caches.
+        cache_bot(&tg, &handles, "gif", pre_trim_epoch, make_bot()).unwrap();
+        cache_page(&tg, &handles, pre_trim_epoch, make_page()).unwrap();
+        let state = state().lock().unwrap();
+        assert!(state.bots.is_empty());
+        assert!(state.pages.is_empty());
     }
     #[test]
     fn inline_query_id_remains_exact_json_string() {

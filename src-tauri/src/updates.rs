@@ -2694,6 +2694,7 @@ fn apply(
             let topic_id = crate::forum::message_topic_id(&message.raw);
             let silent = match &message.raw {
                 tl::enums::Message::Message(raw) if raw.silent => Some(true),
+                tl::enums::Message::Service(raw) if raw.silent => Some(true),
                 _ => None,
             };
             events.push(UiEvent::Message {
@@ -2792,23 +2793,54 @@ fn raw_event(
             None
         }
         U::NotifySettings(update) => {
-            if let tl::enums::NotifyPeer::Peer(np) = update.peer {
-                let peer_id = chats::dialog_id(PeerId::from(np.peer));
-                let mute_until = chats::mute_until_ts(&update.notify_settings);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                ops.push(CacheOp::SetMuteUntil {
-                    peer_id,
-                    mute_until,
-                });
-                Some(UiEvent::DialogMuted {
-                    peer_id,
-                    muted: mute_until > now,
-                })
-            } else {
-                None
+            match update.peer {
+                tl::enums::NotifyPeer::Peer(np) => {
+                    let peer_id = chats::dialog_id(PeerId::from(np.peer));
+                    let tl::enums::PeerNotifySettings::Settings(ref s) = update.notify_settings;
+                    if s.silent.is_none() && s.mute_until.is_none() {
+                        ops.push(CacheOp::InheritNotifyMute { peer_id });
+                        None
+                    } else {
+                        let mute_until = chats::mute_until_ts(&update.notify_settings);
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        ops.push(CacheOp::SetMuteUntil {
+                            peer_id,
+                            mute_until,
+                        });
+                        Some(UiEvent::DialogMuted {
+                            peer_id,
+                            muted: mute_until > now,
+                        })
+                    }
+                }
+                tl::enums::NotifyPeer::NotifyUsers => {
+                    let mute_until = chats::mute_until_ts(&update.notify_settings);
+                    ops.push(CacheOp::SetDefaultNotifyMute {
+                        scope: "users",
+                        mute_until,
+                    });
+                    None
+                }
+                tl::enums::NotifyPeer::NotifyChats => {
+                    let mute_until = chats::mute_until_ts(&update.notify_settings);
+                    ops.push(CacheOp::SetDefaultNotifyMute {
+                        scope: "chats",
+                        mute_until,
+                    });
+                    None
+                }
+                tl::enums::NotifyPeer::NotifyBroadcasts => {
+                    let mute_until = chats::mute_until_ts(&update.notify_settings);
+                    ops.push(CacheOp::SetDefaultNotifyMute {
+                        scope: "broadcasts",
+                        mute_until,
+                    });
+                    None
+                }
+                _ => None,
             }
         }
         U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => {
@@ -3233,6 +3265,13 @@ enum CacheOp {
     },
     SetMuteUntil {
         peer_id: i64,
+        mute_until: i64,
+    },
+    InheritNotifyMute {
+        peer_id: i64,
+    },
+    SetDefaultNotifyMute {
+        scope: &'static str,
         mute_until: i64,
     },
     ObservePeer {
@@ -3660,17 +3699,27 @@ fn message_has_media(row: &MessageRow) -> bool {
 /// Use the Telegram-visible media fields to decide whether a cached file is
 /// still valid; a refreshed stripped thumbnail alone does not invalidate it.
 fn same_media_identity(previous: &MessageRow, next: &MessageRow) -> bool {
-    message_has_media(previous)
-        && message_has_media(next)
-        && previous.kind == next.kind
-        && previous.file_name == next.file_name
-        && previous.file_size == next.file_size
-        && previous.image_w == next.image_w
-        && previous.image_h == next.image_h
-        && previous.playable == next.playable
-        && previous.grouped_id == next.grouped_id
-        && previous.duration == next.duration
-        && previous.ephemeral == next.ephemeral
+    if !message_has_media(previous)
+        || !message_has_media(next)
+        || previous.kind != next.kind
+        || previous.ephemeral != next.ephemeral
+    {
+        return false;
+    }
+    match (&previous.media_identity, &next.media_identity) {
+        (Some(previous), Some(next)) => previous == next,
+        (None, None) => {
+            previous.file_name == next.file_name
+                && previous.file_size == next.file_size
+                && previous.image_w == next.image_w
+                && previous.image_h == next.image_h
+                && previous.playable == next.playable
+                && previous.grouped_id == next.grouped_id
+                && previous.duration == next.duration
+        }
+        // If only one side has a stable ID, reusing the old file is unsafe.
+        _ => false,
+    }
 }
 
 fn is_deleted_media_path(path: Option<&str>) -> bool {
@@ -3823,6 +3872,17 @@ fn replay_cache_op(
             cache::set_dialog_mute_until(conn, peer_id, mute_until)?;
             // A choice arriving from another Telegram client wins too.
             auto_mute::cancel(conn, peer_id)
+        }
+        CacheOp::InheritNotifyMute { peer_id } => {
+            let defaults = cache::default_notify_mutes(conn);
+            let mute_until = cache::dialog_kind(conn, peer_id)
+                .map(|kind| defaults.for_kind(&kind))
+                .unwrap_or(0);
+            cache::set_dialog_mute_until(conn, peer_id, mute_until)?;
+            Ok(())
+        }
+        CacheOp::SetDefaultNotifyMute { scope, mute_until } => {
+            cache::set_default_notify_mute(conn, scope, mute_until)
         }
         CacheOp::Archive { peer_id } => cache::mark_dialog_removed(conn, peer_id),
         CacheOp::ServerPin {
@@ -4381,6 +4441,7 @@ mod tests {
             deleted: false,
             deleted_at: None,
             media_path: None,
+            media_identity: None,
             ephemeral: false,
             stripped: None,
             fwd_name: String::new(),
@@ -4479,6 +4540,7 @@ mod tests {
         let mut conn = db.lock().unwrap();
         let old = MessageRow {
             kind: "photo".into(),
+            media_identity: Some("photo:701".into()),
             file_name: "photo.jpg".into(),
             file_size: 120,
             image_w: 640,
@@ -4509,12 +4571,51 @@ mod tests {
     }
 
     #[test]
+    fn replacement_media_with_matching_metadata_invalidates_cached_file() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let old = MessageRow {
+            kind: "photo".into(),
+            media_identity: Some("photo:701".into()),
+            file_name: "photo.jpg".into(),
+            file_size: 120,
+            image_w: 640,
+            image_h: 480,
+            media_path: Some("cache/messages/7_1.jpg".into()),
+            stripped: Some("old-thumbnail".into()),
+            edited: true,
+            edit_date: Some(1),
+            ..row(1, "caption before")
+        };
+        cache::save_messages(&mut conn, std::slice::from_ref(&old)).unwrap();
+
+        let replacement = MessageRow {
+            text: "caption before".into(),
+            media_identity: Some("photo:702".into()),
+            media_path: None,
+            stripped: Some("new-thumbnail".into()),
+            edit_date: Some(2),
+            ..old
+        };
+        let mut ctx = ReplayContext::default();
+        replay_with_ctx(&conn, CacheOp::Edit(Box::new(replacement)), &mut ctx).unwrap();
+
+        let saved = cache::get_message_checked(&conn, 7, 1).unwrap().unwrap();
+        assert_eq!(saved.media_identity.as_deref(), Some("photo:702"));
+        assert_eq!(saved.media_path, None);
+        assert_eq!(saved.stripped.as_deref(), Some("new-thumbnail"));
+        assert_eq!(ctx.media_edits, [(7, 1)]);
+        assert_eq!(cache::load_revisions(&conn, 7, 1).unwrap().len(), 1);
+    }
+
+    #[test]
     fn media_edit_keeps_retained_deleted_media_pointer() {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         let retained_path = "deleted_media/111/messages/7_1.jpg";
         let old = MessageRow {
             kind: "photo".into(),
+            media_identity: Some("photo:801".into()),
             file_name: "photo.jpg".into(),
             file_size: 120,
             image_w: 640,
@@ -4529,6 +4630,7 @@ mod tests {
 
         let replacement = MessageRow {
             kind: "document".into(),
+            media_identity: Some("document:802".into()),
             file_name: "replacement.pdf".into(),
             file_size: 240,
             media_path: None,
@@ -4542,6 +4644,75 @@ mod tests {
 
         let saved = cache::get_message_checked(&conn, 7, 1).unwrap().unwrap();
         assert_eq!(saved.kind, "document");
+        assert_eq!(saved.media_path.as_deref(), Some(retained_path));
+        assert_eq!(saved.stripped.as_deref(), Some("retained-thumbnail"));
+        assert!(ctx.media_edits.is_empty());
+    }
+
+    #[test]
+    fn live_edit_on_deleted_row_preserves_media_path_and_stripped() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let retained_path = "deleted_media/111/messages/7_2.jpg";
+        let deleted_row = MessageRow {
+            kind: "photo".into(),
+            media_identity: None,
+            file_name: "photo.jpg".into(),
+            file_size: 120,
+            image_w: 640,
+            image_h: 480,
+            deleted: true,
+            deleted_at: Some(10),
+            media_path: Some(retained_path.into()),
+            stripped: Some("retained-thumbnail".into()),
+            edited: true,
+            edit_date: Some(1),
+            ..row(2, "deleted caption")
+        };
+        cache::save_messages(&mut conn, std::slice::from_ref(&deleted_row)).unwrap();
+
+        // First edit: NULL -> Some("photo:901") backfills identity without
+        // clearing media_path or overwriting stripped.
+        let backfill_edit = MessageRow {
+            text: "edited after delete 1".into(),
+            media_identity: Some("photo:901".into()),
+            deleted: false,
+            deleted_at: None,
+            media_path: None,
+            stripped: Some("new-thumbnail-1".into()),
+            edited: true,
+            edit_date: Some(2),
+            ..deleted_row.clone()
+        };
+        let mut ctx = ReplayContext::default();
+        replay_with_ctx(&conn, CacheOp::Edit(Box::new(backfill_edit)), &mut ctx).unwrap();
+
+        let saved = cache::get_message_checked(&conn, 7, 2).unwrap().unwrap();
+        assert!(saved.deleted);
+        assert_eq!(saved.media_identity.as_deref(), Some("photo:901"));
+        assert_eq!(saved.media_path.as_deref(), Some(retained_path));
+        assert_eq!(saved.stripped.as_deref(), Some("retained-thumbnail"));
+        assert!(ctx.media_edits.is_empty());
+
+        // Second edit: different non-null media_identity keeps existing
+        // identity, media_path, and stripped intact on the deleted row.
+        let replacement_edit = MessageRow {
+            text: "edited after delete 2".into(),
+            media_identity: Some("photo:902".into()),
+            deleted: false,
+            deleted_at: None,
+            media_path: None,
+            stripped: Some("new-thumbnail-2".into()),
+            edited: true,
+            edit_date: Some(3),
+            ..deleted_row
+        };
+        let mut ctx = ReplayContext::default();
+        replay_with_ctx(&conn, CacheOp::Edit(Box::new(replacement_edit)), &mut ctx).unwrap();
+
+        let saved = cache::get_message_checked(&conn, 7, 2).unwrap().unwrap();
+        assert!(saved.deleted);
+        assert_eq!(saved.media_identity.as_deref(), Some("photo:901"));
         assert_eq!(saved.media_path.as_deref(), Some(retained_path));
         assert_eq!(saved.stripped.as_deref(), Some("retained-thumbnail"));
         assert!(ctx.media_edits.is_empty());
@@ -7483,5 +7654,35 @@ mod tests {
         assert_eq!(trailing.len(), 1, "only tok-a should flush after window");
         assert_eq!(trailing[0][0]["event"]["token"], "tok-a");
         assert_eq!(trailing[0][0]["event"]["bytes"], 300);
+    }
+
+    #[test]
+    fn silent_and_muted_pin_service_messages_suppress_notifications() {
+        let now = 1015_i64;
+        let make_pin_event = |silent: Option<bool>, muted: Option<bool>| {
+            let mut msg = row(77, "Закреплено сообщение");
+            msg.kind = "service".into();
+            let peer = PeerSummary {
+                kind: "group".into(),
+                title: "Test Group".into(),
+                photo_id: None,
+            };
+            UiEvent::Message {
+                message: Box::new(msg),
+                peer: Box::new(peer),
+                topic_id: None,
+                hidden_by_block_list: None,
+                silent,
+                archived: Some(false),
+                muted,
+            }
+        };
+
+        // Silent pin service message -> suppressed.
+        assert!(fresh_message_notifications(&[make_pin_event(Some(true), Some(false))], now).is_empty());
+        // Non-silent pin in a muted group/channel -> suppressed.
+        assert!(fresh_message_notifications(&[make_pin_event(Some(false), Some(true))], now).is_empty());
+        // Non-silent pin in an unmuted group -> allowed.
+        assert_eq!(fresh_message_notifications(&[make_pin_event(None, Some(false))], now).len(), 1);
     }
 }

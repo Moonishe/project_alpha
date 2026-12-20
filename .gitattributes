@@ -1,0 +1,2 @@
+# ts-rs emits trailing spaces inside generated TypeScript bindings during `cargo test --lib`.
+src-tauri/bindings/*.ts -whitespace

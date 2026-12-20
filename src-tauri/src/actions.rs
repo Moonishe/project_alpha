@@ -4,11 +4,16 @@
 use grammers_client::message::{InputReactions, Message};
 use grammers_client::tl;
 use grammers_session::types::{PeerKind, PeerRef};
+use std::sync::{Mutex as StdMutex, OnceLock};
 
 use crate::chats::{self, resolve_peer, with_db_async};
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::error::UiError;
 use crate::store::chats::{self as cache, MessageRow};
+use crate::search_pagination::{
+    fill_page, CursorRegistry, PageBuffer, SearchOwner, SearchScan, SearchSource,
+    CURSOR_CAPACITY, CURSOR_TTL, PAGE_SCAN_BUDGET, PAGE_TIME_BUDGET,
+};
 use crate::tg::{ReactionStateCache, Telegram};
 
 /// Telegram's fixed ID of the Archive folder.
@@ -243,6 +248,7 @@ pub(crate) fn accepted_pending_row(
         deleted: false,
         deleted_at: None,
         media_path: None,
+        media_identity: None,
         ephemeral: false,
         stripped: None,
         fwd_name: String::new(),
@@ -4443,6 +4449,8 @@ pub struct AlbumItem {
     /// "seconds,width,height" for a video, empty otherwise.
     #[serde(default)]
     pub video: String,
+    #[serde(default)]
+    pub spoiler: bool,
 }
 
 /// Remove the complete album and its metadata atomically. From this point
@@ -4654,7 +4662,7 @@ async fn send_uploaded_album(
         tg.ensure_send_current(handles)?;
         let name = uploaded_name(&file);
         let media = if item.as_photo {
-            raw_uploaded_photo(file, false)
+            raw_uploaded_photo(file, item.spoiler)
         } else {
             let attributes = parse_video(&item.video)
                 .map(|(seconds, w, h)| {
@@ -4668,7 +4676,7 @@ async fn send_uploaded_album(
                     .into()]
                 })
                 .unwrap_or_default();
-            raw_uploaded_document(file, mime_for_name(&name), attributes, false)
+            raw_uploaded_document(file, mime_for_name(&name), attributes, item.spoiler)
         };
         // Match grammers' album preparation: uploaded media is first turned
         // into a server-side reference, then SendMultiMedia carries that
@@ -5180,39 +5188,179 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
         .collect())
 }
 
-/// Messages in one chat containing `query`, newest first.
-pub async fn search_chat(
-    tg: &Telegram,
-    slot: Option<&str>,
-    peer_id: i64,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<MessageRow>, UiError> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let handles = handles_for_action(tg, slot).await?;
-    let peer = resolve_peer(&handles, peer_id).await?;
-    let mut iter = handles
-        .client
-        .search_messages(peer)
-        .query(query)
-        .limit(limit.clamp(1, 100));
-    let mut rows = Vec::new();
-    while let Some(message) = iter.next().await? {
-        rows.push(chats::message_row(&message, peer_id));
-    }
-    Ok(rows)
+/// A page of chat-search results. `next_cursor` is opaque to the frontend and
+/// is bound to the account lifecycle, peer and query that created it.
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SearchChatPage {
+    pub messages: Vec<MessageRow>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
-/// A message found by the global search, with the chat it is in.
+/// A page of global-search results. The cursor keeps the Telegram iterator
+/// alive, including its offset rate and offset peer, which cannot be expressed
+/// by grammers' public global-search builder methods.
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SearchGlobalPage {
+    pub messages: Vec<FoundMessage>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// A message found by global search, paired with its chat.
 #[derive(serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct FoundMessage {
     pub message: MessageRow,
     pub peer: chats::PeerSummary,
+}
+
+enum SearchCursorIter {
+    Chat(grammers_client::client::SearchIter),
+    Global(grammers_client::client::GlobalSearchIter),
+}
+
+enum SearchCursorRow {
+    Chat(MessageRow),
+    Global(FoundMessage),
+}
+
+struct SearchCursorState {
+    peer_id: Option<i64>,
+    iter: SearchCursorIter,
+    buffer: PageBuffer<SearchCursorRow>,
+}
+
+type SearchCursor = tokio::sync::Mutex<SearchCursorState>;
+
+static SEARCH_CURSORS: OnceLock<StdMutex<CursorRegistry<SearchCursor>>> = OnceLock::new();
+
+fn search_cursors() -> &'static StdMutex<CursorRegistry<SearchCursor>> {
+    SEARCH_CURSORS.get_or_init(|| StdMutex::new(CursorRegistry::new(CURSOR_CAPACITY, CURSOR_TTL)))
+}
+
+fn search_owner(slot: &str, generation: u64, peer_id: Option<i64>, query: &str, filter: &str) -> SearchOwner {
+    SearchOwner { slot: slot.to_owned(), generation, peer_id, query: query.to_owned(), filter: filter.to_owned() }
+}
+
+fn new_search_cursor(owner: SearchOwner, state: SearchCursorState) -> Result<(String, std::sync::Arc<SearchCursor>), UiError> {
+    let now = std::time::Instant::now();
+    let mut registry = search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.insert(owner, tokio::sync::Mutex::new(state), now)
+        .ok_or_else(|| UiError::new("SEARCH_CURSOR_LIMIT", "too many active search cursors; close an earlier search and try again"))
+}
+
+fn lookup_search_cursor(token: &str, owner: &SearchOwner) -> Option<std::sync::Arc<SearchCursor>> {
+    search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).lookup(token, owner, std::time::Instant::now())
+}
+
+fn search_cursor_is_registered(token: &str, cursor: &std::sync::Arc<SearchCursor>) -> bool {
+    search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(token, cursor)
+}
+
+fn finish_search_cursor(token: &str, cursor: &std::sync::Arc<SearchCursor>, more: bool) -> Result<Option<String>, UiError> {
+    let mut registry = search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if more {
+        registry.rotate(token, cursor, std::time::Instant::now()).map(Some).ok_or_else(invalid_search_cursor)
+    } else {
+        registry.remove(token, cursor);
+        Ok(None)
+    }
+}
+
+fn forget_search_cursor(token: &str, slot: &str, generation: u64) {
+    search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).cancel(token, slot, generation);
+}
+
+fn forget_old_search_cursors(slot: &str, generation: u64) {
+    search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).forget_old_generations(slot, generation);
+}
+
+pub(crate) fn forget_search_cursors_for_slot(slot: &str) {
+    search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).forget_slot(slot);
+}
+
+fn invalid_search_cursor() -> UiError {
+    UiError::new("SEARCH_CURSOR_INVALID", "search cursor is stale or invalid")
+}
+
+fn stale_search_account() -> UiError {
+    UiError::new("ACCOUNT_GONE", "the account changed while searching")
+}
+
+struct ChatSearchSource<'a> { iter: &'a mut grammers_client::client::SearchIter, peer_id: i64 }
+
+impl SearchSource for ChatSearchSource<'_> {
+    type Row = SearchCursorRow;
+    type Error = UiError;
+    async fn next(&mut self) -> Result<Option<SearchScan<Self::Row>>, Self::Error> {
+        let Some(message) = self.iter.next().await.map_err(UiError::from)? else { return Ok(None); };
+        let id = message.id();
+        Ok(Some(SearchScan::Match((self.peer_id, id), SearchCursorRow::Chat(chats::message_row(&message, self.peer_id)))))
+    }
+}
+
+struct GlobalSearchSource<'a> { iter: &'a mut grammers_client::client::GlobalSearchIter, peer_kind_filter: Option<&'a str> }
+
+impl SearchSource for GlobalSearchSource<'_> {
+    type Row = SearchCursorRow;
+    type Error = UiError;
+    async fn next(&mut self) -> Result<Option<SearchScan<Self::Row>>, Self::Error> {
+        let Some(message) = self.iter.next().await.map_err(UiError::from)? else { return Ok(None); };
+        let peer_id = chats::dialog_id(message.peer_id());
+        let peer = chats::peer_summary(message.peer());
+        if let Some(expected) = self.peer_kind_filter {
+            let matches_kind = peer.kind == expected || (expected == "user" && peer.kind == "saved");
+            if !matches_kind { return Ok(Some(SearchScan::Filtered)); }
+        }
+        let id = message.id();
+        Ok(Some(SearchScan::Match((peer_id, id), SearchCursorRow::Global(FoundMessage { message: chats::message_row(&message, peer_id), peer }))))
+    }
+}
+
+/// Paged chat search. Telegram state and uncommitted rows stay attached to an owner-bound cursor until a page is returned successfully.
+pub async fn search_chat_page(tg: &Telegram, slot: Option<&str>, peer_id: i64, query: &str, limit: usize, cursor: Option<&str>) -> Result<SearchChatPage, UiError> {
+    let query = query.trim().to_owned();
+    if query.is_empty() { return Ok(SearchChatPage { messages: Vec::new(), next_cursor: None, has_more: false }); }
+    let page_limit = limit.clamp(1, 100);
+    let handles = handles_for_action(tg, slot).await?;
+    forget_old_search_cursors(&handles.slot, handles.generation);
+    let owner = search_owner(&handles.slot, handles.generation, Some(peer_id), &query, "");
+    let (cursor_arc, token) = if let Some(cursor_token) = cursor {
+        (lookup_search_cursor(cursor_token, &owner).ok_or_else(invalid_search_cursor)?, cursor_token.to_owned())
+    } else {
+        let peer = resolve_peer(&handles, peer_id).await?;
+        if !tg.slot_is_current(&handles.slot, handles.generation) { return Err(stale_search_account()); }
+        let state = SearchCursorState { peer_id: Some(peer_id), iter: SearchCursorIter::Chat(handles.client.search_messages(peer).query(&query)), buffer: PageBuffer::default() };
+        let (token, cursor_arc) = new_search_cursor(owner, state)?;
+        (cursor_arc, token)
+    };
+    fetch_search_chat_page(tg, handles, cursor_arc, token, page_limit).await
+}
+
+async fn fetch_search_chat_page(tg: &Telegram, handles: crate::tg::Handles, cursor: std::sync::Arc<SearchCursor>, token: String, page_limit: usize) -> Result<SearchChatPage, UiError> {
+    if !tg.slot_is_current(&handles.slot, handles.generation) { forget_search_cursor(&token, &handles.slot, handles.generation); return Err(stale_search_account()); }
+    let mut state = cursor.lock().await;
+    if !tg.slot_is_current(&handles.slot, handles.generation) { forget_search_cursor(&token, &handles.slot, handles.generation); return Err(stale_search_account()); }
+    if !search_cursor_is_registered(&token, &cursor) { return Err(invalid_search_cursor()); }
+    let peer_id = state.peer_id.ok_or_else(invalid_search_cursor)?;
+    let SearchCursorState { iter: cursor_iter, buffer, .. } = &mut *state;
+    let SearchCursorIter::Chat(iter) = cursor_iter else { return Err(invalid_search_cursor()); };
+    let mut source = ChatSearchSource { iter, peer_id };
+    let fill = fill_page(&mut source, buffer, page_limit, PAGE_SCAN_BUDGET, PAGE_TIME_BUDGET, || {
+        if tg.slot_is_current(&handles.slot, handles.generation) { Ok(()) } else { Err(stale_search_account()) }
+    }).await;
+    if !tg.slot_is_current(&handles.slot, handles.generation) { forget_search_cursor(&token, &handles.slot, handles.generation); return Err(stale_search_account()); }
+    fill?;
+    let (rows, more) = state.buffer.commit(page_limit);
+    let messages = rows.into_iter().map(|row| match row { SearchCursorRow::Chat(message) => Ok(message), _ => Err(invalid_search_cursor()) }).collect::<Result<Vec<_>, _>>()?;
+    let next_cursor = finish_search_cursor(&token, &cursor, more)?;
+    Ok(SearchChatPage { messages, next_cursor, has_more: more })
 }
 
 fn classify_search_global_filter(
@@ -5226,9 +5374,7 @@ fn classify_search_global_filter(
         "links" => (tl::enums::MessagesFilter::InputMessagesFilterUrl, None, true),
         "voice" => (tl::enums::MessagesFilter::InputMessagesFilterRoundVoice, None, true),
         "music" => (tl::enums::MessagesFilter::InputMessagesFilterMusic, None, true),
-        // shortcut: grammers-client 0.12 `GlobalSearchIter` does not expose `broadcasts_only` /
-        // `groups_only` / `users_only` flags and `Message::from_raw` is crate-private; upgrade
-        // to raw server-side flags when upgrading grammers-client past 0.12.
+        // grammers-client 0.12 exposes peer scopes only through local filtering.
         "channels" => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, Some("channel"), false),
         "groups" => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, Some("group"), false),
         "users" => (tl::enums::MessagesFilter::InputMessagesFilterEmpty, Some("user"), false),
@@ -5236,52 +5382,42 @@ fn classify_search_global_filter(
     }
 }
 
-/// Messages in all chats containing `query`, newest first, with optional scope/media filter.
-pub async fn search_global(
-    tg: &Telegram,
-    slot: Option<&str>,
-    query: &str,
-    limit: usize,
-    filter: Option<&str>,
-) -> Result<Vec<FoundMessage>, UiError> {
-    let query = query.trim();
-    let (tl_filter, peer_kind_filter, allow_empty_query) = classify_search_global_filter(filter);
-    if !allow_empty_query && query.chars().count() < 2 {
-        return Ok(Vec::new());
-    }
-    let clamped_limit = limit.clamp(1, 100);
-    let fetch_limit = if peer_kind_filter.is_some() {
-        clamped_limit.saturating_mul(4).min(100)
-    } else {
-        clamped_limit
-    };
+pub async fn search_global_page(tg: &Telegram, slot: Option<&str>, query: &str, limit: usize, filter: Option<&str>, cursor: Option<&str>) -> Result<SearchGlobalPage, UiError> {
+    let query = query.trim().to_owned();
+    let filter_key = filter.unwrap_or("all").trim().to_ascii_lowercase();
+    let (tl_filter, peer_kind_filter, allow_empty_query) = classify_search_global_filter(Some(&filter_key));
+    if !allow_empty_query && query.chars().count() < 2 { return Ok(SearchGlobalPage { messages: Vec::new(), next_cursor: None, has_more: false }); }
+    let page_limit = limit.clamp(1, 100);
     let handles = handles_for_action(tg, slot).await?;
-    let mut iter = handles
-        .client
-        .search_all_messages()
-        .query(query)
-        .filter(tl_filter)
-        .limit(fetch_limit);
-    let mut found = Vec::new();
-    while let Some(message) = iter.next().await? {
-        let peer_id = chats::dialog_id(message.peer_id());
-        let peer = chats::peer_summary(message.peer());
-        if let Some(expected) = peer_kind_filter {
-            let matches_kind = peer.kind == expected
-                || (expected == "user" && peer.kind == "saved");
-            if !matches_kind {
-                continue;
-            }
-        }
-        found.push(FoundMessage {
-            message: chats::message_row(&message, peer_id),
-            peer,
-        });
-        if found.len() >= clamped_limit {
-            break;
-        }
-    }
-    Ok(found)
+    forget_old_search_cursors(&handles.slot, handles.generation);
+    let owner = search_owner(&handles.slot, handles.generation, None, &query, &filter_key);
+    let (cursor_arc, token) = if let Some(cursor_token) = cursor {
+        (lookup_search_cursor(cursor_token, &owner).ok_or_else(invalid_search_cursor)?, cursor_token.to_owned())
+    } else {
+        let state = SearchCursorState { peer_id: None, iter: SearchCursorIter::Global(handles.client.search_all_messages().query(&query).filter(tl_filter)), buffer: PageBuffer::default() };
+        let (token, cursor_arc) = new_search_cursor(owner, state)?;
+        (cursor_arc, token)
+    };
+    fetch_search_global_page(tg, handles, cursor_arc, token, page_limit, peer_kind_filter).await
+}
+
+async fn fetch_search_global_page(tg: &Telegram, handles: crate::tg::Handles, cursor: std::sync::Arc<SearchCursor>, token: String, page_limit: usize, peer_kind_filter: Option<&str>) -> Result<SearchGlobalPage, UiError> {
+    if !tg.slot_is_current(&handles.slot, handles.generation) { forget_search_cursor(&token, &handles.slot, handles.generation); return Err(stale_search_account()); }
+    let mut state = cursor.lock().await;
+    if !tg.slot_is_current(&handles.slot, handles.generation) { forget_search_cursor(&token, &handles.slot, handles.generation); return Err(stale_search_account()); }
+    if !search_cursor_is_registered(&token, &cursor) { return Err(invalid_search_cursor()); }
+    let SearchCursorState { iter: cursor_iter, buffer, .. } = &mut *state;
+    let SearchCursorIter::Global(iter) = cursor_iter else { return Err(invalid_search_cursor()); };
+    let mut source = GlobalSearchSource { iter, peer_kind_filter };
+    let fill = fill_page(&mut source, buffer, page_limit, PAGE_SCAN_BUDGET, PAGE_TIME_BUDGET, || {
+        if tg.slot_is_current(&handles.slot, handles.generation) { Ok(()) } else { Err(stale_search_account()) }
+    }).await;
+    if !tg.slot_is_current(&handles.slot, handles.generation) { forget_search_cursor(&token, &handles.slot, handles.generation); return Err(stale_search_account()); }
+    fill?;
+    let (rows, more) = state.buffer.commit(page_limit);
+    let messages = rows.into_iter().map(|row| match row { SearchCursorRow::Global(message) => Ok(message), _ => Err(invalid_search_cursor()) }).collect::<Result<Vec<_>, _>>()?;
+    let next_cursor = finish_search_cursor(&token, &cursor, more)?;
+    Ok(SearchGlobalPage { messages, next_cursor, has_more: more })
 }
 
 /// A pin operation must never replace the filter with an old UI snapshot.
@@ -5401,7 +5537,7 @@ async fn resolve_folder_peers(
     Ok(out)
 }
 
-async fn editable_folder(
+pub(crate) async fn editable_folder(
     handles: &crate::tg::Handles,
     id: i32,
 ) -> Result<tl::types::DialogFilter, UiError> {
@@ -5409,19 +5545,7 @@ async fn editable_folder(
         .client
         .invoke(&tl::functions::messages::GetDialogFilters {})
         .await?;
-    current
-        .filters
-        .into_iter()
-        .find_map(|filter| match filter {
-            tl::enums::DialogFilter::Filter(f) if f.id == id => Some(f),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            UiError::new(
-                "INVALID_FOLDER",
-                "Папка не найдена или недоступна для изменения",
-            )
-        })
+    crate::folder_membership::editable_filter(current.filters, id)
 }
 
 /// Change exactly one membership in the latest Telegram filter. A repeated
@@ -5527,10 +5651,15 @@ async fn folder_from_edit(
 pub async fn save_folder(
     tg: &Telegram,
     slot: Option<&str>,
-    self_id: i64,
+    _self_id: i64,
     input: SaveFolderInput,
 ) -> Result<Vec<chats::Folder>, UiError> {
     let handles = handles_for_action(tg, slot).await?;
+    let _folder_write = crate::folder_membership::lock_slot_write(&handles.slot).await?;
+    let self_id = handles.self_id;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     let slot = Some(handles.slot.as_str());
     let filter = match input {
         SaveFolderInput::Edit(input) => folder_from_edit(tg, &handles, self_id, input).await?,
@@ -5556,6 +5685,7 @@ pub async fn save_folder(
             filter
         }
     };
+    let updated_folder_id = filter.id;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
@@ -5567,6 +5697,15 @@ pub async fn save_folder(
         })
         .await?;
 
+    crate::folder_membership::note_folder_write(
+        &handles.slot,
+        handles.generation,
+        updated_folder_id,
+    );
+
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     chats::folders(tg, slot, self_id).await
 }
 
@@ -5574,10 +5713,15 @@ pub async fn save_folder(
 pub async fn delete_folder(
     tg: &Telegram,
     slot: Option<&str>,
-    self_id: i64,
+    _self_id: i64,
     folder_id: i32,
 ) -> Result<Vec<chats::Folder>, UiError> {
     let handles = handles_for_action(tg, slot).await?;
+    let _folder_write = crate::folder_membership::lock_slot_write(&handles.slot).await?;
+    let self_id = handles.self_id;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     let resolved_slot = Some(handles.slot.as_str());
     handles
         .client
@@ -5586,6 +5730,10 @@ pub async fn delete_folder(
             filter: None,
         })
         .await?;
+    crate::folder_membership::note_folder_write(&handles.slot, handles.generation, folder_id);
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     chats::folders(tg, resolved_slot, self_id).await
 }
 
@@ -5593,16 +5741,29 @@ pub async fn delete_folder(
 pub async fn reorder_folders(
     tg: &Telegram,
     slot: Option<&str>,
-    self_id: i64,
+    _self_id: i64,
     order: Vec<i32>,
 ) -> Result<Vec<chats::Folder>, UiError> {
     let handles = handles_for_action(tg, slot).await?;
+    let _folder_write = crate::folder_membership::lock_slot_write(&handles.slot).await?;
+    let self_id = handles.self_id;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     let resolved_slot = Some(handles.slot.as_str());
     let full_order = build_dialog_filters_order(&order);
     handles
         .client
         .invoke(&tl::functions::messages::UpdateDialogFiltersOrder { order: full_order })
         .await?;
+    crate::folder_membership::note_folder_order_write(
+        &handles.slot,
+        handles.generation,
+        &order,
+    );
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
     chats::folders(tg, resolved_slot, self_id).await
 }
 
@@ -5816,6 +5977,7 @@ mod tests {
             token: token.to_owned(),
             as_photo: true,
             video: String::new(),
+            spoiler: false,
         }
     }
 
@@ -7369,5 +7531,52 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(guard_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn search_page_types_serialize_as_camel_case_objects() {
+        let chat_page = super::SearchChatPage {
+            messages: Vec::new(),
+            next_cursor: Some("s1".to_owned()),
+            has_more: true,
+        };
+        let chat_json = serde_json::to_value(&chat_page).expect("SearchChatPage must serialize");
+        assert!(chat_json.is_object(), "SearchChatPage must be a JSON object, not an array");
+        assert_eq!(chat_json["messages"], serde_json::json!([]));
+        assert_eq!(chat_json["nextCursor"], serde_json::json!("s1"));
+        assert_eq!(chat_json["hasMore"], serde_json::json!(true));
+
+        let global_page = super::SearchGlobalPage {
+            messages: Vec::new(),
+            next_cursor: None,
+            has_more: false,
+        };
+        let global_json = serde_json::to_value(&global_page).expect("SearchGlobalPage must serialize");
+        assert!(global_json.is_object(), "SearchGlobalPage must be a JSON object, not an array");
+        assert_eq!(global_json["messages"], serde_json::json!([]));
+        assert_eq!(global_json["nextCursor"], serde_json::Value::Null);
+        assert_eq!(global_json["hasMore"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn album_item_spoiler_flags_map_individually_after_reorder() {
+        let json = serde_json::json!([
+            { "token": "t0", "asPhoto": true, "video": "", "spoiler": true },
+            { "token": "t1", "asPhoto": true, "video": "", "spoiler": false },
+            { "token": "t2", "asPhoto": false, "video": "5,640,360", "spoiler": true }
+        ]);
+        let mut items: Vec<super::AlbumItem> = serde_json::from_value(json).unwrap();
+        assert_eq!(items.iter().map(|i| i.spoiler).collect::<Vec<_>>(), vec![true, false, true]);
+
+        // Move item 0 to index 2 and verify spoilers stay bound to each item's token.
+        let moved = items.remove(0);
+        items.push(moved);
+        let mapped: Vec<(&str, bool)> = items.iter().map(|i| (i.token.as_str(), i.spoiler)).collect();
+        assert_eq!(mapped, vec![("t1", false), ("t2", true), ("t0", true)]);
+
+        // Legacy payload without `spoiler` defaults to false.
+        let legacy: super::AlbumItem =
+            serde_json::from_value(serde_json::json!({ "token": "old", "asPhoto": true })).unwrap();
+        assert!(!legacy.spoiler);
     }
 }

@@ -9,7 +9,7 @@
 //!   inline Quick Reply (`notify_popup_focus_reply(true)`), automatically
 //!   restoring `WS_EX_NOACTIVATE` on blur or close.
 //! - Keeps zero idle RAM by hiding immediately when the queue empties and
-//!   destroying the WebView2 window after 45 seconds of inactivity.
+//!   destroying the WebView2 window after 15 seconds of inactivity.
 //! - Continues working while `"main"` is closed to the system tray; only torn
 //!   down in `windows_notify::shutdown()`.
 

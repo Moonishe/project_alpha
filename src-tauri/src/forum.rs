@@ -675,6 +675,7 @@ pub async fn mark_topic_read(
                 read_max_id: max_id,
             })
             .await?;
+        crate::actions::schedule_send_offline(tg, &handles);
     }
     Ok(())
 }

@@ -1629,16 +1629,34 @@ pub(crate) async fn llm_text_request(
     {
         let port = parsed.port_or_known_default()
             .ok_or_else(|| UiError::new("INVALID_LLM_URL", "неизвестный порт LLM"))?;
-        let checked: Vec<std::net::SocketAddr> = tokio::time::timeout(
-            TRANSLATE_TIMEOUT,
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| UiError::new("INVALID_LLM_URL", "тайм-аут DNS для LLM"))?
-        .map_err(|_| UiError::new("INVALID_LLM_URL", "не удалось разрешить имя хоста LLM"))?
-        .collect();
         let is_custom_localhost = settings.llm_provider.trim().eq_ignore_ascii_case("custom")
             && host.eq_ignore_ascii_case("localhost");
+        let checked: Vec<std::net::SocketAddr> = if !is_custom_localhost && settings.doh_provider != 0 {
+            let ips = tokio::time::timeout(
+                TRANSLATE_TIMEOUT,
+                crate::net::doh::resolve_host(
+                    host,
+                    settings.doh_provider,
+                    &settings.custom_doh_url,
+                    settings.ip_strategy,
+                ),
+            )
+            .await
+            .map_err(|_| UiError::new("INVALID_LLM_URL", "тайм-аут DNS для LLM"))?
+            .map_err(|_| UiError::new("INVALID_LLM_URL", "не удалось разрешить имя хоста LLM"))?;
+            ips.into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, port))
+                .collect()
+        } else {
+            tokio::time::timeout(
+                TRANSLATE_TIMEOUT,
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| UiError::new("INVALID_LLM_URL", "тайм-аут DNS для LLM"))?
+            .map_err(|_| UiError::new("INVALID_LLM_URL", "не удалось разрешить имя хоста LLM"))?
+            .collect()
+        };
         let dns_ok = if is_custom_localhost {
             // Custom `localhost` must resolve strictly to loopback addresses.
             !checked.is_empty() && checked.iter().all(|addr| addr.ip().is_loopback())

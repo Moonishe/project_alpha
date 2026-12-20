@@ -230,6 +230,44 @@ pub(crate) fn media_spoiler(media: Option<&tl::enums::MessageMedia>) -> bool {
     }
 }
 
+/// Stable server-side identity for attachments whose local cache should survive
+/// caption and thumbnail refreshes. Access hashes and file references are
+/// deliberately excluded because Telegram can rotate them without replacing media.
+pub(crate) fn stable_media_identity(media: Option<&tl::enums::MessageMedia>) -> Option<String> {
+    fn photo_id(photo: &tl::enums::Photo) -> Option<i64> {
+        match photo {
+            tl::enums::Photo::Photo(photo) => Some(photo.id),
+            tl::enums::Photo::Empty(_) => None,
+        }
+    }
+
+    fn document_id(document: &tl::enums::Document) -> Option<i64> {
+        match document {
+            tl::enums::Document::Document(document) => Some(document.id),
+            tl::enums::Document::Empty(_) => None,
+        }
+    }
+
+    match media? {
+        tl::enums::MessageMedia::Photo(photo) => {
+            let photo_id = photo.photo.as_ref().and_then(photo_id);
+            let video_id = photo.video.as_ref().and_then(document_id);
+            match (photo_id, video_id) {
+                (Some(photo), Some(video)) => Some(format!("photo:{photo};video:{video}")),
+                (Some(photo), None) => Some(format!("photo:{photo}")),
+                (None, Some(video)) => Some(format!("photo-video:{video}")),
+                (None, None) => None,
+            }
+        }
+        tl::enums::MessageMedia::Document(document) => document
+            .document
+            .as_ref()
+            .and_then(document_id)
+            .map(|id| format!("document:{id}")),
+        _ => None,
+    }
+}
+
 fn format_invoice_amount(amount: i64, currency: &str) -> String {
     let upper = currency.trim().to_ascii_uppercase();
     let sign = if amount < 0 { "-" } else { "" };
@@ -299,11 +337,11 @@ pub(crate) fn describe_raw_media(media: &tl::enums::MessageMedia) -> MediaInfo {
                 .iter()
                 .map(|tl::enums::TodoCompletion::Completion(c)| c.id)
                 .collect();
-            let mut lines = Vec::with_capacity(1 + list.list.len().min(6));
+            let mut lines = Vec::with_capacity(usize::from(!title.text.is_empty()) + list.list.len());
             if !title.text.is_empty() {
                 lines.push(title.text.clone());
             }
-            for tl::enums::TodoItem::Item(item) in list.list.iter().take(6) {
+            for tl::enums::TodoItem::Item(item) in &list.list {
                 let tl::enums::TextWithEntities::Entities(item_title) = &item.title;
                 let mark = if completed_ids.contains(&item.id) { "☑" } else { "☐" };
                 lines.push(format!("{mark} {}", item_title.text));
@@ -1235,15 +1273,91 @@ mod tests {
         let mut media = tl::types::MessageMediaPhoto {
             spoiler: true, live_photo: false, photo: Some(photo), ttl_seconds: None, video: None,
         };
-        assert!(media_spoiler(Some(&media.clone().into())));
+        let photo_media: tl::enums::MessageMedia = media.clone().into();
+        assert!(media_spoiler(Some(&photo_media)));
+        assert_eq!(stable_media_identity(Some(&photo_media)).as_deref(), Some("photo:10"));
         media.spoiler = false;
         assert!(!media_spoiler(Some(&media.into())));
         assert!(!media_spoiler(None));
         let document = tl::types::MessageMediaDocument {
             nopremium: false, spoiler: true, video: true, round: false, voice: false,
-            document: None, alt_documents: None, ttl_seconds: None, video_cover: None, video_timestamp: None,
+            document: Some(tl::types::DocumentEmpty { id: 41 }.into()), alt_documents: None,
+            ttl_seconds: None, video_cover: None, video_timestamp: None,
         };
-        assert!(media_spoiler(Some(&document.into())));
+        let document_media: tl::enums::MessageMedia = document.into();
+        assert!(media_spoiler(Some(&document_media)));
+        assert_eq!(stable_media_identity(Some(&document_media)), None);
+    }
+
+    #[test]
+    fn stable_media_identity_ignores_empty_variants() {
+        let empty_photo: tl::enums::MessageMedia = tl::types::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(tl::types::PhotoEmpty { id: 0 }.into()),
+            ttl_seconds: None,
+            video: Some(tl::types::DocumentEmpty { id: 0 }.into()),
+        }
+        .into();
+        assert_eq!(stable_media_identity(Some(&empty_photo)), None);
+
+        let empty_doc: tl::enums::MessageMedia = tl::types::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(tl::types::DocumentEmpty { id: 0 }.into()),
+            alt_documents: None,
+            ttl_seconds: None,
+            video_cover: None,
+            video_timestamp: None,
+        }
+        .into();
+        assert_eq!(stable_media_identity(Some(&empty_doc)), None);
+
+        let real_photo: tl::enums::MessageMedia = tl::types::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(
+                tl::types::Photo {
+                    has_stickers: false,
+                    id: 77,
+                    access_hash: 1,
+                    file_reference: vec![],
+                    date: 1,
+                    sizes: vec![],
+                    video_sizes: None,
+                    dc_id: 2,
+                }
+                .into(),
+            ),
+            ttl_seconds: None,
+            video: Some(raw_document("video/mp4", "live.mp4").into()),
+        }
+        .into();
+        assert_eq!(
+            stable_media_identity(Some(&real_photo)).as_deref(),
+            Some("photo:77;video:10")
+        );
+
+        let real_doc: tl::enums::MessageMedia = tl::types::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(raw_document("application/pdf", "doc.pdf").into()),
+            alt_documents: None,
+            ttl_seconds: None,
+            video_cover: None,
+            video_timestamp: None,
+        }
+        .into();
+        assert_eq!(
+            stable_media_identity(Some(&real_doc)).as_deref(),
+            Some("document:10")
+        );
     }
 
     #[test]
@@ -2000,5 +2114,61 @@ mod tests {
 
         let unsupported = describe_raw_media(&tl::enums::MessageMedia::Unsupported);
         assert_eq!(unsupported.kind, "unsupported");
+    }
+
+    #[test]
+    fn todo_preserves_all_items_beyond_six_with_completion_marks() {
+        for (count, list_title) in [(7, "Sprint"), (12, ""), (30, "Release checklist")] {
+            let items: Vec<tl::enums::TodoItem> = (1..=count)
+                .map(|id| {
+                    tl::enums::TodoItem::Item(tl::types::TodoItem {
+                        id,
+                        title: tl::types::TextWithEntities {
+                            text: format!("Task {id}"),
+                            entities: vec![],
+                        }
+                        .into(),
+                    })
+                })
+                .collect();
+            let completions: Vec<tl::enums::TodoCompletion> = (1..=count)
+                .filter(|id| id % 2 == 0)
+                .map(|id| {
+                    tl::enums::TodoCompletion::Completion(tl::types::TodoCompletion {
+                        id,
+                        completed_by: tl::types::PeerUser { user_id: 1 }.into(),
+                        date: 1_700_000_000,
+                    })
+                })
+                .collect();
+            let info = describe_raw_media(&tl::enums::MessageMedia::ToDo(
+                tl::types::MessageMediaToDo {
+                    todo: tl::types::TodoList {
+                        others_can_append: false,
+                        others_can_complete: true,
+                        title: tl::types::TextWithEntities {
+                            text: list_title.into(),
+                            entities: vec![],
+                        }
+                        .into(),
+                        list: items,
+                    }
+                    .into(),
+                    completions: Some(completions),
+                },
+            ));
+            assert_eq!(info.kind, "todo");
+            let lines: Vec<&str> = info.file_name.lines().collect();
+            let expected_len = usize::from(!list_title.is_empty()) + count as usize;
+            assert_eq!(lines.len(), expected_len, "todo must keep all {count} items");
+            let offset = usize::from(!list_title.is_empty());
+            if !list_title.is_empty() {
+                assert_eq!(lines[0], list_title);
+            }
+            for id in 1..=count {
+                let mark = if id % 2 == 0 { "☑" } else { "☐" };
+                assert_eq!(lines[offset + (id - 1) as usize], format!("{mark} Task {id}"));
+            }
+        }
     }
 }

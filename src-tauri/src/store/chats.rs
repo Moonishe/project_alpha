@@ -141,6 +141,10 @@ pub struct MessageRow {
     /// Path the media file was preserved to before the message was deleted.
     #[serde(default)]
     pub media_path: Option<String>,
+    /// Stable Telegram attachment identity, only used by the local media cache.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub media_identity: Option<String>,
     /// Self-destructing (TTL / view-once) media. Default so older IPC payloads
     /// without the field still deserialize.
     #[serde(default)]
@@ -398,6 +402,7 @@ pub const SCHEMA: &str = "
         topic_id INTEGER,
         edit_date INTEGER,
         local_rev INTEGER NOT NULL DEFAULT 0,
+        media_identity TEXT,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS message_tombstones (
         peer_id INTEGER NOT NULL,
@@ -638,6 +643,76 @@ pub fn set_dialog_archived(
     )?
     .execute(params![peer_id, archived])?;
     Ok(())
+}
+
+/// Account-wide default mute expiration timestamps from Telegram's NotifyUsers/NotifyChats/NotifyBroadcasts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefaultNotifyMutes {
+    pub users: i64,
+    pub chats: i64,
+    pub broadcasts: i64,
+}
+
+impl DefaultNotifyMutes {
+    pub fn for_kind(&self, kind: &str) -> i64 {
+        match kind {
+            "user" | "bot" | "saved" => self.users,
+            "group" => self.chats,
+            "channel" => self.broadcasts,
+            _ => 0,
+        }
+    }
+}
+
+/// Persists an account-wide default notification mute timestamp lazily (no schema migration required).
+pub fn set_default_notify_mute(
+    conn: &Connection,
+    scope: &str,
+    mute_until: i64,
+) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS default_notify_mutes (
+            scope TEXT PRIMARY KEY,
+            mute_until INTEGER NOT NULL
+        );",
+    )?;
+    conn.prepare_cached(
+        "INSERT INTO default_notify_mutes (scope, mute_until) VALUES (?1, ?2)
+         ON CONFLICT(scope) DO UPDATE SET mute_until = excluded.mute_until",
+    )?
+    .execute(params![scope, mute_until.max(0)])?;
+    Ok(())
+}
+
+/// Reads cached account-wide default mute timestamps; returns zeros if the table does not exist yet.
+pub fn default_notify_mutes(conn: &Connection) -> DefaultNotifyMutes {
+    let mut out = DefaultNotifyMutes::default();
+    let Ok(mut stmt) = conn.prepare_cached("SELECT scope, mute_until FROM default_notify_mutes")
+    else {
+        return out;
+    };
+    let Ok(rows) =
+        stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+    else {
+        return out;
+    };
+    for row in rows.flatten() {
+        match row.0.as_str() {
+            "users" => out.users = row.1.max(0),
+            "chats" => out.chats = row.1.max(0),
+            "broadcasts" => out.broadcasts = row.1.max(0),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Looks up a dialog's kind (`"user"`, `"group"`, `"channel"`, ...).
+pub fn dialog_kind(conn: &Connection, peer_id: i64) -> Option<String> {
+    conn.prepare_cached("SELECT kind FROM dialogs WHERE peer_id = ?1")
+        .ok()?
+        .query_row(params![peer_id], |row| row.get::<_, String>(0))
+        .ok()
 }
 
 /// Updates a dialog's notification mute expiration timestamp (UpdateNotifySettings, #022/#081).
@@ -1589,7 +1664,7 @@ pub fn overlay_local_pins(conn: &Connection, rows: &mut [DialogRow]) -> rusqlite
     Ok(())
 }
 
-// Keep the 37 column positions used by map_message_row identical for every
+// Keep the 40 column positions used by map_message_row identical for every
 // cached query. concat! builds each SQL string at compile time.
 macro_rules! message_columns {
     () => {
@@ -1598,7 +1673,7 @@ macro_rules! message_columns {
          m.reply_to_id, m.entities, m.web, m.duration, m.ephemeral, m.deleted, m.deleted_at,
          m.media_path, m.stripped, m.fwd_name, m.fwd_date, m.poll_json, m.comments, m.replies_count,
          m.invert_media, m.forwards, m.reply_markup_json, m.rich_content_json, m.export_protected,
-            m.topic_id, m.edit_date, m.service_json, m.media_spoiler"
+         m.topic_id, m.edit_date, m.service_json, m.media_spoiler, m.media_identity"
     };
 }
 
@@ -3246,9 +3321,9 @@ fn save_messages_impl(
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
                 reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped,
                 fwd_name, fwd_date, poll_json, poll_id, comments, replies_count, invert_media, forwards,
-                reply_markup_json, rich_content_json, export_protected, topic_id, edit_date, local_rev, service_json, media_spoiler)
+                reply_markup_json, rich_content_json, export_protected, topic_id, edit_date, local_rev, service_json, media_spoiler, media_identity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -3279,29 +3354,38 @@ fn save_messages_impl(
                 ephemeral = excluded.ephemeral,
                 deleted = messages.deleted,
                 deleted_at = messages.deleted_at,
-                  media_path = CASE WHEN
-                      messages.kind IS NOT excluded.kind
-                     OR messages.image_w IS NOT excluded.image_w
-                     OR messages.image_h IS NOT excluded.image_h
-                     OR messages.file_name IS NOT excluded.file_name
-                     OR messages.file_size IS NOT excluded.file_size
-                     OR messages.playable IS NOT excluded.playable
-                     OR messages.grouped_id IS NOT excluded.grouped_id
-                     OR messages.duration IS NOT excluded.duration
-                     OR messages.ephemeral IS NOT excluded.ephemeral
-                     THEN NULL ELSE messages.media_path END,
-                  stripped = CASE WHEN
-                      messages.kind IS NOT excluded.kind
-                     OR messages.image_w IS NOT excluded.image_w
-                     OR messages.image_h IS NOT excluded.image_h
-                     OR messages.file_name IS NOT excluded.file_name
-                     OR messages.file_size IS NOT excluded.file_size
-                     OR messages.playable IS NOT excluded.playable
-                     OR messages.grouped_id IS NOT excluded.grouped_id
-                     OR messages.duration IS NOT excluded.duration
-                     OR messages.ephemeral IS NOT excluded.ephemeral
-                     THEN excluded.stripped
-                     ELSE COALESCE(excluded.stripped, messages.stripped) END,
+                media_identity = CASE
+                    WHEN messages.deleted = 1 THEN COALESCE(messages.media_identity, excluded.media_identity)
+                    ELSE excluded.media_identity
+                END,
+                media_path = CASE WHEN messages.deleted = 0 AND (
+                    (messages.media_identity IS NOT NULL AND excluded.media_identity IS NOT NULL AND messages.media_identity IS NOT excluded.media_identity)
+                    OR messages.kind IS NOT excluded.kind
+                    OR messages.image_w IS NOT excluded.image_w
+                    OR messages.image_h IS NOT excluded.image_h
+                    OR messages.file_name IS NOT excluded.file_name
+                    OR messages.file_size IS NOT excluded.file_size
+                    OR messages.playable IS NOT excluded.playable
+                    OR messages.grouped_id IS NOT excluded.grouped_id
+                    OR messages.duration IS NOT excluded.duration
+                    OR messages.ephemeral IS NOT excluded.ephemeral
+                ) THEN NULL ELSE messages.media_path END,
+                stripped = CASE
+                    WHEN messages.deleted = 1 THEN messages.stripped
+                    WHEN (
+                        (messages.media_identity IS NOT NULL AND excluded.media_identity IS NOT NULL AND messages.media_identity IS NOT excluded.media_identity)
+                        OR messages.kind IS NOT excluded.kind
+                        OR messages.image_w IS NOT excluded.image_w
+                        OR messages.image_h IS NOT excluded.image_h
+                        OR messages.file_name IS NOT excluded.file_name
+                        OR messages.file_size IS NOT excluded.file_size
+                        OR messages.playable IS NOT excluded.playable
+                        OR messages.grouped_id IS NOT excluded.grouped_id
+                        OR messages.duration IS NOT excluded.duration
+                        OR messages.ephemeral IS NOT excluded.ephemeral
+                    ) THEN excluded.stripped
+                    ELSE COALESCE(excluded.stripped, messages.stripped)
+                END,
                 fwd_name = COALESCE(NULLIF(excluded.fwd_name, ''), messages.fwd_name),
                 fwd_date = CASE WHEN excluded.fwd_date = 0 THEN messages.fwd_date ELSE excluded.fwd_date END,
                 poll_json = COALESCE(excluded.poll_json, messages.poll_json),
@@ -3351,7 +3435,8 @@ fn save_messages_impl(
                 OR messages.export_protected IS NOT COALESCE(excluded.export_protected, messages.export_protected)
                 OR messages.topic_id IS NOT COALESCE(excluded.topic_id, messages.topic_id)
                 OR messages.service_json IS NOT COALESCE(excluded.service_json, messages.service_json)
-                OR messages.media_spoiler IS NOT excluded.media_spoiler",
+                OR messages.media_spoiler IS NOT excluded.media_spoiler
+                OR messages.media_identity IS NOT excluded.media_identity",
         )?;
     // A trimmed source leaves no baseline against which a refetched edit can
     // be compared. Only reuse translations when the old source still matches.
@@ -3437,19 +3522,22 @@ fn save_messages_impl(
         // rejected version must not archive the current version as a past one.
         if source == MessageSource::Edit
             && guard.is_some()
-            && let Some((text, entities, date)) = revision_snapshot(conn, row.peer_id, row.id)?
-            && (text != row.text
-                || entities != row.entities
-                || media_revision_snapshot(conn, row.peer_id, row.id)?
-                    != MediaRevision::from_message(row))
+            && let Some(existing) = get_message_checked(conn, row.peer_id, row.id)?
+            && (existing.text != row.text
+                || existing.entities != row.entities
+                || MediaRevision::from_message(&existing) != MediaRevision::from_message(row)
+                || matches!(
+                    (&existing.media_identity, &row.media_identity),
+                    (Some(prev), Some(next)) if prev != next
+                ))
         {
             save_revision(
                 conn,
                 row.peer_id,
                 row.id,
-                &text,
-                &to_json(&entities),
-                date,
+                &existing.text,
+                &to_json(&existing.entities),
+                existing.date,
                 unix_now(),
             )?;
         }
@@ -3514,6 +3602,7 @@ fn save_messages_impl(
                 .as_ref()
                 .map(|service| serde_json::to_string(service).unwrap_or_default()),
             row.media_spoiler,
+            row.media_identity,
         ])?;
         if marker.is_some() {
             // The row now carries the choice. Consume the wildcard too, so
@@ -4929,6 +5018,7 @@ fn map_message_row_at(row: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<M
         edit_date: row.get(off + 36)?,
         service: decode_optional_json(row, off + 37)?,
         media_spoiler: row.get(off + 38)?,
+        media_identity: row.get(off + 39)?,
     })
 }
 
@@ -6065,6 +6155,7 @@ mod tests {
             deleted: false,
             deleted_at: None,
             media_path: None,
+            media_identity: None,
             ephemeral: false,
             stripped: None,
             fwd_name: String::new(),
@@ -6081,6 +6172,84 @@ mod tests {
             export_protected: None,
             topic_id: None,
         }
+    }
+
+    #[test]
+    fn v50_media_identity_backfill_keeps_media_path_until_identity_changes() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let pre_v50 = MessageRow {
+            kind: "photo".into(),
+            media_identity: None,
+            file_name: "old.jpg".into(),
+            file_size: 120,
+            image_w: 640,
+            image_h: 480,
+            media_path: Some("media/old.jpg".into()),
+            stripped: Some("old-thumb".into()),
+            edited: true,
+            edit_date: Some(100),
+            ..message(42)
+        };
+        save_messages_inner(&conn, std::slice::from_ref(&pre_v50)).unwrap();
+
+        // (a) Backfilling None -> Some("photo:42") with identical metadata via
+        // snapshot, live, and edit paths must preserve media_path and not record
+        // a bogus edited_message revision.
+        let with_identity = MessageRow {
+            media_identity: Some("photo:42".into()),
+            media_path: None,
+            stripped: None,
+            ..pre_v50.clone()
+        };
+        save_messages_inner(&conn, std::slice::from_ref(&with_identity)).unwrap();
+        let after_snapshot = get_message_checked(&conn, 7, 42).unwrap().unwrap();
+        assert_eq!(after_snapshot.media_identity.as_deref(), Some("photo:42"));
+        assert_eq!(after_snapshot.media_path.as_deref(), Some("media/old.jpg"));
+        assert_eq!(after_snapshot.stripped.as_deref(), Some("old-thumb"));
+        assert!(load_revisions(&conn, 7, 42).unwrap().is_empty());
+
+        // Reset media_identity to NULL to verify live and edit backfill paths too.
+        conn.execute(
+            "UPDATE messages SET media_identity = NULL WHERE peer_id = 7 AND id = 42",
+            [],
+        )
+        .unwrap();
+        save_messages_live_inner(&conn, std::slice::from_ref(&with_identity)).unwrap();
+        let after_live = get_message_checked(&conn, 7, 42).unwrap().unwrap();
+        assert_eq!(after_live.media_identity.as_deref(), Some("photo:42"));
+        assert_eq!(after_live.media_path.as_deref(), Some("media/old.jpg"));
+        assert_eq!(after_live.stripped.as_deref(), Some("old-thumb"));
+        assert!(load_revisions(&conn, 7, 42).unwrap().is_empty());
+
+        conn.execute(
+            "UPDATE messages SET media_identity = NULL WHERE peer_id = 7 AND id = 42",
+            [],
+        )
+        .unwrap();
+        save_live_edit_inner(&conn, &with_identity).unwrap();
+        let after_edit = get_message_checked(&conn, 7, 42).unwrap().unwrap();
+        assert_eq!(after_edit.media_identity.as_deref(), Some("photo:42"));
+        assert_eq!(after_edit.media_path.as_deref(), Some("media/old.jpg"));
+        assert_eq!(after_edit.stripped.as_deref(), Some("old-thumb"));
+        assert!(load_revisions(&conn, 7, 42).unwrap().is_empty());
+
+        // (b) Once media_identity is populated, a live edit changing it to a
+        // different non-null ID with identical metadata clears media_path and
+        // archives a revision.
+        let replaced = MessageRow {
+            media_identity: Some("photo:99".into()),
+            media_path: None,
+            stripped: Some("new-thumb".into()),
+            edit_date: Some(200),
+            ..with_identity
+        };
+        save_live_edit_inner(&conn, &replaced).unwrap();
+        let after_replace = get_message_checked(&conn, 7, 42).unwrap().unwrap();
+        assert_eq!(after_replace.media_identity.as_deref(), Some("photo:99"));
+        assert_eq!(after_replace.media_path, None);
+        assert_eq!(after_replace.stripped.as_deref(), Some("new-thumb"));
+        assert_eq!(load_revisions(&conn, 7, 42).unwrap().len(), 1);
     }
 
     #[test]

@@ -71,6 +71,8 @@ pub(crate) struct Attachment {
     size: u64,
     as_photo: bool,
     video: String,
+    #[serde(default)]
+    spoiler: bool,
 }
 
 #[derive(Deserialize)]
@@ -1341,6 +1343,7 @@ async fn deliver(
                         token: file.token.clone(),
                         as_photo: file.as_photo,
                         video: file.video.clone(),
+                        spoiler: file.spoiler,
                     },
                     name: file.name.clone(),
                     path: outbox_file(folder, random_id),
@@ -2231,6 +2234,7 @@ mod tests {
                 size: 2,
                 as_photo: false,
                 video: String::new(),
+                spoiler: false,
             }],
         };
         for payload in [text("hi"), rich] {
@@ -2519,7 +2523,7 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let files = ["a", "b"].map(|token| Attachment {
             token: token.into(), name: format!("{token}.jpg"), size: 4,
-            as_photo: true, video: String::new(),
+            as_photo: true, video: String::new(), spoiler: false,
         });
         let payload = Payload::Files { caption: String::new(), files: files.into() };
         let id = enqueue(&db, 10, None, None, &[11, 12], &payload, 100).unwrap();
@@ -2609,6 +2613,7 @@ mod tests {
                     size: *size,
                     as_photo: true,
                     video: String::new(),
+                    spoiler: false,
                 })
                 .collect(),
         }
@@ -3225,11 +3230,62 @@ mod tests {
     }
 
     #[test]
+    fn outbox_album_attachments_preserve_per_item_spoilers_and_default_legacy_rows() {
+        let original = vec![
+            Attachment {
+                token: "first".into(),
+                name: "1.jpg".into(),
+                size: 10,
+                as_photo: true,
+                video: String::new(),
+                spoiler: true,
+            },
+            Attachment {
+                token: "second".into(),
+                name: "2.jpg".into(),
+                size: 20,
+                as_photo: true,
+                video: String::new(),
+                spoiler: false,
+            },
+            Attachment {
+                token: "third".into(),
+                name: "3.jpg".into(),
+                size: 30,
+                as_photo: true,
+                video: String::new(),
+                spoiler: true,
+            },
+        ];
+        let json = serde_json::to_string(&original).unwrap();
+        let restored: Vec<Attachment> = serde_json::from_str(&json).unwrap();
+        let items: Vec<actions::AlbumItem> = restored
+            .iter()
+            .map(|file| actions::AlbumItem {
+                token: file.token.clone(),
+                as_photo: file.as_photo,
+                video: file.video.clone(),
+                spoiler: file.spoiler,
+            })
+            .collect();
+        assert_eq!(
+            items.iter().map(|item| item.spoiler).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+
+        let legacy: Attachment = serde_json::from_str(
+            r#"{"token":"legacy","name":"old.jpg","size":4,"asPhoto":true,"video":""}"#,
+        )
+        .unwrap();
+        assert!(!legacy.spoiler);
+    }
+
+    #[test]
     fn malformed_random_id_sets_are_isolated_before_delivery() {
         let db = crate::store::open(":memory:").unwrap();
         let file = |token: &str| Attachment {
             token: token.to_owned(), name: "x".into(), size: 1,
-            as_photo: false, video: String::new(),
+            as_photo: false, video: String::new(), spoiler: false,
         };
         let album = Payload::Files { caption: String::new(), files: vec![file("a"), file("b")] };
         let voice = Payload::Voice { size: 2 };

@@ -50,6 +50,11 @@ impl OfflineWarmup {
         self.bytes = self.entries.iter().map(|entry| entry.bytes).sum();
     }
     pub fn clear(&mut self) {
+        // A trim must invalidate readers that are already in flight. They
+        // re-check this map before publishing, so clearing it prevents a
+        // completed read from repopulating the cache immediately after the
+        // idle sweep.
+        self.jobs.clear();
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.bytes = 0;
@@ -350,6 +355,7 @@ mod tests {
             deleted: false,
             deleted_at: None,
             media_path: None,
+            media_identity: None,
             ephemeral: false,
             stripped: None,
             fwd_name: String::new(),
@@ -442,9 +448,11 @@ mod tests {
         assert!(!cache.jobs.contains_key("111"));
         assert!(cache.get("111", 1, 1, &db, WARM_MESSAGES).is_none());
         assert!(cache.get("222", 1, 1, &db, WARM_MESSAGES).is_some());
+        cache.jobs.insert("222".into(), (1, Arc::new(())));
         cache.clear();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
+        assert!(cache.jobs.is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(root);
     }

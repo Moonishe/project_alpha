@@ -26,10 +26,16 @@ export interface CacheBreakdown {
 export type CacheCategory = "photos" | "videos" | "audio" | "stickers" | "documents" | "avatars";
 import { stopChatPlayback } from "./chatPlayback";
 import type {
+  AccountPrivacyPatch,
   AccountPrivacyProfile,
   ApproxActivity,
   BotCallbackAnswer,
   FeedPost,
+  FolderMembershipChange,
+  FolderMembershipInput,
+  FolderMembershipPreview,
+  FolderMembershipResult,
+  GlobalPrivacyPatch,
   GroupMemberRow,
   InlineButton,
   LinkedDiscussion,
@@ -59,10 +65,16 @@ import type { EphemeralEvent } from "./welcomeMessages";
 import type { RichMessage } from "./richMessage";
 
 export type {
+  AccountPrivacyPatch,
   AccountPrivacyProfile,
   ApproxActivity,
   BotCallbackAnswer,
   FeedPost,
+  FolderMembershipChange,
+  FolderMembershipInput,
+  FolderMembershipPreview,
+  FolderMembershipResult,
+  GlobalPrivacyPatch,
   GroupMemberRow,
   InlineButton,
   LocalMessagePin,
@@ -821,6 +833,73 @@ export function inFolder(dialog: Dialog, folder: Folder): boolean {
 
 /** A message found by the global search, with its chat. */
 export type FoundMessage = { message: Message; peer: PeerSummary };
+/** Account-bound opaque continuation; an empty filtered page may still continue. */
+export type SearchChatPage = { messages: Message[]; nextCursor: string | null; hasMore: boolean };
+export type SearchGlobalPage = { messages: FoundMessage[]; nextCursor: string | null; hasMore: boolean };
+export type SavedSourceItem = {
+  peerId: number;
+  title: string;
+  kind: string;
+  hiddenAuthor: boolean;
+  topMessageId: number;
+  lastDate: number;
+  lastText: string;
+  unreadCount: number;
+  pinned: boolean;
+  tags: string[];
+};
+export type SavedSourcesPage = {
+  items: SavedSourceItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  availableTags: string[];
+};
+export type ChatPermissionsSnapshot = {
+  canViewAdmins: boolean;
+  canViewAdminLog: boolean;
+  canSendPolls: boolean;
+  canPinMessages: boolean;
+  canDeleteMessages: boolean;
+  canBanUsers: boolean;
+  isCreator: boolean;
+  isAdmin: boolean;
+};
+export type AdminMember = {
+  userId: number;
+  name: string;
+  username: string | null;
+  rank: string | null;
+  isCreator: boolean;
+  canEdit: boolean;
+  rights: string[];
+};
+export type AdminMembersPage = {
+  items: AdminMember[];
+  nextOffset: number | null;
+  hasMore: boolean;
+  totalCount: number;
+};
+export type AdminLogEntry = {
+  id: number;
+  date: number;
+  actorId: number;
+  actorName: string;
+  actionKind: string;
+  summary: string;
+};
+export type AdminLogPage = {
+  entries: AdminLogEntry[];
+  nextMaxId: number | null;
+  hasMore: boolean;
+};
+export type ScheduledMessageItem = {
+  id: number;
+  peerId: number;
+  date: number;
+  text: string;
+  kind: string;
+  fileName: string | null;
+};
 
 /** A chat found by @username. */
 export type FoundChat = { id: number; kind: Dialog["kind"]; title: string; photoId: string | null };
@@ -2043,13 +2122,20 @@ export const api = {
   autostartEnabled: () => invoke<boolean>("plugin:autostart|is_enabled"),
   setAutostart: (on: boolean) => invoke<void>(on ? "plugin:autostart|enable" : "plugin:autostart|disable"),
   folders: (selfId: number, slot = currentAccountSlot) => invoke<Folder[]>("folders", { slot, selfId }),
+  prepareFolderMembership: (selfId: number, input: FolderMembershipInput, slot = currentAccountSlot) =>
+    invoke<FolderMembershipPreview>("prepare_folder_membership", { slot, selfId, input }),
+  applyFolderMembership: (token: string, confirmExclusions: boolean, slot = currentAccountSlot) =>
+    invoke<FolderMembershipResult>("apply_folder_membership", { slot, token, confirmExclusions }),
+  undoFolderMembership: (token: string, slot = currentAccountSlot) =>
+    invoke<FolderMembershipResult>("undo_folder_membership", { slot, token }),
   saveFolder: (selfId: number, input: SaveFolderInput, slot = currentAccountSlot) =>
     invoke<Folder[]>("save_folder", { slot, selfId, input }),
   deleteFolder: (selfId: number, folderId: number, slot = currentAccountSlot) =>
     invoke<Folder[]>("delete_folder", { slot, selfId, folderId }),
   reorderFolders: (selfId: number, order: number[], slot = currentAccountSlot) =>
     invoke<Folder[]>("reorder_folders", { slot, selfId, order }),
-  searchChat: (peerId: number, query: string, slot = currentAccountSlot) => invoke<Message[]>("search_chat", { slot, peerId, query }),
+  searchChat: (peerId: number, query: string, slot = currentAccountSlot, cursor: string | null = null) =>
+    invoke<SearchChatPage>("search_chat", { slot, peerId, query, cursor }),
   searchForum: (
     slot: string,
     peerId: number,
@@ -2059,10 +2145,11 @@ export const api = {
   ) => invoke<ForumSearchPage>("forum_search", { slot, peerId, topicId, query, beforeId }),
   forumTopicPins: (slot: string, peerId: number, topicId: number, beforeId: number | null, limit: number) =>
     invoke<ForumPinsPage>("forum_topic_pins", { slot, peerId, topicId, beforeId, limit }),
-  searchGlobal: (query: string, slot = currentAccountSlot, filter?: GlobalSearchFilter) =>
-    invoke<FoundMessage[]>("search_global", {
+  searchGlobal: (query: string, slot = currentAccountSlot, filter?: GlobalSearchFilter, cursor: string | null = null) =>
+    invoke<SearchGlobalPage>("search_global", {
       slot,
       query,
+      cursor,
       ...(filter && filter !== "all" ? { filter } : {}),
     }),
   searchPeople: (query: string, slot = currentAccountSlot) => invoke<FoundChat[]>("search_people", { slot, query }),
@@ -2270,17 +2357,37 @@ export const api = {
     }),
   sendAlbum: (
     peerId: number,
-    items: { token: string; asPhoto: boolean; video: string }[],
+    items: { token: string; asPhoto: boolean; video: string; spoiler?: boolean }[],
     caption: string,
     replyTo: number | null,
     slot: string,
     generation: number,
     topicId?: number,
   ) => invoke<Message[]>("send_album", { slot, generation, peerId, items, caption, replyTo, ...(topicId === undefined ? {} : { topicId }) }),
+  savedSourcesPage: (cursor: string | null, tag: string | null, slot = currentAccountSlot, limit = 30) =>
+    invoke<SavedSourcesPage>("saved_sources_page", { slot, cursor, tag, limit }),
+  chatPermissions: (peerId: number, slot = currentAccountSlot) =>
+    invoke<ChatPermissionsSnapshot>("chat_permissions", { slot, peerId }),
+  chatAdmins: (peerId: number, offset: number | null = null, limit = 50, slot = currentAccountSlot) =>
+    invoke<AdminMembersPage>("chat_admins", { slot, peerId, offset, limit }),
+  chatAdminLog: (peerId: number, query: string | null, maxId: number | null, slot = currentAccountSlot, limit = 50) =>
+    invoke<AdminLogPage>("chat_admin_log", { slot, peerId, query, maxId, limit }),
+  listScheduledMessages: (peerId: number, slot = currentAccountSlot) =>
+    invoke<ScheduledMessageItem[]>("list_scheduled_messages", { slot, peerId }),
+  sendScheduledNow: (peerId: number, ids: number[], slot = currentAccountSlot) =>
+    invoke<number[]>("send_scheduled_now", { slot, peerId, ids }),
+  deleteScheduledMessages: (peerId: number, ids: number[], slot = currentAccountSlot) =>
+    invoke<number[]>("delete_scheduled_messages", { slot, peerId, ids }),
+  rescheduleMessage: (peerId: number, id: number, scheduleDate: number, slot = currentAccountSlot) =>
+    invoke<ScheduledMessageItem>("reschedule_message", { slot, peerId, id, scheduleDate }),
   peerPresence: (peerId: number, slot = currentAccountSlot) => invoke<Presence | null>("peer_presence", { slot, peerId }),
   /** Resolves to the actual path in Downloads or Documents/project_alpha. */
   saveFile: (peerId: number, messageId: number, slot: string) =>
     invoke<string>("save_file", { slot, peerId, messageId }),
+  readLocalPdfBytes: (peerId: number, messageId: number, slot: string) =>
+    invoke<number[]>("read_local_pdf_bytes", { slot, peerId, messageId }),
+  openDownloadedFile: (path: string) =>
+    invoke<void>("open_downloaded_file", { path }),
   saveRichDocument: (peerId: number, messageId: number, documentId: string, slot: string) =>
     invoke<string>("save_rich_document", { slot, peerId, messageId, documentId }),
   loadRichMessage: (peerId: number, messageId: number, slot: string) =>
@@ -2357,6 +2464,10 @@ export const api = {
   toggleAccountGhost: (slot: string) => invoke<AppSettings>("toggle_account_ghost", { slot }),
   setAccountPrivacy: (slot: string, profile: AccountPrivacyProfile, field?: Exclude<keyof AccountPrivacyProfile, "spoilerChatIds">) =>
     invoke<AppSettings>("set_account_privacy", { slot, profile, field }),
+  patchGlobalPrivacy: (patch: GlobalPrivacyPatch) =>
+    invoke<AppSettings>("patch_global_privacy", { patch }),
+  patchAccountPrivacy: (slot: string, patch: AccountPrivacyPatch) =>
+    invoke<AppSettings>("patch_account_privacy", { slot, patch }),
   clearAccountPrivacy: (slot: string) =>
     invoke<AppSettings>("clear_account_privacy", { slot }),
   toggleSpoilerChat: (slot: string, peerId: number, enabled: boolean) =>
