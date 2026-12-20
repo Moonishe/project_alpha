@@ -42,9 +42,6 @@ The setting is saved and applied on the next app launch; closing to the tray
 does not restart the process. Enable it only if you prefer the smaller footprint
 over always-on badges.
 
-<div align="center">
-  <img src="docs/memory.svg" width="680" alt="Memory use: 71 MB with the window open, 55 MB minimized, 5 MB in the tray, 4 MB when started with the system">
-</div>
 
 The executable is about 7 MB. The live figure is always in the window title.
 
