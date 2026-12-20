@@ -7,7 +7,7 @@
   import { showToast } from "./notify.svelte";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { saveSettings, settings as prefs } from "./settings.svelte";
-  import { sanitizeDisplayLabel } from "./textSanitize";
+  import { safeInitial, sanitizeDisplayLabel } from "./textSanitize";
   import { screenMask } from "./streamer";
   const mask = screenMask();
   const masked = $derived(mask.enabled());
@@ -250,7 +250,7 @@
           {@const label = sanitizeDisplayLabel(peer.name) || `ID ${peer.id}`}
           <div class="bu-row" data-peer-id={peer.id}>
             <div class="bu-avatar" class:bot={peer.isBot} aria-hidden="true">
-              {peer.isBot ? "🤖" : label.slice(0, 1).toUpperCase()}
+              {peer.isBot ? "🤖" : safeInitial(label)}
             </div>
             <div class="bu-info">
               <div class="bu-name-line">

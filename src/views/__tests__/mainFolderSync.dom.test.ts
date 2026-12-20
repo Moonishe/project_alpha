@@ -71,14 +71,24 @@ async function mountFolders() {
     const [a, b] = [...container.querySelectorAll<HTMLButtonElement>(".folders.side .tab[data-folder-id]")].slice(1);
     a.getBoundingClientRect = () => new DOMRect(6, 60, 64, 52);
     b.getBoundingClientRect = () => new DOMRect(6, 116, 64, 52);
-    const init = { bubbles: true, cancelable: true, pointerId: 11, button: 0, clientX: 38, pointerType: "mouse" };
-    a.dispatchEvent(new PointerEvent("pointerdown", { ...init, clientY: 86 }));
-    await vi.advanceTimersByTimeAsync(3000);
-    flushSync();
-    expect(a.classList.contains("folder-dragging")).toBe(true);
-    window.dispatchEvent(new PointerEvent("pointermove", { ...init, clientY: 142 }));
-    window.dispatchEvent(new PointerEvent("pointerup", { ...init, clientY: 142 }));
-    await settle();
+    const origElementFromPoint = document.elementFromPoint;
+    document.elementFromPoint = ((x: number, y: number) => {
+      if (x >= 6 && x <= 70 && y >= 116 && y <= 168) return b;
+      if (x >= 6 && x <= 70 && y >= 60 && y <= 112) return a;
+      return null;
+    }) as typeof document.elementFromPoint;
+    try {
+      const init = { bubbles: true, cancelable: true, pointerId: 11, button: 0, clientX: 38, pointerType: "mouse" };
+      a.dispatchEvent(new PointerEvent("pointerdown", { ...init, clientY: 86 }));
+      await vi.advanceTimersByTimeAsync(3000);
+      flushSync();
+      expect(a.classList.contains("folder-dragging")).toBe(true);
+      window.dispatchEvent(new PointerEvent("pointermove", { ...init, clientY: 142 }));
+      window.dispatchEvent(new PointerEvent("pointerup", { ...init, clientY: 142 }));
+      await settle();
+    } finally {
+      document.elementFromPoint = origElementFromPoint;
+    }
   }
   const order = () => [...container.querySelectorAll<HTMLElement>(".folders.side .tab[data-folder-id]")].slice(1).map((t) => Number(t.dataset.folderId));
   async function manager() {
@@ -212,7 +222,6 @@ it("keeps manager actions pending until the older drag finishes, then uses its r
   await ui.reorder();
   expect(ui.order()).toEqual([3, 2, 4]);
   const modal = await ui.manager();
-  await fireEvent.click(modal.querySelector<HTMLButtonElement>('[aria-label="Изменить порядок папок"]')!);
   const move = () => modal.querySelector<HTMLButtonElement>('[aria-label="Переместить папку «Folder 4» вверх"]')!;
   expect(move().disabled).toBe(true);
   expect(callsOf("reorder_folders")).toHaveLength(1);

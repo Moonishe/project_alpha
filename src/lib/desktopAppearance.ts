@@ -69,12 +69,15 @@ export function syncDesktopAppearance(root: HTMLElement, icon: NativeIconStyle, 
   const favicon = root.ownerDocument.getElementById("app-favicon");
   const asset = desktopIconImages[light ? "light" : "dark"][icon];
   if (favicon && favicon.getAttribute("href") !== asset) favicon.setAttribute("href", asset);
-  const styles = getComputedStyle(root);
   // --accent animates on the window. Persist the destination color for the badge.
-  const accent = normalizeHexAccent(root.style.getPropertyValue("--accent"))
-    ?? normalizeHexAccent(styles.getPropertyValue("--accent-target"))
-    ?? normalizeHexAccent(styles.getPropertyValue("--accent"))
-    ?? "#e8edf7";
+  // Skip getComputedStyle when the inline custom accent is already set on root.
+  const inlineAccent = normalizeHexAccent(root.style.getPropertyValue("--accent"));
+  const accent = inlineAccent ?? (() => {
+    const styles = getComputedStyle(root);
+    return normalizeHexAccent(styles.getPropertyValue("--accent-target"))
+      ?? normalizeHexAccent(styles.getPropertyValue("--accent"))
+      ?? "#e8edf7";
+  })();
   const tint = root.dataset.iconTint === "accent" || root.dataset.iconTint === "mono"
     ? root.dataset.iconTint
     : undefined;

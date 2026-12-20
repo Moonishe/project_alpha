@@ -51,4 +51,21 @@ describe("BlockedUsersModal", () => {
     expect(callsOf("moderation_set_peer_blocked")).toHaveLength(1);
     expect(document.querySelectorAll(".bu-row")).toHaveLength(0);
   });
+
+  it("renders grapheme-safe avatar initials without splitting surrogate pairs or ZWJ emoji (U2)", async () => {
+    stubCommand("moderation_blocked_details", () => [
+      { id: 401, name: "🦊 Fox", username: null, isBot: false, blockedDate: 400 },
+      { id: 402, name: "👩‍💻 Dev", username: null, isBot: false, blockedDate: 300 },
+      { id: 403, name: "🇷🇺 User", username: null, isBot: false, blockedDate: 200 },
+      { id: 404, name: "е\u0308жик", username: null, isBot: false, blockedDate: 100 },
+    ]);
+    render(BlockedUsersModal, { props: { slot: "1", onclose: () => {} } });
+    await settle();
+
+    const avatars = [...document.querySelectorAll(".bu-avatar")].map((el) => el.textContent?.trim());
+    expect(avatars).toEqual(["🦊", "👩‍💻", "🇷🇺", "Е\u0308"]);
+    for (const a of avatars) {
+      expect(a).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    }
+  });
 });

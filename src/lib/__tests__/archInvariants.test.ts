@@ -23,6 +23,59 @@ function walkFiles(dir: string, predicate: (rel: string) => boolean, out: string
   return out;
 }
 
+const NON_COMPOSITE_KEYFRAME_PROP_RE =
+  /\b(width|height|top|left|right|bottom|margin|padding|box-shadow|background(?:-color)?)\s*:/g;
+
+/** Extract @keyframes blocks using brace depth so nested rules and single-line blocks never bleed. */
+export function extractKeyframeBlocks(css: string): { name: string; body: string }[] {
+  const blocks: { name: string; body: string }[] = [];
+  const headerRe = /@keyframes\s+([\w-]+)\s*\{/g;
+  let match: RegExpExecArray | null;
+  while ((match = headerRe.exec(css)) !== null) {
+    const name = match[1];
+    const bodyStart = match.index + match[0].length;
+    let depth = 1;
+    let i = bodyStart;
+    while (i < css.length && depth > 0) {
+      const ch = css[i];
+      if (ch === "/" && css[i + 1] === "*") {
+        const end = css.indexOf("*/", i + 2);
+        i = end === -1 ? css.length : end + 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        i += 1;
+        while (i < css.length) {
+          if (css[i] === "\\") { i += 2; continue; }
+          if (css[i] === quote) { i += 1; break; }
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+      i += 1;
+    }
+    if (depth === 0) {
+      blocks.push({ name, body: css.slice(bodyStart, i - 1) });
+      headerRe.lastIndex = i;
+    }
+  }
+  return blocks;
+}
+
+export function findNonCompositeKeyframes(css: string, label = "inline"): string[] {
+  const found: string[] = [];
+  for (const { name, body } of extractKeyframeBlocks(css)) {
+    const bad = [...body.matchAll(NON_COMPOSITE_KEYFRAME_PROP_RE)].map((x) => x[1]);
+    if (bad.length > 0) {
+      found.push(`${label} @keyframes ${name}: ${[...new Set(bad)].join(", ")}`);
+    }
+  }
+  return found;
+}
+
 describe("Architectural invariants (promoted from prose)", () => {
   it("registers every #[tauri::command] in generate_handler![] and matches all frontend invoke() calls", () => {
     const libRs = readFileSync(join(RUST_SRC_DIR, "lib.rs"), "utf8");
@@ -102,14 +155,7 @@ describe("Architectural invariants (promoted from prose)", () => {
             hotRowBackdrop.push(`${rel} -> ${sel}`);
           }
         }
-        for (const m of txt.matchAll(/@keyframes\s+([\w-]+)\s*\{([\s\S]*?\n\s*)\}/g)) {
-          const bad = [...m[2].matchAll(/\b(width|height|top|left|right|bottom|margin|padding|box-shadow|background(?:-color)?)\s*:/g)].map(
-            (x) => x[1],
-          );
-          if (bad.length > 0) {
-            nonCompositeKeyframes.push(`${rel} @keyframes ${m[1]}: ${[...new Set(bad)].join(", ")}`);
-          }
-        }
+        nonCompositeKeyframes.push(...findNonCompositeKeyframes(txt, rel));
       }
     }
 
@@ -118,6 +164,27 @@ describe("Architectural invariants (promoted from prose)", () => {
     expect(hotRowBackdrop, "No active backdrop-filter on hot repeating chat/dialog rows").toEqual([]);
     expect(nonCompositeKeyframes, "@keyframes must animate composite properties only").toEqual([]);
     expect(rawScrollbarHex, "Use --scrollbar-thumb token instead of hardcoded #2f3b4a").toEqual([]);
+  });
+
+  it("parses single-line safe @keyframes without bleeding and flags real height animations", () => {
+    const safeSingleLine = `
+      @keyframes attachment-reveal { from { opacity: 0; } to { opacity: 1; } }
+      .attachment-skeleton span { height: 48px; padding: 12px; background: var(--bg-raised); }
+    `;
+    expect(extractKeyframeBlocks(safeSingleLine)).toEqual([
+      { name: "attachment-reveal", body: " from { opacity: 0; } to { opacity: 1; } " },
+    ]);
+    expect(findNonCompositeKeyframes(safeSingleLine, "safe.svelte")).toEqual([]);
+
+    const unsafeNested = `
+      @keyframes panel-grow {
+        0% { height: 0; opacity: 0; }
+        100% { height: 120px; opacity: 1; }
+      }
+    `;
+    expect(findNonCompositeKeyframes(unsafeNested, "bad.svelte")).toEqual([
+      "bad.svelte @keyframes panel-grow: height",
+    ]);
   });
 
   it("requires Escape handling on all role='dialog' components and aria-modal on modal dialogs", () => {

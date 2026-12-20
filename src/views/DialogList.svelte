@@ -11,14 +11,18 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
+  import { folderIdAtPoint, planFolderDrop } from '../lib/folderDrop';
+  import { reconcileDialogSelection, updateDialogSelection } from '../lib/dialogSelection';
+  import { beginGesture, moveGesture, tickGesture, endGesture, consumeSuppressedClick, evaluateDialogSwipe, type GestureSession, type GestureTransition, type SuppressedClickToken } from '../lib/gestures/recognizer';
   import { isUiMotionAllowed } from "../lib/uiMotion";
   import { beginGhostReadExceptions, canReadUnderGhost } from "../lib/ghostReadExceptions.svelte";
+  import { computeGhostModeState } from "../lib/ghostModeState";
   import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type GlobalSearchFilter, type PeerStoryGroup, type SecurityStatus, describeError } from "../lib/ipc";
   import { clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
   import { summarizeDialogs } from "../lib/dialogUpdates";
-  import { archivedSearchPeers, cachedSearchRow, canSearchMessages, visibleSearchMessages } from "../lib/listSearch";
+  import { archivedSearchPeers, cachedSearchRow, canSearchMessages, mergeGlobalSearchHits, visibleSearchMessages } from "../lib/listSearch";
   import { blockedPeersFor, blockedPeersReady } from "../lib/moderation.svelte";
   import { openMenu, type MenuItem } from "../lib/menu.svelte";
   import { focusVirtualRow } from "../lib/focusVirtualRow";
@@ -70,6 +74,9 @@
     oninfo,
     onpin,
     onpinfolder,
+    onaddtofolder,
+    onmovetofolder,
+    onmovebetweenfolders,
     onunread,
     onarchive,
     onmute,
@@ -95,6 +102,7 @@
     onreorderfolders,
     privacy = null,
     securityStatus = null,
+    ghostQuickBusy = false,
     onquickToggleGhost,
     ontoggleSpoilerChat,
     pendingSpoiler,
@@ -109,8 +117,11 @@
     quickChatIds?: readonly number[];
     ontogglequickchat?: (dialog: Dialog) => void;
     onpinfolder?: (folderId: number, dialog: Dialog, pinned: boolean) => void;
+    onaddtofolder?: (folderId: number, peerIds: number[]) => void;
+    onmovetofolder?: (folderId: number, peerIds: number[], sourceFolderId: number) => void;
+    onmovebetweenfolders?: (sourceFolderId: number, targetFolderId: number, peerIds: number[]) => void;
     onunread: (dialog: Dialog) => void;
-    onarchive: (dialog: Dialog) => void;
+    onarchive: (dialog: Dialog, archived: boolean) => void | boolean | Promise<void | boolean>;
     onmute: (dialog: Dialog) => void;
     /** Who is typing where, to show instead of the last message. */
     typing?: TypingState;
@@ -147,6 +158,7 @@
     onreorderfolders?: (order: number[]) => void;
     privacy?: AppSettings | null;
     securityStatus?: SecurityStatus | null;
+    ghostQuickBusy?: boolean;
     onquickToggleGhost?: () => void;
     ontoggleSpoilerChat?: (peerId: number, enabled: boolean) => void;
     pendingSpoiler?: (peerId: number) => boolean | undefined;
@@ -186,18 +198,45 @@
     Math.round(densityMetrics.rowHeight * Math.max(1, Math.min(1.45, settings.textScalePct / 100))),
   );
 
-  /** The Archive folder is a separate list, as in official clients. */
-  const effectiveSlotPrivacy = $derived(
-    (slot && privacy?.accountPrivacy?.[slot]) || privacy,
+  // Preserve the top visible dialog when density or text scale changes rowHeight.
+  let lastRowHeight = 0;
+  $effect.pre(() => {
+    const nextH = rowHeight;
+    const prevH = lastRowHeight;
+    lastRowHeight = nextH;
+    if (prevH <= 0 || nextH === prevH || nextH <= 0) return;
+    const viewport = untrack(() => listStageEl?.querySelector<HTMLElement>(".viewport"));
+    if (!viewport || viewport.scrollTop <= 0) return;
+    const anchorIndex = viewport.scrollTop / prevH;
+    const targetTop = Math.round(anchorIndex * nextH);
+    void tick().then(() => {
+      const current = listStageEl?.querySelector<HTMLElement>(".viewport");
+      if (!current) return;
+      const maxScroll = Math.max(0, current.scrollHeight - current.clientHeight);
+      current.scrollTop = Math.max(0, Math.min(maxScroll, targetTop));
+    });
+  });
+
+  const ghostModeState = $derived(computeGhostModeState(privacy, slot));
+  const ghostModeActive = $derived(ghostModeState.activeCount > 0);
+  const ghostToggleDisabled = $derived(ghostModeState.toggleAction === "none");
+  const ghostStatusTitle = $derived(
+    ghostQuickBusy
+      ? "Ghost Mode · обновляем…"
+      : ghostModeState.statusDetail
+        ? `Ghost Mode · ${ghostModeState.statusLabel} (${ghostModeState.statusDetail})`
+        : `Ghost Mode · ${ghostModeState.statusLabel}`,
   );
+  const ghostTargetScope = $derived(
+    ghostModeState.toggleAction === "none"
+      ? ghostModeState.scopeLabel
+      : ghostModeState.hasOverride
+        ? "Настройки этого аккаунта"
+        : "Для этого аккаунта; клик создаст локальные настройки, сейчас действует значение по умолчанию",
+  );
+  const ghostActionLabel = $derived(`${ghostModeState.actionAriaLabel} — ${ghostTargetScope}`);
+  const effectiveSlotPrivacy = $derived(ghostModeState.effectiveProfile);
   let systemOnline = $state(true);
-  const ghostModeActive = $derived(
-    Boolean(
-      effectiveSlotPrivacy?.ghostRead ||
-      effectiveSlotPrivacy?.ghostTyping ||
-      effectiveSlotPrivacy?.ghostOnline,
-    ),
-  );
   function spoilerRequested(id: number) {
     return pendingSpoiler?.(id) ?? spoilerChatIds.has(id);
   }
@@ -215,6 +254,46 @@
   let headerHoldTimer: ReturnType<typeof setTimeout> | null = null;
   let holdFired = false;
   let headerHolding = $state(false);
+let ghostPointerId: number | null = null;
+let ghostPointerStartX = 0;
+let ghostPointerStartY = 0;
+let ghostPointerDragged = false;
+let ghostDragClickSuppressed = false;
+let ghostDragClickResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+function startGhostPointer(event: PointerEvent) {
+  startHeaderHold(event);
+  if (event.button !== 0) return;
+  ghostPointerId = event.pointerId;
+  ghostPointerStartX = event.clientX;
+  ghostPointerStartY = event.clientY;
+  ghostPointerDragged = false;
+}
+
+function moveGhostPointer(event: PointerEvent) {
+  if (ghostPointerId !== event.pointerId || ghostPointerDragged) return;
+  if (Math.hypot(event.clientX - ghostPointerStartX, event.clientY - ghostPointerStartY) < 6) return;
+  ghostPointerDragged = true;
+  cancelHeaderHold(true);
+}
+
+function finishGhostPointer(event: PointerEvent, canceled = false) {
+  if (ghostPointerId !== event.pointerId) {
+    cancelHeaderHold(canceled);
+    return;
+  }
+  const dragged = ghostPointerDragged && !canceled;
+  ghostPointerId = null;
+  ghostPointerDragged = false;
+  cancelHeaderHold(canceled);
+  if (!dragged) return;
+  ghostDragClickSuppressed = true;
+  if (ghostDragClickResetTimer !== null) clearTimeout(ghostDragClickResetTimer);
+  ghostDragClickResetTimer = setTimeout(() => {
+    ghostDragClickResetTimer = null;
+    ghostDragClickSuppressed = false;
+  }, 0);
+}
 
   function cancelHeaderHold(resetFired = false) {
     if (headerHoldTimer !== null) {
@@ -239,10 +318,17 @@
   }
 
   function onGhostBadgeClick() {
+    if (ghostDragClickSuppressed) {
+      ghostDragClickSuppressed = false;
+      if (ghostDragClickResetTimer !== null) clearTimeout(ghostDragClickResetTimer);
+      ghostDragClickResetTimer = null;
+      return;
+    }
     if (holdFired) {
       holdFired = false;
       return;
     }
+    if (ghostToggleDisabled) return;
     onquickToggleGhost?.();
   }
 
@@ -376,7 +462,9 @@
   export function handleEscape(event: KeyboardEvent): boolean {
     if (event.key !== "Escape" || ignoreShortcut(event) || layerAboveCompactSearchOpen()) return false;
     if (folderReorderActive) cancelFolderReorder(true, true);
-    else if (dragActive) cancelChatDrag();
+    else if (dragActive || pendingDrag) cancelChatDrag();
+    else if (openTrayPeerId !== null) openTrayPeerId = null;
+    else if (selectedPeerIds.length > 0) clearDialogSelection();
     else if (compactSearchOpen) closeCompactSearch();
     else {
       const target = event.target instanceof Node ? event.target : document.activeElement;
@@ -597,11 +685,19 @@
   });
 
   let searchSequence = 0;
+  let searchCursor = $state<string | null>(null);
+  let searchHasMore = $state(false);
+  let searchLoadingMore = $state(false);
+  let searchLoadMoreError = $state("");
   $effect(() => {
     const needle = query.trim();
     void searchRetry;
     const sequence = ++searchSequence;
     messageHits = [];
+    searchCursor = null;
+    searchHasMore = false;
+    searchLoadingMore = false;
+    searchLoadMoreError = "";
     const searchSlot = slot;
     searchError = "";
     localResultsLimit = 30;
@@ -621,14 +717,14 @@
     remoteSearch = "loading";
     let live = true;
     const timer = setTimeout(() => {
-      const req = activeFilter === "all"
-        ? api.searchGlobal(needle, searchSlot)
-        : api.searchGlobal(needle, searchSlot, activeFilter);
+      const req = api.searchGlobal(needle, searchSlot, activeFilter, null);
       req.then(
-        (list) => {
+        (page) => {
           if (!live || sequence !== searchSequence) return;
-          messageHits = list ?? [];
-          remoteSearch = messageHits.length > 0 ? "results" : "empty";
+          messageHits = mergeGlobalSearchHits([], page.messages);
+          searchCursor = page.nextCursor;
+          searchHasMore = page.hasMore && page.nextCursor !== null;
+          remoteSearch = messageHits.length > 0 || searchHasMore ? "results" : "empty";
         },
         (err) => {
           if (!live || sequence !== searchSequence) return;
@@ -642,6 +738,33 @@
       clearTimeout(timer);
     };
   });
+
+  async function loadMoreGlobalMessages() {
+    const cursor = searchCursor;
+    if (cursor === null || !searchHasMore || searchLoadingMore || remoteSearch === "loading") return;
+    const sequence = searchSequence;
+    const searchSlot = slot;
+    const needle = query.trim();
+    const activeFilter = searchFilter;
+    if (!needle) return;
+    const current = () => sequence === searchSequence && searchSlot === slot && needle === query.trim() && activeFilter === searchFilter;
+    searchLoadingMore = true;
+    searchLoadMoreError = "";
+    try {
+      const page = await api.searchGlobal(needle, searchSlot, activeFilter, cursor);
+      if (!current()) return;
+      messageHits = mergeGlobalSearchHits(messageHits, page.messages);
+      searchCursor = page.nextCursor;
+      searchHasMore = page.hasMore && page.nextCursor !== null;
+      remoteSearch = messageHits.length > 0 || searchHasMore ? "results" : "empty";
+    } catch (err) {
+      if (current()) {
+        searchLoadMoreError = describeError(err);
+      }
+    } finally {
+      if (current()) searchLoadingMore = false;
+    }
+  }
 
   // Chat folders as tabs. Main currently keys this component by activeSlot;
   // with no slot prop that remount resets safely to "Все чаты". Supplying a
@@ -888,6 +1011,11 @@
       (tab) => Number(tab.dataset.folderId) !== 0,
     );
     if (customTabs.length === 0) return;
+    const hit = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>(".tab[data-folder-id]");
+    if (!hit || !hit.isConnected || !strip.contains(hit) || Number(hit.dataset.folderId) === 0) {
+      folderDragTargetIdx = -1;
+      return;
+    }
     const pointerCoord = isSideAxis ? clientY : clientX;
     let bestIdx = folderDragTargetIdx >= 0 ? folderDragTargetIdx : 0;
     let bestDist = Infinity;
@@ -949,6 +1077,7 @@
       cancelFolderReorder();
       return;
     }
+    updateFolderDragTarget(event.clientX, event.clientY);
     const movedId = folderDragId;
     const fromIdx = folderDragFromIdx;
     const targetIdx = folderDragTargetIdx;
@@ -1496,9 +1625,208 @@
   const isSide = $derived(settings.folderPosition === "side");
   const renderSide = $derived(isSide && !compactSearchOpen);
 
+  function isPinnedInCurrentScope(dialog: Dialog): boolean {
+    return pinFolder ? (pinFolder.pinnedPeers?.includes(dialog.id) ?? false) : dialog.pinned;
+  }
+
+  // Single clean divider after the contiguous pinned prefix when unpinned rows follow.
+  const lastPinnedId = $derived.by(() => {
+    if (query.trim() || showArchive || !shown.length) return null;
+    let lastId: number | null = null;
+    let sawUnpinned = false;
+    for (const d of shown) {
+      if (isPinnedInCurrentScope(d)) {
+        if (sawUnpinned) break;
+        lastId = d.id;
+      } else {
+        sawUnpinned = true;
+        break;
+      }
+    }
+    return lastId !== null && sawUnpinned ? lastId : null;
+  });
+
+  function formatBadgeCount(n: number): string {
+    return n > 999 ? "999+" : formatCount(n);
+  }
+
+  function folderAriaLabel(label: string, unread: number): string {
+    return unread > 0 ? `${label}, непрочитанных: ${formatBadgeCount(unread)}` : label;
+  }
+
+  function announceSelection() {
+    selectionNotice = selectedPeerIds.length ? `Выбрано ${selectedPeerIds.length} ${chatsWord(selectedPeerIds.length)}` : "Выбор снят";
+  }
+
+  function clearDialogSelection() {
+    selectedPeerIds = [];
+    selectionAnchorId = null;
+    announceSelection();
+  }
+
+  function toggleDialogSelection(peerId: number, modifiers: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }) {
+    const result = updateDialogSelection(selectedPeerIds, shown.map((dialog) => dialog.id), peerId, selectionAnchorId, modifiers);
+    selectedPeerIds = result.peerIds;
+    selectionAnchorId = result.anchorPeerId;
+    announceSelection();
+  }
+
+  function addSelectedChatsToFolder(folderId: number) {
+    const target = folders.find((candidate) => candidate.id === folderId && candidate.id >= 2);
+    const peerIds = [...selectedPeerIds];
+    if (!target || peerIds.length === 0 || !onaddtofolder) return;
+    const plan = planFolderDrop(peerIds, shown, target);
+    if (plan.peerIds.length === 0) {
+      selectionNotice = "Выбранные чаты больше не видны в списке";
+      return;
+    }
+    onaddtofolder(folderId, plan.peerIds);
+  }
+
+  function addPeersToFolderFromMenu(folderId: number, peerIds: number[]) {
+    const target = folders.find((candidate) => candidate.id === folderId && candidate.id >= 2);
+    if (!target || !onaddtofolder) return;
+    const plan = planFolderDrop(peerIds, shown, target);
+    if (plan.peerIds.length) onaddtofolder(folderId, plan.peerIds);
+  }
+
+  function movePeersToFolderFromMenu(folderId: number, peerIds: number[]) {
+    const target = folders.find((candidate) => candidate.id === folderId && candidate.id >= 2);
+    if (!target || activeFolderId < 2 || activeFolderId === folderId || !onmovetofolder) return;
+    const plan = planFolderDrop(peerIds, shown, target);
+    if (plan.peerIds.length) onmovetofolder(folderId, plan.peerIds, activeFolderId);
+  }
+
+  function openSelectedFolderMenu(event: MouseEvent) {
+    if (!onaddtofolder && !onmovetofolder) return;
+    const items: MenuItem[] = folders.filter((candidate) => candidate.id >= 2).map((candidate, index) => {
+      const plan = planFolderDrop(selectedPeerIds, shown, candidate);
+      const label = masked ? `Папка ${index + 1}` : sanitizeDisplayLabel(candidate.title);
+      return {
+        label: `В «${label}»`,
+        icon: folderIcon(candidate) ?? "folder",
+        action: () => {},
+        submenu: [
+          ...(onaddtofolder ? [{ label: plan.localAddPeerIds.length ? `Добавить ${plan.localAddPeerIds.length} · ${plan.already} уже здесь` : "Проверить и добавить", action: () => addSelectedChatsToFolder(candidate.id), disabled: plan.peerIds.length === 0 }] : []),
+          ...(onmovetofolder && activeFolderId >= 2 && activeFolderId !== candidate.id
+            ? [{ label: `Переместить из «${masked ? "текущей папки" : sanitizeDisplayLabel(folders.find((folder) => folder.id === activeFolderId)?.title ?? "текущей")}»`, action: () => movePeersToFolderFromMenu(candidate.id, selectedPeerIds), disabled: plan.peerIds.length === 0 }]
+            : []),
+        ],
+      };
+    });
+    if (items.length) openMenu(event, items);
+  }
+
   // --- Press-and-hold drag-to-reorder chats -------------------------------
   const DRAG_HOLD_MS = 260;
-  const DRAG_CANCEL_DIST = 6;
+  let rowGesture: GestureSession | null = null;
+  let rowGestureGeneration = 0;
+  let rowClickToken: SuppressedClickToken | null = null;
+  let swipe = $state<{ peerId: number; x: number; progress: number; ready: boolean; trayOpen: boolean; direction: "left" | "right" | "none"; archived: boolean } | null>(null);
+  let openTrayPeerId = $state<number | null>(null);
+  const openTrayDialog = $derived(openTrayPeerId === null ? null : (shown.find((d) => d.id === openTrayPeerId) ?? null));
+  let archivePending = $state.raw<ReadonlySet<number>>(new Set());
+  let archiveFailure = $state<{ peerId: number; archived: boolean } | null>(null);
+  const archiveFailureDialog = $derived(
+    archiveFailure === null
+      ? null
+      : (dialogs.find((d) => d.id === archiveFailure!.peerId) ?? null),
+  );
+  let swipeRaf = 0;
+  let latestSwipeDx = 0;
+  let listDestroyed = false;
+  let selectedPeerIds = $state.raw<number[]>([]);
+  let selectionAnchorId: number | null = null;
+  let selectionNotice = $state("");
+  let dragPeerIds = $state.raw<number[]>([]);
+  let dragFolderTargetId = $state<number | null>(null);
+  let folderScrollRaf = 0;
+  let folderScrollTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function updateSwipe(dx: number) {
+    const pending = pendingDrag;
+    if (!pending || selectedPeerIds.length > 0 || query.trim()) return;
+    const prev = swipe?.peerId === pending.dialog.id ? swipe : null;
+    const result = evaluateDialogSwipe(dx, pending.width, {
+      wasReady: prev?.ready ?? false,
+      archived: pending.dialog.archived,
+      wasTrayOpen: prev?.trayOpen ?? false,
+    });
+    swipe = {
+      peerId: pending.dialog.id,
+      archived: pending.dialog.archived,
+      direction: result.direction,
+      ready: result.ready,
+      trayOpen: result.trayOpen,
+      progress: result.progress,
+      x: result.x,
+    };
+  }
+  function applyRowTransition(transition: GestureTransition) {
+    rowGesture = transition.state;
+    for (const effect of transition.effects) {
+      if (effect.type === 'clear-hold-timer' || effect.type === 'restart-hold-timer') {
+        if (holdTimer !== null) clearTimeout(holdTimer);
+        holdTimer = null;
+        if (effect.type === 'restart-hold-timer') holdTimer = setTimeout(onRowHold, effect.delayMs);
+      } else if (effect.type === 'capture-pointer') {
+        try { listStageEl?.setPointerCapture?.(effect.pointerId); } catch { /* Synthetic pointer. */ }
+      } else if (effect.type === 'release-pointer') {
+        try {
+          if (listStageEl?.hasPointerCapture?.(effect.pointerId)) listStageEl.releasePointerCapture(effect.pointerId);
+        } catch { /* The pointer may already have been released by the browser. */ }
+      } else if (effect.type === 'cancel-animation-frame') {
+        if (swipeRaf) { cancelAnimationFrame(swipeRaf); swipeRaf = 0; }
+        if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = 0; }
+      } else if (effect.type === 'retain-terminal-listeners') {
+        // Native vertical scrolling or Escape has cancelled recognition. Keep
+        // only terminal events so pointerup can suppress this sequence's click.
+        window.removeEventListener('pointermove', onDragPointerMove);
+        if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
+        if (swipeRaf) { cancelAnimationFrame(swipeRaf); swipeRaf = 0; }
+        if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = 0; }
+        if (activeScrollViewport) {
+          activeScrollViewport.removeEventListener('scroll', onDragViewportScroll);
+          activeScrollViewport = null;
+        }
+        dragActive = false;
+        dragDialog = null;
+        dragFromIndex = -1;
+        dragTargetIndex = -1;
+        dragGhostY = 0;
+        dragScrollTop = 0;
+        swipe = null;
+      } else if (effect.type === 'remove-listeners') {
+        cleanupChatDragResources();
+      }
+    }
+    if (transition.suppressClick) rowClickToken = transition.suppressClick;
+    const action = transition.action;
+    if (action?.type === 'swipe-start' || action?.type === 'swipe-move') {
+      if (action.direction !== 'right' && action.direction !== 'left') return;
+      latestSwipeDx = action.dx;
+      if (!swipeRaf) swipeRaf = requestAnimationFrame(() => { swipeRaf = 0; updateSwipe(latestSwipeDx); });
+    } else if (action?.type === 'drag-start') activateChatDrag();
+  }
+  function onRowHold() {
+    holdTimer = null;
+    if (rowGesture) applyRowTransition(tickGesture(rowGesture, performance.now()));
+  }
+  async function requestRowArchive(dialog: Dialog, archived: boolean) {
+    if (archivePending.has(dialog.id)) return;
+    const capturedSlot = slot, generation = rowGestureGeneration;
+    archiveFailure = null;
+    archivePending = new Set([...archivePending, dialog.id]);
+    try {
+      const result = await onarchive(dialog, archived);
+      if (!listDestroyed && slot === capturedSlot && generation === rowGestureGeneration && result === false) archiveFailure = { peerId: dialog.id, archived };
+    } catch {
+      if (!listDestroyed && slot === capturedSlot && generation === rowGestureGeneration) archiveFailure = { peerId: dialog.id, archived };
+    } finally {
+      if (!listDestroyed && slot === capturedSlot) { const next = new Set(archivePending); next.delete(dialog.id); archivePending = next; }
+    }
+  }
+
   const AUTO_SCROLL_EDGE = 44;
 
   let listStageEl = $state<HTMLElement>();
@@ -1519,6 +1847,8 @@
     lastX: number;
     lastY: number;
     grabOffsetY: number;
+    width: number;
+    slot: string | undefined;
   };
   let pendingDrag: PendingChatDrag | null = null;
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1613,6 +1943,7 @@
   }
 
   function cleanupChatDragResources() {
+    if (swipeRaf) { cancelAnimationFrame(swipeRaf); swipeRaf = 0; }
     if (holdTimer !== null) {
       clearTimeout(holdTimer);
       holdTimer = null;
@@ -1641,18 +1972,27 @@
   }
 
   function onChatWindowBlur() {
-    finishChatDrag(dragActive);
+    cancelChatDrag();
   }
 
   function finishChatDrag(suppressTrailing: boolean, waitForPointerRelease = false) {
     cleanupChatDragResources();
+    if (folderScrollTimer !== null) clearTimeout(folderScrollTimer);
+    folderScrollTimer = null;
+    if (folderScrollRaf) cancelAnimationFrame(folderScrollRaf);
+    folderScrollRaf = 0;
+    stripEl?.querySelectorAll<HTMLElement>(".folder-drop-target").forEach((node) => node.classList.remove("folder-drop-target"));
+    swipe = null;
     dragActive = false;
     dragDialog = null;
     dragFromIndex = -1;
     dragTargetIndex = -1;
     dragGhostY = 0;
     dragScrollTop = 0;
+    dragPeerIds = [];
+    dragFolderTargetId = null;
     pendingDrag = null;
+    rowGesture = null;
     if (suppressTrailing) {
       clearDragSuppressionListeners();
       suppressDragClick = true;
@@ -1682,12 +2022,12 @@
   }
 
   function cancelChatDrag() {
-    finishChatDrag(dragActive, dragActive);
+    finishChatDrag(Boolean(pendingDrag), Boolean(pendingDrag));
   }
 
   function activateChatDrag() {
     holdTimer = null;
-    if (!pendingDrag || query.trim() || showArchive || shown.length <= 1) {
+    if (!pendingDrag || query.trim() || showArchive) {
       cancelChatDrag();
       return;
     }
@@ -1698,6 +2038,7 @@
     }
     dragActive = true;
     dragDialog = pendingDrag.dialog;
+    dragPeerIds = [...rowGesture?.peerIds ?? [pendingDrag.dialog.id]];
     dragFromIndex = fromIdx;
     dragTargetIndex = fromIdx;
     try {
@@ -1715,35 +2056,122 @@
   }
 
   function onDragPointerMove(event: PointerEvent) {
-    if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
+    if (!pendingDrag || !rowGesture || event.pointerId !== pendingDrag.pointerId) return;
+    if (pendingDrag.slot !== slot || modalOpen() || !shown.some(d => d.id === pendingDrag!.dialog.id)) { cancelChatDrag(); return; }
     pendingDrag.lastX = event.clientX;
     pendingDrag.lastY = event.clientY;
-    if (!dragActive) {
-      if (
-        Math.hypot(event.clientX - pendingDrag.startX, event.clientY - pendingDrag.startY) >
-        DRAG_CANCEL_DIST
-      ) {
-        cancelChatDrag();
-      }
-      return;
+    const transition = moveGesture(rowGesture, { pointerId: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now() });
+    applyRowTransition(transition);
+    if (transition.preventDefault) event.preventDefault();
+    if (dragActive) {
+      updateDragPosition(event.clientY);
+      updateFolderDropTarget(event.clientX, event.clientY);
+      ensureAutoScroll();
     }
-    event.preventDefault();
-    updateDragPosition(event.clientY);
-    ensureAutoScroll();
+  }
+
+  function updateFolderDropTarget(x: number, y: number) {
+    const valid = new Set(folders.filter((folder) => folder.id >= 2).map((folder) => folder.id));
+    const nextId = folderIdAtPoint(x, y, (clientX, clientY) => document.elementFromPoint(clientX, clientY), valid, stripEl ?? null);
+    if (nextId !== dragFolderTargetId) {
+      const strip = stripEl;
+      strip?.querySelectorAll<HTMLElement>(".folder-drop-target").forEach((node) => node.classList.remove("folder-drop-target"));
+      dragFolderTargetId = nextId;
+      if (nextId !== null) {
+        strip?.querySelector<HTMLElement>(`.tab[data-folder-id="${nextId}"]`)?.classList.add("folder-drop-target");
+        if (folderScrollTimer !== null) clearTimeout(folderScrollTimer);
+        if (folderScrollRaf) cancelAnimationFrame(folderScrollRaf);
+        folderScrollTimer = setTimeout(() => {
+          folderScrollTimer = null;
+          if (dragActive && dragFolderTargetId === nextId) folderScrollRaf = requestAnimationFrame(stepFolderAutoScroll);
+        }, 180);
+      } else {
+        if (folderScrollTimer !== null) clearTimeout(folderScrollTimer);
+        folderScrollTimer = null;
+        if (folderScrollRaf) cancelAnimationFrame(folderScrollRaf);
+        folderScrollRaf = 0;
+      }
+    }
+    folderDropX = x;
+    folderDropY = y;
+  }
+
+  let folderDropX = 0;
+  let folderDropY = 0;
+
+  function stepFolderAutoScroll() {
+    folderScrollRaf = 0;
+    const strip = stripEl;
+    if (!strip || !dragActive || dragFolderTargetId === null) return;
+    const vertical = strip.classList.contains("side");
+    const rect = strip.getBoundingClientRect();
+    const pointer = vertical ? folderDropY : folderDropX;
+    const start = vertical ? rect.top : rect.left;
+    const end = vertical ? rect.bottom : rect.right;
+    const edge = pointer - start < 28 ? -1 : end - pointer < 28 ? 1 : 0;
+    if (!edge) return;
+    const maxScroll = Math.max(0, vertical ? strip.scrollHeight - strip.clientHeight : strip.scrollWidth - strip.clientWidth);
+    const offset = vertical ? strip.scrollTop : strip.scrollLeft;
+    if ((edge < 0 && offset <= 0) || (edge > 0 && offset >= maxScroll)) return;
+    const nextOffset = Math.max(0, Math.min(maxScroll, offset + edge * 8));
+    if (vertical) strip.scrollTop = nextOffset;
+    else strip.scrollLeft = nextOffset;
+    updateFolderDropTarget(folderDropX, folderDropY);
+    if (dragFolderTargetId !== null) folderScrollRaf = requestAnimationFrame(stepFolderAutoScroll);
   }
 
   function onDragPointerUp(event: PointerEvent) {
-    if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
-    if (!dragActive) {
-      cancelChatDrag();
+    if (!pendingDrag || !rowGesture || event.pointerId !== pendingDrag.pointerId) return;
+    if (pendingDrag.slot !== slot || modalOpen() || !shown.some(d => d.id === pendingDrag!.dialog.id)) { cancelChatDrag(); return; }
+    const pending = pendingDrag;
+    const transition = endGesture(rowGesture, { pointerId: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now() });
+    applyRowTransition(transition);
+    if (transition.preventDefault) event.preventDefault();
+    const action = transition.action;
+    if (action?.type === 'swipe-commit') {
+      const prev = swipe?.peerId === pending.dialog.id ? swipe : null;
+      const evalResult = evaluateDialogSwipe(action.dx, pending.width, {
+        wasReady: prev?.ready ?? false,
+        archived: pending.dialog.archived,
+        wasTrayOpen: prev?.trayOpen ?? false,
+      });
+      finishChatDrag(false);
+      if (
+        (evalResult.action === 'archive' || evalResult.action === 'unarchive') &&
+        selectedPeerIds.length === 0 &&
+        !query.trim()
+      ) {
+        openTrayPeerId = null;
+        void requestRowArchive(pending.dialog, evalResult.action === 'archive');
+      } else if (evalResult.action === 'open-tray' && selectedPeerIds.length === 0 && !query.trim()) {
+        openTrayPeerId = pending.dialog.id;
+      }
       return;
     }
+    if (action?.type !== 'drag-end' || !dragActive) { finishChatDrag(false); return; }
+    updateDragPosition(event.clientY);
+    updateFolderDropTarget(event.clientX, event.clientY);
+    const folderTarget = dragFolderTargetId;
+    const viewport = listStageEl?.querySelector<HTMLElement>(".viewport");
+    const dropHit = document.elementFromPoint(event.clientX, event.clientY);
+    const dropRect = viewport?.getBoundingClientRect();
+    const insideList = Boolean(viewport && dropHit && viewport.contains(dropHit) && dropRect &&
+      event.clientX >= dropRect.left && event.clientX < dropRect.right &&
+      event.clientY >= dropRect.top && event.clientY < dropRect.bottom);
+    const draggedPeers = [...dragPeerIds];
     const movedId = dragDialog?.id;
     const targetIdx = dragTargetIndex;
-    const currentIds = shown.map((d) => d.id);
+    const currentIds = shown.map(d => d.id);
     const currentFromIdx = movedId !== undefined ? currentIds.indexOf(movedId) : -1;
-    finishChatDrag(true);
-    if (movedId !== undefined && targetIdx >= 0 && currentFromIdx !== -1 && targetIdx !== currentFromIdx) {
+    finishChatDrag(false);
+    if (folderTarget !== null && draggedPeers.length > 0) {
+      if (activeFolderId >= 2 && activeFolderId !== folderTarget && onmovetofolder) movePeersToFolderFromMenu(folderTarget, draggedPeers);
+      else addPeersToFolderFromMenu(folderTarget, draggedPeers);
+      dragPeerIds = [];
+      dragFolderTargetId = null;
+      return;
+    }
+    if (insideList && selectedPeerIds.length === 0 && !showArchive && !query.trim() && movedId !== undefined && targetIdx >= 0 && currentFromIdx !== -1 && targetIdx !== currentFromIdx) {
       const nextOrder = moveChatInOrder(currentIds, movedId, targetIdx);
       manualOrder = nextOrder;
       saveChatOrder(slot, activeFolderId, nextOrder);
@@ -1752,29 +2180,28 @@
 
   function onDragPointerCancel(event: PointerEvent) {
     if (!pendingDrag || event.pointerId !== pendingDrag.pointerId) return;
-    finishChatDrag(dragActive, false);
+    finishChatDrag(true, false);
   }
 
   function handleRowPointerDown(event: PointerEvent, dialog: Dialog) {
-    if (event.button !== 0) return;
-    if (query.trim() || showArchive || shown.length <= 1) return;
+    if (event.button !== 0 || archivePending.has(dialog.id) || (compact && !compactSearchOpen)) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('a, input, textarea, [contenteditable="true"], .ava, .reaction-badge') || modalOpen() || document.getSelection()?.toString()) return;
+    if (selectedPeerIds.length > 0 && !selectedPeerIds.includes(dialog.id)) return;
     cancelChatDrag();
-    const btnRect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    const offset = btnRect.height > 0 ? event.clientY - btnRect.top : rowHeight / 2;
-    pendingDrag = {
-      dialog,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      lastX: event.clientX,
-      lastY: event.clientY,
-      grabOffsetY: Math.max(0, Math.min(rowHeight, offset)),
-    };
-    window.addEventListener("pointermove", onDragPointerMove);
-    window.addEventListener("pointerup", onDragPointerUp);
-    window.addEventListener("pointercancel", onDragPointerCancel);
-    window.addEventListener("blur", onChatWindowBlur);
-    holdTimer = setTimeout(activateChatDrag, DRAG_HOLD_MS);
+    clearDragSuppressionListeners(); suppressDragClick = false; suppressDragContextMenu = false;
+    rowClickToken = null;
+    const gesture = beginGesture({ pointerId: event.pointerId, button: event.button, x: event.clientX, y: event.clientY, at: performance.now(), slot: slot ?? 'default', generation: rowGestureGeneration, peerId: dialog.id, selectedPeerIds, targetRole: 'row' });
+    if (!gesture) return;
+    rowGesture = gesture;
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    pendingDrag = { dialog, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, lastX: event.clientX, lastY: event.clientY, width: rect.width || 360, slot,
+      grabOffsetY: Math.max(0, Math.min(rowHeight, rect.height > 0 ? event.clientY - rect.top : rowHeight / 2)) };
+    window.addEventListener('pointermove', onDragPointerMove);
+    window.addEventListener('pointerup', onDragPointerUp);
+    window.addEventListener('pointercancel', onDragPointerCancel);
+    window.addEventListener('blur', onChatWindowBlur);
+    holdTimer = setTimeout(onRowHold, DRAG_HOLD_MS);
   }
 
   $effect(() => {
@@ -1784,7 +2211,21 @@
     void query.trim();
     untrack(() => {
       if (dragActive || pendingDrag) cancelChatDrag();
+      openTrayPeerId = null;
+      archiveFailure = null;
+      rowGestureGeneration += 1;
+      if (selectedPeerIds.length > 0) clearDialogSelection();
     });
+  });
+
+  $effect(() => {
+    const currentIds = shown.map((dialog) => dialog.id);
+    const next = reconcileDialogSelection(selectedPeerIds, currentIds);
+    if (next.peerIds.length !== selectedPeerIds.length) {
+      selectedPeerIds = next.peerIds;
+      selectionNotice = next.removedCount > 0 ? `Выбор обновлён · исчезло ${next.removedCount}` : "";
+    }
+    if (selectedPeerIds.length === 0) selectionAnchorId = null;
   });
 
   const dragIndices = $derived.by(() => {
@@ -1828,7 +2269,9 @@
   });
 
   onDestroy(() => {
+    listDestroyed = true;
     cancelHeaderHold();
+    if (ghostDragClickResetTimer !== null) clearTimeout(ghostDragClickResetTimer);
     cancelChatDrag();
     cancelFolderReorder();
     clearDragSuppressionListeners();
@@ -1936,7 +2379,7 @@
     const needle = query.trim();
     if (needle.length === 0) return "idle";
     if (remoteSearch === "loading" || remoteSearch === "error") return remoteSearch;
-    if (shown.length || people.length || found.length) return "results";
+    if (shown.length || people.length || found.length || searchHasMore) return "results";
     return peoplePending || cachePending ? "loading" : "empty";
   });
 
@@ -2037,13 +2480,35 @@
             },
           ]
         : []),
+      ...(onaddtofolder && folders.some((candidate) => candidate.id >= 2)
+        ? [{
+            label: "В папку…",
+            icon: "folder",
+            action: () => {},
+            submenu: folders.filter((candidate) => candidate.id >= 2).map((candidate) => ({
+              label: sanitizeDisplayLabel(candidate.title),
+              action: () => addPeersToFolderFromMenu(candidate.id, [dialog.id]),
+            })),
+          }]
+        : []),
+      ...(onmovetofolder && activeFolderId >= 2 && folders.some((candidate) => candidate.id >= 2 && candidate.id !== activeFolderId)
+        ? [{
+            label: "Переместить в…",
+            icon: "folder",
+            action: () => {},
+            submenu: folders.filter((candidate) => candidate.id >= 2 && candidate.id !== activeFolderId).map((candidate) => ({
+              label: sanitizeDisplayLabel(candidate.title),
+              action: () => movePeersToFolderFromMenu(candidate.id, [dialog.id]),
+            })),
+          }]
+        : []),
       dialog.unread > 0 || dialog.unreadMark
         ? { label: "Отметить как прочитанное", icon: "read", action: () => onmarkread(dialog) }
         : { label: "Отметить как непрочитанное", icon: "unread", action: () => onunread(dialog) },
       {
         label: dialog.archived ? "Из архива" : "В архив",
         icon: dialog.archived ? "unarchive" : "archive",
-        action: () => onarchive(dialog),
+        action: () => onarchive(dialog, !dialog.archived),
       },
       ...(dialog.kind === "saved"
         ? []
@@ -2283,7 +2748,7 @@
       tabindex={activeFolderId === 0 ? 0 : -1}
       class:on={activeFolderId === 0}
       class:lens-hovered={lensHoveredId === 0}
-      title={side ? "Все чаты" : undefined}
+      title="Все чаты"
       use:squish={{ scale: 0.96 }}
       use:glassShine
       onclick={() => chooseFolder(0)}
@@ -2308,9 +2773,11 @@
         class:lens-hovered={lensHoveredId === f.id}
         class:folder-hold-charging={folderHoldChargingId === f.id}
         class:folder-dragging={folderReorderActive && folderDragId === f.id}
+        class:folder-drop-target={dragFolderTargetId === f.id}
         class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
         class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
         title={label}
+        aria-label={folderAriaLabel(label, folderUnread[f.id] ?? 0)}
         use:squish={{ scale: 0.96 }}
         use:glassShine
         onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
@@ -2325,7 +2792,7 @@
         <span class={side ? "tab-ico" : "tab-ico-inline"} aria-hidden="true">
           {@render folderGlyph(f, side ? 18 : 15)}
         </span>
-        <span class="tab-label">{label}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatCount(folderUnread[f.id])}</span>{/if}
+        <span class="tab-label">{label}</span>{#if folderUnread[f.id] > 0}<span class="tab-badge">{formatBadgeCount(folderUnread[f.id])}</span>{/if}
       </button>
     {/each}
   </div>
@@ -2339,24 +2806,80 @@
   {@const active = dialog.id === activeId}
   {@const avatarOnly = compact && !compactSearchOpen}
   {@const owed = owedStatusFor(dialog)}
+  {@const swiping = swipe?.peerId === dialog.id ? swipe : null}
+  {@const archiving = archivePending.has(dialog.id)}
   <button
     type="button"
     class="dialog"
     class:active
+    class:archive-swiping={Boolean(swiping)}
+    class:archive-pending={archiving}
+    class:archive-ready={Boolean(swiping?.ready)}
+    class:tray-preview={Boolean(swiping?.direction === "left" && swiping.trayOpen)}
+    data-tray-open={openTrayPeerId === dialog.id ? "true" : undefined}
+    style:--archive-x={swiping ? `${swiping.x}px` : archiving ? "88px" : "0px"}
+    style:--archive-progress={swiping?.direction === "right" ? swiping.progress : archiving ? 1 : 0}
+    aria-busy={archiving || undefined}
+    class:pinned-last={lastPinnedId === dialog.id}
     class:drag-origin={dragActive && dragDialog?.id === dialog.id}
     data-dialog-id={dialog.id}
+    data-pinned-last={lastPinnedId === dialog.id ? "true" : undefined}
     use:selectedTargetWarmup={{ slot, peerId: dialog.id, enabled: !masked }}
     aria-current={active ? "true" : undefined}
     aria-label={avatarOnly ? compactDialogAriaLabel(dialog, owed) : undefined}
     title={masked ? undefined : avatarOnly ? dialogTitle(dialog) : owed ? `Ждёт ответа: ${owed.label}` : undefined}
     onpointerdown={(event) => handleRowPointerDown(event, dialog)}
-    onclick={() => {
+    class:selected={selectedPeerIds.includes(dialog.id)}
+    aria-pressed={selectedPeerIds.includes(dialog.id) ? "true" : undefined}
+    onclick={(event) => {
+      const click = event as unknown as PointerEvent;
+      const consumed = consumeSuppressedClick(rowClickToken, {
+        pointerId: Number.isInteger(click.pointerId) ? click.pointerId : -1,
+        slot: slot ?? "default",
+        generation: rowGestureGeneration,
+        peerId: dialog.id,
+        at: performance.now(),
+        detail: event.detail,
+      });
+      rowClickToken = consumed.token;
+      if (consumed.suppressed) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (suppressDragClick) {
         suppressDragClick = false;
         return;
       }
+      if (event.ctrlKey || event.metaKey || event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleDialogSelection(dialog.id, event);
+        return;
+      }
+      if (selectedPeerIds.length > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleDialogSelection(dialog.id, event);
+        return;
+      }
       onopen(dialog);
       if (compactSearchOpen) closeCompactSearch(false);
+    }}
+    onkeydown={(event) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        const synth = new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: Math.round(rect.left + Math.min(rect.width / 2, 120)),
+          clientY: Math.round(rect.top + rect.height / 2),
+        });
+        menuFor(synth, dialog);
+      }
     }}
     oncontextmenu={(event) => {
       if (dragActive || suppressDragContextMenu) {
@@ -2419,13 +2942,15 @@
             </span>
           {/if}
         </span>
-        {#if dialog.lastOutgoing && (dialog.kind === "user" || dialog.kind === "group")}
-          {@const read = dialog.lastId > 0 && dialog.lastId <= dialog.readOutbox}
-          <span class="ticks" role="img" aria-label={read ? "Прочитано" : "Отправлено"}>
-            <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" animate={false} />
-          </span>
-        {/if}
-        <span class="date">{formatListDate(dialog.lastDate)}</span>
+        <span class="meta-top">
+          {#if dialog.lastOutgoing && (dialog.kind === "user" || dialog.kind === "group")}
+            {@const read = dialog.lastId > 0 && dialog.lastId <= dialog.readOutbox}
+            <span class="ticks" role="img" aria-label={read ? "Прочитано" : "Отправлено"}>
+              <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" animate={false} />
+            </span>
+          {/if}
+          <span class="date">{formatListDate(dialog.lastDate)}</span>
+        </span>
       </span>
       <span class="bottom">
         <span
@@ -2445,29 +2970,40 @@
               >{/if}{previewText(dialog.lastText)}
           {/if}
         </span>
-        {#if !avatarOnly && dialog.unreadReactions > 0}
-          {@render unreadReactionBadge()}
-        {/if}
-        {#if pinFolder ? (pinFolder.pinnedPeers?.includes(dialog.id) ?? false) : dialog.pinned}
-          <span class="pin" aria-label="Закреплён">
-            <Icon name="pin" size={14} filled tone={active ? "solid" : "auto"} animate={false} />
-          </span>
-        {/if}
-        {#if !masked && !avatarOnly && isVoicePreview(dialog)}
-          <span class="voice-unread-dot" title="Непрослушанное голосовое" aria-label="Непрослушанное голосовое"></span>
-        {/if}
-        {#if dialog.unread > 0}
-          <span class="unread" class:quiet={dialog.muted}>{dialog.unread > 999 ? "999+" : dialog.unread}</span>
-        {:else if dialog.unreadMark}
-          <span class="unread unread-dot" class:quiet={dialog.muted} aria-label="Не прочитано"></span>
-        {/if}
+        <span class="meta-bottom">
+          {#if !avatarOnly && dialog.unreadReactions > 0}
+            {@render unreadReactionBadge()}
+          {/if}
+          {#if isPinnedInCurrentScope(dialog)}
+            <span class="pin" aria-label="Закреплён">
+              <Icon name="pin" size={14} filled tone={active ? "solid" : "auto"} animate={false} />
+            </span>
+          {/if}
+          {#if !masked && !avatarOnly && isVoicePreview(dialog)}
+            <span class="voice-unread-dot" title="Непрослушанное голосовое" aria-label="Непрослушанное голосовое"></span>
+          {/if}
+          {#if dialog.unread > 0}
+            <span class="unread" class:quiet={dialog.muted}>{dialog.unread > 999 ? "999+" : dialog.unread}</span>
+          {:else if dialog.unreadMark}
+            <span class="unread unread-dot" class:quiet={dialog.muted} aria-label="Не прочитано"></span>
+          {/if}
+        </span>
       </span>
     </span>
+    <span class="archive-mask" aria-hidden="true"><span class="archive-glyph"><Icon name={dialog.archived ? "unarchive" : "archive"} size={24} /></span><span class="archive-label">{archiving ? (dialog.archived ? "Возвращаем…" : "Архивируем…") : swiping?.ready ? "Отпустите" : dialog.archived ? "Вернуть" : "В архив"}</span></span>
   </button>
 {/snippet}
 
 <svelte:document
   onpointerdowncapture={(event) => {
+    // A fresh physical press always ends any stale terminal tracker and
+    // clears a one-shot token before the new target handles pointerdown.
+    rowClickToken = null;
+    if (pendingDrag) finishChatDrag(false);
+    rowGesture = null;
+    clearDragSuppressionListeners();
+    suppressDragClick = false;
+    suppressDragContextMenu = false;
     if (
       compactSearchOpen &&
       !layerAboveCompactSearchOpen() &&
@@ -2557,6 +3093,18 @@
             {/if}
           </button>
         {/if}
+        {#if onmanagefolders && !showArchive}
+          <button
+            type="button"
+            class="icon folders-manage-btn compact-manage-btn"
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onclick={() => onmanagefolders?.()}
+            aria-label="Настроить папки"
+            title="Настроить папки"
+          >
+            <Icon name="settings" size={17} strokeWidth={1.9} />
+          </button>
+        {/if}
       {/if}
       {#if onquickToggleGhost || onheaderHoldUnlock}
         <button
@@ -2564,13 +3112,15 @@
           class="icon ghost-header-btn"
           data-skip-hold-desc="true"
           class:active={ghostModeActive}
+          class:partial={ghostModeState.state === "partial"}
           class:holding={headerHolding}
           class:revealed={Boolean(securityStatus?.revealed)}
           use:squish={{ dragPull: true, scale: 0.94 }}
-          onpointerdown={startHeaderHold}
-          onpointerup={() => cancelHeaderHold(false)}
+          onpointerdown={startGhostPointer}
+          onpointermove={moveGhostPointer}
+          onpointerup={(event) => finishGhostPointer(event)}
           onpointerleave={() => cancelHeaderHold(true)}
-          onpointercancel={() => cancelHeaderHold(true)}
+          onpointercancel={(event) => finishGhostPointer(event, true)}
           onclick={onGhostBadgeClick}
           onkeydown={(event) => {
             if (event.shiftKey && event.key === "Enter" && onheaderHoldUnlock) {
@@ -2578,11 +3128,12 @@
               onheaderHoldUnlock();
             }
           }}
-          aria-pressed={ghostModeActive}
-          aria-label={securityStatus?.revealed
-            ? "Ghost Мод (удерживайте 3 сек или Shift+Enter для скрытых аккаунтов)"
-            : "Ghost Мод"}
-          title={`Ghost Мод ${ghostModeActive ? "включён" : "выключен"}${securityStatus?.revealed
+          aria-disabled={ghostToggleDisabled ? "true" : undefined}
+          aria-busy={ghostQuickBusy ? "true" : undefined}
+          aria-pressed={ghostModeState.ariaPressed}
+          aria-label={`${ghostActionLabel}${securityStatus?.revealed
+            ? " (удерживайте 3 сек или Shift+Enter для скрытых аккаунтов)" : ""}`}
+          title={`${ghostStatusTitle} · ${ghostTargetScope}${securityStatus?.revealed
             ? " · Удержание 3с или Shift+Enter: скрытые аккаунты" : ""}`}
         >
           <Icon name="ghost" size={18} strokeWidth={1.9} filled={ghostModeActive} tone="solid" />
@@ -2676,15 +3227,17 @@
         class:can-right={canScrollRight}
       >
         {@render folderTabs(true)}
-        <button
-          type="button"
-          class="folders-manage-btn side"
-          title="Настроить папки"
-          aria-label="Настроить папки"
-          onclick={() => onmanagefolders?.()}
-        >
-          <Icon name="settings" size={16} />
-        </button>
+        {#if !(compact && !compactSearchOpen)}
+          <button
+            type="button"
+            class="folders-manage-btn side"
+            title="Настроить папки"
+            aria-label="Настроить папки"
+            onclick={() => onmanagefolders?.()}
+          >
+            <Icon name="settings" size={16} />
+          </button>
+        {/if}
       </div>
     {:else if hasFolders}
       <div class="collapse-chrome" class:collapsed={compact && !compactSearchOpen} inert={compact && !compactSearchOpen}>
@@ -2734,7 +3287,7 @@
     <div class="pane-main">
       <div class="list">
         {#if !masked && !query.trim() && !compact && visibleStories.length > 0 && onopenstory}
-          <div class="stories-strip" role="region" aria-label="Stories" {@attach sideways}>
+          <div class="stories-strip" role="region" aria-label="Истории" {@attach sideways}>
             {#each visibleStories as grp (grp.peerId)}
               <button
                 type="button"
@@ -2842,7 +3395,7 @@
                 </button>
               {/each}
             {/if}
-            {#if found.length > 0 || remoteSearch === "loading"}
+            {#if found.length > 0 || remoteSearch === "loading" || searchHasMore}
               <p class="section">Сообщения</p>
             {/if}
             {#each found as { hit, redact } (hit.message.peerId + ":" + hit.message.id)}
@@ -2877,6 +3430,18 @@
                 </span>
               </button>
             {/each}
+            {#if searchLoadMoreError}
+              <div class="search-error search-load-more-error" role="alert">
+                <p>{searchLoadMoreError}</p>
+                <button type="button" class="retry search-load-more" disabled={searchLoadingMore} onclick={() => void loadMoreGlobalMessages()}>
+                  {searchLoadingMore ? "Загрузка…" : "Повторить"}
+                </button>
+              </div>
+            {:else if searchHasMore}
+              <button type="button" class="retry search-load-more" disabled={searchLoadingMore} onclick={() => void loadMoreGlobalMessages()}>
+                {searchLoadingMore ? "Загрузка…" : "Загрузить ещё сообщения"}
+              </button>
+            {/if}
             {#if searchStatus === "loading" && found.length === 0}
               <p class="dim placeholder" role="status">{remoteSearch === "loading" ? "Поиск сообщений…" : "Поиск людей и чатов…"}</p>
             {:else if searchStatus === "error"}
@@ -2901,7 +3466,66 @@
           </p>
         {:else}
           {#key `${slot ?? "account-remount"}:${activeFolderId}:${showArchive}`}
-            <div class="list-stage" class:dragging={dragActive} bind:this={listStageEl}>
+            {#if selectedPeerIds.length > 0}
+              <div class="selection-toolbar" role="toolbar" aria-label="Действия с выбранными чатами">
+                <span class="selection-count" aria-live="polite">{selectionNotice || `Выбрано ${selectedPeerIds.length} ${chatsWord(selectedPeerIds.length)}`}</span>
+                {#if (onaddtofolder || onmovetofolder) && folders.some((candidate) => candidate.id >= 2)}
+                  <button type="button" class="selection-action" onclick={openSelectedFolderMenu} aria-haspopup="menu">В папку…</button>
+                {/if}
+                <button type="button" class="selection-action" onclick={clearDialogSelection}>Снять выбор</button>
+              </div>
+            {/if}
+            {#if archiveFailure && archiveFailureDialog}
+              <div class="archive-failure-banner" role="alert">
+                <span>
+                  {archiveFailure.archived ? "Не удалось архивировать" : "Не удалось вернуть из архива"}:
+                  {masked ? mask.label(archiveFailureDialog.id) : sanitizeDisplayLabel(dialogTitle(archiveFailureDialog))}
+                </span>
+                <button
+                  type="button"
+                  class="selection-action"
+                  onclick={() => {
+                    const pendingFailure = archiveFailure;
+                    const target = archiveFailureDialog;
+                    if (pendingFailure && target) void requestRowArchive(target, pendingFailure.archived);
+                  }}
+                >Повторить</button>
+                <button type="button" class="selection-action" aria-label="Закрыть уведомление об ошибке архива" onclick={() => { archiveFailure = null; }}>Закрыть</button>
+              </div>
+            {/if}
+            {#if openTrayDialog}
+              <div
+                class="row-action-tray"
+                role="group"
+                aria-label={`Быстрые действия: ${masked ? mask.label(openTrayDialog.id) : sanitizeDisplayLabel(dialogTitle(openTrayDialog))}`}
+              >
+                <button
+                  type="button"
+                  class="selection-action"
+                  onclick={() => { const d = openTrayDialog; openTrayPeerId = null; if (d) onpin(d); }}
+                >{isPinnedInCurrentScope(openTrayDialog) ? "Открепить" : "Закрепить"}</button>
+                <button
+                  type="button"
+                  class="selection-action"
+                  onclick={() => { const d = openTrayDialog; openTrayPeerId = null; if (d) onmute(d); }}
+                >{openTrayDialog.muted ? "Включить звук" : "Звук"}</button>
+                <button
+                  type="button"
+                  class="selection-action"
+                  aria-haspopup="menu"
+                  onclick={(event) => { const d = openTrayDialog; openTrayPeerId = null; if (d) menuFor(event, d); }}
+                >Ещё</button>
+                <button type="button" class="selection-action" aria-label="Закрыть действия строки" onclick={() => { openTrayPeerId = null; }}>×</button>
+              </div>
+            {/if}
+            <div
+              class="list-stage"
+              class:dragging={dragActive}
+              bind:this={listStageEl}
+              onlostpointercapture={(event) => {
+                if (pendingDrag && event.pointerId === pendingDrag.pointerId) onDragPointerCancel(event);
+              }}
+            >
               <VirtualList items={shown} {rowHeight} key={(dialog) => dialog.id} {onend}>
                 {#snippet row(dialog)}{@render dialogRow(dialog)}{/snippet}
               </VirtualList>
@@ -2912,18 +3536,40 @@
                   style:transform="translate3d(0, {dragTargetIndex * rowHeight - dragScrollTop}px, 0)"
                   aria-hidden="true"
                 ></div>
+                {@const hideDragPreview = masked || ghostModeActive}
                 <div
                   class="drag-ghost glass-surface"
                   class:compact-row={compact && !compactSearchOpen}
+                  class:masked-ghost={hideDragPreview}
                   style:height="{rowHeight}px"
                   style:transform="translate3d(0, {dragGhostY}px, 0) scale(1.02)"
                   aria-hidden="true"
                 >
+                  {#if hideDragPreview}
+                    <span class="drag-count">Чатов: {dragPeerIds.length || 1}</span>
+                  {:else if dragPeerIds.length > 1}
+                    {@const stackDialogs = dragPeerIds.slice(0, 3).map((id) => dialogs.find((d) => d.id === id)).filter((d): d is Dialog => Boolean(d))}
+                    <span class="drag-avatar-stack">
+                      {#each stackDialogs as item (item.id)}
+                        <span class="drag-avatar-item">
+                          <Avatar
+                            peerId={item.id}
+                            photoId={item.photoId}
+                            title={sanitizeDisplayLabel(dialogTitle(item))}
+                            saved={item.kind === "saved"}
+                            size={Math.max(24, avatarSize - 6)}
+                            {slot}
+                          />
+                        </span>
+                      {/each}
+                    </span>
+                    <span class="drag-count">Чатов: {dragPeerIds.length}</span>
+                  {:else}
                   <span class="ava">
                     <Avatar
                       peerId={dragDialog.id}
                       photoId={dragDialog.photoId}
-                      title={dialogTitle(dragDialog)}
+                      title={sanitizeDisplayLabel(dialogTitle(dragDialog))}
                       saved={dragDialog.kind === "saved"}
                       size={avatarSize}
                       {slot}
@@ -2935,14 +3581,12 @@
                   </span>
                   <span class="body" aria-hidden={compact && !compactSearchOpen}>
                     <span class="top">
-                      <span class="title">{masked ? mask.label(dragDialog.id) : dialogTitle(dragDialog)}</span>
+                      <span class="title">{sanitizeDisplayLabel(dialogTitle(dragDialog))}</span>
                       <span class="date">{formatListDate(dragDialog.lastDate)}</span>
                     </span>
                     <span class="bottom">
                       <span class="preview" class:spoiler-blur={spoilerChatIds.has(dragDialog.id)}>
-                        {#if masked}
-                          Сообщение скрыто
-                        {:else if typing[dragDialog.id]}
+                        {#if typing[dragDialog.id]}
                           <span class="typing">{typingText(typing[dragDialog.id].action)}</span>
                         {:else if drafts[dragDialog.id] && dragDialog.id !== activeId}
                           {@render draftMark()}{drafts[dragDialog.id].replace(/\s+/g, " ")}
@@ -2952,6 +3596,7 @@
                       </span>
                     </span>
                   </span>
+                  {/if}
                 </div>
               {/if}
             </div>
@@ -3003,9 +3648,9 @@
     transition:
       width var(--dur-modal) cubic-bezier(0.22, 1, 0.36, 1),
       height var(--dur-modal) cubic-bezier(0.22, 1, 0.36, 1),
-      background 150ms ease,
-      border-color 150ms ease,
-      color 150ms ease;
+      background calc(150ms * var(--anim-speed-scale, 1)) ease,
+      border-color calc(150ms * var(--anim-speed-scale, 1)) ease,
+      color calc(150ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .icon:hover {
@@ -3305,6 +3950,25 @@
     overflow: hidden;
   }
 
+  .selection-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 42px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-raised) 94%, var(--accent));
+  }
+  .selection-count { flex: 1; min-width: 0; color: var(--text); font-size: 13px; }
+  .selection-action { border: 0; border-radius: 9px; padding: 7px 9px; color: var(--accent); background: transparent; cursor: pointer; }
+  .selection-action:hover, .selection-action:focus-visible { background: var(--bg-hover); }
+  .selection-action:focus-visible,
+  .row-action-tray button:focus-visible,
+  .archive-failure-banner button:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
   .list :global(.viewport) {
     box-sizing: border-box;
     padding-bottom: var(--pill-dock-h, 0px);
@@ -3357,6 +4021,13 @@
     will-change: transform;
   }
 
+  .drag-count {
+    width: 100%;
+    text-align: center;
+    font-weight: 650;
+    color: var(--text);
+  }
+
   .drag-ghost.compact-row {
     justify-content: flex-start;
     gap: 0;
@@ -3399,6 +4070,9 @@
 
     .collapse-chrome,
     .drag-drop-indicator,
+    .dialog,
+    .archive,
+    .folder-pill,
     .tab-ico {
       transition: none;
     }
@@ -3425,12 +4099,44 @@
     color: var(--text);
     font-weight: 400;
     text-align: left;
-    transition: background-color 180ms ease;
+    transition: background-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
 
   .dialog {
+    position: relative;
     height: calc(100% - 2px);
     overflow: hidden;
+  }
+
+  .dialog > .ava, .dialog > .body { transform: translateX(var(--archive-x, 0px)); transition: transform 170ms var(--ease-ui); }
+  .dialog.archive-swiping > .ava, .dialog.archive-swiping > .body { transition: none; }
+  .dialog.archive-swiping .meta-top, .dialog.archive-swiping .meta-bottom, .dialog.archive-pending .meta-top, .dialog.archive-pending .meta-bottom { opacity: calc(1 - var(--archive-progress, 0)); }
+  .archive-mask { position: absolute; inset: 0 0 0 auto; width: clamp(64px, 22%, 88px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; background: var(--bg-raised); color: var(--accent); opacity: var(--archive-progress, 0); border-left: 2px solid var(--accent); pointer-events: none; }
+  .archive-glyph { display: inline-flex; transition: transform calc(160ms * var(--anim-speed-scale, 1)) var(--ease-ui), color calc(160ms * var(--anim-speed-scale, 1)) var(--ease-ui); }
+  .archive-label { font-size: 10px; }
+  .archive-ready .archive-glyph { color: var(--ok); transform: translateY(-2px) rotate(-14deg); }
+  .archive-failure-banner,
+  .row-action-tray { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; margin: 4px 8px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-raised); color: var(--text); font-size: 12px; }
+  .archive-failure-banner { border-color: color-mix(in srgb, var(--danger, #b42318) 45%, transparent); }
+  .archive-failure-banner span { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+  .drag-avatar-stack { display: inline-flex; align-items: center; margin-right: 8px; }
+  .drag-avatar-item + .drag-avatar-item { margin-left: -10px; }
+  .drag-count { font-size: 13px; font-weight: 600; color: var(--text); }
+  @media (max-width: 480px) { .archive-label { display: none; } }
+  @media (prefers-reduced-motion: reduce) { .dialog > .ava, .dialog > .body, .archive-glyph { transform: none; transition: none; } }
+  .dialog.pinned-last::after {
+    content: "";
+    position: absolute;
+    left: calc(var(--list-row-pad-x, 10px) + var(--list-avatar-size, 48px) + var(--list-row-gap, 12px));
+    right: var(--list-row-pad-x, 10px);
+    bottom: 0;
+    height: 1px;
+    background: color-mix(in srgb, var(--contour-edge, var(--border)) 85%, transparent);
+    pointer-events: none;
+  }
+
+  .dialog.active.pinned-last::after {
+    background: transparent;
   }
 
   .dialog.drag-origin {
@@ -3473,6 +4179,16 @@
     background: var(--bg-active);
     color: #fff;
   }
+  .dialog.selected {
+    background: color-mix(in srgb, var(--accent) 17%, var(--bg-hover));
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .tab.folder-drop-target {
+    background: color-mix(in srgb, var(--accent) 22%, var(--bg-hover));
+    color: var(--accent);
+    outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+    outline-offset: -2px;
+  }
 
   @media (forced-colors: active) {
     .dialog.active {
@@ -3493,8 +4209,8 @@
     flex-direction: column;
     gap: 3px;
     transition:
-      opacity 150ms ease,
-      transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      opacity calc(150ms * var(--anim-speed-scale, 1)) ease,
+      transform calc(220ms * var(--anim-speed-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .top,
@@ -3645,6 +4361,16 @@
     pointer-events: none;
   }
 
+  .folders-wrap.side.collapsed .folders-manage-btn {
+    display: none;
+  }
+
+  .folders-manage-btn.compact-manage-btn {
+    flex: 0 0 auto;
+    min-width: 32px;
+    min-height: 32px;
+  }
+
   .folders {
     position: relative;
     flex: none;
@@ -3762,9 +4488,9 @@
   .fold-nav {
     cursor: pointer;
     transition:
-      opacity 150ms ease,
-      background-color 150ms ease,
-      color 150ms ease;
+      opacity calc(150ms * var(--anim-speed-scale, 1)) ease,
+      background-color calc(150ms * var(--anim-speed-scale, 1)) ease,
+      color calc(150ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .fold-nav-exit {
@@ -3822,7 +4548,9 @@
     box-shadow:
       0 2px 8px rgb(0 0 0 / 16%),
       inset 0 1px 0 rgb(255 255 255 / 20%);
-    transition: background-color 180ms ease, box-shadow 200ms ease;
+    transition:
+      background-color calc(180ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      box-shadow calc(200ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
 
   :global(:root[data-theme="light"]) .folder-pill {
@@ -3910,7 +4638,9 @@
     height: 22px;
     font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
-    transition: transform var(--dur-modal) var(--ease-out-expo), color var(--dur-ui) var(--ease-ui);
+    transition:
+      transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo),
+      color calc(180ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
 
   .tab.on .tab-ico {

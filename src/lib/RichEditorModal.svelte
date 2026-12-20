@@ -133,12 +133,18 @@
     animation: none !important;
     transition: none !important;
   }
+  :global(:root[data-reduced-motion="true"]) button:where(:not(.sheet-close-btn, .editor-backdrop)):active:not(:disabled) {
+    transform: none;
+  }
   @media (prefers-reduced-motion: reduce) {
     .rich-editor,
     .editor-backdrop,
     form {
       animation: none !important;
       transition: none !important;
+    }
+    button:where(:not(.sheet-close-btn, .editor-backdrop)):active:not(:disabled) {
+      transform: none;
     }
   }
 </style>

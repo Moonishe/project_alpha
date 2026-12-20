@@ -32,7 +32,7 @@
   }: {
     files: File[];
     /** `asPhoto`: send pictures compressed as photos rather than as files. */
-    onsend: (files: File[], caption: string, asPhoto: boolean, spoiler?: boolean) => void | Promise<void>;
+    onsend: (files: File[], caption: string, asPhoto: boolean, spoiler?: boolean, itemSpoilers?: boolean[]) => void | Promise<void>;
     /** Opens the file picker to add more. */
     onadd: () => void;
     /** Files pasted while the box is open. */
@@ -109,6 +109,8 @@
   let rememberChoice = $state(settings.rememberImageCompression);
   let flipped = $state<Record<number, boolean>>({});
   let rotations = $state<Record<number, RotateDeg>>({});
+  let spoilers = $state<Record<number, boolean>>({});
+  let masterSpoilerEl = $state<HTMLInputElement>();
   let order = $state<number[]>([]);
   let prevFiles: File[] = [];
   let selectionGeneration = 0;
@@ -422,6 +424,13 @@
         order = currentFiles.map((_, idx) => idx);
         rotations = {};
         flipped = {};
+        const initSpoilers: Record<number, boolean> = {};
+        if (initialSpoiler) {
+          currentFiles.forEach((f, idx) => {
+            if (isSpoilerEligible(f) || mode === "replace") initSpoilers[idx] = true;
+          });
+        }
+        spoilers = initSpoilers;
         prevFiles = currentFiles;
         return;
       }
@@ -468,6 +477,12 @@
         if (newIdx !== undefined && val) nextFlipped[newIdx] = true;
       }
 
+      const nextSpoilers: Record<number, boolean> = {};
+      for (const [oldKey, val] of Object.entries(spoilers)) {
+        const newIdx = oldToNew.get(Number(oldKey));
+        if (newIdx !== undefined && val) nextSpoilers[newIdx] = true;
+      }
+
       for (const oldFile of prevFiles) {
         if (!indices.has(oldFile)) {
           clearFileCache(oldFile);
@@ -477,6 +492,7 @@
       order = nextOrder;
       rotations = nextRotations;
       flipped = nextFlipped;
+      spoilers = nextSpoilers;
       prevFiles = currentFiles;
     });
   });
@@ -492,6 +508,47 @@
   function isPictureFile(file: File): boolean {
     if (file.type === "image/webp" || /\.webp$/i.test(file.name)) return false;
     return PHOTO_TYPES.has(file.type) && file.size <= PHOTO_MAX;
+  }
+
+  function isSpoilerEligible(file: File): boolean {
+    return (
+      file.type.startsWith("image/") ||
+      file.type.startsWith("video/") ||
+      /\.(jpe?g|png|gif|webp|bmp|mp4|mov|webm|mkv)$/i.test(file.name)
+    );
+  }
+
+  const eligibleSpoilerIndices = $derived(
+    displayOrder.filter((idx) => files[idx] && isSpoilerEligible(files[idx])),
+  );
+  const selectedSpoilerCount = $derived(
+    eligibleSpoilerIndices.filter((idx) => Boolean(spoilers[idx])).length,
+  );
+  const allSpoilersSelected = $derived(
+    eligibleSpoilerIndices.length > 0 && selectedSpoilerCount === eligibleSpoilerIndices.length,
+  );
+  const someSpoilersSelected = $derived(
+    selectedSpoilerCount > 0 && selectedSpoilerCount < eligibleSpoilerIndices.length,
+  );
+
+  $effect(() => {
+    if (masterSpoilerEl) {
+      masterSpoilerEl.indeterminate = someSpoilersSelected;
+    }
+  });
+
+  function toggleItemSpoiler(index: number) {
+    spoilers = { ...spoilers, [index]: !spoilers[index] };
+  }
+
+  function toggleAllSpoilers() {
+    const nextValue = !allSpoilersSelected;
+    const next: Record<number, boolean> = { ...spoilers };
+    for (const idx of eligibleSpoilerIndices) {
+      if (nextValue) next[idx] = true;
+      else delete next[idx];
+    }
+    spoilers = next;
   }
 
   function toggleFlip(index: number) {
@@ -747,7 +804,12 @@
     return false;
   }
 
-  async function prepareAndDispatchSend(list: File[], photoMode: boolean, generation: number) {
+  async function prepareAndDispatchSend(
+    list: File[],
+    photoMode: boolean,
+    generation: number,
+    orderedItemSpoilers?: boolean[],
+  ) {
     let finalList = list;
     if (stripMetadata) {
       const strippedFiles: File[] = [];
@@ -775,19 +837,27 @@
       finalList = strippedFiles;
     }
     if (!selectionIsCurrent(generation)) return;
-    await Promise.resolve(mode === "replace"
-      ? onsend(finalList, caption, photoMode, spoiler)
-      : onsend(finalList, caption, photoMode));
+    const itemSpoilers =
+      orderedItemSpoilers && orderedItemSpoilers.length === finalList.length
+        ? orderedItemSpoilers
+        : displayOrder.map((idx) => Boolean(spoilers[idx]));
+    const anySpoiler = mode === "replace" ? Boolean(spoiler || itemSpoilers.some(Boolean)) : itemSpoilers.some(Boolean);
+    await Promise.resolve(
+      mode === "replace" || anySpoiler
+        ? onsend(finalList, caption, photoMode, anySpoiler, itemSpoilers)
+        : onsend(finalList, caption, photoMode),
+    );
   }
 
   async function confirmFallbackSend() {
     if (!pendingFallbackFiles || encoding) return;
     const filesToSend = pendingFallbackFiles;
+    const itemSpoilers = displayOrder.map((idx) => Boolean(spoilers[idx]));
     encodeFallbackWarning = "";
     pendingFallbackFiles = null;
     encoding = true;
     try {
-      await prepareAndDispatchSend(filesToSend, false, selectionGeneration);
+      await prepareAndDispatchSend(filesToSend, false, selectionGeneration, itemSpoilers);
     } catch (err) {
       console.warn("SendFiles fallback send failed:", err);
       if (!unmounted) {
@@ -808,6 +878,7 @@
     const generation = selectionGeneration;
     const orderedIndices = displayOrder;
     const orderedFiles = orderedIndices.map((idx) => files[idx]);
+    const orderedSpoilers = orderedIndices.map((idx) => Boolean(spoilers[idx]));
     const sendAsPhoto = asPhoto && pictures.length > 0;
     const hasImageTransform = orderedIndices.some(
       (idx) => isPictureFile(files[idx]) && ((rotations[idx] ?? 0) !== 0 || Boolean(flipped[idx])),
@@ -815,7 +886,7 @@
     if (!sendAsPhoto && !hasImageTransform) {
       encoding = true;
       try {
-        await prepareAndDispatchSend(orderedFiles, false, generation);
+        await prepareAndDispatchSend(orderedFiles, false, generation, orderedSpoilers);
       } catch (err) {
         console.warn("SendFiles send failed:", err);
         if (!unmounted) {
@@ -886,7 +957,7 @@
         }
         return;
       }
-      await prepareAndDispatchSend(processed, sendAsPhoto, generation);
+      await prepareAndDispatchSend(processed, sendAsPhoto, generation, orderedSpoilers);
     } catch (err) {
       console.warn("SendFiles reencode failed:", err);
       if (!unmounted) {
@@ -993,10 +1064,13 @@
               <span class="size">{formatFileSize(file.size)}</span>
             </span>
           {/if}
-          {#if files.length > 1 || (previews[origIndex] && asPhoto)}
+          {#if files.length > 1 || (previews[origIndex] && asPhoto) || spoilers[origIndex]}
             <span class="item-pills" aria-hidden="true">
               {#if files.length > 1}
                 <span class="item-pill order">#{pos + 1}</span>
+              {/if}
+              {#if spoilers[origIndex]}
+                <span class="item-pill spoiler">Спойлер</span>
               {/if}
               {#if previews[origIndex] && asPhoto}
                 <span class="item-pill info">{formatExtLabel(file)} · {formatFileSize(file.size)}</span>
@@ -1057,6 +1131,22 @@
               >
                 <Icon name="flip" size={14} />
                 <span>Отразить</span>
+              </button>
+            {/if}
+            {#if isSpoilerEligible(file) && mode !== "replace"}
+              <button
+                type="button"
+                class="flip-btn spoiler-btn"
+                class:active={Boolean(spoilers[origIndex])}
+                disabled={encoding}
+                onclick={() => toggleItemSpoiler(origIndex)}
+                aria-pressed={Boolean(spoilers[origIndex])}
+                aria-label={`Спойлер для ${itemName}`}
+                title="Скрыть под спойлером"
+                use:squish={{ dragPull: true, scale: 0.94 }}
+              >
+                <Icon name="eye-off" size={14} />
+                <span>Спойлер</span>
               </button>
             {/if}
             <button
@@ -1233,6 +1323,18 @@
 
     {#if mode === "replace"}
       <label class="spoiler-choice"><input type="checkbox" bind:checked={spoiler} disabled={encoding} /> Спойлер</label>
+    {:else if eligibleSpoilerIndices.length > 1}
+      <label class="check spoiler-master">
+        <input
+          type="checkbox"
+          bind:this={masterSpoilerEl}
+          checked={allSpoilersSelected}
+          aria-checked={someSpoilersSelected ? "mixed" : allSpoilersSelected}
+          disabled={encoding}
+          onchange={toggleAllSpoilers}
+        />
+        <span>Спойлер для всех ({selectedSpoilerCount}/{eligibleSpoilerIndices.length})</span>
+      </label>
     {/if}
     <div class="actions">
       <button
@@ -1333,6 +1435,15 @@
     gap: 8px;
     overflow-y: auto;
     overscroll-behavior: contain;
+  }
+
+  @media (max-height: 520px) {
+    .items {
+      flex: 0 0 auto;
+      min-height: 120px;
+      max-height: none;
+      overflow-y: visible;
+    }
   }
 
   .item {
@@ -1574,6 +1685,36 @@
     flex-direction: column;
     gap: 10px;
     padding: 0 12px 12px;
+  }
+
+  .item-pill.spoiler {
+    background: color-mix(in srgb, var(--accent) 82%, #000);
+    color: var(--accent-text);
+    border-color: var(--accent);
+  }
+
+  .spoiler-master {
+    color: var(--text);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    user-select: none;
+  }
+
+  @media (forced-colors: active) {
+    .item-pill.spoiler,
+    .spoiler-btn,
+    .spoiler-btn.active {
+      border: 1px solid CanvasText;
+    }
+    .spoiler-btn.active {
+      border-color: Highlight;
+      background: Highlight;
+      color: HighlightText;
+    }
+    .spoiler-btn:focus-visible,
+    .spoiler-master input:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -1890,6 +2031,36 @@
     flex: none;
     padding: 4px 10px;
     font-size: var(--fs-xs, 12px);
+  }
+
+  .item-pill.spoiler {
+    background: color-mix(in srgb, var(--accent) 82%, #000);
+    color: var(--accent-text);
+    border-color: var(--accent);
+  }
+
+  .spoiler-master {
+    color: var(--text);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    user-select: none;
+  }
+
+  @media (forced-colors: active) {
+    .item-pill.spoiler,
+    .spoiler-btn,
+    .spoiler-btn.active {
+      border: 1px solid CanvasText;
+    }
+    .spoiler-btn.active {
+      border-color: Highlight;
+      background: Highlight;
+      color: HighlightText;
+    }
+    .spoiler-btn:focus-visible,
+    .spoiler-master input:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

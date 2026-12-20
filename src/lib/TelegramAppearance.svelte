@@ -1,11 +1,12 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { squish } from "./liquidGlass";
-  import { applyTelegramAppearance, matchesTelegramAppearance } from "./settings.svelte";
+  import { applyTelegramAppearance, matchesTelegramAppearance, settings } from "./settings.svelte";
   import type { Theme } from "./theme";
 
   let { theme, undo = $bindable() }: { theme: Theme; undo: (() => void) | null } = $props();
   const applied = $derived(matchesTelegramAppearance());
+  const stacked = $derived(settings.textScalePct >= 150);
 
   function togglePreset() {
     if (undo) {
@@ -18,7 +19,7 @@
 </script>
 
 <div class="stage-section telegram-appearance" data-search-notes="телеграм телеграмм telegram классическое оформление стандартные настройки по умолчанию пресет">
-  <div class="preset" class:applied>
+  <div class="preset" class:applied class:stacked>
     <div class="sample" data-theme={theme} role="img" aria-label="Предпросмотр оформления Telegram">
       <div class="sample-bar"><span></span><i></i><Icon name="search" pack="default" size={12} /></div>
       <div class="messages" aria-hidden="true">
@@ -91,13 +92,36 @@
   .messages span:first-child { background: var(--bar); justify-self: start; border-bottom-left-radius: 2px; }
   .messages span:last-child { background: var(--out); justify-self: end; border-bottom-right-radius: 2px; }
   .preset button { font-size: calc(13px * var(--text-scale, 1)); color: var(--accent); min-height: 34px; }
+  .preset.stacked {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+  }
+  .preset.stacked .sample {
+    grid-row: auto;
+    max-width: 100%;
+  }
+  .preset.stacked button {
+    justify-self: stretch;
+    width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   @container (max-width: 440px) {
     .preset { grid-template-columns: minmax(100px, 34%) minmax(0, 1fr); gap: 7px 12px; }
     .sample { grid-row: span 2; }
     .preset button { justify-self: start; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   }
-  @container (max-width: 270px) {
-    .preset { grid-template-columns: minmax(0, 1fr); }
+  @container (max-width: 340px) {
+    .preset { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; }
     .sample { grid-row: auto; }
+    .preset button { justify-self: stretch; width: 100%; }
+  }
+  @media (forced-colors: active) {
+    .preset { border: 1px solid CanvasText; background: Canvas; color: CanvasText; }
+    .preset.applied { border: 2px solid Highlight; }
+    .preset button { border: 1px solid ButtonText; background: ButtonFace; color: ButtonText; }
+    .preset button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+    .sample { border: 1px solid CanvasText; }
   }
 </style>

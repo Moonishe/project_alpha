@@ -17,6 +17,7 @@
     accounts = [],
     activeSlot = "",
     initialDropAuthor = false,
+    requireConfirmation = false,
     onpick,
     onclose,
   }: {
@@ -24,6 +25,8 @@
     accounts?: AccountInfo[];
     activeSlot?: string;
     initialDropAuthor?: boolean;
+    /** When true, selecting a destination asks for explicit confirmation before calling `onpick`. */
+    requireConfirmation?: boolean;
     // dropAuthor rides along so the picker owns the "without author" choice;
     // dropCaption strips media captions when forwarding inside the same account.
     // targetSlot is present when forwarding to another logged-in account.
@@ -87,6 +90,8 @@
   let foreignLoadSeq = 0;
   let topicSeq = 0;
   let forumDestination = $state.raw<{ dialog: Dialog; topics: ForumTopic[]; next: ForumCursor | null; loading: boolean; error: string } | null>(null);
+  let pendingConfirm = $state.raw<{ dialog: Dialog; topicId?: number } | null>(null);
+  let confirmBtnEl = $state<HTMLButtonElement>();
 
   function mergeForeignDialogs(existing: Dialog[], incoming: Dialog[]): { dialogs: Dialog[]; added: number } {
     if (incoming.length === 0) return { dialogs: existing, added: 0 };
@@ -125,6 +130,7 @@
       foreignLoadSeq += 1;
       topicSeq += 1;
       forumDestination = null;
+      pendingConfirm = null;
       selectedSlot = activeSlot;
       query = "";
       tab = "all";
@@ -147,6 +153,7 @@
     // A hidden picker must never finish the previous user's selection.
     ++topicSeq;
     forumDestination = null;
+    pendingConfirm = null;
   });
 
   async function selectTargetAccount(slot: string, retry = false) {
@@ -230,12 +237,28 @@
 
   function finishPick(dialog: Dialog, topicId?: number) {
     if (masked || activeSlot !== prevActiveSlot) return;
+    if (requireConfirmation) {
+      pendingConfirm = { dialog, topicId };
+      void tick().then(() => confirmBtnEl?.focus());
+      return;
+    }
+    commitPick(dialog, topicId);
+  }
+
+  function commitPick(dialog: Dialog, topicId?: number) {
+    if (masked || activeSlot !== prevActiveSlot) return;
+    pendingConfirm = null;
     recentIds = recordRecentForward(selectedSlot || activeSlot, dialog.id);
     if (!isCrossAccount && dropCaption) {
       onpick(dialog, dropAuthor, undefined, topicId, true);
     } else {
       onpick(dialog, isCrossAccount || dropAuthor, isCrossAccount ? selectedSlot : undefined, topicId);
     }
+  }
+
+  function cancelPendingConfirm() {
+    pendingConfirm = null;
+    void tick().then(() => input?.focus());
   }
 
   function pickDialog(dialog: Dialog) {
@@ -342,7 +365,8 @@
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (forumDestination) backToDialogs();
+      if (pendingConfirm) cancelPendingConfirm();
+      else if (forumDestination) backToDialogs();
       else onclose();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, box);
@@ -377,6 +401,26 @@
     </header>
     {#if masked}
       <p class="empty" role="status">Получатели скрыты в режиме стримера</p>
+    {:else if pendingConfirm}
+      <div class="confirm-bar" role="region" aria-label="Подтверждение пересылки">
+        <p class="confirm-copy">Переслать в «{dialogTitle(pendingConfirm.dialog)}»?</p>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="primary"
+            bind:this={confirmBtnEl}
+            onclick={() => {
+              const target = pendingConfirm;
+              if (target) commitPick(target.dialog, target.topicId);
+            }}
+          >Подтвердить пересылку</button>
+          <button
+            type="button"
+            class="ghost"
+            onclick={cancelPendingConfirm}
+          >Изменить адресата</button>
+        </div>
+      </div>
     {:else if forumDestination}
       <div class="destination-topics">
         <ForumSidebar
@@ -777,6 +821,43 @@
     .picker { padding: 8px; }
     .box { padding: 12px 14px; max-height: calc(100dvh - 16px); gap: 8px; }
     .drop-options { row-gap: 4px; }
+  }
+  .confirm-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px;
+    border-radius: var(--radius-control, 12px);
+    border: 1px solid var(--contour-edge, var(--hairline));
+    background: var(--bg-raised);
+  }
+  .confirm-copy {
+    margin: 0;
+    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  @media (forced-colors: active) {
+    .confirm-bar,
+    .confirm-actions button {
+      border: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+    }
+    .confirm-actions button.primary {
+      border-color: Highlight;
+      background: Highlight;
+      color: HighlightText;
+    }
+    .confirm-actions button:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
   }
   @media (prefers-reduced-motion: reduce) {
     .row,

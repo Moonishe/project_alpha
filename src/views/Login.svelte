@@ -628,7 +628,13 @@
       {#if login.stage === "needQr"}
         <div class="qr-layout">
           <div class="qr-col">
-            <div class="qr" role="img" aria-label="QR-код для входа в Telegram" tabindex="-1" use:focus>
+            <div
+              class="qr"
+              role={qrSvg && !qrImgError ? "img" : "status"}
+              aria-label={qrSvg && !qrImgError ? "QR-код для входа в Telegram" : "Не удалось отобразить QR-код"}
+              tabindex="-1"
+              use:focus
+            >
               <div class="qr-card" class:pulse={qrPulse}>
                 {#key login.token}
                   <div class="qr-svg">
@@ -644,7 +650,7 @@
                         }}
                       />
                     {:else}
-                      <div class="qr-fallback" role="status">
+                      <div class="qr-fallback">
                         <span>Не удалось отобразить QR-код</span>
                       </div>
                     {/if}

@@ -1,4 +1,6 @@
 import { flushSync, tick } from "svelte";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fireEvent, render } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import StorageRing from "./StorageRing.svelte";
@@ -10,6 +12,16 @@ const breakdown: CacheBreakdown = {
 };
 
 describe("StorageRing", () => {
+  it("keeps selected category checks readable in the light theme", () => {
+    const source = readFileSync(resolve(process.cwd(), "src/lib/StorageRing.svelte"), "utf8");
+    const block = source.match(
+      /:global\(\s*:root\[data-theme=["']light["']\]\s*\)\s*\.legend-check\.checked\s*\{([^}]*)\}/s,
+    )?.[1];
+    expect(block).toBeTruthy();
+    const normalized = block!.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ").trim().toLowerCase();
+    expect(normalized).toMatch(/(?:^|;\s*)color\s*:\s*#(?:fff|ffffff)\s*(?:;|$)/);
+  });
+
   it("shows all categories and previews their byte share with pointer and keyboard focus", async () => {
     const view = render(StorageRing, { props: { bytes: 850, breakdown } });
     flushSync();

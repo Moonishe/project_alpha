@@ -265,6 +265,7 @@
   .legend-check { width: 18px; height: 18px; flex: 0 0 18px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-input); display: grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--accent-text); transition: background-color 140ms ease, border-color 140ms ease; }
   .legend-item.locked .legend-check { border-color: transparent; background: transparent; }
   .legend-check.checked { background: var(--segment-color); border-color: var(--segment-color); color: #0b1018; }
+  :global(:root[data-theme="light"]) .legend-check.checked { color: #ffffff; }
   .legend-dot { width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: var(--segment-color); }
   .legend-label { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
   .legend-meta { margin-left: auto; flex-shrink: 0; display: flex; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }

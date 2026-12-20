@@ -88,6 +88,9 @@
   .inline-kb-btn:active:not(:disabled) {
     transform: scale(0.98);
   }
+  :global(:root[data-reduced-motion="true"]) .inline-kb-btn:active:not(:disabled) {
+    transform: none;
+  }
 
   .inline-kb-btn:disabled {
     opacity: 0.6;

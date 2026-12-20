@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
+  import { revealItemInDir } from "@tauri-apps/plugin-opener";
+  import {
+    computeGhostModeState,
+    formatGhostToggleToast,
+    isValidPrivacySlot,
+  } from "../lib/ghostModeState";
   import { createChatPreferences } from "../lib/chatPreferences";
   import { jumpForPane, messageJump, type MessageJump } from "../lib/messageJump";
   import { chatHistoryChanged } from "../lib/chatActivityUpdates";
@@ -89,7 +95,8 @@
   } from "../lib/changelog";
   import { updater } from "../lib/updater.svelte";
   import { isProgressMotionAllowed } from "../lib/progressMotion";
-  import { saveSettings, settings as prefs, visualTransition } from "../lib/settings.svelte";
+  import { saveCommandOverrides, saveSettings, settings as prefs, visualTransition } from "../lib/settings.svelte";
+  import { resolveKey, type Context, type Overrides } from "../lib/commandsCatalog";
   import { patchIn } from "../lib/dialogBatch";
   import { prepareStories, visibleStoryGroups } from "../lib/dialogStories";
   import { applyInboxRead, DialogPageChanges, DialogUpdates, emptyPreview, findDialog, summarizeDialogs } from "../lib/dialogUpdates";
@@ -98,7 +105,7 @@
   import { liquidGlass, squish } from "../lib/liquidGlass";
   import { chooseTheme, currentTheme, THEME_LABEL } from "../lib/theme";
   import ThemeGlyph from "../lib/ThemeGlyph.svelte";
-  import type { Contact, Folder, FoundChat, FoundMessage } from "../lib/ipc";
+import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
   import type { MentionAvatarInfo } from "../lib/RichText.svelte";
 
@@ -114,6 +121,8 @@
   const PluginsModalLazy = lazyComponent(() => import("../lib/PluginsModal.svelte"));
   const PluginDlpModalLazy = lazyComponent(() => import("../lib/PluginDlpModal.svelte"));
   const ChannelFeedModalLazy = lazyComponent(() => import("../lib/ChannelFeedModal.svelte"));
+  const DownloadCenterModalLazy = lazyComponent(() => import("../lib/DownloadCenterModal.svelte"));
+  import { downloadRegistry, type DownloadItem } from "../lib/downloadRegistry.svelte";
   const QuickSwitcherModalLazy = lazyComponent(() => import("../lib/QuickSwitcherModal.svelte"));
   const SettingsModalLazy = lazyComponent(() => import("../lib/SettingsModal.svelte"));
   const ForwardPickerLazy = lazyComponent(() => import("../lib/ForwardPicker.svelte"));
@@ -121,6 +130,8 @@
   const QrProfileModalLazy = lazyComponent(() => import("../lib/QrProfileModal.svelte"));
   import { normalizeHexAccent } from "../lib/desktopAppearance";
   import Toast from "../lib/Toast.svelte";
+  import ArchiveUndo from "../lib/ArchiveUndo.svelte";
+  import { createArchiveOperations, findDialogAcrossPages, type ArchiveReceipt } from "../lib/archiveOperations";
   import CurrencyPopover from "../lib/CurrencyPopover.svelte";
   import { clearToast, showToast } from "../lib/notify.svelte";
   import { createStreamerLabels, provideScreenMask } from "../lib/streamer";
@@ -128,6 +139,7 @@
   const loadTrackingFilter = () => import("../lib/urlCleaner");
   import { setShowSeconds } from "../lib/ipc";
   import { closeMenu, openMenu } from "../lib/menu.svelte";
+  import { closeHoldDescription } from "../lib/holdDescriptionState.svelte";
   import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
   import { layerOpen, modalOpen, observeNotificationPanes, overlayAboveDrawerOpen } from "../lib/overlay";
   import { roundPlayback, roundSessionId } from "../lib/roundPlayback.svelte";
@@ -235,7 +247,21 @@
   }
 
   let passcodeReady = $state(false);
+  // svelte-ignore state_referenced_locally
+  const waitPasscodeOnStart = isTauriRuntime() && !initialUnlocked;
+  const passcodePending = $derived(waitPasscodeOnStart && !passcodeReady);
+  let startupHydrated = false;
   let shellQueueTick = $state(0);
+
+  function runStartupHydration() {
+    if (destroyed || startupHydrated) return;
+    startupHydrated = true;
+    void pluginEngine.init();
+    void hydrateP2pKeysFromVault(activeSlot);
+    void hydrateSettingsSecretsFromVault();
+    void hydrateCloudDrafts(activeSlot);
+    void refreshStories(activeSlot);
+  }
 
   async function reloadShellAccounts(): Promise<boolean> {
     // Keep ownership of the FIFO while retrying a transient IPC failure.
@@ -352,11 +378,9 @@
       void refreshExteraBadges();
       void syncSystemAccentIfEnabled();
     };
-    void pluginEngine.init();
-    void hydrateP2pKeysFromVault(activeSlot);
-    void hydrateSettingsSecretsFromVault();
-    void hydrateCloudDrafts(activeSlot);
-    void refreshStories(activeSlot);
+    if (!waitPasscodeOnStart) {
+      runStartupHydration();
+    }
     let firstPaintTimer: ReturnType<typeof setTimeout> | null = null;
     const firstPaintRaf = requestAnimationFrame(() => {
       firstPaintTimer = setTimeout(() => {
@@ -654,27 +678,60 @@
 
   let splitDragStartX = 0;
   let splitDragStartW = 420;
+  let preDragSplitWidth = 420;
+  let splitDragFrame = 0;
+  let pendingSplitWidth: number | null = null;
+  function flushSplitDrag() {
+    if (splitDragFrame) cancelAnimationFrame(splitDragFrame);
+    splitDragFrame = 0;
+    if (pendingSplitWidth !== null) {
+      if (pendingSplitWidth !== effectiveSplitW) splitWidth = pendingSplitWidth;
+      pendingSplitWidth = null;
+    }
+  }
   function splitDragStart(event: PointerEvent) {
     if (event.button !== 0) return;
     event.preventDefault();
     splitDragging = true;
     splitDragStartX = event.clientX;
     splitDragStartW = effectiveSplitW;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    preDragSplitWidth = splitWidth;
+    pendingSplitWidth = null;
+    try {
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
   }
   function splitDragMove(event: PointerEvent) {
     if (!splitDragging) return;
     const delta = splitDragStartX - event.clientX;
-    const next = Math.max(MIN_CHAT_W, Math.min(maxSplitW, Math.round(splitDragStartW + delta)));
-    if (next !== effectiveSplitW) splitWidth = next;
+    pendingSplitWidth = Math.max(MIN_CHAT_W, Math.min(maxSplitW, Math.round(splitDragStartW + delta)));
+    if (!splitDragFrame) splitDragFrame = requestAnimationFrame(flushSplitDrag);
   }
   function splitDragEnd(event: PointerEvent) {
     if (!splitDragging) return;
+    flushSplitDrag();
     splitDragging = false;
     try {
       (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
     } catch {
       /* ignore */
+    }
+  }
+  function splitDragCancel(event?: PointerEvent) {
+    if (!splitDragging) return;
+    if (splitDragFrame) cancelAnimationFrame(splitDragFrame);
+    splitDragFrame = 0;
+    pendingSplitWidth = null;
+    splitDragging = false;
+    splitWidth = preDragSplitWidth;
+    if (event?.currentTarget instanceof HTMLElement) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -881,7 +938,28 @@
   // A single session already has its identity in the header. Keep the list
   // accessible for signing out, and surface other sessions on first open.
   let drawerAccountsExpanded = $state<boolean | undefined>();
-  const drawerAccountsOpen = $derived(drawerAccountsExpanded ?? accounts.length > 1);
+  let drawerBodyEl = $state<HTMLElement>();
+  let drawerCanScrollTop = $state(false);
+  let drawerCanScrollBottom = $state(false);
+  function syncDrawerScroll() {
+    const el = drawerBodyEl;
+    if (!el) {
+      drawerCanScrollTop = false;
+      drawerCanScrollBottom = false;
+      return;
+    }
+    drawerCanScrollTop = el.scrollTop > 2;
+    drawerCanScrollBottom = el.scrollHeight - el.clientHeight - el.scrollTop > 2;
+  }
+  let winH = $state(window.innerHeight);
+  $effect(() => {
+    void drawer;
+    void drawerAccountsOpen;
+    void drawerMoreOpen;
+    void winH;
+    void tick().then(syncDrawerScroll);
+  });
+  const drawerAccountsOpen = $derived(drawerAccountsExpanded ?? (accounts.length > 1 && winH > 500));
   const drawerAccountsUnread = $derived(drawer && !drawerAccountsOpen
     ? accounts.reduce((sum, account) => account.slot === activeSlot ? sum : sum + account.unread, 0)
     : 0);
@@ -1116,6 +1194,8 @@
   let mirrorOpen = $state(false);
   let pluginsOpen = $state(false);
   let channelFeedOpen = $state(false);
+  let downloadCenterOpen = $state(false);
+  const activeDownloadsCount = $derived(downloadRegistry.activeItems(activeSlot).length);
   let quickSwitcherOpen = $state(false);
   let quickSwitcherFallbackEl = $state<HTMLDivElement>();
   let quickSwitcherInvoker: HTMLElement | null = null;
@@ -1225,9 +1305,15 @@
     // The Unicode shield can replace an entire display name with squares.
     // Prefer a public handle to a row of placeholders or a session identifier.
     const label = sanitizeDisplayLabel(person.name).trim();
-    if (/[^?\uFFFD\u25A1\u25A0\s]/u.test(label)) return label;
+    if (/[^?\uFFFD\u25A1\u25A0\p{M}\p{Z}\p{C}\s]/u.test(label)) return label;
     const handle = sanitizeDisplayLabel(person.username ?? "").trim().replace(/^@+/, "");
     return /^[a-zA-Z0-9_]+$/.test(handle) ? "@" + handle : fallback;
+  }
+
+  function startGreeting(person: { name: string; username?: string | null }, hidden: boolean): string {
+    if (hidden) return "Выберите чат";
+    const resolved = drawerDisplayName(person, "");
+    return resolved ? `Привет, ${resolved}` : "Добро пожаловать!";
   }
 
   async function clearSlotWebViewData(slot: string): Promise<boolean> {
@@ -1247,6 +1333,18 @@
   let securityCurtainError = $state("");
   let securityLockPending = $state(false);
   let securityMaskGen = 0;
+  const surfaceLocked = $derived(appLocked || securityCurtain || passcodePending);
+  $effect(() => {
+    if (surfaceLocked) {
+      closeMenu();
+      closeHoldDescription();
+    }
+  });
+  $effect(() => {
+    if (passcodeReady && !appLocked && !securityCurtain && !startupHydrated) {
+      runStartupHydration();
+    }
+  });
 
   function beginSecurityMask() {
     securityMaskGen += 1;
@@ -1373,21 +1471,35 @@
     }
   }
 
+  let ghostQuickPendingBySlot = $state.raw<Record<string, number>>({});
+  const ghostQuickBusy = $derived(Boolean(activeSlot && (ghostQuickPendingBySlot[activeSlot] ?? 0) > 0));
+
   async function quickToggleGhostForActive() {
     const targetSlot = activeSlot;
-    if (!targetSlot) {
-      if (privacy) await toggleSetting("ghostRead", !privacy.ghostRead);
+    if (!isValidPrivacySlot(targetSlot)) {
+      showToast("Неизвестный аккаунт — действие недоступно", "error");
       return;
     }
+    ghostQuickPendingBySlot = {
+      ...ghostQuickPendingBySlot,
+      [targetSlot]: (ghostQuickPendingBySlot[targetSlot] ?? 0) + 1,
+    };
     const job = startAccountJob(targetSlot);
     try {
       const updated = await api.toggleAccountGhost(targetSlot);
       if (destroyed || !accountJobIsCurrent(job) || !acceptSettings(updated)) return;
-      const profile = updated.accountPrivacy?.[targetSlot];
-      const enabled = profile?.ghostRead || profile?.ghostTyping || profile?.ghostOnline;
-      showToast(enabled ? "Ghost Мод включён для аккаунта" : "Ghost Мод выключен");
+      const nextState = computeGhostModeState(updated, targetSlot);
+      showToast(formatGhostToggleToast(nextState));
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+    } finally {
+      const pending = ghostQuickPendingBySlot[targetSlot] ?? 0;
+      if (pending > 0) {
+        const next = { ...ghostQuickPendingBySlot };
+        if (pending === 1) delete next[targetSlot];
+        else next[targetSlot] = pending - 1;
+        ghostQuickPendingBySlot = next;
+      }
     }
   }
 
@@ -1427,39 +1539,57 @@
     };
   });
 
-  function triggerPanicUnlock() {
+  async function triggerPanicUnlock() {
+    const targetSlot = activeSlot;
+    const job = startAccountJob(targetSlot);
     leavePrimaryChat();
     splitPeerId = null;
     closeOverlays();
-    void floatingRound.closeFloatingSession("close");
-    void pluginEngine.setSafeMode(true).catch(() => {});
-    const targetSlot = activeSlot;
-    const job = startAccountJob(targetSlot);
-    void clearSlotWebViewData(targetSlot);
-    api
-      .clearCache(targetSlot)
-      .then((bytes) => {
-        forgetMediaUrls(targetSlot);
-        if (!destroyed && activeSlot === targetSlot && accountJobIsCurrent(job)) {
-          cacheBytes = bytes;
-        }
-      })
-      .catch(() => {});
-    if (!securityStatus || securityStatus.hasPin || securityStatus.revealed) {
-      beginSecurityMask();
+    beginSecurityMask();
+    const maskGen = securityMaskGen;
+    const shouldLockHidden = !securityStatus || securityStatus.hasPin || securityStatus.revealed;
+    if (shouldLockHidden) {
       securityLockPending = true;
-      void api
-        .securityLockHidden()
-        .then(async (st) => {
+    }
+    try {
+      void floatingRound.closeFloatingSession("close");
+      void pluginEngine.setSafeMode(true).catch(() => {});
+      const [webCleared, bytes] = await Promise.all([
+        clearSlotWebViewData(targetSlot).catch(() => false),
+        api.clearCache(targetSlot).catch(() => null),
+      ]);
+      forgetMediaUrls(targetSlot);
+      if (destroyed || maskGen !== securityMaskGen) return;
+      if (bytes !== null && activeSlot === targetSlot && accountJobIsCurrent(job)) {
+        cacheBytes = bytes;
+      }
+      if (!webCleared) {
+        showToast("Не удалось полностью очистить локальные данные");
+      }
+      if (shouldLockHidden) {
+        try {
+          const st = await api.securityLockHidden();
+          if (destroyed || maskGen !== securityMaskGen) return;
           securityLockPending = false;
           securityStatus = st;
-          await syncAfterSecurityChange();
-        })
-        .catch((err) => {
+        } catch (err) {
+          if (destroyed || maskGen !== securityMaskGen) return;
           securityCurtainError = describeError(err);
-        });
+          appLocked = false;
+          return;
+        }
+      }
+      const syncRes = await syncAfterSecurityChange();
+      if (destroyed) return;
+      appLocked = false;
+      if (!syncRes.ok) {
+        securityCurtainError ||= "Не удалось завершить очистку профиля";
+      }
+    } catch (err) {
+      if (destroyed || maskGen !== securityMaskGen) return;
+      securityCurtainError = describeError(err);
+      appLocked = false;
     }
-    appLocked = false;
   }
 
   let privacy = $state<AppSettings | null>(null);
@@ -1733,6 +1863,7 @@
     if (mirrorOpen) void MirrorModalLazy.load();
     if (quickSwitcherOpen) void QuickSwitcherModalLazy.load();
     if (channelFeedOpen) void ChannelFeedModalLazy.load();
+    if (downloadCenterOpen) void DownloadCenterModalLazy.load();
     if (pluginsOpen) void PluginsModalLazy.load();
     if (activeDlpPrompt) void PluginDlpModalLazy.load();
     if (folderManagerOpen) void FolderManagerModalLazy.load();
@@ -1899,8 +2030,11 @@
     const latest = () => settingWrites.get(key) === task;
     try {
       const result = await task;
-      if (destroyed || !accountJobIsCurrent(job)) return;
+      if (destroyed) return;
+      // G4: accept confirmed global snapshot even if the active account switched
+      // while the IPC was in flight; revision check keeps stale snapshots out.
       acceptSettings(result);
+      if (!accountJobIsCurrent(job)) return;
       if (streamer && latest()) {
         prefs.streamerMode = privacy?.streamerMode ?? value;
         saveSettings();
@@ -2717,6 +2851,36 @@
   let folders = $state.raw<Folder[]>([]);
   let folderManagerOpen = $state(false);
   let foldersGen = 0;
+  let folderMembershipConfirmation = $state<{
+    preview: FolderMembershipPreview;
+    slot: string;
+    selfId: number;
+    folderTitle: string;
+    mode: "add" | "move";
+    sourceFolderId?: number;
+    sourceFolderTitle?: string;
+  } | null>(null);
+  let folderMembershipUndo = $state<{
+    slot: string;
+    selfId: number;
+    generation: number;
+    steps: Array<{ token: string; folderId: number; peerIds: number[] }>;
+    added: number;
+    already: number;
+    folderTitle: string;
+    sourceFolderTitle?: string;
+    retryable?: boolean;
+  } | null>(null);
+  // Track each in-flight undo request by identity and step tokens independently from the visible card.
+  let activeFolderUndoRequests = $state.raw<ReadonlyArray<{ tokens: ReadonlySet<string> }>>([]);
+  $effect(() => {
+    void activeSlot;
+    untrack(() => {
+      folderMembershipConfirmation = null;
+      folderMembershipUndo = null;
+      activeFolderUndoRequests = [];
+    });
+  });
 
   async function loadFolders(userId = me.id, targetSlot = activeSlot) {
     const gen = ++foldersGen;
@@ -2743,6 +2907,332 @@
       if (folderWriteQueue === queued) folderWritePending = false;
     });
     folderWriteQueue = queued;
+    return queued;
+  }
+
+  function folderMembershipJobIsLive(slot: string, job: ReturnType<typeof startAccountJob>) {
+    return !destroyed && activeSlot === slot && accountJobIsCurrent(job);
+  }
+
+  function stageFolderMembershipConfirmation(
+    preview: FolderMembershipPreview,
+    slot: string,
+    selfId: number,
+    fallbackTitle: string,
+    mode: "add" | "move" = "add",
+    sourceFolderId?: number,
+    sourceFolderTitle?: string,
+  ) {
+    const folderTitle = folders.find((candidate) => candidate.id === preview.folderId)?.title ?? fallbackTitle;
+    folderMembershipConfirmation = { preview, slot, selfId, folderTitle, mode, sourceFolderId, sourceFolderTitle };
+  }
+
+  function exactIdSet(actual: number[], expected: number[]) {
+    if (actual.length !== expected.length) return false;
+    const actualSet = new Set(actual);
+    return actualSet.size === actual.length && expected.length === new Set(expected).size && expected.every((id) => actualSet.has(id));
+  }
+
+  async function commitFolderMembership(
+    preview: FolderMembershipPreview,
+    slot: string,
+    selfId: number,
+    job: ReturnType<typeof startAccountJob>,
+    confirmExclusions: boolean,
+    retryConflict = true,
+    mode: "add" | "move" = "add",
+    sourceFolderId?: number,
+    sourceFolderTitle?: string,
+    createUndo = true,
+  ): Promise<FolderMembershipResult | null> {
+    if (!folderMembershipJobIsLive(slot, job)) return null;
+    if (preview.slot !== slot || preview.selfId !== selfId || preview.folderId < 2 || new Set(preview.peerIds).size !== preview.peerIds.length) {
+      showToast("Предпросмотр папки устарел. Повторите действие из списка.", "error");
+      return null;
+    }
+    let result;
+    try {
+      result = await api.applyFolderMembership(preview.token, confirmExclusions, slot);
+    } catch (err) {
+      if (!folderMembershipJobIsLive(slot, job)) return null;
+      const code = errorCode(err);
+      if (retryConflict && (code === "FOLDER_CONFLICT" || code === "FOLDER_CONFIRM_EXCLUSIONS")) {
+        const fresh = await api.prepareFolderMembership(selfId, {
+          folderId: preview.folderId,
+          peerIds: preview.peerIds,
+          operation: "add",
+        }, slot);
+        if (!folderMembershipJobIsLive(slot, job)) return null;
+        if (fresh.slot !== slot || fresh.selfId !== selfId || fresh.folderId !== preview.folderId || fresh.generation !== preview.generation || !exactIdSet(fresh.peerIds, preview.peerIds)) return null;
+        if (fresh.excludedIds.length > 0) {
+          stageFolderMembershipConfirmation(fresh, slot, selfId,
+            folders.find((candidate) => candidate.id === preview.folderId)?.title ?? "папку", mode, sourceFolderId, sourceFolderTitle);
+          return null;
+        }
+        return await commitFolderMembership(fresh, slot, selfId, job, false, false, mode, sourceFolderId, sourceFolderTitle, createUndo);
+      }
+      throw err;
+    }
+    if (!folderMembershipJobIsLive(slot, job)) return null;
+    void loadFolders(selfId, slot);
+    if (folderMembershipConfirmation?.preview.token === preview.token) {
+      folderMembershipConfirmation = null;
+    }
+    if (result.slot !== slot || result.generation !== preview.generation || result.folderId !== preview.folderId) {
+      showToast("Аккаунт изменился во время операции. Список папок перечитан.", "error");
+      return null;
+    }
+    if (result.uncertain) {
+      showToast("Не удалось подтвердить изменение папки. Проверьте её перед повтором.", "error");
+      return null;
+    }
+    if (!exactIdSet(result.confirmedIds, preview.peerIds)) {
+      showToast(`Сервер подтвердил другой состав чатов в папке «${sanitizeDisplayLabel(folders.find((candidate) => candidate.id === preview.folderId)?.title ?? "папке")}». Папки перечитаны.`, "error");
+      return null;
+    }
+    const added = new Set(result.delta.map((change) => change.peerId)).size;
+    const already = result.unchangedIds.length;
+    if (createUndo && added > 0 && result.undoToken) {
+      archiveUndo = null;
+      folderMembershipUndo = {
+        slot,
+        selfId,
+        generation: result.generation,
+        steps: [{ token: result.undoToken, folderId: preview.folderId, peerIds: result.delta.map((change) => change.peerId) }],
+        added,
+        already,
+        folderTitle: folders.find((candidate) => candidate.id === preview.folderId)?.title ?? "папку",
+      };
+    } else if (createUndo) {
+      showToast(already > 0 ? `Уже в папке: ${already}` : "Изменения не требуются", "ok");
+    }
+    return result;
+  }
+
+  function addPeersToFolder(folderId: number, peerIds: number[]) {
+    const targetSlot = activeSlot;
+    const selfId = me.id;
+    const job = startAccountJob(targetSlot);
+    const fallbackTitle = folders.find((candidate) => candidate.id === folderId)?.title ?? "папку";
+    void enqueueFolderWrite(async () => {
+      if (!folderMembershipJobIsLive(targetSlot, job)) return;
+      try {
+        const preview = await api.prepareFolderMembership(selfId, {
+          folderId,
+          peerIds: [...new Set(peerIds)],
+          operation: "add",
+        }, targetSlot);
+        if (!folderMembershipJobIsLive(targetSlot, job)) return;
+        if (preview.slot !== targetSlot || preview.selfId !== selfId || preview.folderId !== folderId || !Number.isSafeInteger(preview.generation) || !exactIdSet(preview.peerIds, [...new Set(peerIds)])) return;
+        if (preview.excludedIds.length > 0) {
+          stageFolderMembershipConfirmation(preview, targetSlot, selfId, fallbackTitle);
+          return;
+        }
+        await commitFolderMembership(preview, targetSlot, selfId, job, false);
+      } catch (err) {
+        if (folderMembershipJobIsLive(targetSlot, job)) showToast(describeError(err), "error");
+      }
+    });
+  }
+
+  async function finishFolderMove(
+    preview: FolderMembershipPreview,
+    sourceFolderId: number,
+    sourceFolderTitle: string,
+    slot: string,
+    selfId: number,
+    job: ReturnType<typeof startAccountJob>,
+    confirmExclusions = false,
+  ) {
+    const targetResult = await commitFolderMembership(preview, slot, selfId, job, confirmExclusions, true, "move", sourceFolderId, sourceFolderTitle, false);
+    if (!targetResult || !folderMembershipJobIsLive(slot, job)) return;
+    const targetTitle = folders.find((candidate) => candidate.id === preview.folderId)?.title ?? "папку";
+    const targetAdded = new Set(targetResult.delta.map((change) => change.peerId)).size;
+    let targetUndo = targetResult.undoToken
+      ? [{ token: targetResult.undoToken, folderId: preview.folderId, peerIds: targetResult.delta.map((change) => change.peerId) }]
+      : [];
+    try {
+      const sourcePreview = await api.prepareFolderMembership(selfId, {
+        folderId: sourceFolderId,
+        peerIds: preview.peerIds,
+        operation: "remove",
+      }, slot);
+      if (!folderMembershipJobIsLive(slot, job)) return;
+      if (sourcePreview.slot !== slot || sourcePreview.generation !== preview.generation || sourcePreview.selfId !== selfId ||
+          sourcePreview.folderId !== sourceFolderId || !exactIdSet(sourcePreview.peerIds, preview.peerIds)) {
+        throw new Error("Предпросмотр исходной папки устарел");
+      }
+      const sourceResult = await api.applyFolderMembership(sourcePreview.token, false, slot);
+      if (!folderMembershipJobIsLive(slot, job)) return;
+      void loadFolders(selfId, slot);
+      const safeTarget = isStreamerActive() ? "целевую папку" : `«${sanitizeDisplayLabel(targetTitle)}»`;
+      const safeSource = isStreamerActive() ? "исходную папку" : `«${sanitizeDisplayLabel(sourceFolderTitle)}»`;
+      if (sourceResult.slot !== slot || sourceResult.generation !== preview.generation || sourceResult.folderId !== sourceFolderId) {
+        showToast("Аккаунт изменился при перемещении. Состав обеих папок перечитан.", "error");
+        return;
+      }
+      const accountedIds = [...new Set([...sourceResult.confirmedIds, ...sourceResult.unchangedIds])];
+      if (sourceResult.uncertain || !exactIdSet(accountedIds, preview.peerIds)) {
+        if (targetUndo.length) {
+          archiveUndo = null;
+          folderMembershipUndo = {
+            slot,
+            selfId,
+            generation: targetResult.generation,
+            steps: targetUndo,
+            added: targetAdded,
+            already: targetResult.unchangedIds.length,
+            folderTitle: targetTitle,
+            sourceFolderTitle,
+          };
+        }
+        showToast(`Добавление в ${safeTarget} подтверждено, а состав ${safeSource} требует проверки.`, "error");
+        return;
+      }
+      const sourceRemoved = new Set(sourceResult.delta.map((change) => change.peerId)).size;
+      const sourceUnchanged = sourceResult.unchangedIds.length;
+      if (sourceResult.undoToken && sourceRemoved > 0) {
+        targetUndo = [{ token: sourceResult.undoToken, folderId: sourceFolderId, peerIds: sourceResult.delta.map((change) => change.peerId) }, ...targetUndo];
+      }
+      if (targetUndo.length) {
+        archiveUndo = null;
+        folderMembershipUndo = {
+          slot,
+          selfId,
+          generation: sourceResult.generation,
+          steps: targetUndo,
+          added: targetAdded,
+          already: targetResult.unchangedIds.length,
+          folderTitle: targetTitle,
+          sourceFolderTitle,
+        };
+      }
+      if (sourceUnchanged > 0 && sourceRemoved > 0) {
+        showToast(`Перемещено в ${safeTarget}: ${sourceRemoved} из ${safeSource} (осталось без изменений: ${sourceUnchanged})`, "ok");
+      } else if (sourceUnchanged > 0 && sourceRemoved === 0) {
+        showToast(`Добавлено в ${safeTarget}: ${targetAdded}. В ${safeSource} без изменений: ${sourceUnchanged}`, "ok");
+      } else {
+        showToast(`Перемещено в ${safeTarget}: ${sourceRemoved || sourceResult.confirmedIds.length} чатов из ${safeSource}`, "ok");
+      }
+    } catch (err) {
+      if (!folderMembershipJobIsLive(slot, job)) return;
+      void loadFolders(selfId, slot);
+      if (targetUndo.length) {
+        archiveUndo = null;
+        folderMembershipUndo = {
+          slot,
+          selfId,
+          generation: targetResult.generation,
+          steps: targetUndo,
+          added: targetAdded,
+          already: targetResult.unchangedIds.length,
+          folderTitle: targetTitle,
+          sourceFolderTitle,
+        };
+      }
+      const safeTarget = isStreamerActive() ? "целевую папку" : `«${sanitizeDisplayLabel(targetTitle)}»`;
+      const safeSource = isStreamerActive() ? "исходную папку" : `«${sanitizeDisplayLabel(sourceFolderTitle)}»`;
+      const targetSummary = targetAdded > 0
+        ? `Добавлено в ${safeTarget} (${targetAdded})`
+        : `В ${safeTarget} чаты уже были`;
+      showToast(`${targetSummary}, но остались в ${safeSource}: ${describeError(err)}`, "error");
+    }
+  }
+
+  function movePeersToFolder(folderId: number, peerIds: number[], sourceFolderId: number) {
+    if (sourceFolderId < 2 || folderId < 2 || sourceFolderId === folderId) return;
+    const targetSlot = activeSlot;
+    const selfId = me.id;
+    const job = startAccountJob(targetSlot);
+    const sourceTitle = folders.find((candidate) => candidate.id === sourceFolderId)?.title ?? "исходной папке";
+    const fallbackTitle = folders.find((candidate) => candidate.id === folderId)?.title ?? "папку";
+    void enqueueFolderWrite(async () => {
+      if (!folderMembershipJobIsLive(targetSlot, job)) return;
+      try {
+        const ids = [...new Set(peerIds)];
+        const preview = await api.prepareFolderMembership(selfId, { folderId, peerIds: ids, operation: "add" }, targetSlot);
+        if (!folderMembershipJobIsLive(targetSlot, job)) return;
+        if (preview.slot !== targetSlot || preview.selfId !== selfId || preview.folderId !== folderId || !Number.isSafeInteger(preview.generation) || !exactIdSet(preview.peerIds, ids)) return;
+        if (preview.excludedIds.length > 0) {
+          stageFolderMembershipConfirmation(preview, targetSlot, selfId, fallbackTitle, "move", sourceFolderId, sourceTitle);
+          return;
+        }
+        await finishFolderMove(preview, sourceFolderId, sourceTitle, targetSlot, selfId, job);
+      } catch (err) {
+        if (folderMembershipJobIsLive(targetSlot, job)) showToast(describeError(err), "error");
+      }
+    });
+  }
+
+  async function confirmFolderMembership() {
+    const pending = folderMembershipConfirmation;
+    if (!pending || pending.slot !== activeSlot) return;
+    const job = startAccountJob(pending.slot);
+    await enqueueFolderWrite(async () => {
+      if (!folderMembershipJobIsLive(pending.slot, job)) return;
+      try {
+        if (pending.mode === "move" && pending.sourceFolderId !== undefined && pending.sourceFolderTitle) {
+          await finishFolderMove(pending.preview, pending.sourceFolderId, pending.sourceFolderTitle, pending.slot, pending.selfId, job, true);
+        } else {
+          await commitFolderMembership(pending.preview, pending.slot, pending.selfId, job, true);
+        }
+      } catch (err) {
+        if (folderMembershipJobIsLive(pending.slot, job)) showToast(describeError(err), "error");
+      }
+    });
+  }
+
+  async function undoFolderMembership() {
+    const pending = folderMembershipUndo;
+    if (!pending || pending.slot !== activeSlot) return;
+    const stepTokens = pending.steps.map((step) => step.token);
+    if (activeFolderUndoRequests.some((entry) => stepTokens.some((token) => entry.tokens.has(token)))) return;
+    const request = { tokens: new Set(stepTokens) };
+    const targetSelfId = pending.selfId;
+    activeFolderUndoRequests = [...activeFolderUndoRequests, request];
+    const job = startAccountJob(pending.slot);
+    try {
+      await enqueueFolderWrite(async () => {
+        if (!folderMembershipJobIsLive(pending.slot, job)) return;
+        for (const step of pending.steps) {
+          const result = await api.undoFolderMembership(step.token, pending.slot);
+          if (!folderMembershipJobIsLive(pending.slot, job)) return;
+          void loadFolders(targetSelfId, pending.slot);
+          if (result.slot !== pending.slot || result.generation !== pending.generation || result.folderId !== step.folderId) {
+            if (folderMembershipUndo?.steps[0]?.token === step.token) {
+              folderMembershipUndo = null;
+            }
+            showToast("Аккаунт или папка изменились при отмене. Состав папок перечитан.", "error");
+            return;
+          }
+          if (result.uncertain || !exactIdSet(result.confirmedIds, step.peerIds)) {
+            if (folderMembershipUndo?.steps[0]?.token === step.token) {
+              folderMembershipUndo = { ...folderMembershipUndo, retryable: true };
+            }
+            const sourceHint = pending.sourceFolderTitle
+              ? ` перемещения из ${isStreamerActive() ? "исходной папки" : `«${sanitizeDisplayLabel(pending.sourceFolderTitle)}»`}`
+              : "";
+            showToast(`Не удалось подтвердить отмену${sourceHint}. Состав папок перечитан — можно повторить.`, "error");
+            return;
+          }
+          if (folderMembershipUndo?.steps[0]?.token === step.token) {
+            const remaining = folderMembershipUndo.steps.slice(1);
+            folderMembershipUndo = remaining.length ? { ...folderMembershipUndo, steps: remaining, retryable: false } : null;
+          }
+        }
+        showToast(pending.sourceFolderTitle ? "Перемещение отменено" : "Изменения в папке отменены", "ok");
+      });
+    } catch (err) {
+      if (folderMembershipJobIsLive(pending.slot, job)) {
+        void loadFolders(targetSelfId, pending.slot);
+        if (folderMembershipUndo && request.tokens.has(folderMembershipUndo.steps[0]?.token ?? "")) {
+          folderMembershipUndo = { ...folderMembershipUndo, retryable: true };
+        }
+        showToast(describeError(err), "error");
+      }
+    } finally {
+      activeFolderUndoRequests = activeFolderUndoRequests.filter((entry) => entry !== request);
+    }
   }
 
   let folderReorderSeq = 0;
@@ -2850,6 +3340,8 @@
   let infoResizing = $state(false);
   let infoDragStartX = 0;
   let infoDragStartW = DOCK_W;
+  let preDragInfoWidth = DOCK_W;
+  let preDragInfoHorizontal = false;
 
   function persistInfoWidth(w: number) {
     const clamped = Math.max(INFO_MIN_W, Math.min(INFO_MAX_W, Math.round(w)));
@@ -2929,6 +3421,7 @@
       infoId = null;
     }
     winW = width;
+    winH = window.innerHeight;
   }
 
   function resizeInfoOverlay(width: number) {
@@ -2998,26 +3491,46 @@
     infoId = id;
   }
 
+  let dockDragFrame = 0;
+  let pendingDockWidth: number | null = null;
+  function flushDockDrag() {
+    if (dockDragFrame) cancelAnimationFrame(dockDragFrame);
+    dockDragFrame = 0;
+    if (pendingDockWidth !== null) {
+      if (pendingDockWidth !== effectiveDockW) {
+        infoWidth = pendingDockWidth;
+        infoHorizontal = pendingDockWidth >= 480;
+      }
+      pendingDockWidth = null;
+    }
+  }
+
   function dockDragStart(event: PointerEvent) {
     if (event.button !== 0) return;
     event.preventDefault();
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    try {
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    } catch {
+      // ignore
+    }
     infoResizing = true;
     infoDragStartX = event.clientX;
     infoDragStartW = effectiveDockW;
+    preDragInfoWidth = infoWidth;
+    preDragInfoHorizontal = infoHorizontal;
+    pendingDockWidth = null;
   }
 
   function dockDragMove(event: PointerEvent) {
     if (!infoResizing) return;
     const dx = infoDragStartX - event.clientX;
-    const next = Math.max(INFO_MIN_W, Math.min(maxDockW, Math.round(infoDragStartW + dx)));
-    if (next === effectiveDockW) return;
-    infoWidth = next;
-    infoHorizontal = next >= 480;
+    pendingDockWidth = Math.max(INFO_MIN_W, Math.min(maxDockW, Math.round(infoDragStartW + dx)));
+    if (!dockDragFrame) dockDragFrame = requestAnimationFrame(flushDockDrag);
   }
 
   function dockDragEnd(event: PointerEvent) {
     if (!infoResizing) return;
+    flushDockDrag();
     infoResizing = false;
     try {
       (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
@@ -3029,6 +3542,23 @@
       localStorage.setItem(INFO_HORIZ_KEY, infoHorizontal ? "1" : "0");
     } catch {
       // ignore
+    }
+  }
+
+  function dockDragCancel(event?: PointerEvent) {
+    if (!infoResizing) return;
+    if (dockDragFrame) cancelAnimationFrame(dockDragFrame);
+    dockDragFrame = 0;
+    pendingDockWidth = null;
+    infoResizing = false;
+    infoWidth = preDragInfoWidth;
+    infoHorizontal = preDragInfoHorizontal;
+    if (event?.currentTarget instanceof HTMLElement) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -3063,6 +3593,7 @@
 
   let dragMoved = false;
   let dragStartX = 0;
+  let preDragWant = DEFAULT_W;
   let sidebarPointerId: number | null = null;
   let sidebarDragFrame = 0;
   let pendingSidebarWidth: number | null = null;
@@ -3076,6 +3607,8 @@
 
   onDestroy(() => {
     if (sidebarDragFrame) cancelAnimationFrame(sidebarDragFrame);
+    if (splitDragFrame) cancelAnimationFrame(splitDragFrame);
+    if (dockDragFrame) cancelAnimationFrame(dockDragFrame);
   });
 
   function dragStart(event: PointerEvent) {
@@ -3086,6 +3619,7 @@
       // Synthetic PointerEvents in unit tests may not have an active pointerId.
     }
     dragMoved = false;
+    preDragWant = want;
     sidebarPointerId = event.pointerId;
     dragStartX = event.clientX;
     resizing = true;
@@ -3098,6 +3632,28 @@
     const inset = floating ? 8 : 0;
     pendingSidebarWidth = Math.round(event.clientX - inset);
     if (!sidebarDragFrame) sidebarDragFrame = requestAnimationFrame(flushSidebarDrag);
+  }
+
+  function dragCancel(event?: PointerEvent) {
+    if (!resizing || (event && event.pointerId !== sidebarPointerId)) return;
+    if (sidebarDragFrame) cancelAnimationFrame(sidebarDragFrame);
+    sidebarDragFrame = 0;
+    pendingSidebarWidth = null;
+    want = preDragWant;
+    resizing = false;
+    dragMoved = false;
+    sidebarPointerId = null;
+    const target = event?.currentTarget;
+    if (target instanceof HTMLElement) {
+      if (event) {
+        try {
+          target.releasePointerCapture(event.pointerId);
+        } catch {
+          // ignore
+        }
+      }
+      if (document.activeElement === target) target.blur();
+    }
   }
 
   function dragEnd(event?: PointerEvent) {
@@ -3664,7 +4220,7 @@
    * the currently mounted window.
    */
   let pendingDelete = $state<{ kind: "clear" | "delete"; dialog: Dialog } | null>(null);
-  let forwarding = $state<{ from: number; ids: number[]; dropAuthor?: boolean } | null>(null);
+  let forwarding = $state<{ from: number; ids: number[]; dropAuthor?: boolean; requireConfirmation?: boolean } | null>(null);
 
   /** Bounded dedup set so replayed older incoming events never double-bump unread. */
   const recentDeliveries = new Map<string, "partial" | "complete">();
@@ -3954,8 +4510,7 @@
   });
   $effect(() => {
     if (!isTauriRuntime()) return;
-    const eff = effectivePrivacy(privacy, activeSlot);
-    const ghostOn = Boolean(eff && (eff.ghostRead || eff.ghostOnline || eff.ghostTyping));
+    const ghostOn = computeGhostModeState(privacy, activeSlot).activeCount > 0;
     const streamerOn = Boolean(prefs.streamerMode || privacy?.streamerMode);
     const list = accounts.length > 0
       ? accounts.map((a) => ({
@@ -3972,20 +4527,90 @@
     storiesGroups = storiesGroups.map((g) => (g.peerId === peerId ? { ...g, ...fields } : g));
   }
 
-  async function toggleArchive(dialog: Dialog) {
-    const job = startAccountJob(activeSlot);
+  const archiveOperations = createArchiveOperations();
+  const manualArchiveUntil = new Map<string, number>();
+  let archiveUndo = $state<{ receipt: ArchiveReceipt; label: string; retryable?: boolean } | null>(null);
+  $effect(() => { void activeSlot; untrack(() => { archiveUndo = null; }); });
+
+  async function archiveRequest(
+    peerId: number,
+    archived: boolean,
+    expectedRevision?: number,
+    eligible?: () => boolean,
+    automatic = false,
+    fallbackRead?: boolean,
+  ) {
+    const targetSlot = activeSlot;
+    const job = startAccountJob(targetSlot);
+    const current = () => !destroyed && accountJobIsCurrent(job) && activeSlot === targetSlot;
+    let reconciledArchived: boolean | undefined;
+    return archiveOperations.set({ slot: targetSlot, peerId, archived, expectedRevision, eligible, current, automatic,
+      read: () => dialogs.find(d => d.id === peerId)?.archived ?? reconciledArchived ?? fallbackRead,
+      write: () => api.archiveDialog(peerId, archived, targetSlot),
+      apply: () => { patch(peerId, { archived }); pendingDialogFlags.delete(peerId); patchStoryMeta(peerId, { archived }); },
+      reconcile: async () => {
+        const actual = await findDialogAcrossPages(
+          (reset) => api.loadDialogs(reset, targetSlot),
+          peerId,
+          current,
+        );
+        if (!actual || !current()) return false;
+        reconciledArchived = actual.archived;
+        patch(peerId, { archived: actual.archived });
+        patchStoryMeta(peerId, { archived: actual.archived });
+        return true;
+      },
+    });
+  }
+
+  async function setArchiveState(dialog: Dialog, archived: boolean): Promise<boolean> {
+    const targetSlot = activeSlot;
+    const job = startAccountJob(targetSlot);
+    archiveUndo = null;
+    manualArchiveUntil.set(JSON.stringify([targetSlot, dialog.id]), Date.now() + 60_000);
     try {
-      const nextArchived = !dialog.archived;
-      await api.archiveDialog(dialog.id, nextArchived, activeSlot);
-      if (destroyed || !accountJobIsCurrent(job)) return;
-      patch(dialog.id, { archived: nextArchived });
-      pendingDialogFlags.delete(dialog.id);
-      patchStoryMeta(dialog.id, { archived: nextArchived });
+      const receipt = await archiveRequest(dialog.id, archived);
+      if (!receipt || destroyed || !accountJobIsCurrent(job)) return false;
+      folderMembershipUndo = null;
+      archiveUndo = { receipt, label: archived ? "Чат в архиве" : "Чат возвращён из архива" };
+      return true;
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      return false;
     }
   }
 
+  async function undoArchive() {
+    const entry = archiveUndo;
+    if (!entry || activeSlot !== entry.receipt.slot || !archiveOperations.isLatest(entry.receipt)) {
+      archiveUndo = null;
+      return;
+    }
+    const { receipt } = entry;
+    const job = startAccountJob(activeSlot);
+    const row = dialogs.find(d => d.id === receipt.peerId);
+    if (row && row.archived !== receipt.archived) {
+      archiveUndo = null;
+      return;
+    }
+    archiveUndo = null;
+    manualArchiveUntil.set(JSON.stringify([receipt.slot, receipt.peerId]), Date.now() + 60_000);
+    try {
+      await archiveRequest(receipt.peerId, receipt.before, receipt.revision, undefined, false, receipt.archived);
+    } catch (err) {
+      if (!destroyed && accountJobIsCurrent(job)) {
+        if (!archiveUndo) {
+          const latestRevision = archiveOperations.revision(receipt.slot, receipt.peerId);
+          archiveUndo = {
+            ...entry,
+            receipt: { ...receipt, revision: latestRevision },
+            retryable: true,
+          };
+        }
+        showToast(describeError(err), "error");
+      }
+    }
+  }
   const autoArchiveFloodUntilBySlot = new Map<string, number>();
   const autoArchiveBusySlots = new Set<string>();
   const autoArchiveControllersBySlot = new Map<string, AbortController>();
@@ -4010,6 +4635,8 @@
     const job = startAccountJob(targetSlot);
     try {
       const getLiveCfg = () => (manual ? { ...prefs, autoArchiveEnabled: true } : prefs);
+      const sweepRevisions = new Map(dialogs.map(d => [d.id, archiveOperations.revision(targetSlot, d.id)]));
+      const appliedIds = new Set<number>();
       const res = await runAutoArchiveSweep(
         dialogs,
         getLiveCfg(),
@@ -4018,12 +4645,19 @@
             controller.abort();
             return;
           }
-          await api.archiveDialog(dialogId, true, targetSlot);
-          if (!destroyed && activeSlot === targetSlot && accountJobIsCurrent(job)) {
-            patch(dialogId, { archived: true });
-            patchStoryMeta(dialogId, { archived: true });
-          }
-        },
+          const row = dialogs.find((dialog) => dialog.id === dialogId);
+          if (!row || Date.now() < (manualArchiveUntil.get(JSON.stringify([targetSlot, dialogId])) ?? 0)) return;
+          const receipt = await archiveRequest(
+            dialogId,
+            true,
+            sweepRevisions.get(dialogId),
+            () => {
+              const live = dialogs.find((dialog) => dialog.id === dialogId);
+              return Boolean(live && evaluateAutoArchive([live], getLiveCfg()).length);
+            },
+            true,
+          );
+          if (receipt) appliedIds.add(dialogId);        },
         {
           signal: controller.signal,
           getLiveState: () =>
@@ -4032,6 +4666,7 @@
               : { dialogs, cfg: getLiveCfg() },
         },
       );
+      res.archivedIds = res.archivedIds.filter(id => appliedIds.has(id));
       if (res.floodWaitSec !== null) {
         autoArchiveFloodUntilBySlot.set(targetSlot, Date.now() + res.floodWaitSec * 1000);
       }
@@ -4196,9 +4831,9 @@
           `Скопировано ${sent.length} из ${sent.length + result.skipped}: остальное скопировать нельзя`,
         );
       } else if (isCross) {
-        showToast(`Переслано на другой аккаунт → «${dialogTitle(target)}»`);
+        showToast(isStreamerActive() ? "Переслано на другой аккаунт" : `Переслано на другой аккаунт → «${dialogTitle(target)}»`);
       } else {
-        showToast(`Переслано в «${dialogTitle(target)}»`);
+        showToast(isStreamerActive() ? "Сообщение переслано" : `Переслано в «${dialogTitle(target)}»`);
       }
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
@@ -4879,6 +5514,8 @@
   }
 
   function closeOverlays() {
+    closeMenu();
+    closeHoldDescription();
     drawer = false;
     cancelDrawerHold();
     settings = false;
@@ -4892,6 +5529,7 @@
     mirrorOpen = false;
     pluginsOpen = false;
     channelFeedOpen = false;
+    downloadCenterOpen = false;
     quickSwitcherOpen = false;
     confirmSignOut = false;
     confirmLogout = null;
@@ -4965,6 +5603,7 @@
       return;
     }
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (document.querySelector('[data-command-capturing="true"]')) return;
     if (hiddenUnlockOpen) {
       if (event.key === "Escape" && !event.repeat) {
         event.preventDefault();
@@ -4979,26 +5618,31 @@
       }
       return;
     }
-    if (
-      passcodeState.enabled &&
-      (event.ctrlKey || event.metaKey) &&
-      event.shiftKey &&
-      !event.altKey &&
-      event.code === "KeyL"
-    ) {
+    const targetEl = event.target instanceof HTMLElement ? event.target : null;
+    const isTypingTarget = Boolean(
+      targetEl &&
+      (targetEl.tagName === "INPUT" ||
+        targetEl.tagName === "TEXTAREA" ||
+        targetEl.tagName === "SELECT" ||
+        targetEl.isContentEditable),
+    );
+    const hasCommandModifier = event.ctrlKey || event.metaKey || event.altKey;
+    const commandEnvContext: Context = isTypingTarget ? "composer" : "navigation";
+    const resolvedCommand =
+      !isTypingTarget || hasCommandModifier
+        ? resolveKey(
+            event,
+            { context: commandEnvContext, blocked: false, capabilities: commandCapabilities },
+            prefs.commandOverrides,
+          )
+        : null;
+    if (resolvedCommand?.id === "app.lock" && passcodeState.enabled && !event.repeat) {
       event.preventDefault();
       event.stopImmediatePropagation();
       appLocked = true;
       return;
     }
-    // Ctrl+Shift+P (Cmd on macOS): toggle Streamer / Privacy Mode immediately.
-    if (
-      (event.ctrlKey || event.metaKey) &&
-      event.shiftKey &&
-      !event.altKey &&
-      !event.repeat &&
-      event.code === "KeyP"
-    ) {
+    if (resolvedCommand?.id === "privacy.toggle" && !event.repeat) {
       event.preventDefault();
       event.stopImmediatePropagation();
       toggleStreamerMode();
@@ -5037,13 +5681,54 @@
       event.stopImmediatePropagation();
       return;
     }
-    // Ctrl+/ or Ctrl+Shift+K (Cmd on macOS): toggle Quick Switcher spotlight.
-    // Never bind plain Ctrl+K without Shift — Chat.svelte owns Ctrl+K for Insert Link.
+    if (resolvedCommand) {
+      if (resolvedCommand.id === "quick-switcher.toggle" && !event.repeat) {
+        if (
+          !quickSwitcherOpen &&
+          (confirmLogout || overlayAboveDrawerOpen() || (modalOpen() && !drawer))
+        ) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (quickSwitcherOpen) {
+          if (QuickSwitcherModalLazy.current) quickSwitcherOpen = false;
+          else closeQuickSwitcherFallback();
+        } else {
+          drawer = false;
+          overlayInvoker = null;
+          openQuickSwitcher();
+        }
+        return;
+      }
+      if (resolvedCommand.id === "chat.next" && !modalOpen()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        stepDialog(1);
+        return;
+      }
+      if (resolvedCommand.id === "chat.previous" && !modalOpen()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        stepDialog(-1);
+        return;
+      }
+      if (resolvedCommand.id.startsWith("chat.quick.") && !modalOpen()) {
+        const idx = Number.parseInt(resolvedCommand.id.slice("chat.quick.".length), 10) - 1;
+        const target = prefs.quickChatsBarEnabled ? quickChatDialogs[idx] : undefined;
+        if (target) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          open(target);
+          return;
+        }
+      }
+    }
+    // Preserve layout-independent "/" shortcut when quick-switcher.toggle inherits its default binding.
     if (
+      prefs.commandOverrides["quick-switcher.toggle"] === undefined &&
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
       !event.repeat &&
-      (event.code === "Slash" || event.key === "/" || (event.shiftKey && event.code === "KeyK"))
+      event.key === "/"
     ) {
       if (
         !quickSwitcherOpen &&
@@ -5061,46 +5746,59 @@
       }
       return;
     }
-    // Ctrl+Tab / Ctrl+Shift+Tab: next / previous chat, as in Telegram Desktop.
-    if (event.ctrlKey && !event.altKey && event.key === "Tab") {
-      // A modal owns the keyboard: switching chats underneath would strand it.
-      if (modalOpen()) return;
-      event.preventDefault();
-      stepDialog(event.shiftKey ? -1 : 1);
-      return;
-    }
-    // Alt+ArrowUp / Alt+ArrowDown: step through visible dialogs.
-    if (
-      event.altKey &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.shiftKey &&
-      /^[1-9]$/.test(event.key)
-    ) {
-      if (modalOpen()) return;
-      const idx = Number.parseInt(event.key, 10) - 1;
-      const target = prefs.quickChatsBarEnabled ? quickChatDialogs[idx] : undefined;
-      if (target) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        open(target);
-        return;
+    // Preserve default key-based fallbacks for synthetic events that omit `event.code`
+    // (only when the command inherits its default binding, never when overridden or disabled).
+    if (!event.code && event.key !== "AltGraph" && !modalOpen()) {
+      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "Tab") {
+        const id = event.shiftKey ? "chat.previous" : "chat.next";
+        if (prefs.commandOverrides[id] === undefined) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          stepDialog(event.shiftKey ? -1 : 1);
+          return;
+        }
+      }
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        /^[1-9]$/.test(event.key)
+      ) {
+        const idx = Number.parseInt(event.key, 10) - 1;
+        const target = prefs.quickChatsBarEnabled ? quickChatDialogs[idx] : undefined;
+        if (target && prefs.commandOverrides[`chat.quick.${idx + 1}`] === undefined) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          open(target);
+          return;
+        }
+      }
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        (event.key === "ArrowUp" || event.key === "ArrowDown")
+      ) {
+        const id = event.key === "ArrowUp" ? "chat.previous" : "chat.next";
+        if (prefs.commandOverrides[id] === undefined) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          stepDialog(event.key === "ArrowUp" ? -1 : 1);
+          return;
+        }
       }
     }
-    if (
-      event.altKey &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.shiftKey &&
-      (event.key === "ArrowUp" || event.key === "ArrowDown")
-    ) {
-      if (modalOpen()) return;
+    if (event.key !== "Escape" || event.repeat) return;
+    if (resizing || splitDragging || infoResizing) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      stepDialog(event.key === "ArrowUp" ? -1 : 1);
+      dragCancel();
+      splitDragCancel();
+      dockDragCancel();
       return;
     }
-    if (event.key !== "Escape" || event.repeat) return;
     if (
       (quickSwitcherOpen && QuickSwitcherModalLazy.current) ||
       contactsOpen ||
@@ -5110,6 +5808,7 @@
       mirrorOpen ||
       pluginsOpen ||
       channelFeedOpen ||
+      downloadCenterOpen ||
       folderManagerOpen
     ) {
       return;
@@ -5172,7 +5871,27 @@
 
   let switchingAccount = $state(false);
   let addingAccount = $state(false);
-  const chatObscured = $derived(isStreamerActive() || appLocked || securityCurtain || switchingAccount || drawer || settings || saver);
+  const chatObscured = $derived(isStreamerActive() || surfaceLocked || switchingAccount || drawer || settings || saver || downloadCenterOpen || folderManagerOpen || pluginsOpen);
+  const commandCapabilities = $derived<Readonly<Record<string, boolean>>>({
+    "history.back": false,
+    "history.forward": false,
+    "quick-switcher.toggle": true,
+    "app.lock": Boolean(passcodeState.enabled),
+    "privacy.toggle": true,
+    ...Object.fromEntries(
+      Array.from({ length: 9 }, (_, i) => [
+        `chat.quick.${i + 1}`,
+        Boolean(prefs.quickChatsBarEnabled && quickChatDialogs[i]),
+      ]),
+    ),
+    "link.copy": true,
+    "message.reply": true,
+    "message.copy": true,
+    "message.forward": true,
+    "message.pin": true,
+    "message.delete": true,
+    "message.select": true,
+  });
 
   async function acceptAccountState(next: UiState, maskGen: number) {
     // Adopting a temporary login can change its slot. An unfinished login
@@ -5383,8 +6102,8 @@
   class:morphing
   class:compact-mode={compact}
   use:holdDescriptionScope
-  inert={appLocked || securityCurtain || editorCovered || drawer}
-  aria-hidden={appLocked || securityCurtain || editorCovered || drawer ? "true" : undefined}
+  inert={surfaceLocked || editorCovered || drawer}
+  aria-hidden={surfaceLocked || editorCovered || drawer ? "true" : undefined}
   style:--pill-dock-h={prefs.showPillStack && pillDockH > 0 ? `${pillDockH + 20}px` : "0px"}
   style:grid-template-columns="{renderedSidebarW}px 1fr{dockId !== null ? ` ${effectiveDockW}px` : ''}"
 >
@@ -5450,8 +6169,10 @@
       oninfo={(dialog) => ((infoId = dialog.id), (infoProfile = false))}
       onpin={togglePin}
       onpinfolder={toggleFolderPin}
+      onaddtofolder={addPeersToFolder}
+      onmovetofolder={movePeersToFolder}
       onunread={markUnread}
-      onarchive={toggleArchive}
+      onarchive={setArchiveState}
       onmute={toggleMute}
       onclear={(dialog) => (pendingDelete = { kind: "clear", dialog })}
       ondelete={(dialog) => (pendingDelete = { kind: "delete", dialog })}
@@ -5463,6 +6184,7 @@
       onreorderfolders={handleReorderFolders}
       {privacy}
       {securityStatus}
+      {ghostQuickBusy}
       onquickToggleGhost={() => void quickToggleGhostForActive()}
       {coveredPeers}
       pendingSpoiler={(pid) => chatPreferences.pending("spoiler", activeSlot, pid)}
@@ -5497,7 +6219,7 @@
       onpointerdown={dragStart}
       onpointermove={dragMove}
       onpointerup={dragEnd}
-      onpointercancel={dragEnd}
+      onpointercancel={dragCancel}
       ondblclick={resetWidth}
       onkeydown={handleKey}
     ></div>
@@ -5577,9 +6299,9 @@
             cleanerPeerId = active.id;
             cleanerOpen = true;
           }}
-          onforward={(ids, dropAuthor) => {
+          onforward={(ids, dropAuthor, requireConfirmation) => {
             if (accounts.length === 0) void loadAccounts();
-            forwarding = { from: active.id, ids, dropAuthor };
+            forwarding = { from: active.id, ids, dropAuthor, requireConfirmation };
           }}
           onopensettings={(tab) => {
             closeOverlays();
@@ -5611,7 +6333,7 @@
       <div class="empty-stage">
         <div class="empty-card glass-panel-static">
           <div class="empty-mark" aria-hidden="true"><Logo size={58} /></div>
-          <h2 class="empty-title">{isStreamerActive() ? "Выберите чат" : `Привет, ${sanitizeDisplayLabel(me.name)}`}</h2>
+          <h2 class="empty-title">{startGreeting(me, isStreamerActive())}</h2>
           <div class="empty-actions">
             <button
               type="button"
@@ -5620,7 +6342,7 @@
               use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={openQuickSwitcher}
             >
-              <Icon name="command" size={20} />
+              <Icon name="command" size={20} tone="solid" />
               <span>Быстрый переход</span>
               <kbd aria-hidden="true">Ctrl+/</kbd>
             </button>
@@ -5630,9 +6352,9 @@
               use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={openSaved}
             >
-              <Icon name="bookmark" size={20} />
+              <Icon name="bookmark" size={20} tone="solid" />
               <span>Избранное</span>
-              <Icon name="chevron-right" size={15} animate={false} />
+              <Icon name="chevron-right" size={15} tone="solid" animate={false} />
             </button>
             <button
               type="button"
@@ -5641,9 +6363,9 @@
               use:squish={{ dragPull: true, scale: 0.95 }}
               onclick={() => openOverlay("settings")}
             >
-              <Icon name="settings" size={20} />
+              <Icon name="settings" size={20} tone="solid" />
               <span>Настройки</span>
-              <Icon name="chevron-right" size={15} animate={false} />
+              <Icon name="chevron-right" size={15} tone="solid" animate={false} />
             </button>
           </div>
         </div>
@@ -5665,7 +6387,7 @@
         onpointerdown={splitDragStart}
         onpointermove={splitDragMove}
         onpointerup={splitDragEnd}
-        onpointercancel={splitDragEnd}
+        onpointercancel={splitDragCancel}
         onkeydown={(e) => {
           if (e.key === "ArrowLeft") {
             e.preventDefault();
@@ -5741,9 +6463,9 @@
                 cleanerPeerId = splitDialog.id;
                 cleanerOpen = true;
               }}
-              onforward={(ids, dropAuthor) => {
+              onforward={(ids, dropAuthor, requireConfirmation) => {
                 if (accounts.length === 0) void loadAccounts();
-                forwarding = { from: splitDialog.id, ids, dropAuthor };
+                forwarding = { from: splitDialog.id, ids, dropAuthor, requireConfirmation };
               }}
               onopensettings={(tab) => {
                 closeOverlays();
@@ -5790,7 +6512,7 @@
           onpointerdown={dockDragStart}
           onpointermove={dockDragMove}
           onpointerup={dockDragEnd}
-          onpointercancel={dockDragEnd}
+          onpointercancel={dockDragCancel}
           ondblclick={() => {
             infoHorizontal = false;
             persistInfoWidth(DOCK_W);
@@ -5860,8 +6582,8 @@
 <div
   class="app-overlays-root"
   use:holdDescriptionScope
-  inert={appLocked || securityCurtain}
-  aria-hidden={appLocked || securityCurtain ? "true" : undefined}
+  inert={surfaceLocked}
+  aria-hidden={surfaceLocked ? "true" : undefined}
 >
 {#if pendingDelete && pendingTexts}
   <Confirm
@@ -5872,6 +6594,23 @@
     onconfirm={() => confirmPending(true)}
     onsecondaryconfirm={pendingTexts.secondaryLabel ? () => confirmPending(false) : undefined}
     oncancel={() => (pendingDelete = null)}
+  />
+{/if}
+
+{#if folderMembershipConfirmation}
+  <Confirm
+    title={isStreamerActive()
+      ? folderMembershipConfirmation.mode === "move" ? "Подтвердите перемещение между папками" : "Подтвердите добавление в папку"
+      : folderMembershipConfirmation.mode === "move"
+        ? `Переместить чаты из «${sanitizeDisplayLabel(folderMembershipConfirmation.sourceFolderTitle ?? "папки")}» в «${sanitizeDisplayLabel(folderMembershipConfirmation.folderTitle)}»?`
+        : `Добавить чаты в «${sanitizeDisplayLabel(folderMembershipConfirmation.folderTitle)}»?`}
+    text={isStreamerActive()
+      ? `В целевой папке вручную исключено ${folderMembershipConfirmation.preview.excludedIds.length} выбранных чатов. Снять исключения и ${folderMembershipConfirmation.mode === "move" ? "переместить" : "добавить"} чаты?`
+      : `В папке «${sanitizeDisplayLabel(folderMembershipConfirmation.folderTitle)}» вручную исключено ${folderMembershipConfirmation.preview.excludedIds.length} выбранных чатов. Снять эти исключения и ${folderMembershipConfirmation.mode === "move" ? "переместить" : "добавить"} их?`}
+    confirmLabel={folderMembershipConfirmation.mode === "move" ? "Снять исключения и переместить" : "Снять исключения и добавить"}
+    tone="primary"
+    onconfirm={() => confirmFolderMembership()}
+    oncancel={() => (folderMembershipConfirmation = null)}
   />
 {/if}
 
@@ -5892,12 +6631,40 @@
     {accounts}
     {activeSlot}
     initialDropAuthor={Boolean(forwarding.dropAuthor)}
+    requireConfirmation={Boolean(forwarding.requireConfirmation)}
     onpick={forwardTo}
     onclose={() => (forwarding = null)}
   />
 {/if}
 
 <Toast />
+{#if archiveUndo}
+  {#key archiveUndo.receipt.revision + ':' + archiveUndo.receipt.peerId + ':' + (archiveUndo.retryable ? 'retry' : 'new')}
+    <ArchiveUndo
+      id={archiveUndo.receipt.revision + ':' + archiveUndo.receipt.peerId + ':' + (archiveUndo.retryable ? 'retry' : 'new')}
+      label={archiveUndo.label}
+      actionLabel={archiveUndo.retryable ? "Повторить" : "Отменить"}
+      dismissLabel="Закрыть уведомление об архиве"
+      onundo={() => void undoArchive()}
+      ondismiss={() => { archiveUndo = null; }}
+    />
+  {/key}
+{/if}
+{#if folderMembershipUndo}
+  {#key folderMembershipUndo.steps.map((step) => step.token).join(":") + ':' + (folderMembershipUndo.retryable ? 'retry' : 'new')}
+  <ArchiveUndo
+    id={folderMembershipUndo.steps.map((step) => step.token).join(":") + ':' + (folderMembershipUndo.retryable ? 'retry' : 'new')}
+    label={folderMembershipUndo.sourceFolderTitle
+      ? `Перемещено из ${isStreamerActive() ? "исходной папки" : `«${sanitizeDisplayLabel(folderMembershipUndo.sourceFolderTitle)}»`} в ${isStreamerActive() ? "папку" : `«${sanitizeDisplayLabel(folderMembershipUndo.folderTitle)}»`}: ${folderMembershipUndo.added}. Уже в целевой: ${folderMembershipUndo.already}.`
+      : `Добавлено в ${isStreamerActive() ? "папку" : `«${sanitizeDisplayLabel(folderMembershipUndo.folderTitle)}»`}: ${folderMembershipUndo.added}. Уже здесь: ${folderMembershipUndo.already}.`}
+    busy={activeFolderUndoRequests.some((entry) => entry.tokens.has(folderMembershipUndo!.steps[0]?.token ?? ""))}
+    actionLabel={folderMembershipUndo.retryable ? "Повторить" : "Отменить"}
+    dismissLabel="Закрыть уведомление о папке"
+    onundo={() => void undoFolderMembership()}
+    ondismiss={() => (folderMembershipUndo = null)}
+  />
+  {/key}
+{/if}
 <CurrencyPopover />
 
 {#if editorCovered}
@@ -5987,7 +6754,13 @@
     transition:accountMenuTransition use:watchSheetMotion
     onintrostart={startSheetIntro} onoutrostart={startSheetOutro}>
     <nav class="drawer-inner" aria-label="Меню" tabindex="-1" bind:this={drawerEl}>
-    <div class="drawer-body">
+    <div
+      class="drawer-body"
+      class:can-scroll-top={drawerCanScrollTop}
+      class:can-scroll-bottom={drawerCanScrollBottom}
+      bind:this={drawerBodyEl}
+      onscroll={syncDrawerScroll}
+    >
       <div class="profile-head">
         {#if hideProfile}
           <span class="profile-avatar masked" aria-hidden="true"><Icon name="eye-off" size={23} /></span>
@@ -6006,21 +6779,8 @@
           <span class="name" dir="auto">{displayName}</span>
         {/if}
         <div class="profile-actions">
-          <button
-            type="button"
-            class="theme-pill"
-            role="switch"
-            aria-checked={theme === "dark"}
-            aria-label="Ночной режим"
-            title={`Ночной режим · ${THEME_LABEL[theme]}`}
-            use:squish={{ scale: 0.95 }}
-            onclick={toggleTheme}
-          >
-            <ThemeGlyph {theme} size={18} />
-            <span class="theme-label">{THEME_LABEL[theme]}</span>
-          </button>
           <button type="button" class="drawer-close" aria-label="Закрыть меню" title="Закрыть меню · Esc" use:squish={{ scale: 0.92 }} onclick={closeOverlays}>
-            <Icon name="close" size={17} />
+            <Icon name="close" size={17} tone="solid" />
           </button>
         </div>
         {#if !hideProfile}
@@ -6040,10 +6800,10 @@
               <button
                 type="button"
                 class="drawer-id-pill"
-                title="Нажмите, чтобы скопировать ID"
-                aria-label={`Скопировать ID ${me.id}`}
+                title="Скопировать ID профиля"
+                aria-label="Копировать ID"
                 onclick={(e) => void copyDrawerId(e)}
-              >{me.id}</button>
+              ><Icon name="copy" size={13} tone="solid" /><span>Копировать ID</span></button>
             {/if}
             {#if me.username}
               <button
@@ -6060,10 +6820,23 @@
                     }
                   });
                 }}
-              ><Icon name="qr-code" size={15} />QR</button>
+              ><Icon name="qr-code" size={15} tone="solid" />QR</button>
             {/if}
           </div>
         {/if}
+        <button
+          type="button"
+          class="theme-pill"
+          role="switch"
+          aria-checked={theme === "dark"}
+          aria-label={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}
+          title={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}
+          use:squish={{ scale: 0.97 }}
+          onclick={toggleTheme}
+        >
+          <ThemeGlyph {theme} size={17} />
+          <span class="theme-label">{theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}</span>
+        </button>
       </div>
 
       <div class="accounts" role="group" aria-label="Аккаунты" aria-busy={switchingAccount}>
@@ -6217,6 +6990,18 @@
         </button>
         <button
           type="button"
+          class="drawer-nav-item"
+          use:squish={{ scale: 0.97 }}
+          onclick={() => {
+            closeOverlays();
+            downloadCenterOpen = true;
+          }}
+        >
+          <Icon name="download" size={20} strokeWidth={1.8} class="menu-ico" />
+          <span>{activeDownloadsCount > 0 ? `Загрузки (${activeDownloadsCount})` : "Загрузки"}</span>
+        </button>
+        <button
+          type="button"
           class="drawer-nav-item drawer-more-toggle"
           aria-expanded={drawerMoreOpen}
           aria-controls={drawerMoreOpen ? "drawer-more-group" : undefined}
@@ -6224,7 +7009,7 @@
           onclick={() => setDrawerMore(!drawerMoreOpen)}
         >
           <Icon name="more" size={20} strokeWidth={2.8} class="menu-ico" tone="solid" />
-          <span>Ещё</span>
+          <span>Дополнительные функции</span>
           {#if pluginEngine.activeCount > 0 && !pluginEngine.safeMode}
             <span class="drawer-more-badge">{pluginEngine.activeCount}</span>
           {/if}
@@ -6380,7 +7165,7 @@
           }
         }}
         title="Что нового · удерживайте 3 сек или Shift+Enter для скрытых аккаунтов"
-      ><Logo size={15} /> project_alpha α {formatDisplayVersion(version)}</button>
+      ><Logo size={15} /> project_alpha {formatDisplayVersion(version)}</button>
     </div>
     </nav>
   </div>
@@ -6401,6 +7186,7 @@
     initialTab={settingsInitialTab}
     {version}
     {theme}
+    onresetwidth={resetWidth}
     ontoggleTheme={toggleTheme}
     onreplayWelcome={onreplayWelcome
       ? () => {
@@ -6481,6 +7267,10 @@
         await loadAccounts();
       }
     }}
+    commandOverrides={prefs.commandOverrides}
+    commandContext="navigation"
+    {commandCapabilities}
+    onCommandOverridesChange={(next: Overrides) => saveCommandOverrides(next)}
     onclose={closeOverlays}
   />
 {/if}
@@ -6676,6 +7466,32 @@
   />
 {/if}
 
+{#if downloadCenterOpen && DownloadCenterModalLazy.current}
+  {@const DownloadCenterModal = DownloadCenterModalLazy.current}
+  <DownloadCenterModal
+    slot={activeSlot}
+    onclose={() => (downloadCenterOpen = false)}
+    onopenfile={(item: DownloadItem) => {
+      if (!item.localPath) {
+        showToast("Файл ещё не сохранён на диск.", "error");
+        return;
+      }
+      void api.openDownloadedFile(item.localPath).catch((err) => {
+        showToast(describeError(err), "error");
+      });
+    }}
+    onrevealfile={(item: DownloadItem) => {
+      if (!item.localPath) {
+        showToast("Путь к файлу недоступен.", "error");
+        return;
+      }
+      void revealItemInDir(item.localPath).catch((err) => {
+        showToast(describeError(err), "error");
+      });
+    }}
+  />
+{/if}
+
 {#if pluginsOpen && PluginsModalLazy.current}
   {@const PluginsModal = PluginsModalLazy.current}
   <PluginsModal onclose={() => (pluginsOpen = false)} />
@@ -6707,17 +7523,17 @@
 {/if}
 </div>
 
-{#if securityCurtain}
+{#if securityCurtain || passcodePending}
   <div class="security-curtain" role="status" aria-live="polite">
     <div class="hidden-pin-card glass-panel-static">
-      <h3>Переключение режима скрытия</h3>
-      {#if securityCurtainError}
+      <h3>{securityCurtain ? "Переключение режима скрытия" : "Проверка блокировки"}</h3>
+      {#if securityCurtain && securityCurtainError}
         <p class="hidden-pin-err" role="alert">{securityCurtainError}</p>
         <div class="hidden-pin-actions">
           <button type="button" onclick={() => void retrySecurityMask()}>Повторить</button>
         </div>
       {:else}
-        <p class="dim">Закрытие скрытого профиля…</p>
+        <p class="dim">{securityCurtain ? "Закрытие скрытого профиля…" : "Проверка кода-пароля…"}</p>
       {/if}
     </div>
   </div>
@@ -6916,23 +7732,29 @@
     content: "";
     position: absolute;
     left: 50%;
-    top: 24px;
-    bottom: 24px;
-    width: 2px;
-    transform: translateX(-50%);
+    top: 50%;
+    width: 3px;
+    height: 48px;
+    transform: translate(-50%, -50%);
     border-radius: 999px;
-    background: var(--accent);
-    opacity: 0;
+    background: var(--control-border, var(--text-dim));
+    opacity: 0.35;
     pointer-events: none;
-    transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui);
+    transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui), height var(--dur-ui) var(--ease-ui);
   }
 
   .layout.resizing .grip::after {
-    opacity: 0.65;
+    height: 64px;
+    background: var(--accent);
+    opacity: 0.85;
   }
 
   @media (hover: hover) {
-    .grip:hover::after { opacity: 0.65; }
+    .grip:hover::after {
+      height: 64px;
+      background: var(--accent);
+      opacity: 0.78;
+    }
   }
 
   .grip:focus-visible {
@@ -6940,8 +7762,10 @@
   }
 
   .grip:focus-visible::after {
-    transform: translateX(-50%) scaleX(1.5);
-    opacity: 0.85;
+    height: 68px;
+    background: var(--focus-ring, var(--accent));
+    transform: translate(-50%, -50%) scaleX(1.33);
+    opacity: 0.95;
   }
 
   section {
@@ -7212,6 +8036,7 @@
     overflow: hidden;
     padding: clamp(14px, 5cqi, 24px);
     border-radius: var(--radius-sheet, 22px);
+    background: var(--readable-surface-bg, var(--glass-panel-solid));
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -7274,7 +8099,7 @@
     min-height: 46px;
     padding: 10px 14px;
     border-radius: var(--radius-control, 12px);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--control-border, var(--hairline));
     background: color-mix(in srgb, var(--bg-input) 56%, transparent);
     color: var(--text);
     font: inherit;
@@ -7293,15 +8118,15 @@
 
   .empty-action :global(.ox-icon) {
     flex: none;
-    color: var(--text-dim-glass);
+    color: var(--text-dim);
     transition: color var(--dur-ui) var(--ease-ui);
   }
 
   .empty-action.primary {
     min-height: 50px;
     margin-bottom: 4px;
-    background-color: color-mix(in srgb, var(--accent) 15%, var(--bg-input));
-    border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+    background-color: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
     font-weight: 600;
   }
 
@@ -7385,7 +8210,31 @@
     overflow: hidden;
   }
 
+  .drawer-body.can-scroll-top {
+    box-shadow: inset 0 10px 10px -10px rgb(0 0 0 / 38%);
+  }
+
+  .drawer-body.can-scroll-bottom {
+    box-shadow: inset 0 -10px 10px -10px rgb(0 0 0 / 38%);
+  }
+
+  .drawer-body.can-scroll-top.can-scroll-bottom {
+    box-shadow:
+      inset 0 10px 10px -10px rgb(0 0 0 / 38%),
+      inset 0 -10px 10px -10px rgb(0 0 0 / 38%);
+  }
+
+  @media (max-height: 500px) {
+    .profile-head {
+      padding: 8px 10px 8px 14px;
+    }
+    .drawer-nav-item {
+      min-height: 34px;
+    }
+  }
+
   .drawer-body {
+    flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
@@ -7490,15 +8339,21 @@
     gap: 3px 5px;
   }
 
-  .theme-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-    overflow: hidden;
+  .drawer .theme-pill {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 32px;
+    margin-top: 8px;
+    padding: 5px 10px;
+    gap: 8px;
+    border-radius: var(--radius-control, 12px);
+    background-color: var(--hover-quiet);
+    color: var(--text);
+    font-size: var(--fs-sm);
+    font-weight: 500;
   }
 
-  .drawer .theme-pill,
   .drawer .drawer-close,
   .drawer .account-leave {
     flex: none;
@@ -7506,11 +8361,6 @@
     height: 32px;
     border-radius: 50%;
     color: var(--text-dim-glass);
-  }
-
-  .drawer .theme-pill {
-    background-color: var(--hover-quiet);
-    color: var(--text);
   }
 
   .drawer .theme-pill:hover:enabled {
@@ -7545,11 +8395,6 @@
   .drawer .drawer-id-pill,
   .drawer .drawer-qr {
     background-color: var(--hover-quiet);
-  }
-
-  .drawer .drawer-id-pill::before {
-    content: "ID";
-    font-weight: 650;
   }
 
   .drawer .drawer-qr {
@@ -7623,6 +8468,7 @@
 
   .account.active {
     background: var(--cat-blue-bg);
+    box-shadow: inset 3px 0 0 var(--accent);
   }
 
   .drawer .account-switch {
@@ -7768,6 +8614,8 @@
   }
 
   .drawer-footer {
+    position: relative;
+    z-index: 1;
     flex: none;
     padding: 6px 10px;
     border-top: 1px solid var(--hairline);
@@ -7817,7 +8665,9 @@
   }
 
   @media (max-height: 510px) {
-    .drawer-footer { padding-block: 3px; }
+    .drawer-footer {
+    position: relative;
+    z-index: 1; padding-block: 3px; }
     .drawer-nav { padding-block: 5px; }
     .drawer .drawer-nav-item { min-height: 36px; padding-block: 5px; }
     .drawer-shortcuts .drawer-nav-item { flex-direction: row; }

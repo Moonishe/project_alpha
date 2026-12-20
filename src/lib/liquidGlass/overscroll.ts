@@ -156,7 +156,7 @@ export function overscroll(
   let lastTime = -1;
   let touchY: number | null = null;
   let touchMoved = false;
-  let lastScrollTop = scroller ? scroller.scrollTop : 0;
+  let lastScrollTop: number | null = scroller ? scroller.scrollTop : null;
   let lastScrollAt = nowMs();
   let lastFlingAt = -Infinity;
   let lastUserScrollInputAt = -Infinity;
@@ -405,10 +405,7 @@ export function overscroll(
   function onScroll(): void {
     if (!scroller) return;
     const now = nowMs();
-    const scrollTop = scroller.scrollTop;
-    const prevScrollTop = lastScrollTop;
     const dtMs = now - lastScrollAt;
-    lastScrollTop = scrollTop;
     lastScrollAt = now;
 
     const physics = getPhysics();
@@ -419,11 +416,22 @@ export function overscroll(
       prefersReducedMotion() ||
       isEcoMode()
     ) {
+      // Clear baseline without forcing a layout read while inactive so re-enabling cannot spike velocity.
+      lastScrollTop = null;
       return;
     }
-    if (touchY !== null || rawPull !== 0) return;
-    if (now - lastUserScrollInputAt > USER_FLING_WINDOW_MS) return;
-    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+    const scrollTop = scroller.scrollTop;
+    if (touchY !== null || rawPull !== 0) {
+      lastScrollTop = scrollTop;
+      return;
+    }
+    if (now - lastUserScrollInputAt > USER_FLING_WINDOW_MS) {
+      lastScrollTop = scrollTop;
+      return;
+    }
+    const prevScrollTop = lastScrollTop ?? scrollTop;
+    lastScrollTop = scrollTop;
+    const maxScroll = readMaxScroll(scroller);
     if (maxScroll <= 2) return;
     if (now - lastFlingAt < FLING_COOLDOWN_MS) return;
 
@@ -464,12 +472,13 @@ export function overscroll(
     touchMoved = false;
     lastUserScrollInputAt = -Infinity;
     lastUserScrollDir = 0;
+    // Read scrollTop before writing style to avoid forced read-after-write layout thrash on mount.
+    lastScrollTop = target.scrollTop;
+    lastScrollAt = nowMs();
     prevOverscrollY = target.style.overscrollBehaviorY;
     if (!target.style.overscrollBehaviorY) {
       target.style.overscrollBehaviorY = "contain";
     }
-    lastScrollTop = target.scrollTop;
-    lastScrollAt = nowMs();
     target.addEventListener("wheel", onWheel, { passive: true });
     target.addEventListener("touchstart", onTouchStart, { passive: true });
     target.addEventListener("touchmove", onTouchMove, { passive: true });

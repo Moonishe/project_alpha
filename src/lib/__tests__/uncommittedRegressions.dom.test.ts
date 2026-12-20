@@ -18,10 +18,13 @@ import { clearSlotWebDataAsync } from "../slotWipe";
 import {
   _flushSettingsSecretsForTest,
   _resetSettingsSecretsForTest,
+  COMMAND_OVERRIDES_PENDING_KEY,
   hydrateSettingsSecretsFromVault,
   editGroqKey,
   groqKeyVaultState,
+  loadSettings,
   retryGroqKeyVaultSave,
+  saveCommandOverrides,
   saveSettings,
   settings,
 } from "../settings.svelte";
@@ -174,6 +177,55 @@ describe("uncommitted audit regression & coverage suite", () => {
     await hydrateSettingsSecretsFromVault();
     expect(set).toHaveBeenCalledWith("groq_api_key", "fixture-legacy");
     expect(localStorage.getItem("project_alpha.settings")).not.toContain("fixture-legacy");
+  });
+
+  it("persists commandOverrides in a secret-free pending key while legacy groqApiKey migration is deferred", async () => {
+    setTauriRuntime(true);
+    const prevOverrides = settings.commandOverrides;
+    const prevMigrated = settings.commandOverridesMigrated;
+    try {
+      settings.groqApiKey = "fixture-legacy-pending";
+      settings.commandOverrides = {};
+      settings.commandOverridesMigrated = false;
+      const original = JSON.stringify({ groqApiKey: settings.groqApiKey });
+      localStorage.setItem("project_alpha.settings", original);
+      vi.spyOn(api, "secretGet").mockResolvedValue(null);
+      const set = vi
+        .spyOn(api, "secretSet")
+        .mockRejectedValueOnce(new Error("vault unavailable"))
+        .mockResolvedValue(undefined);
+
+      await hydrateSettingsSecretsFromVault();
+
+      const nextOverrides = { "message.reply": null };
+      saveCommandOverrides(nextOverrides);
+
+      // Main legacy record stays untouched until vault migration succeeds.
+      expect(localStorage.getItem("project_alpha.settings")).toBe(original);
+
+      // Pending overlay stores only commandOverrides metadata, never groqApiKey.
+      const pendingRaw = localStorage.getItem(COMMAND_OVERRIDES_PENDING_KEY);
+      expect(pendingRaw).not.toBeNull();
+      expect(pendingRaw).not.toContain("fixture-legacy-pending");
+      expect(pendingRaw).not.toContain("groqApiKey");
+
+      // Simulated restart via loadSettings() recovers the deferred overrides.
+      const reloaded = loadSettings();
+      expect(reloaded.commandOverrides).toEqual(nextOverrides);
+      expect(reloaded.commandOverridesMigrated).toBe(true);
+
+      // Once vault migration succeeds, overrides are folded into the main key and pending key is cleaned up.
+      await hydrateSettingsSecretsFromVault();
+      expect(set).toHaveBeenCalledWith("groq_api_key", "fixture-legacy-pending");
+      expect(localStorage.getItem(COMMAND_OVERRIDES_PENDING_KEY)).toBeNull();
+      const migrated = JSON.parse(localStorage.getItem("project_alpha.settings") ?? "{}");
+      expect(migrated.groqApiKey).toBeUndefined();
+      expect(migrated.commandOverrides).toEqual(nextOverrides);
+      expect(migrated.commandOverridesMigrated).toBe(true);
+    } finally {
+      settings.commandOverrides = prevOverrides;
+      settings.commandOverridesMigrated = prevMigrated;
+    }
   });
 
   it("prefers an existing vault value even if a preference is saved during startup", async () => {

@@ -81,10 +81,12 @@ afterEach(() => {
 });
 
 describe("FolderManagerModal", () => {
-  it("opens the folder from its row and keeps deletion inside the editor", async () => {
+  it("opens the folder from its row, shows permanent drag handles, and keeps deletion inside the editor", async () => {
     const view = mountModal();
     expect(view.queryByRole("button", { name: "Удалить папку «Работа»" })).toBeNull();
-    expect(view.queryByRole("button", { name: "Переместить папку «Работа» вниз" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Изменить порядок папок" })).toBeNull();
+    expect(view.getByRole("button", { name: "Порядок папки «Работа»" })).toBeTruthy();
+    expect(view.getByRole("button", { name: "Переместить папку «Работа» вниз" })).toBeTruthy();
     await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
     const title = view.getByPlaceholderText("Название папки") as HTMLInputElement;
     expect(title.value).toBe("Работа");
@@ -102,7 +104,6 @@ describe("FolderManagerModal", () => {
   it("reorders with Alt + arrows, announces the result and preserves focus", async () => {
     stubCommand("reorder_folders", [makeFolder(3), makeFolder(2)]);
     const view = mountModal();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
     const handle = view.getByRole("button", { name: "Порядок папки «Друзья»" });
     handle.focus();
     await fireEvent.keyDown(handle, { key: "ArrowUp", altKey: true, isComposing: true });
@@ -114,15 +115,12 @@ describe("FolderManagerModal", () => {
     expect(document.activeElement).toBe(handle);
     await fireEvent.keyDown(handle, { key: "Escape" });
     await settle();
-    expect(view.queryByRole("button", { name: "Порядок папки «Друзья»" })).toBeNull();
-    expect(document.activeElement).toBe(view.getByRole("button", { name: "Изменить порядок папок" }));
-    expect(view.onclose).not.toHaveBeenCalled();
+    expect(view.onclose).toHaveBeenCalledOnce();
   });
 
   it("keeps a row focused after its move button reaches the first position", async () => {
     stubCommand("reorder_folders", [makeFolder(3), makeFolder(2)]);
     const view = mountModal();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
     const move = view.getByRole("button", { name: "Переместить папку «Друзья» вверх" });
     move.focus();
     await fireEvent.click(move);
@@ -187,7 +185,6 @@ describe("FolderManagerModal", () => {
   it("rolls back a failed move and keeps keyboard focus while the buttons are disabled", async () => {
     const pending = deferredInvoke("reorder_folders");
     const view = mountModal();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
     const up = view.getByRole("button", { name: "Переместить папку «Друзья» вверх" });
     up.focus();
     await fireEvent.click(up);
@@ -262,7 +259,6 @@ describe("FolderManagerModal", () => {
     const first = deferredInvoke("reorder_folders");
     const view = mountModal();
     await settle();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
     const up = () => view.getByRole("button", { name: "Переместить папку «Друзья» вверх" }) as HTMLButtonElement;
     await fireEvent.click(up());
     await view.rerender({ slot: "acc2" });
@@ -272,7 +268,6 @@ describe("FolderManagerModal", () => {
       await settle();
     }
     const second = deferredInvoke("reorder_folders");
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
     await fireEvent.click(up());
     expect(up().disabled).toBe(true);
     first.resolve([]);
@@ -467,7 +462,6 @@ describe("FolderManagerModal", () => {
     const { getByRole, onupdated } = mountModal();
     await settle();
 
-    await fireEvent.click(getByRole("button", { name: "Изменить порядок папок" }));
     const moveUpSecond = getByRole("button", { name: "Переместить папку «Друзья» вверх" });
     await fireEvent.click(moveUpSecond);
     await settle();
@@ -485,20 +479,16 @@ describe("FolderManagerModal", () => {
     const pending = deferredInvoke("reorder_folders");
     const view = mountModal();
     await settle();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
     await fireEvent.click(view.getByRole("button", { name: "Переместить папку «Друзья» вверх" }));
     await fireEvent.click(view.container.querySelector(".modal-backdrop")!);
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(view.onclose).not.toHaveBeenCalled();
-    expect(view.getByRole("status").textContent).toContain("Сохраняем");
+    expect(view.getByRole("status").textContent).toContain("Сохраняем порядок");
     const fresh = [makeFolder(2, { title: "Личное" }), makeFolder(3), makeFolder(4)];
     await view.rerender({ folders: fresh });
     pending.resolve([makeFolder(3), makeFolder(2)]);
     await settle();
     expect(view.onupdated).toHaveBeenCalledWith([fresh[1], fresh[0], fresh[2]]);
-    await fireEvent.keyDown(window, { key: "Escape" });
-    expect(view.onclose).not.toHaveBeenCalled();
-    expect(view.getByRole("button", { name: "Изменить порядок папок" }).getAttribute("aria-pressed")).toBe("false");
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(view.onclose).toHaveBeenCalledOnce();
   });
@@ -521,7 +511,6 @@ describe("FolderManagerModal", () => {
     const view = mountModal();
     const { onupdated } = view;
     await settle();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
 
     const firstCard = document.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
     expect(firstCard).not.toBeNull();
@@ -547,7 +536,6 @@ describe("FolderManagerModal", () => {
     const view = mountModal();
     const { onupdated } = view;
     await settle();
-    await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
 
     const firstCard = document.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
     expect(firstCard).not.toBeNull();
@@ -577,7 +565,6 @@ describe("FolderManagerModal", () => {
     document.body.style.userSelect = "text";
     try {
       const view = mountModal();
-      await fireEvent.click(view.getByRole("button", { name: "Изменить порядок папок" }));
       const firstCard = view.container.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
       await fireEvent.pointerDown(firstCard.querySelector(".drag-handle")!, { button: 0, clientY: 100, pointerId: 1, isPrimary: true });
       await fireEvent.pointerMove(window, { clientY: 162, pointerId: 2 });
@@ -591,6 +578,30 @@ describe("FolderManagerModal", () => {
     } finally {
       document.body.style.userSelect = previousStyle;
     }
+  });
+
+  it("cancels drag on lostpointercapture and ignores short taps on the handle", async () => {
+    const view = mountModal();
+    await settle();
+    const firstCard = view.container.querySelector<HTMLElement>('.folder-card[data-folder-id="2"]')!;
+    const handle = firstCard.querySelector<HTMLButtonElement>(".drag-handle")!;
+
+    // Short tap (< 4px movement) must not start dragging or reorder.
+    await fireEvent.pointerDown(handle, { button: 0, clientY: 100, pointerId: 5, isPrimary: true });
+    await fireEvent.pointerMove(window, { clientY: 102, pointerId: 5 });
+    expect(firstCard.classList.contains("dragging")).toBe(false);
+    await fireEvent.pointerUp(window, { clientY: 102, pointerId: 5 });
+    expect(lastCallOf("reorder_folders")).toBeUndefined();
+
+    // Drag cancelled on lostpointercapture must clean up without saving.
+    await fireEvent.pointerDown(handle, { button: 0, clientY: 100, pointerId: 6, isPrimary: true });
+    await fireEvent.pointerMove(window, { clientY: 162, pointerId: 6 });
+    await settle();
+    expect(firstCard.classList.contains("dragging")).toBe(true);
+    handle.dispatchEvent(new Event("lostpointercapture", { bubbles: false }));
+    await settle();
+    expect(firstCard.classList.contains("dragging")).toBe(false);
+    expect(lastCallOf("reorder_folders")).toBeUndefined();
   });
 
   it("keeps existing text-selection styles when no drag has started", async () => {

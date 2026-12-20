@@ -361,6 +361,21 @@ describe("PluginSandboxHost & isolated worker script", () => {
     expect(() => assertNoWrapperBreakout("if (c) /foo/.test(x);")).not.toThrow();
     expect(() => assertNoWrapperBreakout("return { onSendMessage() { const re = /['\"{}]/g; return { action: 'default' }; } };")).not.toThrow();
     expect(() => assertNoWrapperBreakout("const s = `outer ${`inner ${1}`}`; return {};")).not.toThrow();
+
+    // Annex B HTML comment tokens can desync brace depth in classic Worker V8 parsing.
+    expect(() => assertNoWrapperBreakout("<!-- }); evil(); (function(){")).toThrow(/wrapper guard/i);
+    expect(() => assertNoWrapperBreakout("const a = 1; <!-- }\nevil();")).toThrow(/wrapper guard/i);
+    expect(() => assertNoWrapperBreakout("--> }); evil(); (function(){")).toThrow(/wrapper guard/i);
+    expect(() => assertNoWrapperBreakout("const a = 1;\n  --> }\nevil();")).toThrow(/wrapper guard/i);
+    expect(() => assertNoWrapperBreakout("const a = 1;\n/* c */ --> }\nevil();")).toThrow(/wrapper guard/i);
+    expect(() => assertNoWrapperBreakout("const a = 1; /*\n*/ --> }\nevil();")).toThrow(/wrapper guard/i);
+
+    // HTML comment sequences inside strings/templates/regex/JS comments and decrement expressions remain valid.
+    expect(() => assertNoWrapperBreakout('const s = "<!--"; const t = \'-->\'; const u = `<!--`;')).not.toThrow();
+    expect(() => assertNoWrapperBreakout("const re = /<!--|-->/g;")).not.toThrow();
+    expect(() => assertNoWrapperBreakout("// <!-- ignored\n/* --> ignored */ return {};")).not.toThrow();
+    expect(() => assertNoWrapperBreakout("let i = 3; while (i --> 0) { } return i;")).not.toThrow();
+    expect(() => assertNoWrapperBreakout("let i = 3; const ok = i /* c */ --> 0; return ok;")).not.toThrow();
   });
 
   it("terminates worker stuck in background loop via independent heartbeat watchdog", async () => {

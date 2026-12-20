@@ -50,9 +50,24 @@ describe("safeInitial", () => {
     expect(safeInitial("\t\n\u200E\u0308\u0301  тест")).toBe("Т");
   });
 
-  it("handles surrogate-pair emoji cleanly without splitting UTF-16 units", () => {
+  it("handles surrogate-pair and composite grapheme emoji cleanly without splitting clusters", () => {
     expect(safeInitial("🔥 Fire Chat")).toBe("🔥");
-    expect(safeInitial("👨‍💻 Dev")).toBe("👨");
+    expect(safeInitial("👨‍💻 Dev")).toBe("👨‍💻");
+    expect(safeInitial("👩‍💻 Engineer")).toBe("👩‍💻");
+    expect(safeInitial("👨‍👩‍👧‍👦 Family")).toBe("👨‍👩‍👧‍👦");
+    expect(safeInitial("🇷🇺 Russia")).toBe("🇷🇺");
+    expect(safeInitial("👍🏽 Done")).toBe("👍🏽");
+    expect(safeInitial("FOX 🦊")).toBe("F");
+    expect(safeInitial("🦊 Fox")).toBe("🦊");
+  });
+
+  it("preserves combining diacritics on NFD initials, strips lone surrogates, and bounds uppercase expansion", () => {
+    expect(safeInitial("е\u0308жик")).toBe("Е\u0308");
+    expect(safeInitial("\uD83DAlice")).toBe("A");
+    expect(safeInitial("\uD83D")).toBe("?");
+    expect(safeInitial("ßeta")).toBe("ß");
+    expect(safeInitial("ﬃle")).toBe("ﬃ");
+    expect(safeInitial("꧁Имя꧂")).toBe("И");
   });
 
   it("falls back to ? when no printable base character exists", () => {
@@ -122,6 +137,18 @@ describe("Zalgo 2.0 stripZalgo & sanitizeTextWithEntities", () => {
     expect(res.entities).toEqual([{ kind: "bold", offset: "□□ ".length, length: 4 }]);
   });
 
+  it("preserves legitimate decorative brackets and Egyptian hieroglyphs in short display names with repeat/count caps (U1)", () => {
+    expect(sanitizeDisplayLabel("꧁Имя꧂")).toBe("꧁Имя꧂");
+    expect(sanitizeDisplayLabel("𓂀𓆣")).toBe("𓂀𓆣");
+    expect(sanitizeDisplayLabel("مصر Привет")).toBe("مصر Привет");
+    expect(sanitizeDisplayLabel("꧁".repeat(12) + "Имя" + "꧂".repeat(12))).toBe("꧁꧁Имя꧂꧂");
+    expect(sanitizeDisplayLabel("𓂀".repeat(10))).toBe("𓂀𓂀");
+    expect(sanitizeDisplayLabel("𓂀𓆣𓂀𓆣𓂀𓆣𓂀𓆣")).toBe("𓂀𓆣𓂀𓆣𓂀𓆣");
+    // Controls, bidi, Zalgo and message-level stripZalgo remain strictly enforced.
+    expect(sanitizeDisplayLabel("\u202E꧁И\u0301\u0302\u0303мя꧂\u0000")).toBe("꧁И\u0301\u0302мя꧂");
+    expect(stripZalgo("﷽ﷺﷻ𒈙꧅௵௸𓀀")).toBe("□□□");
+  });
+
   it("can be toggled off globally via setUnicodeShieldEnabled(false)", () => {
     setUnicodeShieldEnabled(false);
     try {
@@ -143,5 +170,17 @@ describe("Zalgo 2.0 stripZalgo & sanitizeTextWithEntities", () => {
     const res = sanitizeTextWithEntities(flood, entities);
     expect(res.text).toBe(`A${supMark.repeat(2)}B`);
     expect(res.entities).toEqual([{ kind: "bold", offset: res.text.length - 1, length: 1 }]);
+  });
+
+  it("preserves ZWJ emoji, RTL text, and decorative names while stripping bidi overrides and remapping entity offsets", () => {
+    const label = "\u202E꧁مرحبا👩‍💻Имя꧂ 𓂀𓆣\u0007";
+    expect(sanitizeDisplayLabel(label)).toBe("꧁مرحبا👩‍💻Имя꧂ 𓂀𓆣");
+
+    const prefix = `مرحبا 👨‍👩‍👧‍👦 Z${"\u0301".repeat(6)} `;
+    const word = "كلمة";
+    const raw = `${prefix}${word}`;
+    const res = sanitizeTextWithEntities(raw, [{ kind: "bold", offset: prefix.length, length: word.length }]);
+    expect(res.text).toBe("مرحبا 👨‍👩‍👧‍👦 Z\u0301\u0301 كلمة");
+    expect(res.text.slice(res.entities[0].offset, res.entities[0].offset + res.entities[0].length)).toBe(word);
   });
 });

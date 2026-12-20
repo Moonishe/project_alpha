@@ -31,6 +31,14 @@ function mountMain() {
   stubCommand("accounts_list", () => []);
   stubCommand("set_active_chat", () => undefined);
   stubCommand("set_unread", () => undefined);
+  stubCommand("app_passcode_status", () => ({
+    enabled: false,
+    hasPanicCode: false,
+    autoLockMinutes: 0,
+    cooldownRemainingSec: 0,
+    failedAttempts: 0,
+    corrupt: false,
+  }));
   return render(Main, { props: { me, onstate: vi.fn() } });
 }
 

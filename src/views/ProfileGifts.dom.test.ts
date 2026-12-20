@@ -383,6 +383,25 @@ describe("ProfileGifts requests", () => {
 });
 
 describe("ProfileGifts details", () => {
+  it("preserves synthetic Unicode in the rendered gift title and sender", async () => {
+    const unusualGift = gift("synthetic-unicode", {
+      title: "꧁Подарок꧂ 𓂀𓆣",
+      sender: "مرحبا 👨‍👩‍👧‍👦",
+      senderId: 1003,
+    });
+    stubCommand("profile_gifts", page([unusualGift]));
+    await mountGifts(1);
+    const tile = button('.gift-tile');
+    expect(tile.title).toBe("꧁Подарок꧂ 𓂀𓆣");
+    await click(".gift-tile");
+
+    const details = document.querySelector(".inspect")!;
+    expect(details.querySelector(".metadata h3")?.textContent).toBe("꧁Подарок꧂ 𓂀𓆣");
+    expect(details.querySelector(".metadata h3")?.getAttribute("dir")).toBe("auto");
+    expect(details.querySelector(".gift-sender bdi")?.textContent).toBe("مرحبا 👨‍👩‍👧‍👦");
+    expect(details.querySelector(".gift-sender")?.getAttribute("aria-label")).toContain("مرحبا 👨‍👩‍👧‍👦");
+  });
+
   it.each([1003, -7, -1000000000007])("opens only a visible sender %i from a current profile", async senderId => {
     stubCommand("profile_gifts", page([gift("Звезда", { sender: "Дарья", senderId })]));
     const { onopensender } = await mountGifts(1);

@@ -189,6 +189,10 @@
   .rich-action:active:not(:disabled) { transform: scale(0.97); }
   .rich-action:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: 2px; }
   .rich-action:disabled { opacity: 0.62; cursor: default; }
+  :global(:root[data-reduced-motion="true"]) .rich-action:active:not(:disabled) { transform: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .rich-action:active:not(:disabled) { transform: none; }
+  }
   .document-action { display: flex; align-items: center; gap: 6px; text-align: start; min-width: 0; }
   .document-action > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .document-action small { flex: none; }

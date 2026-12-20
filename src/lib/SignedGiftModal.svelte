@@ -237,12 +237,18 @@
     animation: none !important;
     transition: none !important;
   }
+  :global(:root[data-reduced-motion="true"]) button:not(.sheet-close-btn):not(.gift-backdrop):active:not(:disabled) {
+    transform: none;
+  }
   @media (prefers-reduced-motion: reduce) {
     .gift-checkout,
     .gift-backdrop,
     form {
       animation: none !important;
       transition: none !important;
+    }
+    button:not(.sheet-close-btn):not(.gift-backdrop):active:not(:disabled) {
+      transform: none;
     }
   }
 </style>

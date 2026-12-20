@@ -585,7 +585,7 @@
     border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
     background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised));
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     font-weight: 550;
   }
 

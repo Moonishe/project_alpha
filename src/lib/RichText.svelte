@@ -132,9 +132,13 @@
           case "mentionName":
             piece.link = { kind: "mentionId", value: span.target ?? "" };
             break;
-          case "email":
-            piece.link = { kind: "email", value: span.target ?? whole, label: whole };
+          case "email": {
+            const target = span.target ?? whole;
+            if (isSafeEmailTarget(target)) {
+              piece.link = { kind: "email", value: target, label: whole };
+            }
             break;
+          }
           case "phone":
             piece.link = { kind: "phone", value: span.target ?? whole };
             break;
@@ -156,6 +160,15 @@
     return groupPieces(out);
   });
 
+  function isSafeEmailTarget(value: string): boolean {
+    if (!value || /[?#\s]/.test(value)) return false;
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return false;
+    }
+    return true;
+  }
+
   function clampTo(index: number, maxLen: number): number {
     return Math.max(0, Math.min(maxLen, index));
   }
@@ -169,7 +182,9 @@
       const id = Number(link.value);
       if (Number.isSafeInteger(id) && id > 0) onmentionid(id);
     }
-    else if (link.kind === "email") onlink({ href: `mailto:${link.value}`, label: link.label });
+    else if (link.kind === "email") {
+      if (isSafeEmailTarget(link.value)) onlink({ href: `mailto:${link.value}`, label: link.label });
+    }
     else if (link.kind === "phone") void navigator.clipboard?.writeText?.(link.value).catch(() => {});
     else {
       // Recognize strictly validated internal settings deeplinks before the
@@ -216,7 +231,7 @@
   function hrefFor(piece: Piece): string {
     const link = piece.link;
     if (!link) return "#";
-    if (link.kind === "email") return `mailto:${link.value}`;
+    if (link.kind === "email") return isSafeEmailTarget(link.value) ? `mailto:${link.value}` : "#";
     if (link.kind === "url") {
       if (parseSettingsDeeplink(link.value) !== null) return link.value.trim();
       return allowedLinkHref(link.value) ?? "#";

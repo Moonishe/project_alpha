@@ -105,4 +105,23 @@ describe("local wallpaper import", () => {
     expect(normalizeWallpaperCustom(atLimit) === atLimit).toBe(true);
     expect(normalizeWallpaperCustom(prefix + base64.padEnd(4 * 1024 * 1024 + 4, "A"))).toBe("");
   });
+
+  it("sanitizes invalid ink values and clamps non-finite or out-of-range opacity", () => {
+    const injected = customWallpaperSvg(PNG, "red'/><script>alert(1)</script><x a='", 5);
+    expect(injected).not.toBeNull();
+    expect(injected).not.toContain("<script>");
+    expect(injected).toContain("color='#ffffff'");
+    expect(injected).toContain("flood-color='#ffffff'");
+    expect(injected).toContain("opacity='1'");
+
+    const neg = customWallpaperSvg(PNG, "#12ab34", -0.5);
+    expect(neg).toContain("color='#12ab34'");
+    expect(neg).toContain("opacity='0'");
+
+    const nan = customWallpaperSvg(PNG, "#12ab34", Number.NaN);
+    expect(nan).toContain("opacity='0'");
+
+    const inf = customWallpaperSvg(PNG, "#12ab34", Number.POSITIVE_INFINITY);
+    expect(inf).toContain("opacity='0'");
+  });
 });

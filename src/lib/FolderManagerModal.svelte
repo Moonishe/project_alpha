@@ -78,7 +78,6 @@
       confirmDiscard = null;
       extraDialogs = [];
       cachedSearchActive = false;
-      reorderMode = false;
       orderAnnouncement = "";
       writing = false;
       errorText = "";
@@ -88,8 +87,27 @@
   const orderedFolders = $derived(applyFolderOrder(folders, orderIds));
 
   let view = $state<"list" | "edit">("list");
-  let reorderMode = $state(false);
   let orderAnnouncement = $state("");
+  let canScrollTop = $state(false);
+  let canScrollBottom = $state(false);
+  let savingOrder = $state(false);
+
+  function syncFolderScroll() {
+    const el = folderListEl;
+    if (!el) {
+      canScrollTop = false;
+      canScrollBottom = false;
+      return;
+    }
+    canScrollTop = el.scrollTop > 2;
+    canScrollBottom = el.scrollHeight - el.clientHeight - el.scrollTop > 2;
+  }
+
+  $effect(() => {
+    void orderedFolders.length;
+    void folderListEl;
+    void tick().then(syncFolderScroll);
+  });
   let editingFolderId = $state<number | null>(null);
   let confirmDeleteId = $state<number | null>(null);
   let confirmDiscard = $state<"list" | "close" | null>(null);
@@ -315,11 +333,6 @@
     return { destroy: () => { visualMotions.get(node)?.cancel(); visualMotions.delete(node); } };
   }
 
-  function orderControlEntry(node: HTMLElement) {
-    playVisualMotion(node, [{ opacity: 0 }, { opacity: 1 }], 120);
-    return { destroy: () => { visualMotions.get(node)?.cancel(); visualMotions.delete(node); } };
-  }
-
   function motionPositions(selector: string): Map<HTMLElement, DOMRect> | null {
     if (!box || !canAnimate(box)) return null;
     const positions = new Map(Array.from(box.querySelectorAll<HTMLElement>(selector), (node) => [node, node.getBoundingClientRect()]));
@@ -458,10 +471,6 @@
       }
       if (confirmDeleteId !== null) {
         void cancelDelete();
-        return;
-      }
-      if (view === "list" && reorderMode) {
-        void setReorderMode(false).then(() => box?.querySelector<HTMLButtonElement>(".order-toggle")?.focus());
         return;
       }
       if (view === "edit") {
@@ -618,20 +627,8 @@
   let dragScrollRaf = 0;
   let dragListenersActive = false;
   let dragPointerId: number | null = null;
+  let dragHandleEl: HTMLElement | null = null;
   let previousUserSelect: string | null = null;
-
-  function toggleReorderMode() {
-    void setReorderMode(!reorderMode);
-  }
-
-  async function setReorderMode(next: boolean) {
-    stopDrag(false);
-    const positions = motionPositions(".folder-main");
-    const reqGen = ++modeMotionGen;
-    reorderMode = next;
-    await tick();
-    if (reqGen === modeMotionGen) animatePositions(positions, 140);
-  }
 
   function onOrderKey(event: KeyboardEvent, folderId: number) {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
@@ -660,6 +657,7 @@
     const prevOrder = orderIds;
     const positions = animateRows ? motionPositions(".folder-card") : null;
     orderIds = nextOrder;
+    savingOrder = true;
     const finishWrite = beginWrite();
     try {
       if (positions) {
@@ -683,6 +681,7 @@
       }
       return false;
     } finally {
+      savingOrder = false;
       if (live()) await finishWrite();
     }
   }
@@ -816,8 +815,21 @@
     const movingId = dragFolderId;
     const targetIdx = dragTargetIndex;
 
+    const capturedPointerId = dragPointerId;
+    const capturedHandle = dragHandleEl;
+    if (capturedHandle && capturedPointerId !== null && typeof capturedHandle.releasePointerCapture === "function") {
+      try {
+        if (capturedHandle.hasPointerCapture?.(capturedPointerId)) {
+          capturedHandle.releasePointerCapture(capturedPointerId);
+        }
+      } catch {
+        // Synthetic pointers may not hold native capture.
+      }
+    }
+
     dragFolderId = null;
     dragPointerId = null;
+    dragHandleEl = null;
     dragSlot = "";
     dragActive = false;
     dragStartIndex = -1;
@@ -832,10 +844,18 @@
   }
 
   function startFolderDrag(event: PointerEvent, folderId: number, index: number) {
-    if (!reorderMode || event.button !== 0 || event.isPrimary === false || busy || orderedFolders.length < 2) return;
+    if (event.button !== 0 || event.isPrimary === false || busy || orderedFolders.length < 2) return;
 
     stopDrag(false);
     cancelVisualMotions();
+    const handle = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    if (handle && typeof handle.setPointerCapture === "function") {
+      try {
+        handle.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture failure for synthetic events.
+      }
+    }
     const cards = folderListEl ? [...folderListEl.querySelectorAll<HTMLElement>(".folder-card")] : [];
     const scrollTop = folderListEl?.scrollTop ?? 0;
     dragRowCenters = cards.map((card) => {
@@ -859,6 +879,7 @@
 
     dragFolderId = folderId;
     dragPointerId = event.pointerId;
+    dragHandleEl = handle;
     dragSlot = slot;
     dragStartIndex = index;
     dragTargetIndex = index;
@@ -1034,7 +1055,7 @@
     </header>
 
     {#if busy && view === "list"}
-      <p class="saving-banner" role="status">Сохраняем изменения…</p>
+      <p class="saving-banner" role="status">{savingOrder ? "Сохраняем порядок…" : "Сохраняем изменения…"}</p>
     {:else if errorText}
       <p class="error-banner" role="alert">{errorText}</p>
     {/if}
@@ -1043,18 +1064,19 @@
       <div class="list-view" use:contentEntry={-1}>
       <div class="list-toolbar">
         <p class="dim list-hint" id="folder-order-hint">
-          {reorderMode ? "Перетащите папку за значок или используйте Alt + ↑ / ↓" : "Откройте папку, чтобы настроить её чаты и правила"}
+          {orderedFolders.length > 1
+            ? "Откройте папку для настройки или перетащите её за значок (Alt + ↑ / ↓)"
+            : "Откройте папку, чтобы настроить её чаты и правила"}
         </p>
-        {#if orderedFolders.length > 1}
-          <button type="button" class="ghost order-toggle" disabled={writing} aria-pressed={reorderMode}
-            aria-label={reorderMode ? "Завершить изменение порядка папок" : "Изменить порядок папок"}
-            onclick={toggleReorderMode}>
-            {reorderMode ? "Готово" : "Порядок"}
-          </button>
-        {/if}
       </div>
       <span class="sr-only" aria-live="polite">{orderAnnouncement}</span>
-      <div class="folder-list" bind:this={folderListEl}>
+      <div
+        class="folder-list"
+        class:can-scroll-top={canScrollTop}
+        class:can-scroll-bottom={canScrollBottom}
+        bind:this={folderListEl}
+        onscroll={syncFolderScroll}
+      >
         <div class="folder-list-inner" use:overscroll={{ scroller: folderListEl }}>
           {#each orderedFolders as folder, index (folder.id)}
             {@const title = masked ? `Папка ${index + 1}` : folderLabel(folder)}
@@ -1065,7 +1087,7 @@
             {@const shiftY = isDragging ? dragOffsetY : cardShiftY(index)}
             <div
               class="folder-card"
-              class:draggable={reorderMode && orderedFolders.length > 1 && !busy}
+              class:draggable={orderedFolders.length > 1 && !busy}
               class:dragging={isDragging}
               class:drag-shifting={dragActive && !isDragging}
               data-folder-id={folder.id}
@@ -1075,18 +1097,19 @@
                   ? "scale(1.015)"
                   : undefined}
             >
-                {#if reorderMode}
-                  <button type="button" class="ghost drag-handle" disabled={busy} use:orderControlEntry
-                    aria-label={`Порядок папки «${title}»`}
-                    aria-describedby="folder-order-hint"
-                    title="Перетащите или нажмите Alt + ↑ / ↓"
-                    onkeydown={(event) => onOrderKey(event, folder.id)}
-                    onpointerdown={(event) => startFolderDrag(event, folder.id, index)}>
-                    <Icon name="grip" size={18} tone="solid" />
-                  </button>
-                {/if}
+              {#if orderedFolders.length > 1}
+                <button type="button" class="ghost drag-handle" disabled={busy}
+                  aria-label={`Порядок папки «${title}»`}
+                  aria-describedby="folder-order-hint"
+                  title="Перетащите, чтобы изменить порядок"
+                  onkeydown={(event) => onOrderKey(event, folder.id)}
+                  onpointerdown={(event) => startFolderDrag(event, folder.id, index)}
+                  onlostpointercapture={onDragPointerCancel}>
+                  <Icon name="grip" size={18} tone="solid" />
+                </button>
+              {/if}
               <button type="button" class="ghost folder-main" data-edit-id={folder.id} title={title}
-                disabled={busy || reorderMode} aria-label={`Изменить папку «${title}»`}
+                disabled={busy} aria-label={`Изменить папку «${title}»`}
                 onclick={() => startEdit(folder)}>
                 <span class="folder-emoji" aria-hidden="true">
                   {#if name}<Icon {name} size={18} tone="solid" />{:else}{folder.emoticon}{/if}
@@ -1103,11 +1126,11 @@
                     {/if}
                   </span>
                 </span>
-                {#if !reorderMode}<span class="row-chevron" aria-hidden="true"><Icon name="chevron-right" size={18} /></span>{/if}
+                <span class="row-chevron" aria-hidden="true"><Icon name="chevron-right" size={18} /></span>
               </button>
 
-              {#if reorderMode}
-                <div class="folder-actions" use:orderControlEntry>
+              {#if orderedFolders.length > 1}
+                <div class="folder-actions">
                   <button
                     type="button"
                     class="ghost move-btn"
@@ -1625,7 +1648,22 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    scrollbar-width: thin;
     padding: 0 20px 16px;
+  }
+
+  .folder-list.can-scroll-top {
+    box-shadow: inset 0 10px 10px -10px rgb(0 0 0 / 38%);
+  }
+
+  .folder-list.can-scroll-bottom {
+    box-shadow: inset 0 -10px 10px -10px rgb(0 0 0 / 38%);
+  }
+
+  .folder-list.can-scroll-top.can-scroll-bottom {
+    box-shadow:
+      inset 0 10px 10px -10px rgb(0 0 0 / 38%),
+      inset 0 -10px 10px -10px rgb(0 0 0 / 38%);
   }
 
   .folder-list-inner {
@@ -1875,17 +1913,6 @@
   .empty-card .empty-note { padding: 0; }
   .list-toolbar { display: flex; align-items: center; gap: 16px; padding: 12px 20px; }
   .list-hint { min-width: 0; flex: 1; margin: 0; font-size: calc(12px * var(--text-scale, 1)); line-height: 1.45; }
-  .order-toggle {
-    flex: none;
-    min-height: 32px;
-    padding: 4px 10px;
-    font-size: inherit;
-    border-radius: var(--radius-control, 12px);
-    transition: background-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui),
-      border-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui),
-      color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui);
-  }
-  .order-toggle[aria-pressed="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--contour-edge)); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
   .editor-form {
@@ -2224,6 +2251,40 @@
     .folder-card.drag-shifting,
     button {
       transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .fm-modal {
+      border: 2px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+      box-shadow: none;
+    }
+    .folder-card {
+      border-bottom: 1px solid CanvasText;
+      background: Canvas;
+    }
+    .folder-card.dragging {
+      border: 2px solid Highlight;
+    }
+    .drag-handle,
+    .folder-main,
+    .chip-pill,
+    .icon-pill-btn,
+    .sheet-close-btn {
+      border-color: ButtonText;
+    }
+    .chip-pill.on {
+      border: 2px solid Highlight;
+      background: Highlight;
+      color: HighlightText;
+    }
+    .drag-handle:focus-visible,
+    .folder-main:focus-visible,
+    button:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
     }
   }
 </style>

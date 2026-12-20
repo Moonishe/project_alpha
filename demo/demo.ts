@@ -1,8 +1,27 @@
 // Demo mode: answers every backend command with made-up data, so the real
 // interface can be shown without an account. Nothing here talks to Telegram.
 import { mockIPC } from "@tauri-apps/api/mocks";
+import pkg from "../package.json";
 import { demoProfile, demoSong, eveningPortrait, portrait, showcase, summerPortrait } from "./profile";
 import { localToday } from "../src/lib/activityCalendar";
+
+const DEMO_SAMPLE_PDF_TEXT = [
+  "%PDF-1.4",
+  "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+  "2 0 obj << /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >> endobj",
+  "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj",
+  "4 0 obj << /Length 58 >> stream",
+  "BT /F1 14 Tf 40 720 Td (Oxigram Roadmap - Page 1) Tj ET",
+  "endstream endobj",
+  "5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R >> endobj",
+  "6 0 obj << /Length 62 >> stream",
+  "BT /F1 14 Tf 40 720 Td (Local PDF Viewer Demo - Page 2) Tj ET",
+  "endstream endobj",
+  "7 0 obj << /Title (Oxigram Roadmap) /Author (project_alpha) >> endobj",
+  "trailer << /Root 1 0 R /Info 7 0 R >>",
+  "%%EOF",
+].join("\n");
+const DEMO_SAMPLE_PDF_BYTES = new TextEncoder().encode(DEMO_SAMPLE_PDF_TEXT);
 
 function profileGiftItems(collectionId?: unknown) {
   return demoProfile.gifts.filter(g => collectionId == null || (g.artwork === "planet" ? 1 : 2) === collectionId);
@@ -190,6 +209,26 @@ annaChat.push(
   message(ANNA, false, "Ок, бегу!", burstAt),
   message(ANNA, false, "Ок, бегу!", burstAt),
   message(ANNA, false, "Ок, бегу!", burstAt),
+  message(ANNA, false, "", now - 5 * min, {
+    kind: "file",
+    fileName: "oxigram-roadmap.pdf",
+    fileSize: DEMO_SAMPLE_PDF_BYTES.byteLength,
+    mime: "application/pdf",
+  }),
+  message(ANNA, false, "", now - 4 * min - 30, {
+    kind: "todo",
+    fileName: [
+      "План релиза Oxigram",
+      "☑ Единый контракт постраничного поиска",
+      "☑ Безопасная отмена операций с папками",
+      "☑ Свайпы архива и левая панель действий",
+      "☑ Честный редактор команд и захват клавиш",
+      "☑ Синхронизированные тексты песен (LRCLIB)",
+      "☐ Локальный PDF-просмотрщик без внешней сети",
+      "☐ Центр загрузок «Сейчас / Готовые / Ошибки»",
+      "☐ Проверка в живом Windows WebView2",
+    ].join("\n"),
+  }),
   message(ANNA, false, "Скинь потом билд, хочу потыкать 🙌", now - 4 * min),
 );
 const photoMessageId = annaChat[6].id as number;
@@ -352,7 +391,24 @@ const histories = new Map<number, Row[]>([
   [-1009999, channelComments],
 ]);
 const demoBlocked = new Set<number>();
+const demoScheduledByPeer = new Map<number, Array<{ id: number; peerId: number; date: number; text: string; kind: string; fileName: string | null }>>();
 let blockRevision = 1;
+const demoFolders: Row[] = [
+  { id: 1, title: "Личные", emoticon: null, contacts: true, nonContacts: true, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [], exclude: [], pinnedPeers: [] },
+  { id: 2, title: "Пк/Телефончи", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1008, -1001004], exclude: [], pinnedPeers: [] },
+  { id: 3, title: "Нейронки", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1006, 1008], exclude: [], pinnedPeers: [] },
+  { id: 4, title: "Работа", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1003], exclude: [], pinnedPeers: [] },
+];
+let demoMembershipSeq = 0;
+const demoMembershipPending = new Map<string, { slot: string; generation: number; selfId: number; folderId: number; peerIds: number[]; excludedIds: number[]; operation: "add" | "remove" }>();
+const demoMembershipUndo = new Map<string, { slot: string; generation: number; folderId: number; delta: Array<{ peerId: number; beforeInclude: number[]; afterInclude: number[]; beforeExclude: number[]; afterExclude: number[] }> }>();
+const paginateDemo = <T>(rows: T[], cursor: unknown, limit: number) => {
+  const offset = typeof cursor === "string" && /^d\d+$/.test(cursor) ? Number(cursor.slice(1)) : 0;
+  const messages = rows.slice(offset, offset + limit);
+  const nextOffset = offset + messages.length;
+  const hasMore = nextOffset < rows.length;
+  return { messages, nextCursor: hasMore ? `d${nextOffset}` : null, hasMore };
+};
 
 // Keep simulated attachments, activity and jump targets in sync without
 // adding hundreds of old messages to the initial render of the chat.
@@ -393,8 +449,6 @@ mockIPC((cmd, args) => {
   switch (cmd) {
     case "get_state":
       return { stage: "ready", me: ME };
-    case "plugin:app|version":
-      return "0.0.2-unstable.1";
     case "cached_dialogs":
       return dialogs;
     case "load_dialogs":
@@ -605,11 +659,28 @@ mockIPC((cmd, args) => {
     }
     case "toggle_account_ghost":
     case "set_account_privacy":
+    case "patch_account_privacy":
     case "clear_account_privacy": {
       const slot = String(a.slot);
       const profiles = { ...demoSettings.accountPrivacy as Record<string, Row> };
       if (cmd === "clear_account_privacy") {
         delete profiles[slot];
+      } else if (cmd === "patch_account_privacy") {
+        const patch = (a.patch ?? {}) as Record<string, unknown>;
+        const base = profiles[slot] ?? demoSettings;
+        const next: Row = {
+          ghostRead: base.ghostRead, ghostTyping: base.ghostTyping, ghostOnline: base.ghostOnline,
+          markReadAfterSend: base.markReadAfterSend, saveDeleted: base.saveDeleted,
+          saveTtl: base.saveTtl, cacheRemovedChats: base.cacheRemovedChats,
+          spoilerChatIds: base.spoilerChatIds ?? [],
+        };
+        for (const k of [
+          "ghostRead", "ghostTyping", "ghostOnline",
+          "markReadAfterSend", "saveDeleted", "saveTtl", "cacheRemovedChats",
+        ]) {
+          if (typeof patch[k] === "boolean") next[k] = patch[k];
+        }
+        profiles[slot] = next;
       } else if (cmd === "set_account_privacy") {
         const profile = a.profile as Row;
         const field = a.field;
@@ -633,6 +704,22 @@ mockIPC((cmd, args) => {
       }
       demoSettings.accountPrivacy = profiles;
       demoSettings.revision = ++demoRevision;
+      return { ...demoSettings };
+    }
+    case "patch_global_privacy": {
+      const patch = (a.patch ?? {}) as Record<string, unknown>;
+      let touched = false;
+      for (const k of [
+        "ghostRead", "ghostTyping", "ghostOnline",
+        "markReadAfterSend", "saveDeleted", "saveTtl", "cacheRemovedChats",
+        "shredBeforeDelete",
+      ]) {
+        if (typeof patch[k] === "boolean") {
+          demoSettings[k] = patch[k];
+          touched = true;
+        }
+      }
+      if (touched) demoSettings.revision = ++demoRevision;
       return { ...demoSettings };
     }
     case "set_setting":
@@ -731,20 +818,127 @@ mockIPC((cmd, args) => {
     case "ghost_exceptions":
     case "ghost_typing_exceptions":
       return [];
+    case "archive_dialog": {
+      const target = dialogs.find((d) => d.id === Number(a.peerId));
+      if (target) target.archived = Boolean(a.archived);
+      return null;
+    }
     case "folders":
-      return [
-        { id: 1, title: "Личные", emoticon: null, contacts: true, nonContacts: true, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [], exclude: [], pinnedPeers: [] },
-        { id: 2, title: "Пк/Телефончи", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1008, -1001004], exclude: [], pinnedPeers: [] },
-        { id: 3, title: "Нейронки", emoticon: null, contacts: false, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1006, 1008], exclude: [], pinnedPeers: [] },
-        { id: 4, title: "Работа", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: true, include: [1003], exclude: [], pinnedPeers: [] },
-      ];
-    case "search_chat":
-      return (histories.get(Number(a.peerId)) ?? [])
-        .filter((m) => String(m.text).toLowerCase().includes(String(a.query).toLowerCase())).reverse();
-    case "search_global":
-      return annaChat
-        .filter((m) => String(m.text).toLowerCase().includes(String(a.query).toLowerCase()))
-        .map((m) => ({ message: m, peer: { kind: "user", title: "Анна Морозова", photoId: "p1001" } }));
+      return demoFolders.map((f) => ({
+        ...f,
+        include: [...(f.include as number[])],
+        exclude: [...(f.exclude as number[])],
+        pinnedPeers: [...(f.pinnedPeers as number[])],
+      }));
+    case "prepare_folder_membership": {
+      const slot = String(a.slot ?? "1");
+      const selfId = Number(a.selfId ?? ME.id);
+      const input = (a.input ?? {}) as { folderId?: number; peerIds?: number[]; operation?: "add" | "remove" };
+      const folderId = Number(input.folderId ?? 0);
+      const peerIds = [...new Set((input.peerIds ?? []).map(Number))];
+      const operation = input.operation === "remove" ? "remove" : "add";
+      const folder = demoFolders.find((f) => f.id === folderId);
+      const exclude = new Set((folder?.exclude as number[] | undefined) ?? []);
+      const excludedIds = peerIds.filter((id) => exclude.has(id));
+      const token = `demo-fm-${++demoMembershipSeq}`;
+      demoMembershipPending.set(token, { slot, generation: 1, selfId, folderId, peerIds, excludedIds, operation });
+      return { token, slot, generation: 1, selfId, folderId, peerIds, excludedIds };
+    }
+    case "apply_folder_membership": {
+      const token = String(a.token ?? "");
+      const confirmExclusions = Boolean(a.confirmExclusions);
+      const plan = demoMembershipPending.get(token);
+      if (!plan) throw new Error("Предпросмотр операции с папкой устарел");
+      demoMembershipPending.delete(token);
+      const folder = demoFolders.find((f) => f.id === plan.folderId);
+      if (!folder) throw new Error("Папка не найдена");
+      const include = folder.include as number[];
+      const exclude = folder.exclude as number[];
+      const confirmedIds: number[] = [];
+      const unchangedIds: number[] = [];
+      const delta: Array<{ peerId: number; beforeInclude: number[]; afterInclude: number[]; beforeExclude: number[]; afterExclude: number[] }> = [];
+      for (const peerId of plan.peerIds) {
+        const beforeInclude = [...include];
+        const beforeExclude = [...exclude];
+        if (plan.operation === "add") {
+          const inExclude = exclude.includes(peerId);
+          if (inExclude && !confirmExclusions) { unchangedIds.push(peerId); continue; }
+          if (inExclude) exclude.splice(exclude.indexOf(peerId), 1);
+          if (!include.includes(peerId)) include.push(peerId);
+          else if (!inExclude) { unchangedIds.push(peerId); continue; }
+          confirmedIds.push(peerId);
+        } else {
+          if (!include.includes(peerId)) { unchangedIds.push(peerId); continue; }
+          include.splice(include.indexOf(peerId), 1);
+          confirmedIds.push(peerId);
+        }
+        delta.push({ peerId, beforeInclude, afterInclude: [...include], beforeExclude, afterExclude: [...exclude] });
+      }
+      const undoToken = delta.length > 0 ? `demo-undo-${++demoMembershipSeq}` : null;
+      if (undoToken) demoMembershipUndo.set(undoToken, { slot: plan.slot, generation: plan.generation, folderId: plan.folderId, delta });
+      return { slot: plan.slot, generation: plan.generation, folderId: plan.folderId, confirmedIds, unchangedIds, delta, undoToken, uncertain: false };
+    }
+    case "undo_folder_membership": {
+      const token = String(a.token ?? "");
+      const saved = demoMembershipUndo.get(token);
+      if (!saved) throw new Error("Токен отмены устарел");
+      demoMembershipUndo.delete(token);
+      const folder = demoFolders.find((f) => f.id === saved.folderId);
+      if (!folder) throw new Error("Папка не найдена");
+      const first = saved.delta[0];
+      if (first) {
+        folder.include = [...first.beforeInclude];
+        folder.exclude = [...first.beforeExclude];
+      }
+      return {
+        slot: saved.slot,
+        generation: saved.generation,
+        folderId: saved.folderId,
+        confirmedIds: saved.delta.map((c) => c.peerId),
+        unchangedIds: [],
+        delta: saved.delta,
+        undoToken: null,
+        uncertain: false,
+      };
+    }
+    case "search_chat": {
+      const needle = String(a.query ?? "").trim().toLowerCase();
+      const rows = needle
+        ? (histories.get(Number(a.peerId)) ?? [])
+            .filter((m) => String(m.text ?? "").toLowerCase().includes(needle))
+            .slice()
+            .reverse()
+        : [];
+      return paginateDemo(rows, a.cursor, 50);
+    }
+    case "search_global": {
+      const needle = String(a.query ?? "").trim().toLowerCase();
+      const filter = String(a.filter ?? "all").toLowerCase();
+      const rows: Row[] = [];
+      for (const [pid, history] of histories) {
+        const dialog = dialogs.find((d) => d.id === pid);
+        const peer = {
+          kind: dialog?.kind ?? (pid === ANNA ? "user" : pid < 0 ? "channel" : "group"),
+          title: dialog?.title ?? (pid === ANNA ? "Анна Морозова" : "Демо-чат"),
+          photoId: dialog?.photoId ?? (pid === ANNA ? "p1001" : null),
+        };
+        if (filter === "channels" && peer.kind !== "channel") continue;
+        if (filter === "groups" && peer.kind !== "group") continue;
+        if (filter === "users" && peer.kind !== "user" && peer.kind !== "saved") continue;
+        for (const m of history) {
+          if (filter === "photos" && m.kind !== "photo") continue;
+          if (filter === "video" && m.kind !== "video") continue;
+          if (filter === "files" && m.kind !== "file") continue;
+          if (filter === "voice" && m.kind !== "voice") continue;
+          if (filter === "music" && m.kind !== "audio") continue;
+          if (filter === "links" && !String(m.text ?? "").includes("http")) continue;
+          if (needle && !String(m.text ?? "").toLowerCase().includes(needle)) continue;
+          rows.push({ message: m, peer });
+        }
+      }
+      rows.sort((l, r) => Number((r.message as Row).date ?? 0) - Number((l.message as Row).date ?? 0));
+      return paginateDemo(rows, a.cursor, 30);
+    }
     case "resolve_username":
       return { id: ANNA, kind: "user", title: "Анна Морозова", photoId: "p1001" };
     case "user_approx_activity":
@@ -860,9 +1054,237 @@ mockIPC((cmd, args) => {
       return { configured: true, channel: demoUpdateChannel, downloadedVersion: null };
     case "updater_check":
       return { status: "upToDate" };
+    case "demo_sample_pdf":
+    case "read_local_pdf_bytes":
+    case "download_media":
+    case "download_doc":
+      return Array.from(DEMO_SAMPLE_PDF_BYTES);
+    case "save_file": {
+      const peerId = Number(a.peerId ?? ANNA);
+      const messageId = Number(a.messageId ?? 0);
+      const hit = (histories.get(peerId) ?? []).find((row) => row.id === messageId);
+      const fileName = typeof hit?.fileName === "string" && hit.fileName.trim()
+        ? hit.fileName.trim()
+        : "oxigram-roadmap.pdf";
+      return `Downloads/project_alpha/${fileName}`;
+    }
+    case "cancel_download":
+      return true;
+    case "open_downloaded_file": {
+      const path = typeof a.path === "string" ? a.path.trim() : "";
+      if (!path) throw new Error("Не указан путь к скачанному файлу.");
+      return null;
+    }
+    case "saved_sources_page": {
+      const availableTags = ["Релиз", "Идеи", "Важное"];
+      const allSources = [
+        {
+          peerId: ANNA,
+          title: "Анна Морозова",
+          kind: "user",
+          hiddenAuthor: false,
+          topMessageId: 101,
+          lastDate: now - 15 * min,
+          lastText: "Макет экрана профиля и цвета для светлой темы",
+          unreadCount: 0,
+          pinned: true,
+          tags: ["Релиз", "Важное"],
+        },
+        {
+          peerId: 1002,
+          title: "Команда разработки",
+          kind: "group",
+          hiddenAuthor: false,
+          topMessageId: 202,
+          lastDate: now - 40 * min,
+          lastText: "Идея с компактными карточками и жестами",
+          unreadCount: 1,
+          pinned: false,
+          tags: ["Идеи"],
+        },
+        {
+          peerId: -1001004,
+          title: "Новости Oxigram",
+          kind: "channel",
+          hiddenAuthor: false,
+          topMessageId: 303,
+          lastDate: now - 3 * 3600,
+          lastText: "План публикации релиза 0.0.3",
+          unreadCount: 0,
+          pinned: false,
+          tags: ["Релиз"],
+        },
+        {
+          peerId: -1008888,
+          title: "Переслано (скрытый автор)",
+          kind: "user",
+          hiddenAuthor: true,
+          topMessageId: 404,
+          lastDate: now - 6 * 3600,
+          lastText: "Заметка без раскрытия исходного отправителя",
+          unreadCount: 0,
+          pinned: false,
+          tags: ["Важное"],
+        },
+        {
+          peerId: 1005,
+          title: "Архив ссылок",
+          kind: "channel",
+          hiddenAuthor: false,
+          topMessageId: 505,
+          lastDate: now - day,
+          lastText: "Подборка статей по WebView2 и Rust",
+          unreadCount: 0,
+          pinned: false,
+          tags: ["Идеи", "Важное"],
+        },
+      ];
+      const tagFilter = typeof a.tag === "string" && a.tag.trim() ? a.tag.trim() : null;
+      const filtered = tagFilter ? allSources.filter((s) => s.tags.includes(tagFilter)) : allSources;
+      const cursorRaw = typeof a.cursor === "string" ? a.cursor : "";
+      const offset = cursorRaw.startsWith("sd:") ? Math.max(0, Number.parseInt(cursorRaw.slice(3), 10) || 0) : 0;
+      const limit = Math.max(1, Math.min(30, Number(a.limit ?? 30) || 30));
+      const slice = filtered.slice(offset, offset + limit);
+      const nextOffset = offset + slice.length;
+      const hasMore = nextOffset < filtered.length;
+      return {
+        items: slice,
+        nextCursor: hasMore ? `sd:${nextOffset}` : null,
+        hasMore,
+        availableTags,
+      };
+    }
+    case "chat_permissions":
+      return {
+        canViewAdmins: true,
+        canViewAdminLog: true,
+        canSendPolls: true,
+        canPinMessages: true,
+        canDeleteMessages: true,
+        canBanUsers: true,
+        isCreator: false,
+        isAdmin: true,
+      };
+    case "chat_admins": {
+      const allAdmins = [
+        {
+          userId: ME.id,
+          name: "Владелец проекта",
+          username: "owner_dev",
+          rank: "Создатель",
+          isCreator: true,
+          canEdit: false,
+          rights: ["all"],
+        },
+        {
+          userId: ANNA,
+          name: "Анна Морозова",
+          username: "anna_design",
+          rank: "Дизайн",
+          isCreator: false,
+          canEdit: true,
+          rights: ["pinMessages", "deleteMessages", "postMessages"],
+        },
+        {
+          userId: 1003,
+          name: "Максим Котов",
+          username: "mkotov",
+          rank: "Модератор",
+          isCreator: false,
+          canEdit: true,
+          rights: ["banUsers", "deleteMessages"],
+        },
+      ];
+      const offset = Math.max(0, Math.floor(Number(a.offset ?? 0) || 0));
+      const rawLimit = Number(a.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : allAdmins.length;
+      const items = allAdmins.slice(offset, offset + limit);
+      const nextOffset = offset + items.length < allAdmins.length ? offset + items.length : null;
+      return {
+        items,
+        nextOffset,
+        hasMore: nextOffset !== null,
+        totalCount: allAdmins.length,
+      };
+    }
+    case "chat_admin_log": {
+      const entries = [
+        { id: 904, date: now - 10 * min, actorId: ANNA, actorName: "Анна Морозова", actionKind: "pin", summary: "Закреплено сообщение с планом релиза" },
+        { id: 903, date: now - 35 * min, actorId: 1003, actorName: "Максим Котов", actionKind: "delete", summary: "Удалено спам-сообщение" },
+        { id: 902, date: now - 2 * 3600, actorId: ME.id, actorName: "Владелец проекта", actionKind: "permissions", summary: "Обновлены права участников по умолчанию" },
+        { id: 901, date: now - day, actorId: ANNA, actorName: "Анна Морозова", actionKind: "title", summary: "Обновлено описание группы" },
+      ];
+      const q = typeof a.query === "string" ? a.query.trim().toLowerCase() : "";
+      const maxId = typeof a.maxId === "number" && a.maxId > 0 ? a.maxId : Number.POSITIVE_INFINITY;
+      const limit = Math.max(1, Math.min(50, Number(a.limit ?? 50) || 50));
+      const matched = entries.filter((e) => e.id < maxId && (!q || e.summary.toLowerCase().includes(q) || e.actorName.toLowerCase().includes(q)));
+      const page = matched.slice(0, limit);
+      const hasMore = matched.length > page.length;
+      return {
+        entries: page,
+        nextMaxId: hasMore && page.length > 0 ? page[page.length - 1].id : null,
+        hasMore,
+      };
+    }
+    case "list_scheduled_messages": {
+      const peerId = Number(a.peerId ?? ANNA);
+      if (!demoScheduledByPeer.has(peerId)) {
+        demoScheduledByPeer.set(peerId, Array.from({ length: 8 }, (_, idx) => ({
+          id: 700 + idx,
+          peerId,
+          date: now + (idx + 1) * 3600,
+          text: `Отложенное сообщение #${idx + 1}: проверка очереди`,
+          kind: idx === 3 ? "file" : "text",
+          fileName: idx === 3 ? "release-notes.pdf" : null,
+        })));
+      }
+      return [...(demoScheduledByPeer.get(peerId) ?? [])].sort((x, y) => x.date - y.date);
+    }
+    case "send_scheduled_now":
+    case "delete_scheduled_messages": {
+      const peerId = Number(a.peerId ?? ANNA);
+      const ids = Array.isArray(a.ids) ? a.ids.map((id) => Number(id)) : [];
+      const removeSet = new Set(ids);
+      const current = demoScheduledByPeer.get(peerId) ?? [];
+      demoScheduledByPeer.set(peerId, current.filter((item) => !removeSet.has(item.id)));
+      return ids;
+    }
+    case "reschedule_message": {
+      const peerId = Number(a.peerId ?? ANNA);
+      const id = Number(a.id ?? 0);
+      const scheduleDate = Number(a.scheduleDate ?? 0);
+      const currentNow = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(scheduleDate) || scheduleDate <= currentNow) {
+        throw new Error("Нельзя перенести сообщение в прошлое");
+      }
+      const list = demoScheduledByPeer.get(peerId) ?? [];
+      const hit = list.find((item) => item.id === id);
+      if (!hit) throw new Error("Отложенное сообщение не найдено");
+      const updated = { ...hit, date: Math.floor(scheduleDate) };
+      demoScheduledByPeer.set(
+        peerId,
+        list.map((item) => (item.id === id ? updated : item)).sort((x, y) => x.date - y.date),
+      );
+      return updated;
+    }
+    case "send_album": {
+      const peerId = Number(a.peerId ?? ANNA);
+      const items = Array.isArray(a.items) ? (a.items as Array<{ path?: string; spoiler?: boolean }>) : [];
+      const caption = typeof a.caption === "string" ? a.caption : "";
+      const sent = items.map((item, idx) =>
+        message(peerId, true, idx === 0 ? caption : "", now + idx, {
+          kind: "photo",
+          spoiler: Boolean(item?.spoiler),
+        }),
+      );
+      const history = histories.get(peerId) ?? [];
+      history.push(...sent);
+      histories.set(peerId, history);
+      return sent;
+    }
     case "get_app_version":
     case "plugin:app|version":
-      return "0.0.2-unstable.1";
+      return pkg.version;
     case "lookup_wiki_summary":
       return {
         title: String(a.query ?? "Эллада"),

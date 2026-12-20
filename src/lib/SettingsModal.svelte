@@ -13,6 +13,9 @@
   import HoldDescriptionPopover from "./HoldDescriptionPopover.svelte";
   import GlassColorPicker from "./GlassColorPicker.svelte";
   import SettingsAccordionCard from "./SettingsAccordionCard.svelte";
+  import CommandsCatalogEditor from "./commandsCatalog/CommandsCatalogEditor.svelte";
+  import CommandsTrainer from "./commandsCatalog/CommandsTrainer.svelte";
+  import type { Overrides, Context } from "./commandsCatalog";
   import TelegramAppearance from "./TelegramAppearance.svelte";
   import WallpaperPattern from "./WallpaperPattern.svelte";
   import StorageRing from "./StorageRing.svelte";
@@ -22,6 +25,7 @@
   import Logo from "./Logo.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
   import { formatDisplayVersion, formatVersionBadge } from "./changelog";
+  import { isUiMotionAllowed } from "./uiMotion";
   import { updater } from "./updater.svelte";
   import { liquidGlass, createPillSpring, glassShine, squish } from "./liquidGlass";
   import { floatingWindow } from "./floatingWindow";
@@ -37,7 +41,35 @@
   resolveAdaptiveGradientForGlass,
 } from "./adaptiveGradient";
   import { desktopAppearance, isWindowsDesktop, normalizeHexAccent } from "./desktopAppearance";
-  import { api, describeError, effectivePrivacy, forgetMediaUrls, formatFileSize, type AccountInfo, type AccountPrivacyProfile, type AppSettings, type FilterBatchResponse, type FilterPresetPack, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
+  import { api, describeError, forgetMediaUrls, formatFileSize, type AccountInfo, type AppSettings, type FilterBatchResponse, type FilterPresetPack, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
+  import {
+    ALL_ACCOUNT_PRIVACY_LOCK_FIELDS,
+    GHOST_TRIPLE_KEYS,
+    GHOST_TRIPLE_META,
+    PRIVACY_PRESET_DEFS,
+    addBusyFields,
+    buildExplicitTriplePatch,
+    buildGlobalPresetPatch,
+    buildPresetPatch,
+    computeGhostModeState,
+    computePrivacyPresetId,
+    diffPrivacyPreset,
+    formatMaskedAccountLabel,
+    getPresetDef,
+    ghostTargetKey,
+    isAnyFieldBusy,
+    isFieldBusy,
+    isValidPrivacySlot,
+    presetOwnedFields,
+    presetSnapshotFromSettings,
+    removeBusyFields,
+    resolveGhostEditorTarget,
+    type GhostBusyFieldMap,
+    type GhostEditorTarget,
+    type GhostTripleKey,
+    type PrivacyPresetId,
+    type PrivacyScope,
+  } from "./ghostModeState";
   import NetworkSettingsSection from "./NetworkSettingsSection.svelte";
 import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSections, jumpToSettingsMatch, normalizeSettingsText, settingsSectionForMutation, settingsSectionsToIndexForTab, settingsSearchHint, settingsTabsToRender } from "./settingsSearch";
   import PrivacySecuritySection from "./PrivacySecuritySection.svelte";
@@ -346,7 +378,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }[] = [
     { id: "privacy", label: "Приватность", heroTitle: "Приватность и защита", subtitle: "Невидимка, PIN-код, скрытие номера, очистка ссылок и фильтр рекламы", icon: "shield", tone: "indigo" },
     { id: "appearance", label: "Оформление", heroTitle: "Оформление", subtitle: "Тема, акцентная палитра, стекло, иконки, шрифты и стиль сообщений", icon: "palette", tone: "violet" },
-    { id: "interface", label: "Интерфейс и папки", heroTitle: "Интерфейс и папки", subtitle: "Папки чатов, список диалогов, контекстное меню, жесты и текст", icon: "layout", tone: "blue" },
+    { id: "interface", label: "Интерфейс и папки", heroTitle: "Интерфейс и папки", subtitle: "Папки чатов, уведомления и звуки, список диалогов, контекстное меню и жесты", icon: "layout", tone: "blue" },
     { id: "tools", label: "Инструменты", heroTitle: "Инструменты", subtitle: "Отмена отправки, автоархив, расшифровка голосовых и конвертер валют", icon: "wrench", tone: "amber" },
     { id: "memory", label: "Память и сеть", heroTitle: "Память и сеть", subtitle: "Кэш, скорость загрузки, встроенный WS-обход, прокси и автозапуск", icon: "globe", tone: "cyan" },
     { id: "account", label: "Аккаунт и устройство", heroTitle: "Аккаунт и устройство", subtitle: "Профиль, ID аккаунта, резервная копия настроек и параметры устройства", icon: "user", tone: "emerald" },
@@ -410,71 +442,163 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     { id: "off", label: "Выкл" },
   ];
 
-  type PrivacyPresetId = "normal" | "stealth" | "max";
-  let pendingPrivacyPreset = $state<Exclude<PrivacyPresetId, "normal"> | null>(null);
+  let pendingPrivacyPreset = $state<PrivacyPresetId | null>(null);
+  let pendingPrivacyPresetScope = $state<PrivacyScope>("global");
+  let pendingPrivacyPresetSlot = $state("");
 
-  function requestPrivacyPreset(preset: PrivacyPresetId) {
-    if (preset === "normal") {
-      pendingPrivacyPreset = null;
-      applyPrivacyPreset("normal");
+  function requestPrivacyPreset(preset: PrivacyPresetId, scope: PrivacyScope = ghostScope) {
+    if (!privacy) return;
+    const targetSlot = scope === "account" ? (selectedPrivacySlot || accountSlot || "") : "";
+    const lockKey = scope === "account" ? targetSlot : "global";
+    const fields = presetOwnedFields(preset, scope);
+    if (scope === "account" && !isValidPrivacySlot(targetSlot)) return;
+    if (
+      isAnyFieldBusy(privacyBusyFields, lockKey, fields) ||
+      (scope === "account" && (privacyBusyBySlot[targetSlot] ?? 0) > 0)
+    ) {
       return;
     }
-    pendingPrivacyPreset = pendingPrivacyPreset === preset ? null : preset;
-  }
-
-  function confirmPrivacyPreset() {
-    if (!pendingPrivacyPreset) return;
-    const chosen = pendingPrivacyPreset;
-    pendingPrivacyPreset = null;
-    applyPrivacyPreset(chosen);
-  }
-
-  function applyPrivacyPreset(preset: PrivacyPresetId) {
-    const plan: Record<
-      "ghostRead" | "ghostTyping" | "ghostOnline" | "ghostStories" | "saveDeleted" | "saveTtl" | "cacheRemovedChats" | "shredBeforeDelete",
-      boolean
-    > =
-      preset === "normal"
-        ? {
-            ghostRead: false,
-            ghostTyping: false,
-            ghostOnline: false,
-            ghostStories: false,
-            saveDeleted: false,
-            saveTtl: false,
-            cacheRemovedChats: false,
-            shredBeforeDelete: false,
-          }
-        : preset === "stealth"
-          ? {
-              ghostRead: true,
-              ghostTyping: true,
-              ghostOnline: true,
-              ghostStories: false,
-              saveDeleted: true,
-              saveTtl: false,
-              cacheRemovedChats: true,
-              shredBeforeDelete: false,
-            }
-          : {
-              ghostRead: true,
-              ghostTyping: true,
-              ghostOnline: true,
-              ghostStories: false,
-              saveDeleted: true,
-              saveTtl: true,
-              cacheRemovedChats: true,
-              shredBeforeDelete: true,
-            };
-    for (const [key, value] of Object.entries(plan) as [keyof typeof plan, boolean][]) {
-      if (key === "ghostStories" && preset !== "normal") continue;
-      if (effectiveGhostSetting(key) !== value) {
-        optimisticGhostValues = { ...optimisticGhostValues, [key]: value };
-        ontoggleSetting(key, value);
-      }
+    const snap = presetSnapshotFromSettings(privacy, targetSlot || null, scope);
+    const diff = diffPrivacyPreset(snap, preset, scope);
+    if (diff.length === 0) {
+      pendingPrivacyPreset = null;
+      return;
     }
-    if (preset !== "normal") {
-      setPrivacyOpen("ghost", true);
+    if (
+      pendingPrivacyPreset === preset &&
+      pendingPrivacyPresetScope === scope &&
+      pendingPrivacyPresetSlot === targetSlot
+    ) {
+      pendingPrivacyPreset = null;
+      return;
+    }
+    pendingPrivacyPreset = preset;
+    pendingPrivacyPresetScope = scope;
+    pendingPrivacyPresetSlot = targetSlot;
+    ghostActionError = null;
+    ghostActionNotice = null;
+  }
+
+  async function confirmPrivacyPreset() {
+    if (!pendingPrivacyPreset || !privacy) return;
+    const chosen = pendingPrivacyPreset;
+    const scope = pendingPrivacyPresetScope;
+    const slotAtConfirm = pendingPrivacyPresetSlot;
+    const lockKey = scope === "account" ? slotAtConfirm : "global";
+    const lockFields = scope === "account"
+      ? ALL_ACCOUNT_PRIVACY_LOCK_FIELDS
+      : presetOwnedFields(chosen, scope);
+    if (isAnyFieldBusy(privacyBusyFields, lockKey, lockFields) || (scope === "account" && (privacyBusyBySlot[slotAtConfirm] ?? 0) > 0)) {
+      return;
+    }
+    const def = getPresetDef(chosen);
+    pendingPrivacyPreset = null;
+    if (scope === "account" && slotAtConfirm !== (selectedPrivacySlot || accountSlot || "")) {
+      return;
+    }
+    await applyPrivacyPreset(chosen, scope, def.label, slotAtConfirm);
+  }
+
+  async function applyPrivacyPreset(
+    preset: PrivacyPresetId,
+    scope: PrivacyScope,
+    label: string,
+    targetSlotArg = "",
+  ) {
+    if (!privacy) return;
+    const isAccountScope = scope === "account";
+    const reqSlot = isAccountScope ? (targetSlotArg || selectedPrivacySlot || accountSlot || "") : "";
+    const lockKey = isAccountScope ? reqSlot : "global";
+    const lockedFields = presetOwnedFields(preset, scope);
+    if (isAccountScope && !isValidPrivacySlot(reqSlot)) return;
+    if (
+      isAnyFieldBusy(privacyBusyFields, lockKey, lockedFields) ||
+      (isAccountScope && (privacyBusyBySlot[reqSlot] ?? 0) > 0)
+    ) {
+      return;
+    }
+
+    const sessionId = privacySessionId;
+    const reqSeq = (privacyReqSeqByTarget[lockKey] ?? 0) + 1;
+    privacyReqSeqByTarget[lockKey] = reqSeq;
+    const editorGen = ghostEditorGen;
+    addTargetFieldsBusy(lockKey, lockedFields);
+    if (!isAccountScope) ghostActionBusy = true;
+    ghostActionError = null;
+    ghostActionNotice = null;
+    setPrivacyOpen("ghost", true);
+
+    const isStillVisible = () =>
+      sessionId === privacySessionId &&
+      editorGen === ghostEditorGen &&
+      (isAccountScope
+        ? ghostScope === "account" && (selectedPrivacySlot || accountSlot || "") === reqSlot
+        : ghostScope === "global");
+
+    try {
+      if (isAccountScope) {
+        // Atomic Rust patch: modifies ONLY preset-owned fields.
+        // Concurrent markReadAfterSend / spoilerChatIds survive intact.
+        const patch = buildPresetPatch(preset);
+        const updated = await api.patchAccountPrivacy(reqSlot, patch);
+        // Gap #3 & G4: ALWAYS deliver confirmed snapshot even if modal closed/unmounted mid-flight.
+        onprivacyUpdated?.(updated);
+        if (!isStillVisible() || reqSeq !== privacyReqSeqByTarget[lockKey]) return;
+        const confirmedSnap = presetSnapshotFromSettings(updated, reqSlot, "account");
+        const confirmedMatch = computePrivacyPresetId(confirmedSnap, "account");
+        if (confirmedMatch === preset) {
+          // Gap #1: store structured notice state so streamer-mode masking updates reactively.
+          ghostActionNotice = {
+            kind: "preset_applied",
+            presetLabel: label,
+            scope: "account",
+            slot: reqSlot,
+          };
+        } else {
+          ghostActionError = `Не удалось подтвердить набор «${label}». Показаны фактические значения.`;
+        }
+        return;
+      }
+
+      // G1: Global preset uses atomic Rust `patch_global_privacy` (1 lock, 1 revision).
+      const globalPatch = buildGlobalPresetPatch(preset);
+      const updated = await api.patchGlobalPrivacy(globalPatch);
+      // Gap #3 & G4: ALWAYS deliver confirmed snapshot even if modal closed/unmounted mid-flight.
+      onprivacyUpdated?.(updated);
+      if (!isStillVisible() || reqSeq !== privacyReqSeqByTarget[lockKey]) return;
+      const confirmedSnap = presetSnapshotFromSettings(updated, null, "global");
+      const confirmedMatch = computePrivacyPresetId(confirmedSnap, "global");
+      if (confirmedMatch === preset) {
+        ghostActionNotice = {
+          kind: "preset_applied",
+          presetLabel: label,
+          scope: "global",
+          slot: "",
+        };
+      } else {
+        ghostActionError = `Не удалось подтвердить набор «${label}». Показаны фактические значения.`;
+      }
+    } catch (err) {
+      const fresh = await api.getSettings().catch(() => null);
+      if (fresh) {
+        onprivacyUpdated?.(fresh);
+      }
+      if (!isStillVisible() || reqSeq !== privacyReqSeqByTarget[lockKey]) return;
+      const msg = describeError(err);
+      ghostActionError = `Не удалось применить набор «${label}»: ${msg}`;
+      showToast(msg, "error");
+    } finally {
+      // G1: request's OWN finally ALWAYS clears its own locks even after tab/slot/modal switch.
+      removeTargetFieldsBusy(lockKey, lockedFields);
+      if (!isAccountScope) {
+        ghostActionBusy = isAnyFieldBusy(privacyBusyFields, "global", [
+          ...GHOST_TRIPLE_KEYS,
+          "saveDeleted",
+          "saveTtl",
+          "cacheRemovedChats",
+          "shredBeforeDelete",
+        ]);
+      }
     }
   }
 
@@ -487,6 +611,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     "appearance-typing": false,
     // Interface: Folders & Dialog List open by default; deep sub-systems collapsed
     "interface-folders": true,
+    "interface-notifications": false,
     "interface-messages": false,
     "interface-rounds": false,
     "interface-context": false,
@@ -496,6 +621,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     "tools-translation": false,
     "tools-media": false,
     "tools-utils": false,
+    "tools-advanced": false,
     // Memory & Network: Storage open by default; Proxy/Launch/Media collapsed
     "memory-storage": true,
     "memory-network": false,
@@ -507,10 +633,10 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   };
 
   const TAB_SECTION_KEYS: Record<SettingsTab, readonly string[]> = {
-    privacy: ["ghost", "access", "protection"],
+    privacy: ["ghost", "retention", "access", "protection"],
     appearance: ["appearance-glass", "appearance-icons", "appearance-motion", "appearance-typing"],
-    interface: ["interface-folders", "interface-messages", "interface-rounds", "interface-context", "interface-gestures"],
-    tools: ["tools-sending", "tools-translation", "tools-media", "tools-utils"],
+    interface: ["interface-folders", "interface-notifications", "interface-messages", "interface-rounds", "interface-context", "interface-gestures"],
+    tools: ["tools-sending", "tools-translation", "tools-media", "tools-utils", "tools-advanced"],
     memory: ["memory-storage", "memory-network", "memory-launch", "memory-media"],
     account: ["account-device", "account-backup"],
   };
@@ -560,7 +686,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   const activeTabAnyOpen = $derived.by(() => {
     const keys = TAB_SECTION_KEYS[activeTab];
     if (activeTab === "privacy") {
-      return privacyOpen.ghost || privacyOpen.access || privacyOpen.protection;
+      return privacyOpen.ghost || privacyOpen.retention || privacyOpen.access || privacyOpen.protection;
     }
     return keys.some((k) => Boolean(sectionOpen[k]));
   });
@@ -569,6 +695,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const expand = !activeTabAnyOpen;
     if (activeTab === "privacy") {
       privacyOpen.ghost = expand;
+      privacyOpen.retention = expand;
       privacyOpen.access = expand;
       privacyOpen.protection = expand;
       return;
@@ -741,6 +868,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     onopenPlugins,
     onrunautoarchive,
     onrefreshDialogs,
+    onresetwidth,
     oncheckSessionDevice,
     scamRegistryCount,
     securityStatus = null,
@@ -748,6 +876,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     onclearScamRegistry,
     onprivacyUpdated,
     onsecurityUpdated,
+    commandOverrides = {},
+    commandContext = "navigation",
+    commandCapabilities = {},
+    onCommandOverridesChange,
+    oncommandsChanged,
     onclose,
   }: {
     mode: "settings" | "saver";
@@ -776,7 +909,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     deviceDirty: boolean;
     deviceBusy: boolean;
     confirmSignOut: boolean;
-    ontoggleSetting: (key: SettingKey, value: boolean, event?: Event) => void;
+    ontoggleSetting: (key: SettingKey, value: boolean, event?: Event) => void | Promise<boolean | undefined>;
     onsetDownloadBoost?: (level: number) => void;
     onsetCaptureProtection?: (mode: 0 | 1 | 2) => void;
     ontoggleAutostart: (target: boolean) => void;
@@ -796,6 +929,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     onopenPlugins?: () => void;
     onrunautoarchive?: () => Promise<AutoArchiveResult>;
     onrefreshDialogs: () => void;
+    onresetwidth?: () => void;
     oncheckSessionDevice?: () => Promise<SessionDeviceInfo>;
     scamRegistryCount?: number;
     securityStatus?: SecurityStatus | null;
@@ -804,6 +938,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     onpasscodeChanged?: (state: PasscodeState) => void;
     onprivacyUpdated?: (next: AppSettings) => void;
     onsecurityUpdated?: (status: SecurityStatus, meta?: { wipedSlots?: string[] }) => void;
+    commandOverrides?: Overrides;
+    commandContext?: Context;
+    commandCapabilities?: Readonly<Record<string, boolean>>;
+    onCommandOverridesChange?: (next: Overrides) => void | Promise<void>;
+    oncommandsChanged?: (next: Overrides) => void | Promise<void>;
     onclose: () => void;
   } = $props();
 
@@ -812,10 +951,127 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let panicDraft = $state("");
   let passcodeBusy = $state(false);
   let confirmDisablePasscode = $state(false);
-  let ghostScope = $state<"global" | "account">("global");
+  let ghostScope = $state<PrivacyScope>("global");
+  let ghostScopeMode = $state<"loading" | "auto" | "manual">("loading");
+  let selectedPrivacySlot = $state("");
+  let privacyBusyBySlot = $state<Record<string, number>>({});
+  let privacyBusyFields = $state<GhostBusyFieldMap>({});
+  let privacyReqSeqByTarget: Record<string, number> = {};
+  let privacySessionId = 0;
+  let ghostEditorGen = 0;
+  let lastGhostInitSlot: string | null = null;
   let securitySubTab = $state<"passcode" | "hidden">("passcode");
-  let ghostMasterBusy = $state(false);
+  let ghostActionBusy = $state(false);
+  type GhostActionNotice = {
+    kind: "preset_applied";
+    presetLabel: string;
+    scope: PrivacyScope;
+    slot: string;
+  };
+  let ghostActionError = $state<string | null>(null);
+  let ghostActionNotice = $state<GhostActionNotice | null>(null);
+  const ghostActionNoticeText = $derived.by(() => {
+    const notice = ghostActionNotice;
+    if (!notice) return null;
+    if (notice.scope === "global") {
+      return `Применён набор «${notice.presetLabel}» для настроек по умолчанию.`;
+    }
+    return `Применён набор «${notice.presetLabel}» для «${formatPrivacyRecipient(notice.slot, "account")}».`;
+  });
   const ghostOverrideCount = $derived(Object.keys(privacy?.accountPrivacy ?? {}).length);
+  const isStreamerMasked = $derived(Boolean(prefs.streamerMode || privacy?.streamerMode));
+
+  const orderedMaskSlots = $derived.by(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (s: string) => {
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    };
+    for (const acc of accounts) add(acc.slot);
+    if (accountSlot) add(accountSlot);
+    if (privacy?.accountPrivacy) {
+      for (const s of Object.keys(privacy.accountPrivacy)) add(s);
+    }
+    return out;
+  });
+
+  function addTargetFieldsBusy(targetKey: string, fields: readonly string[]) {
+    privacyBusyFields = addBusyFields(privacyBusyFields, targetKey, fields);
+  }
+
+  function removeTargetFieldsBusy(targetKey: string, fields: readonly string[]) {
+    privacyBusyFields = removeBusyFields(privacyBusyFields, targetKey, fields);
+  }
+
+  function handleChildBusyFields(slot: string, fields: readonly string[], busy: boolean) {
+    if (busy) addTargetFieldsBusy(slot, fields);
+    else removeTargetFieldsBusy(slot, fields);
+  }
+
+  function setPrivacySlotBusy(slot: string, busy: boolean) {
+    if (!slot) return;
+    const next = { ...privacyBusyBySlot };
+    const count = (next[slot] ?? 0) + (busy ? 1 : -1);
+    if (count > 0) next[slot] = count;
+    else delete next[slot];
+    privacyBusyBySlot = next;
+  }
+
+  async function toggleGlobalSettingWithLock(
+    key: SettingKey,
+    value: boolean,
+    event?: Event,
+  ) {
+    const el = event?.currentTarget instanceof HTMLInputElement ? event.currentTarget : null;
+    if (isFieldBusy(privacyBusyFields, "global", key)) {
+      if (el) el.checked = Boolean(privacy?.[key]);
+      return;
+    }
+    addTargetFieldsBusy("global", [key]);
+    try {
+      await ontoggleSetting(key, value, event);
+    } finally {
+      removeTargetFieldsBusy("global", [key]);
+      if (el) el.checked = Boolean(privacy?.[key]);
+    }
+  }
+
+  function selectPrivacySlot(nextSlot: string) {
+    if (nextSlot === selectedPrivacySlot) return;
+    ghostScopeMode = "manual";
+    selectedPrivacySlot = nextSlot;
+    pendingPrivacyPreset = null;
+    pendingPrivacyPresetSlot = "";
+    ghostActionError = null;
+    ghostActionNotice = null;
+    ghostEditorGen += 1;
+  }
+
+  function chooseGhostScope(next: PrivacyScope) {
+    ghostScopeMode = "manual";
+    ghostScope = next;
+    pendingPrivacyPreset = null;
+    pendingPrivacyPresetSlot = "";
+    ghostEditorGen += 1;
+  }
+
+  // G5: single shared masked-aware account label formatter (never leaks real name or slot/ID).
+  function formatPrivacyRecipient(slot: string, scope: PrivacyScope): string {
+    if (scope === "global") {
+      return "По умолчанию (для всех аккаунтов без своего профиля)";
+    }
+    if (!slot) return "Неизвестный аккаунт";
+    return formatMaskedAccountLabel(
+      slot,
+      accounts,
+      isStreamerMasked,
+      (raw) => sanitizeDisplayLabel(raw),
+      orderedMaskSlots,
+    );
+  }
 
   async function savePinSettings(event: Event) {
     event.preventDefault();
@@ -886,7 +1142,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     }
   });
   let tabDir = $state<1 | -1>(1);
-  let enteringTab = $state(true);
+  let enteringTab = $state(false);
+  let tabSwitchSeq = 0;
   const draftOwner = $derived(`${accountSlot}:${me.id}`);
   const draftPanels = $state({ translation: false, network: false });
   function retainEditedPanel(event: Event) {
@@ -1205,17 +1462,6 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let sessionDeviceReport = $state<SessionDeviceInfo | null>(null);
   let sessionDeviceError = $state<string | null>(null);
   let sessionDeviceSeq = 0;
-  type GhostSettingKey =
-    | "ghostRead"
-    | "ghostTyping"
-    | "ghostOnline"
-    | "ghostStories"
-    | "saveDeleted"
-    | "saveTtl"
-    | "cacheRemovedChats"
-    | "shredBeforeDelete";
-
-  let optimisticGhostValues = $state<Partial<Record<GhostSettingKey, boolean>>>({});
 
   $effect(() => {
     void accountSlot;
@@ -1237,71 +1483,38 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   });
 
   $effect(() => {
-    void privacy;
-    optimisticGhostValues = {};
+    const slotKey = accountSlot ?? "";
+    if (slotKey !== lastGhostInitSlot) {
+      lastGhostInitSlot = slotKey;
+      selectedPrivacySlot = slotKey;
+      ghostScopeMode = "loading";
+      ghostEditorGen += 1;
+      ghostActionError = null;
+      ghostActionNotice = null;
+      pendingPrivacyPreset = null;
+      pendingPrivacyPresetSlot = "";
+    }
   });
 
-  function effectiveGhostSetting(key: GhostSettingKey): boolean {
-    return key in optimisticGhostValues ? Boolean(optimisticGhostValues[key]) : Boolean(privacy?.[key]);
-  }
-  function hasActiveAccountGhost(profile: AccountPrivacyProfile | null | undefined): boolean {
-    if (!profile) return false;
-    return Boolean(
-      profile.ghostRead ||
-        profile.ghostTyping ||
-        profile.ghostOnline ||
-        profile.saveDeleted ||
-        profile.saveTtl ||
-        profile.cacheRemovedChats,
-    );
-  }
-  const currentAccountHasOverride = $derived(
-    Boolean(accountSlot && privacy?.accountPrivacy && accountSlot in privacy.accountPrivacy),
-  );
-  const currentAccountProfile = $derived(effectivePrivacy(privacy, accountSlot));
-  const activeOverrideSlots = $derived(
-    Object.entries(privacy?.accountPrivacy ?? {})
-      .filter(([, profile]) => hasActiveAccountGhost(profile))
-      .map(([slot]) => slot),
-  );
-  const otherActiveOverrideCount = $derived(
-    activeOverrideSlots.filter((slot) => slot !== accountSlot).length,
-  );
-  const globalOnlyGhostOn = $derived(
-    Boolean(
-      effectiveGhostSetting("ghostStories") ||
-        effectiveGhostSetting("shredBeforeDelete") ||
-        prefs.theLookerEnabled,
-    ),
-  );
-  const globalGhostOn = $derived(
-    Boolean(
-      effectiveGhostSetting("ghostRead") ||
-        effectiveGhostSetting("ghostTyping") ||
-        effectiveGhostSetting("ghostOnline") ||
-        effectiveGhostSetting("ghostStories") ||
-        effectiveGhostSetting("saveDeleted") ||
-        effectiveGhostSetting("saveTtl") ||
-        effectiveGhostSetting("cacheRemovedChats") ||
-        effectiveGhostSetting("shredBeforeDelete") ||
-        prefs.theLookerEnabled,
-    ),
-  );
-  const currentAccountOverrideActive = $derived(
-    currentAccountHasOverride && hasActiveAccountGhost(currentAccountProfile),
-  );
-  let scamBusy = $state(false);
-  let scamStatus = $state<string | null>(null);
-  let scamFileInput = $state<HTMLInputElement>();
-  let heldDesc = $state<HoldDescriptionPayload | null>(null);
-  let blockedModalOpen = $state(false);
-  let currencyBusy = $state(false);
+  // Bug #3: auto-select "account" vs "global" when `privacy` transitions from
+  // null -> loaded for the same slot, unless the user manually picked a tab.
+  $effect(() => {
+    if (ghostScopeMode === "manual") return;
+    if (!privacy) {
+      ghostScopeMode = "loading";
+      return;
+    }
+    const initTarget = accountSlot || "";
+    const hasOverride =
+      isValidPrivacySlot(initTarget) &&
+      Boolean(
+        privacy.accountPrivacy &&
+          Object.prototype.hasOwnProperty.call(privacy.accountPrivacy, initTarget),
+      );
+    ghostScope = hasOverride ? "account" : "global";
+    ghostScopeMode = "auto";
+  });
 
-  const ghostMasterOn = $derived(
-    currentAccountHasOverride
-      ? Boolean(currentAccountOverrideActive || globalOnlyGhostOn)
-      : globalGhostOn,
-  );
   // Privacy sections are local to this dialog. Searching must not overwrite
   // their normal expansion or the stored state of the other tabs.
   // svelte-ignore state_referenced_locally
@@ -1310,14 +1523,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       privacy?.ghostRead ||
         privacy?.ghostTyping ||
         privacy?.ghostOnline ||
-        privacy?.ghostStories ||
-        privacy?.saveDeleted ||
-        privacy?.saveTtl ||
-        privacy?.cacheRemovedChats ||
-        privacy?.shredBeforeDelete ||
-        prefs.theLookerEnabled ||
-        Object.keys(privacy?.accountPrivacy ?? {}).length > 0,
+        (accountSlot && privacy?.accountPrivacy?.[accountSlot]),
     ),
+    retention: false,
     access: false,
     protection: false,
     allowlist: false,
@@ -1325,11 +1533,138 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   });
   const expanded = $derived(isSearching ? {
     ghost: !!searchOpenKeys.ghost,
+    retention: !!searchOpenKeys.retention,
     access: !!searchOpenKeys.access,
     protection: !!searchOpenKeys.protection,
     allowlist: !!searchOpenKeys.allowlist,
     adblock: !!searchOpenKeys.adblock,
   } : privacyOpen);
+
+  // G3: Single authoritative write target derived from card expansion + tab + slots.
+  const ghostTarget = $derived<GhostEditorTarget>(
+    resolveGhostEditorTarget({
+      privacy,
+      cardExpanded: Boolean(expanded.ghost),
+      ghostScope,
+      activeSlot: accountSlot || null,
+      selectedSlot: selectedPrivacySlot || null,
+    }),
+  );
+  const ghostTargetLockKey = $derived(ghostTargetKey(ghostTarget));
+  const activeEditorSlot = $derived(
+    ghostTarget.kind === "account" ? ghostTarget.slot : "",
+  );
+  const ghostModeState = $derived.by(() => {
+    if (ghostTarget.kind === "loading") {
+      return computeGhostModeState(null, null, { theLookerEnabled: prefs.theLookerEnabled });
+    }
+    if (ghostTarget.kind === "invalid") {
+      return computeGhostModeState(privacy, ghostTarget.slot, { theLookerEnabled: prefs.theLookerEnabled });
+    }
+    if (ghostTarget.kind === "global") {
+      // Force global source even if activeSlot has an account override (G3 row 2).
+      return computeGhostModeState(privacy, null, { theLookerEnabled: prefs.theLookerEnabled });
+    }
+    return computeGhostModeState(privacy, ghostTarget.slot, { theLookerEnabled: prefs.theLookerEnabled });
+  });
+  const ghostTargetScopeLine = $derived.by(() => {
+    if (ghostTarget.kind === "loading") return "Загружаем настройки…";
+    if (ghostTarget.kind === "invalid") return "Действие недоступно";
+    if (ghostTarget.kind === "global") {
+      const otherCount = Object.keys(privacy?.accountPrivacy ?? {}).length;
+      const base = otherCount > 0
+        ? `По умолчанию · у ${otherCount} аккаунтов свой профиль`
+        : "По умолчанию (для всех аккаунтов без своего профиля)";
+      return ghostModeState.globalFeatures.ghostStories
+        ? `${base} · истории скрыты для всех аккаунтов`
+        : base;
+    }
+    const label = formatPrivacyRecipient(ghostTarget.slot, "account");
+    const kindNote = ghostTarget.hasOverride ? "Свой профиль" : "Наследует общие настройки";
+    const storiesNote = ghostModeState.globalFeatures.ghostStories
+      ? " · истории скрыты для всех аккаунтов"
+      : "";
+    return `${label} · ${kindNote}${storiesNote}`;
+  });
+  const ghostMasterBusy = $derived(
+    ghostTargetLockKey !== null &&
+      (isAnyFieldBusy(privacyBusyFields, ghostTargetLockKey, GHOST_TRIPLE_KEYS) ||
+        (ghostTarget.kind === "account" && (privacyBusyBySlot[ghostTarget.slot] ?? 0) > 0)),
+  );
+  const currentAccountHasOverride = $derived(ghostModeState.hasOverride);
+  const ghostMasterOn = $derived(ghostModeState.state === "on");
+  const ghostMasterIndeterminate = $derived(ghostModeState.state === "partial");
+  const activePresetScope = $derived<PrivacyScope>(ghostScope);
+  const activePresetSlot = $derived(
+    activePresetScope === "account" ? (selectedPrivacySlot || accountSlot || "") : "",
+  );
+  const presetSnapshot = $derived(
+    presetSnapshotFromSettings(privacy, activePresetSlot || null, activePresetScope),
+  );
+  const activePresetId = $derived(computePrivacyPresetId(presetSnapshot, activePresetScope));
+  const pendingPresetDiff = $derived(
+    pendingPrivacyPreset
+      ? diffPrivacyPreset(
+          presetSnapshotFromSettings(privacy, pendingPrivacyPresetSlot || null, pendingPrivacyPresetScope),
+          pendingPrivacyPreset,
+          pendingPrivacyPresetScope,
+        )
+      : [],
+  );
+  const pendingPresetDef = $derived(
+    pendingPrivacyPreset ? getPresetDef(pendingPrivacyPreset) : null,
+  );
+  const pendingPresetRecipientLabel = $derived(
+    pendingPrivacyPreset
+      ? formatPrivacyRecipient(pendingPrivacyPresetSlot, pendingPrivacyPresetScope)
+      : "",
+  );
+  const presetsDisabled = $derived.by(() => {
+    if (!privacy) return true;
+    const lockKey = activePresetScope === "account" ? activePresetSlot : "global";
+    if (activePresetScope === "account" && !isValidPrivacySlot(activePresetSlot)) return true;
+    if (activePresetScope === "account" && (privacyBusyBySlot[activePresetSlot] ?? 0) > 0) return true;
+    return isAnyFieldBusy(
+      privacyBusyFields,
+      lockKey,
+      activePresetScope === "account"
+        ? ALL_ACCOUNT_PRIVACY_LOCK_FIELDS
+        : [
+            ...GHOST_TRIPLE_KEYS,
+            "saveDeleted",
+            "saveTtl",
+            "cacheRemovedChats",
+            "shredBeforeDelete",
+          ],
+    );
+  });
+  let ghostMasterInputEl = $state<HTMLInputElement | null>(null);
+  function syncGhostMasterDom() {
+    if (!ghostMasterInputEl) return;
+    ghostMasterInputEl.checked = ghostMasterOn;
+    ghostMasterInputEl.indeterminate = ghostMasterIndeterminate;
+  }
+  $effect(() => {
+    void ghostMasterOn;
+    void ghostMasterIndeterminate;
+    void ghostTargetLockKey;
+    void ghostMasterInputEl;
+    syncGhostMasterDom();
+  });
+
+  // Reset session scope when modal unmounts so reopening never keeps stale locks/tabs.
+  onMount(() => {
+    return () => {
+      privacySessionId += 1;
+    };
+  });
+
+  let scamBusy = $state(false);
+  let scamStatus = $state<string | null>(null);
+  let scamFileInput = $state<HTMLInputElement>();
+  let heldDesc = $state<HoldDescriptionPayload | null>(null);
+  let blockedModalOpen = $state(false);
+  let currencyBusy = $state(false);
 
   function setPrivacyOpen(key: keyof typeof privacyOpen, open: boolean) {
     if (isSearching) searchOpenKeys[key] = open;
@@ -1343,112 +1678,99 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     setPrivacyOpen(key, !expanded[key]);
   }
 
-  async function toggleGhostMaster(enabled: boolean) {
-    if (ghostMasterBusy) return;
-    pendingPrivacyPreset = null;
-    if (currentAccountHasOverride && accountSlot) {
-      const base = currentAccountProfile ?? {
-        ghostRead: false,
-        ghostTyping: false,
-        ghostOnline: false,
-        markReadAfterSend: false,
-        saveDeleted: false,
-        saveTtl: false,
-        cacheRemovedChats: false,
-        spoilerChatIds: [],
-      };
-      if (enabled) {
-        setPrivacyOpen("ghost", true);
-        ghostScope = "account";
-        if (!currentAccountOverrideActive && !globalOnlyGhostOn) {
-          ghostMasterBusy = true;
-          try {
-            const nextProfile: AccountPrivacyProfile = {
-              ...base,
-              ghostRead: true,
-              ghostTyping: true,
-              ghostOnline: true,
-            };
-            const updated = await api.setAccountPrivacy(accountSlot, nextProfile);
-            onprivacyUpdated?.(updated);
-          } catch (err) {
-            showToast(describeError(err), "error");
-          } finally {
-            ghostMasterBusy = false;
-          }
-        }
-        return;
-      }
-      ghostMasterBusy = true;
-      try {
-        if (currentAccountOverrideActive || base.markReadAfterSend) {
-          const nextProfile: AccountPrivacyProfile = {
-            ...base,
-            ghostRead: false,
-            ghostTyping: false,
-            ghostOnline: false,
-            markReadAfterSend: false,
-            saveDeleted: false,
-            saveTtl: false,
-            cacheRemovedChats: false,
-          };
-          const updated = await api.setAccountPrivacy(accountSlot, nextProfile);
-          onprivacyUpdated?.(updated);
-        }
-        for (const key of ["ghostStories", "shredBeforeDelete"] as const) {
-          if (effectiveGhostSetting(key)) {
-            optimisticGhostValues = { ...optimisticGhostValues, [key]: false };
-            ontoggleSetting(key, false);
-          }
-        }
-        if (prefs.theLookerEnabled) {
-          prefs.theLookerEnabled = false;
-          saveSettings();
-        }
-        setPrivacyOpen("ghost", false);
-      } catch (err) {
-        showToast(describeError(err), "error");
-      } finally {
-        ghostMasterBusy = false;
-      }
+  /**
+   * Changes ONLY the Ghost Mode triple (`ghostRead`, `ghostTyping`, `ghostOnline`).
+   * Never touches `markReadAfterSend`, retention (`saveDeleted`, `saveTtl`, `cacheRemovedChats`),
+   * `spoilerChatIds`, `ghostStories`, `shredBeforeDelete`, or `theLookerEnabled`.
+   */
+  async function applyGhostTriple(targetEnabled: boolean) {
+    const target = ghostTarget;
+    const lockKey = ghostTargetKey(target);
+    if (!privacy || !lockKey || target.kind === "loading" || target.kind === "invalid") {
+      syncGhostMasterDom();
+      return;
+    }
+    if (
+      isAnyFieldBusy(privacyBusyFields, lockKey, GHOST_TRIPLE_KEYS) ||
+      (target.kind === "account" && (privacyBusyBySlot[target.slot] ?? 0) > 0)
+    ) {
+      syncGhostMasterDom();
       return;
     }
 
-    if (enabled) {
-      setPrivacyOpen("ghost", true);
-      if (!effectiveGhostSetting("ghostRead") && !effectiveGhostSetting("ghostTyping") && !effectiveGhostSetting("ghostOnline")) {
-        optimisticGhostValues = {
-          ...optimisticGhostValues,
-          ghostRead: true,
-          ghostTyping: true,
-          ghostOnline: true,
-        };
-        ontoggleSetting("ghostRead", true);
-        ontoggleSetting("ghostTyping", true);
-        ontoggleSetting("ghostOnline", true);
+    const isAccountTarget = target.kind === "account";
+    const reqSlot = isAccountTarget ? target.slot : "";
+    const sessionId = privacySessionId;
+    const reqSeq = (privacyReqSeqByTarget[lockKey] ?? 0) + 1;
+    privacyReqSeqByTarget[lockKey] = reqSeq;
+    const editorGen = ghostEditorGen;
+
+    addTargetFieldsBusy(lockKey, GHOST_TRIPLE_KEYS);
+    if (!isAccountTarget) ghostActionBusy = true;
+    pendingPrivacyPreset = null;
+    pendingPrivacyPresetSlot = "";
+    ghostActionError = null;
+    ghostActionNotice = null;
+
+    const isStillVisible = () =>
+      sessionId === privacySessionId &&
+      editorGen === ghostEditorGen &&
+      ghostTargetKey(ghostTarget) === lockKey;
+
+    try {
+      // G1 & G3: explicit atomic target values so stale snapshots never invert intent.
+      const patch = buildExplicitTriplePatch(targetEnabled);
+      const updated = isAccountTarget
+        ? await api.patchAccountPrivacy(reqSlot, patch)
+        : await api.patchGlobalPrivacy(patch);
+
+      // Gap #3 & G4: ALWAYS deliver confirmed snapshot to parent even if modal closed/unmounted.
+      onprivacyUpdated?.(updated);
+
+      if (!isStillVisible() || reqSeq !== privacyReqSeqByTarget[lockKey]) return;
+
+      const confirmed = computeGhostModeState(
+        updated,
+        isAccountTarget ? reqSlot : null,
+        { theLookerEnabled: prefs.theLookerEnabled },
+      );
+      const expectedState = targetEnabled ? "on" : "off";
+      if (confirmed.state !== expectedState) {
+        ghostActionError = `Не удалось подтвердить состояние: сейчас «${confirmed.statusLabel}»${confirmed.statusDetail ? ` (${confirmed.statusDetail})` : ""}.`;
       }
+    } catch (err) {
+      const fresh = await api.getSettings().catch(() => null);
+      if (fresh) {
+        onprivacyUpdated?.(fresh);
+      }
+      if (!isStillVisible() || reqSeq !== privacyReqSeqByTarget[lockKey]) return;
+      const msg = describeError(err);
+      ghostActionError = msg;
+      showToast(msg, "error");
+    } finally {
+      // G1: request's OWN finally ALWAYS releases its own lock even after tab/slot/modal change.
+      removeTargetFieldsBusy(lockKey, GHOST_TRIPLE_KEYS);
+      if (!isAccountTarget) {
+        ghostActionBusy = isAnyFieldBusy(privacyBusyFields, "global", [
+          ...GHOST_TRIPLE_KEYS,
+          "saveDeleted",
+          "saveTtl",
+          "cacheRemovedChats",
+          "shredBeforeDelete",
+        ]);
+      }
+      // G6: always resync native checkbox DOM to confirmed model state after click or error.
+      syncGhostMasterDom();
+    }
+  }
+
+  function toggleGhostMaster() {
+    if (ghostModeState.toggleAction === "none") {
+      syncGhostMasterDom();
       return;
     }
-    setPrivacyOpen("ghost", false);
-    for (const key of [
-      "ghostRead",
-      "ghostTyping",
-      "ghostOnline",
-      "ghostStories",
-      "saveDeleted",
-      "saveTtl",
-      "cacheRemovedChats",
-      "shredBeforeDelete",
-    ] as const) {
-      if (effectiveGhostSetting(key)) {
-        optimisticGhostValues = { ...optimisticGhostValues, [key]: false };
-        ontoggleSetting(key, false);
-      }
-    }
-    if (prefs.theLookerEnabled) {
-      prefs.theLookerEnabled = false;
-      saveSettings();
-    }
+    const nextEnabled = ghostModeState.toggleAction === "enable";
+    void applyGhostTriple(nextEnabled);
   }
 
   const shieldPreset = $derived.by<"basic" | "strict" | "off" | null>(() => {
@@ -1867,9 +2189,17 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const targetMeId = me.id;
     savedBackupBusy = "load";
     try {
-      const found = (await Promise.all(
-        [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map((tag) => api.searchChat(targetMeId, tag, targetSlot)),
-      )).flat().sort((left, right) => right.id - left.id);
+      const found = (await Promise.all([SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map(async (tag) => {
+        const messages = [];
+        let cursor: string | null = null;
+        for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
+          const page = await api.searchChat(targetMeId, tag, targetSlot, cursor);
+          messages.push(...page.messages);
+          if (!page.hasMore || page.nextCursor === null) break;
+          cursor = page.nextCursor;
+        }
+        return messages;
+      }))).flat().sort((left, right) => right.id - left.id);
       if (!currentBackup(gen)) return;
       let parsed: { name: string; json: string } | null = null;
       for (const m of found) {
@@ -1946,14 +2276,31 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     }
   });
 
+  const tabScrollPositions = new Map<SettingsTab, number>();
+  let preSearchScrollTop: number | null = null;
+  let wasSearching = false;
+
+  function restoreStageScroll(el: HTMLElement | undefined, target: number) {
+    if (!el) return;
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    el.scrollTop = maxScroll > 0 ? Math.min(target, maxScroll) : Math.max(0, target);
+  }
+
   function selectTab(next: SettingsTab) {
     heldDesc = null;
     const clearedSearch = Boolean(searchQuery);
-    if (clearedSearch) searchQuery = "";
+    if (!isSearching && hubStageEl) {
+      tabScrollPositions.set(activeTab, hubStageEl.scrollTop);
+    }
+    if (clearedSearch) {
+      preSearchScrollTop = null;
+      wasSearching = false;
+      searchQuery = "";
+    }
     if (next === activeTab) {
       if (clearedSearch) {
         void tick().then(() => {
-          if (hubStageEl) hubStageEl.scrollTop = 0;
+          restoreStageScroll(hubStageEl, tabScrollPositions.get(next) ?? 0);
         });
       }
       return;
@@ -1963,9 +2310,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     tabDir = nextIdx >= prevIdx ? 1 : -1;
     activeTab = next;
     enteringTab = false;
+    const seq = ++tabSwitchSeq;
+    const savedScroll = tabScrollPositions.get(next) ?? 0;
     void tick().then(() => {
-      enteringTab = true;
-      if (hubStageEl) hubStageEl.scrollTop = 0;
+      if (seq !== tabSwitchSeq) return;
+      if (isUiMotionAllowed()) enteringTab = true;
+      restoreStageScroll(hubStageEl, savedScroll);
       railSpring?.sync(railEl?.querySelector<HTMLElement>(".rail-tab.on") ?? null);
     });
   }
@@ -2049,10 +2399,13 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     void draftOwner;
     void activeTab;
     if (!container) return;
-    container.scrollTop = 0;
     container.querySelector("[data-search-hit]")?.removeAttribute("data-search-hit");
     const generation = ++searchGeneration;
     if (!q) {
+      const shouldRestore = wasSearching;
+      const savedTop = preSearchScrollTop ?? tabScrollPositions.get(activeTab) ?? 0;
+      wasSearching = false;
+      preSearchScrollTop = null;
       searchProbeTab = null;
       searchMatchedTabs = [];
       searchScanning = false;
@@ -2060,8 +2413,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       searchMatchCount = result.count;
       searchOpenKeys = result.open;
       searchHint = "";
+      if (shouldRestore) {
+        void tick().then(() => {
+          if (hubStageEl === container && !normalizedQuery) {
+            restoreStageScroll(container, savedTop);
+          }
+        });
+      }
       return;
     }
+    if (!wasSearching) {
+      preSearchScrollTop = container.scrollTop;
+      tabScrollPositions.set(activeTab, container.scrollTop);
+      wasSearching = true;
+    }
+    container.scrollTop = 0;
 
     let cancelled = false;
     searchScanning = true;
@@ -2194,6 +2560,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   function onkeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    // Yield all keys (including Escape and Ctrl+F) while the command catalog editor is capturing a binding.
+    if (box?.querySelector("[data-command-capturing='true']")) return;
     if (
       (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey &&
       (event.code === "KeyF" || event.key.toLowerCase() === "f")
@@ -2555,15 +2923,25 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         class:on={showNotes || isSearching}
         disabled={isSearching}
         aria-pressed={showNotes || isSearching}
-        aria-label="Показывать подписи под настройками"
+        aria-label="Показывать описания под настройками"
         title={isSearching
-          ? "Во время поиска подписи показываются автоматически"
-          : "Показывать подписи под настройками"}
+          ? "Во время поиска описания показываются автоматически"
+          : "Показывать описания под настройками"}
         use:squish={{ dragPull: true, scale: 0.94 }}
         onclick={toggleNotes}
       >
         <span class="hub-notes-aa" aria-hidden="true">Aa</span>
-        <span class="hub-notes-label">Подписи</span>
+        <span class="hub-notes-label">Описания</span>
+      </button>
+      <button
+        type="button"
+        class="hub-deeplink-btn"
+        title={theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему"}
+        aria-label={theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему"}
+        use:squish={{ dragPull: true, scale: 0.94 }}
+        onclick={ontoggleTheme}
+      >
+        <ThemeGlyph {theme} size={15} />
       </button>
       <button
         type="button"
@@ -2644,25 +3022,6 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
             </button>
           {/each}
         </div>
-        <div class="rail-foot">
-          <button
-            type="button"
-            class="rail-theme-btn"
-            onclick={ontoggleTheme}
-            aria-label={theme === "dark" ? "Переключить на светлую тему" : "Переключить на тёмную тему"}
-            use:squish={{ scale: 0.97 }}
-            use:glassShine
-          >
-            <span class="cat-badge tone-{theme === 'dark' ? 'indigo' : 'amber'}" aria-hidden="true">
-              <ThemeGlyph {theme} size={14} />
-            </span>
-            <span class="rail-theme-copy">
-              <span class="rail-theme-title">{THEME_LABEL[theme]} тема</span>
-              <span class="rail-theme-sub">Нажмите, чтобы сменить</span>
-            </span>
-          </button>
-          <span class="rail-hold-hint">ЛКМ / F1 — подсказка</span>
-        </div>
       </aside>
 
     <div
@@ -2724,77 +3083,42 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   {#if shouldRenderTab("privacy")}
             <div class="stage-section">
               <div class="card-group">
-                <div class="pref-row wrap ghost-master-row">
-                  <div class="ghost-master-left">
+                <div class="pref-row wrap ghost-master-row ghost-hero-row" data-search-notes="невидимка призрак ghost mode галочки прочтение скрытие онлайн набор">
+                  <div class="ghost-hero-left">
                     <span class="ghost-master-ico cat-badge md tone-violet" aria-hidden="true">
                       <Icon name="ghost" size={16} />
                     </span>
-                    <span class="pref-title">Ghost Мод</span>
-                    <span
-                      class="ghost-status-pill"
-                      class:on={ghostMasterOn}
-                      class:warn={!ghostMasterOn && otherActiveOverrideCount > 0}
-                    >
-                      {ghostMasterOn
-                        ? "Активен"
-                        : otherActiveOverrideCount > 0
-                          ? "Выкл (есть др. аккаунты)"
-                          : "Выкл"}
-                    </span>
-                    {#if currentAccountHasOverride}
-                      <button
-                        type="button"
-                        class="ghost-scope-pill"
-                        onclick={() => {
-                          ghostScope = "account";
-                          setPrivacyOpen("ghost", true);
-                        }}
+                    <div class="ghost-hero-copy">
+                      <span class="pref-title">Ghost Mode</span>
+                      <span
+                        class="ghost-status-text ghost-status-pill"
+                        class:on={ghostModeState.state === "on"}
+                        class:partial={ghostModeState.state === "partial"}
+                        class:loading={ghostModeState.state === "loading"}
+                        id="ghost-master-status-note"
+                        role="status"
                       >
-                        Профиль аккаунта
-                      </button>
-                    {/if}
-                    {#if effectiveGhostSetting("ghostStories")}
-                      <span class="ghost-scope-pill subtle">Stories</span>
-                    {/if}
-                    {#if otherActiveOverrideCount > 0}
-                      <button
-                        type="button"
-                        class="ghost-scope-pill warn"
-                        onclick={() => {
-                          ghostScope = "account";
-                          setPrivacyOpen("ghost", true);
-                        }}
-                      >
-                        Другие аккаунты: {otherActiveOverrideCount}
-                      </button>
-                    {/if}
+                        {ghostModeState.statusLabel}{ghostModeState.statusDetail ? ` · ${ghostModeState.statusDetail}` : ""}
+                      </span>
+                      <span class="ghost-scope-line" id="ghost-master-scope-note">
+                        {ghostTargetScopeLine}
+                      </span>
+                    </div>
                   </div>
                   <div class="ghost-master-controls">
-                    <div class="privacy-presets" role="group" aria-label="Профили приватности">
+                    {#if !expanded.ghost}
                       <button
                         type="button"
-                        class="preset-chip"
-                        class:on={!privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline && !privacy?.ghostStories && !privacy?.saveDeleted && !privacy?.saveTtl}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => requestPrivacyPreset("normal")}
-                      >Обычный</button>
-                      <button
-                        type="button"
-                        class="preset-chip"
-                        class:on={Boolean(privacy?.ghostRead && privacy?.ghostTyping && privacy?.ghostOnline && privacy?.saveDeleted && !privacy?.saveTtl)}
-                        aria-expanded={pendingPrivacyPreset === "stealth"}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => requestPrivacyPreset("stealth")}
-                      >Скрытный</button>
-                      <button
-                        type="button"
-                        class="preset-chip"
-                        class:on={Boolean(privacy?.ghostRead && privacy?.ghostTyping && privacy?.ghostOnline && privacy?.saveDeleted && privacy?.saveTtl && privacy?.shredBeforeDelete)}
-                        aria-expanded={pendingPrivacyPreset === "max"}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => requestPrivacyPreset("max")}
-                      >Максимум</button>
-                    </div>
+                        class="ghost-configure-btn"
+                        aria-expanded={false}
+                        onclick={() => {
+                          ghostScope = currentAccountHasOverride ? "account" : "global";
+                          setPrivacyOpen("ghost", true);
+                        }}
+                      >
+                        Настроить ›
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="ghost-chevron-btn"
@@ -2809,73 +3133,109 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </button>
                     <label
                       class="ghost-master-switch"
-                      aria-label="Включить Ghost Мод"
-                      title={currentAccountHasOverride
-                        ? "Переключает профиль Ghost Мода текущего аккаунта и скрытие Stories"
-                        : "Переключает общие настройки Ghost Мода и скрытие Stories"}
+                      aria-label={ghostModeState.actionAriaLabel}
+                      title={ghostModeState.source === "account"
+                        ? "Переключает только тройку (прочтение, набор, онлайн) этого аккаунта"
+                        : ghostModeState.source === "global"
+                          ? "Переключает только тройку (прочтение, набор, онлайн) по умолчанию"
+                          : ghostModeState.statusLabel}
                     >
                       <input
+                        bind:this={ghostMasterInputEl}
                         type="checkbox"
                         class="sr-only-input"
                         checked={ghostMasterOn}
-                        disabled={ghostMasterBusy}
-                        aria-describedby={currentAccountHasOverride || otherActiveOverrideCount > 0 ? "ghost-master-scope-note" : undefined}
-                        onchange={(event) => void toggleGhostMaster(event.currentTarget.checked)}
+                        disabled={ghostMasterBusy || ghostModeState.toggleAction === "none"}
+                        aria-describedby="ghost-master-status-note ghost-master-scope-note"
+                        onchange={() => toggleGhostMaster()}
                       />
-                      <span class="os-switch" class:on={ghostMasterOn} aria-hidden="true"></span>
+                      <span
+                        class="os-switch"
+                        class:on={ghostMasterOn}
+                        class:partial={ghostModeState.state === "partial"}
+                        aria-hidden="true"
+                      ></span>
                     </label>
                   </div>
                 </div>
 
-                {#if currentAccountHasOverride || otherActiveOverrideCount > 0}
-                  <div class="ghost-scope-banner" id="ghost-master-scope-note" role="status">
-                    {#if currentAccountHasOverride}
-                      <span>
-                        Для текущего аккаунта действует индивидуальный профиль: главный переключатель управляет им и общими флагами (Stories, TheLooker).
-                        {#if otherActiveOverrideCount > 0}
-                          У других аккаунтов ({otherActiveOverrideCount}) сохраняются отдельные профили.
-                        {/if}
-                      </span>
-                    {:else}
-                      <span>
-                        Главный переключатель управляет общими настройками. У {otherActiveOverrideCount} других аккаунтов действуют индивидуальные профили.
-                      </span>
-                    {/if}
+                {#if ghostModeState.state === "partial"}
+                  <div class="ghost-partial-bar" role="group" aria-label="Быстрые действия для частичного Ghost Mode">
+                    <button
+                      type="button"
+                      class="ghost"
+                      disabled={ghostMasterBusy}
+                      onclick={() => void applyGhostTriple(false)}
+                    >
+                      Выключить все три
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost"
+                      disabled={ghostMasterBusy}
+                      onclick={() => void applyGhostTriple(true)}
+                    >
+                      Включить все три
+                    </button>
                   </div>
                 {/if}
 
-                {#if pendingPrivacyPreset}
+                {#if ghostActionError}
+                  <div class="ghost-action-banner err" role="alert">{ghostActionError}</div>
+                {:else if ghostActionNoticeText}
+                  <div class="ghost-action-banner ok" role="status">{ghostActionNoticeText}</div>
+                {/if}
+
+                {#if pendingPrivacyPreset && pendingPresetDef}
                   <div class="preset-confirm-box" role="region" aria-label="Подтверждение профиля приватности">
                     <div class="preset-confirm-title">
-                      {pendingPrivacyPreset === "stealth"
-                        ? "Применить профиль «Скрытный»?"
-                        : "Применить профиль «Максимум»?"}
+                      Применить набор «{pendingPresetDef.label}»?
                     </div>
+                    <p class="preset-confirm-target" data-testid="preset-confirm-target">
+                      <strong>Получатель:</strong> {pendingPresetRecipientLabel}
+                    </p>
                     <p class="preset-confirm-desc">
-                      Профиль изменит общие настройки Ghost Мода (проверка и блокировка выполняются в Rust):
+                      {pendingPrivacyPresetScope === "account"
+                        ? "Будут изменены параметры только для выбранного аккаунта (общие настройки, истории и затирание не затрагиваются):"
+                        : "Будут изменены общие настройки (проверка и блокировка выполняются в Rust):"}
                     </p>
                     <ul class="preset-confirm-list">
-                      <li><strong>Невидимка:</strong> отключит отправку прочтений, «печатает…» и статуса онлайн.</li>
-                      <li><strong>Локальное сохранение:</strong> включит сохранение удалённых сообщений собеседников и кэширование удалённых чатов на этом устройстве.</li>
-                      {#if pendingPrivacyPreset === "max"}
-                        <li><strong>Исчезающие медиа:</strong> включит локальное сохранение фото и видео с таймером (View-Once).</li>
-                        <li><strong>Перезапись сообщений:</strong> перед удалением ваших сообщений «у всех» приложение будет заменять их текст короткими символами.</li>
-                      {/if}
+                      {#each pendingPresetDiff as change (change.key)}
+                        <li>
+                          <strong>{change.label}:</strong> {change.from ? "вкл" : "выкл"} → {change.to ? "вкл" : "выкл"}
+                          {#if change.scope === "global" && change.key === "shredBeforeDelete"}
+                            <span class="dim">(для всех аккаунтов)</span>
+                          {/if}
+                        </li>
+                      {/each}
                     </ul>
-                    {#if currentAccountHasOverride}
+                    {#if pendingPrivacyPresetScope === "global" && currentAccountHasOverride}
                       <p class="preset-confirm-note">
-                        Для текущего аккаунта задан индивидуальный профиль — пресет изменит общие настройки по умолчанию и не перезапишет профиль аккаунта.
+                        Для текущего аккаунта задан индивидуальный профиль — набор изменит значения «По умолчанию» и не перезапишет профиль этого аккаунта.
                       </p>
                     {/if}
-                    <p class="preset-confirm-warn">
-                      Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
-                    </p>
+                    {#if pendingPresetDef.requiresConfirm}
+                      <p class="preset-confirm-warn">
+                        Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
+                      </p>
+                    {/if}
                     <div class="preset-confirm-actions">
                       <button type="button" class="ghost" onclick={() => (pendingPrivacyPreset = null)}>
                         Отмена
                       </button>
-                      <button type="button" class="primary" onclick={confirmPrivacyPreset}>
-                        Применить «{pendingPrivacyPreset === "stealth" ? "Скрытный" : "Максимум"}»
+                      <button
+                        type="button"
+                        class="primary"
+                        disabled={isAnyFieldBusy(
+                          privacyBusyFields,
+                          pendingPrivacyPresetScope === "account" ? pendingPrivacyPresetSlot : "global",
+                          pendingPrivacyPresetScope === "account"
+                            ? ALL_ACCOUNT_PRIVACY_LOCK_FIELDS
+                            : presetOwnedFields(pendingPrivacyPreset, pendingPrivacyPresetScope),
+                        ) || (pendingPrivacyPresetScope === "account" && (privacyBusyBySlot[pendingPrivacyPresetSlot] ?? 0) > 0)}
+                        onclick={() => void confirmPrivacyPreset()}
+                      >
+                        Применить «{pendingPresetDef.label}»
                       </button>
                     </div>
                   </div>
@@ -2894,10 +3254,10 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           aria-selected={ghostScope === "global"}
                           aria-controls="ghost-scope-panel-global"
                           tabindex={ghostScope === "global" ? 0 : -1}
-                          onkeydown={(e) => onNestedTabKeydown(e, ["global", "account"] as const, ghostScope, (next) => (ghostScope = next), "ghost-scope-tab")}
-                          onclick={() => (ghostScope = "global")}
+                          onkeydown={(e) => onNestedTabKeydown(e, ["global", "account"] as const, ghostScope, chooseGhostScope, "ghost-scope-tab")}
+                          onclick={() => chooseGhostScope("global")}
                         >
-                          Общие настройки
+                          По умолчанию
                         </button>
                         <button
                           type="button"
@@ -2908,10 +3268,10 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           aria-selected={ghostScope === "account"}
                           aria-controls="ghost-scope-panel-account"
                           tabindex={ghostScope === "account" ? 0 : -1}
-                          onkeydown={(e) => onNestedTabKeydown(e, ["global", "account"] as const, ghostScope, (next) => (ghostScope = next), "ghost-scope-tab")}
-                          onclick={() => (ghostScope = "account")}
+                          onkeydown={(e) => onNestedTabKeydown(e, ["global", "account"] as const, ghostScope, chooseGhostScope, "ghost-scope-tab")}
+                          onclick={() => chooseGhostScope("account")}
                         >
-                          <span>По аккаунтам</span>
+                          <span>Этот аккаунт</span>
                           {#if ghostOverrideCount > 0}
                             <span class="scope-badge">{ghostOverrideCount}</span>
                           {/if}
@@ -2920,9 +3280,35 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </div>
                     {#if ghostScope === "global" || isSearching}
                       <div role="tabpanel" id="ghost-scope-panel-global" aria-labelledby="ghost-scope-tab-global">
-                      <div class="ghost-subhead">Режим невидимки</div>
+                      <p class="ghost-inherit-banner" role="note">
+                        Действует на аккаунты без своего профиля.
+                        {#if ghostOverrideCount > 0}
+                          У {ghostOverrideCount} аккаунтов заданы отдельные профили — общие правки их не перезаписывают.
+                        {/if}
+                      </p>
+                      <div class="ghost-preset-bar">
+                        <span class="ghost-preset-title">Набор параметров приватности</span>
+                        <div class="privacy-presets" role="group" aria-label="Набор параметров приватности">
+                          {#each PRIVACY_PRESET_DEFS as def (def.id)}
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              class:on={activePresetId === def.id && activePresetScope === "global"}
+                              aria-pressed={activePresetId === def.id && activePresetScope === "global"}
+                              aria-expanded={pendingPrivacyPreset === def.id && pendingPrivacyPresetScope === "global"}
+                              disabled={presetsDisabled}
+                              use:squish={{ dragPull: true, scale: 0.94 }}
+                              onclick={() => requestPrivacyPreset(def.id, "global")}
+                            >{def.label}</button>
+                          {/each}
+                          {#if activePresetId === "custom" && activePresetScope === "global"}
+                            <span class="ghost-preset-custom" role="status">Свой</span>
+                          {/if}
+                        </div>
+                      </div>
+                      <div class="ghost-subhead">Тройка Ghost Mode (по умолчанию)</div>
                     <div class="pref-grid-3">
-                      <label class="pref-row compact">
+                      <label class="pref-row compact" data-search-notes="невидимка призрак галочки прочтение двойные галочки read receipts">
                         <span class="pref-copy">
                           <span class="pref-title">Не отправлять прочтения</span>
                           <span class="pref-note">Скрывает галочки прочтения при открытии чатов</span>
@@ -2932,7 +3318,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           class="sr-only-input"
                           aria-label="Не отправлять прочтения"
                           checked={privacy?.ghostRead ?? false}
-                          onchange={(event) => ontoggleSetting("ghostRead", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "ghostRead")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "ghostRead") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("ghostRead", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.ghostRead ?? false} aria-hidden="true"></span>
                       </label>
@@ -2946,7 +3334,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           class="sr-only-input"
                           aria-label="Не показывать «печатает…»"
                           checked={privacy?.ghostTyping ?? false}
-                          onchange={(event) => ontoggleSetting("ghostTyping", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "ghostTyping")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "ghostTyping") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("ghostTyping", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.ghostTyping ?? false} aria-hidden="true"></span>
                       </label>
@@ -2960,70 +3350,20 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           class="sr-only-input"
                           aria-label="Не показывать онлайн"
                           checked={privacy?.ghostOnline ?? false}
-                          onchange={(event) => ontoggleSetting("ghostOnline", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "ghostOnline")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "ghostOnline") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("ghostOnline", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.ghostOnline ?? false} aria-hidden="true"></span>
                       </label>
-                      <label class="pref-row compact">
-                        <span class="pref-copy">
-                          <span class="pref-title">Читать после отправки</span>
-                          <span class="pref-note">Отмечает сообщения прочитанными только после ответа</span>
-                        </span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          aria-label="Читать после отправки"
-                          checked={privacy?.markReadAfterSend ?? false}
-                          onchange={(event) => ontoggleSetting("markReadAfterSend", event.currentTarget.checked, event)}
-                        />
-                        <span class="os-switch" class:on={privacy?.markReadAfterSend ?? false} aria-hidden="true"></span>
-                      </label>
-                      <label class="pref-row compact">
-                        <span class="pref-copy">
-                          <span class="pref-title">Читать при ответе</span>
-                          <span class="pref-note">Снимает невидимку для чата при отправке сообщения</span>
-                        </span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          aria-label="Читать при ответе"
-                          checked={privacy?.ghostReadOnReply ?? false}
-                          onchange={(event) => ontoggleSetting("ghostReadOnReply", event.currentTarget.checked, event)}
-                        />
-                        <span class="os-switch" class:on={privacy?.ghostReadOnReply ?? false} aria-hidden="true"></span>
-                      </label>
-                      <label class="pref-row compact">
-                        <span class="pref-copy">
-                          <span class="pref-title">Читать при реакции</span>
-                          <span class="pref-note">Отмечает чат прочитанным после постановки реакции</span>
-                        </span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          aria-label="Читать при реакции"
-                          checked={privacy?.ghostReadOnReact ?? false}
-                          onchange={(event) => ontoggleSetting("ghostReadOnReact", event.currentTarget.checked, event)}
-                        />
-                        <span class="os-switch" class:on={privacy?.ghostReadOnReact ?? false} aria-hidden="true"></span>
-                      </label>
-                      <label class="pref-row compact">
-                        <span class="pref-copy">
-                          <span class="pref-title">Читать голосовые</span>
-                          <span class="pref-note">Отправлять отметку прослушивания голосовых и кружков</span>
-                        </span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          aria-label="Читать голосовые"
-                          checked={privacy?.ghostReadOnVoice ?? false}
-                          onchange={(event) => ontoggleSetting("ghostReadOnVoice", event.currentTarget.checked, event)}
-                        />
-                        <span class="os-switch" class:on={privacy?.ghostReadOnVoice ?? false} aria-hidden="true"></span>
-                      </label>
+                    </div>
+
+                    <div class="ghost-subhead">Для всех аккаунтов</div>
+                    <div class="pref-grid-3">
                       <label class="pref-row compact">
                         <span class="pref-copy">
                           <span class="pref-title">Скрывать просмотр Stories</span>
-                          <span class="pref-note">Жёстко блокирует отправку просмотра Stories в Rust</span>
+                          <span class="pref-note">Жёстко блокирует отправку просмотра Stories в Rust (для всех аккаунтов)</span>
                         </span>
                         <input
                           type="checkbox"
@@ -3051,9 +3391,176 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                         />
                         <span class="os-switch" class:on={prefs.warnStoryWithoutGhost} aria-hidden="true"></span>
                       </label>
+                      <label class="pref-row compact">
+                        <span class="pref-copy">
+                          <span class="pref-title">Читать при ответе</span>
+                          <span class="pref-note">Снимает невидимку для чата при отправке сообщения (для всех аккаунтов)</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          aria-label="Читать при ответе"
+                          checked={privacy?.ghostReadOnReply ?? false}
+                          onchange={(event) => ontoggleSetting("ghostReadOnReply", event.currentTarget.checked, event)}
+                        />
+                        <span class="os-switch" class:on={privacy?.ghostReadOnReply ?? false} aria-hidden="true"></span>
+                      </label>
+                      <label class="pref-row compact">
+                        <span class="pref-copy">
+                          <span class="pref-title">Читать при реакции</span>
+                          <span class="pref-note">Отмечает чат прочитанным после постановки реакции (для всех аккаунтов)</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          aria-label="Читать при реакции"
+                          checked={privacy?.ghostReadOnReact ?? false}
+                          onchange={(event) => ontoggleSetting("ghostReadOnReact", event.currentTarget.checked, event)}
+                        />
+                        <span class="os-switch" class:on={privacy?.ghostReadOnReact ?? false} aria-hidden="true"></span>
+                      </label>
+                      <label class="pref-row compact">
+                        <span class="pref-copy">
+                          <span class="pref-title">Читать голосовые</span>
+                          <span class="pref-note">Отправлять отметку прослушивания голосовых и кружков (для всех аккаунтов)</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          aria-label="Читать голосовые"
+                          checked={privacy?.ghostReadOnVoice ?? false}
+                          onchange={(event) => ontoggleSetting("ghostReadOnVoice", event.currentTarget.checked, event)}
+                        />
+                        <span class="os-switch" class:on={privacy?.ghostReadOnVoice ?? false} aria-hidden="true"></span>
+                      </label>
+                      <label class="pref-row compact" data-search-notes="читать после отправки показывать прочтение после ответа">
+                        <span class="pref-copy">
+                          <span class="pref-title">Показывать прочтение после ответа</span>
+                          <span class="pref-note">Отмечает сообщения прочитанными только после отправки ответа (значение по умолчанию)</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          class="sr-only-input"
+                          aria-label="Показывать прочтение после ответа"
+                          checked={privacy?.markReadAfterSend ?? false}
+                          onchange={(event) => ontoggleSetting("markReadAfterSend", event.currentTarget.checked, event)}
+                        />
+                        <span class="os-switch" class:on={privacy?.markReadAfterSend ?? false} aria-hidden="true"></span>
+                      </label>
                     </div>
+                      </div>
+                    {/if}
+                    {#if ghostScope === "account" || isSearching}
+                      <div class="scope-body" role="tabpanel" id="ghost-scope-panel-account" aria-labelledby="ghost-scope-tab-account">
+                        {#if isValidPrivacySlot(activePresetSlot) && privacy}
+                          <div class="ghost-preset-bar">
+                            <span class="ghost-preset-title">Набор параметров приватности ({formatPrivacyRecipient(activePresetSlot, "account")})</span>
+                            <div class="privacy-presets" role="group" aria-label="Набор параметров приватности аккаунта">
+                              {#each PRIVACY_PRESET_DEFS as def (def.id)}
+                                <button
+                                  type="button"
+                                  class="preset-chip"
+                                  class:on={activePresetId === def.id && activePresetScope === "account"}
+                                  aria-pressed={activePresetId === def.id && activePresetScope === "account"}
+                                  aria-expanded={pendingPrivacyPreset === def.id && pendingPrivacyPresetScope === "account"}
+                                  disabled={presetsDisabled}
+                                  use:squish={{ dragPull: true, scale: 0.94 }}
+                                  onclick={() => requestPrivacyPreset(def.id, "account")}
+                                >{def.label}</button>
+                              {/each}
+                              {#if activePresetId === "custom" && activePresetScope === "account"}
+                                <span class="ghost-preset-custom" role="status">Свой</span>
+                              {/if}
+                            </div>
+                          </div>
+                        {/if}
+                        <PrivacySecuritySection
+                          section="ghost"
+                          embedded={true}
+                          searchOnly={searchScanning && activeTab !== "privacy"}
+                          {privacy}
+                          {accounts}
+                          activeSlot={accountSlot}
+                          selectedSlot={selectedPrivacySlot}
+                          onselectslot={selectPrivacySlot}
+                          busySlots={privacyBusyBySlot}
+                          onbusySlotChange={setPrivacySlotBusy}
+                          busyFieldsMap={privacyBusyFields}
+                          onbusyFieldsChange={handleChildBusyFields}
+                          streamerActive={isStreamerMasked}
+                          {securityStatus}
+                          {onprivacyUpdated}
+                          {onsecurityUpdated}
+                        />
+                        <div class="ghost-subhead">Для всех аккаунтов (не зависит от профиля)</div>
+                        <div class="pref-row compact">
+                          <span class="pref-copy">
+                            <span class="pref-title">Скрывать просмотр историй</span>
+                            <span class="pref-note">Настраивается во вкладке «По умолчанию» и действует на все аккаунты</span>
+                          </span>
+                          <span class="ghost-status-pill" class:on={ghostModeState.globalFeatures.ghostStories}>
+                            {ghostModeState.globalFeatures.ghostStories ? "Включено" : "Выключено"}
+                          </span>
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+            </div>
 
-                    <div class="ghost-subhead">Anti-Delete и безопасное удаление</div>
+            <div class="stage-section" data-search-notes="сохранение удаление анти-удаление anti-delete исчезающие медиа view-once ttl кэш удалённых чатов затирание shred">
+              <div class="card-group">
+                <div
+                  class="pref-row wrap ghost-master-row accordion-head-row"
+                  role="button"
+                  tabindex="0"
+                  aria-expanded={expanded.retention}
+                  onclick={(e) => {
+                    if ((e.target as HTMLElement | null)?.closest("button, input, label, select")) return;
+                    togglePrivacySection("retention");
+                  }}
+                  onkeydown={(e) => {
+                    if ((e.target as HTMLElement | null)?.closest("button, input, label, select")) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      togglePrivacySection("retention");
+                    }
+                  }}
+                >
+                  <div class="ghost-master-left">
+                    <span class="ghost-master-ico cat-badge md tone-rose" aria-hidden="true">
+                      <Icon name="archive" size={16} />
+                    </span>
+                    <span class="pref-title">Сохранение и удаление</span>
+                    <span
+                      class="ghost-status-pill"
+                      class:on={Boolean(privacy?.saveDeleted || privacy?.saveTtl || privacy?.cacheRemovedChats || privacy?.shredBeforeDelete)}
+                    >
+                      {privacy?.saveDeleted || privacy?.saveTtl || privacy?.cacheRemovedChats || privacy?.shredBeforeDelete ? "Включено" : "Выкл"}
+                    </span>
+                  </div>
+                  <div class="ghost-master-controls">
+                    <button
+                      type="button"
+                      class="ghost-chevron-btn"
+                      aria-expanded={expanded.retention}
+                      aria-label={expanded.retention ? "Свернуть Сохранение и удаление" : "Развернуть Сохранение и удаление"}
+                      data-search-notes="Свернуть Сохранение и удаление Развернуть Сохранение и удаление"
+                      onclick={() => togglePrivacySection("retention")}
+                    >
+                      <span class="ghost-chevron-ico" class:open={expanded.retention} aria-hidden="true">
+                        <Icon name="chevron-down" size={14} />
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="smooth-collapse" class:open={expanded.retention} data-search-key="retention" inert={!expanded.retention}>
+                  <div class="smooth-collapse-inner">
+                    <p class="dim hint w02-always-warn" role="note">
+                      Область: значения по умолчанию для аккаунтов без своего профиля («Затирание» — для всех аккаунтов). Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
+                    </p>
                     <div class="pref-grid-2">
                       <label class="pref-row compact">
                         <span class="pref-copy">
@@ -3065,23 +3572,27 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           class="sr-only-input"
                           aria-label="Сохранять удалённые сообщения"
                           checked={privacy?.saveDeleted ?? false}
-                          onchange={(event) => ontoggleSetting("saveDeleted", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "saveDeleted")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "saveDeleted") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("saveDeleted", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.saveDeleted ?? false} aria-hidden="true"></span>
                       </label>
-                      <label class="pref-row compact">
+                      <label class="pref-row compact" data-search-notes="исчезающие медиа view-once ttl однократного просмотра">
                         <span class="pref-copy">
-                          <span class="pref-title">Сохранять исчезающие медиа</span>
-                          <span class="pref-note">Фиксирует фото и видео с таймером до исчезновения</span>
+                          <span class="pref-title">Сохранять фото и видео однократного просмотра</span>
+                          <span class="pref-note">Фиксирует исчезающие медиа с таймером до удаления</span>
                         </span>
                         <input
                           type="checkbox"
                           class="sr-only-input"
-                          aria-label="Сохранять исчезающие медиа"
+                          aria-label="Сохранять фото и видео однократного просмотра"
                           data-search-notes={privacy?.saveTtl ? undefined : "Авто-сохранение View-Once в Downloads/project_alpha/View Once"}
-                          data-search-hint="Настройка загрузки View-Once доступна при сохранении исчезающих медиа."
+                          data-search-hint="Настройка загрузки View-Once доступна при сохранении фото и видео однократного просмотра."
                           checked={privacy?.saveTtl ?? false}
-                          onchange={(event) => ontoggleSetting("saveTtl", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "saveTtl")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "saveTtl") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("saveTtl", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.saveTtl ?? false} aria-hidden="true"></span>
                       </label>
@@ -3101,7 +3612,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                           type="checkbox"
                           class="sr-only-input"
                           checked={privacy?.cacheRemovedChats ?? false}
-                          onchange={(event) => ontoggleSetting("cacheRemovedChats", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "cacheRemovedChats")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "cacheRemovedChats") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("cacheRemovedChats", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.cacheRemovedChats ?? false} aria-hidden="true"></span>
                       </label>
@@ -3115,13 +3628,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       >
                         <span class="pref-copy">
                           <span class="pref-title">Затирать свои сообщения перед удалением</span>
-                          <span class="pref-note">Заменяет текст на короткие символы перед удалением у всех</span>
+                          <span class="pref-note">Заменяет текст на короткие символы перед удалением у всех (для всех аккаунтов)</span>
                         </span>
                         <input
                           type="checkbox"
                           class="sr-only-input"
                           checked={privacy?.shredBeforeDelete ?? false}
-                          onchange={(event) => ontoggleSetting("shredBeforeDelete", event.currentTarget.checked, event)}
+                          disabled={isFieldBusy(privacyBusyFields, "global", "shredBeforeDelete")}
+                          aria-busy={isFieldBusy(privacyBusyFields, "global", "shredBeforeDelete") || undefined}
+                          onchange={(event) => void toggleGlobalSettingWithLock("shredBeforeDelete", event.currentTarget.checked, event)}
                         />
                         <span class="os-switch" class:on={privacy?.shredBeforeDelete ?? false} aria-hidden="true"></span>
                       </label>
@@ -3145,139 +3660,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                         <span class="os-switch" class:on={prefs.autoSaveTtlDownloads} aria-hidden="true"></span>
                       </label>
                     {/if}
-                    <p class="dim hint ghost-warn">
-                      Эти режимы нарушают условия Telegram API и могут привести к бану аккаунта.
-                    </p>
-
-                    <div class="ghost-subhead">Уведомления</div>
-                    <div class="pref-grid-2">
-                      <label class="pref-row compact">
-                        <span class="pref-copy">
-                          <span class="pref-title">Кастомные уведомления</span>
-                          <span class="pref-note">Всплывающие карточки в стиле приложения вместо системных Windows</span>
-                        </span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          aria-label="Кастомные уведомления"
-                          checked={prefs.customNotifications}
-                          onchange={(event) => {
-                            prefs.customNotifications = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.customNotifications} aria-hidden="true"></span>
-                      </label>
-                      <div class="pref-row compact notification-preview-row">
-                        <span class="pref-copy">
-                          <span class="pref-title">Предпросмотр карточки</span>
-                          <span class="pref-note">
-                            {prefs.customNotifications
-                              ? "Показывает тестовое всплывающее уведомление"
-                              : "Включите кастомные уведомления, чтобы проверить"}
-                          </span>
-                        </span>
-                        <div class="pref-actions">
-                          <button
-                            type="button"
-                            class="ghost notify-preview-btn"
-                            disabled={!prefs.customNotifications || notifyPreviewBusy}
-                            title={prefs.customNotifications
-                              ? "Показать тестовое уведомление"
-                              : "Включите кастомные уведомления, чтобы проверить"}
-                            onclick={previewCustomNotification}
-                          >
-                            <Icon name="bell" size={14} tone="solid" />
-                            <span>Проверить</span>
-                          </button>
-                        </div>
-                      </div>
-                      <label class="pref-row compact">
-                        <span class="pref-copy">
-                          <span class="pref-title">Без задержки уведомлений</span>
-                          <span class="pref-note">Мгновенно показывает системное уведомление при свёрнутом окне</span>
-                        </span>
-                        <input
-                          type="checkbox"
-                          class="sr-only-input"
-                          aria-label="Без задержки уведомлений"
-                          checked={prefs.zeroNotifyDelay}
-                          onchange={(event) => {
-                            prefs.zeroNotifyDelay = event.currentTarget.checked;
-                            saveSettings();
-                          }}
-                        />
-                        <span class="os-switch" class:on={prefs.zeroNotifyDelay} aria-hidden="true"></span>
-                      </label>
-                      <div class="pref-row compact notification-sound-row">
-                        <span class="pref-copy">
-                          <span class="pref-title">Звук уведомлений</span>
-                          <span class="pref-note">Лёгкий встроенный сигнал Web Audio (0 МБ в простое)</span>
-                        </span>
-                        <div class="pref-actions">
-                          <Icon name={prefs.customNotifySound === "mute" ? "mute" : "volume"} size={16} tone="solid" />
-                          <select
-                            class="os-select"
-                            aria-label="Звук уведомлений"
-                            value={prefs.customNotifySound}
-                            onchange={(event) => {
-                              prefs.customNotifySound = event.currentTarget.value as NotifySoundPreset;
-                              saveSettings();
-                              playCustomNotifySound(prefs.customNotifySound);
-                            }}
-                          >
-                            {#each NOTIFY_SOUND_PRESETS as preset (preset)}
-                              <option value={preset}>{NOTIFY_SOUND_LABELS[preset]}</option>
-                            {/each}
-                          </select>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="ghost-subhead">Наблюдатель (TheLooker)</div>
-                    <label
-                      class="pref-row"
-                      use:holdDescription={{
-                        title: "Наблюдатель за чатами (TheLooker)",
-                        text: "Показывает в профиле и шапке ЛС, в каком общем чате собеседник печатает или был активен.",
-                        onshow: (p) => (heldDesc = p),
-                      }}
-                    >
-                      <span class="pref-copy">
-                        <span class="pref-title">Наблюдатель за чатами (TheLooker)</span>
-                        <span class="pref-note">Показывает, в каком общем чате собеседник активен сейчас</span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        class="sr-only-input"
-                        bind:checked={prefs.theLookerEnabled}
-                        onchange={saveSettings}
-                      />
-                      <span class="os-switch" class:on={prefs.theLookerEnabled} aria-hidden="true"></span>
-                    </label>
-                      </div>
-                    {/if}
-                    {#if ghostScope === "account" || isSearching}
-                      <div class="scope-body" role="tabpanel" id="ghost-scope-panel-account" aria-labelledby="ghost-scope-tab-account">
-                        <PrivacySecuritySection
-                          section="ghost"
-                          embedded={true}
-                          searchOnly={searchScanning && activeTab !== "privacy"}
-                          {privacy}
-                          {accounts}
-                          activeSlot={accountSlot}
-                          {securityStatus}
-                          {onprivacyUpdated}
-                          {onsecurityUpdated}
-                        />
-                      </div>
-                    {/if}
                   </div>
                 </div>
               </div>
             </div>
 
-            <div class="stage-section">
+            <div class="stage-section" data-search-notes="безопасность pin код-пароль блокировка скрытые аккаунты panic">
               <div class="card-group">
                 <div
                   class="pref-row wrap ghost-master-row accordion-head-row"
@@ -3300,7 +3688,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <span class="ghost-master-ico cat-badge md tone-indigo" aria-hidden="true">
                       <Icon name="lock" size={16} />
                     </span>
-                    <span class="pref-title">Доступ и приватность</span>
+                    <span class="pref-title">Безопасность · PIN и блокировка</span>
                     <span class="ghost-status-pill" class:on={passcodeState.enabled || Boolean(securityStatus?.hasPin)}>
                       {passcodeState.enabled || securityStatus?.hasPin ? "Настроен" : "Выкл"}
                     </span>
@@ -3506,6 +3894,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       {privacy}
                       {accounts}
                       activeSlot={accountSlot}
+                      streamerActive={isStreamerMasked}
                       {securityStatus}
                       {onprivacyUpdated}
                       {onsecurityUpdated}
@@ -3810,7 +4199,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                             {/each}
                           </div>
                         {:else}
-                          <span class="pref-note">Список разрешённых доменов пуст.</span>
+                          <span class="pref-note" data-essential="true">Список разрешённых доменов пуст.</span>
                         {/if}
                       </div>
                     </div>
@@ -3836,7 +4225,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                 <details class="pref-details regex-filter-box" ontoggle={(e) => { if (e.currentTarget.open) void ensureRegexPacks(); }}>
                   <summary class="pref-details-summary">
                     <span>Rust Regex-фильтр спама и рекламы</span>
-                    <span class="pref-note">{(prefs.adRegexPresets?.length ?? 0) + (prefs.adRegexCustom?.length ?? 0)} акт.</span>
+                    <span class="pref-note" data-essential="true">{(prefs.adRegexPresets?.length ?? 0) + (prefs.adRegexCustom?.length ?? 0)} акт.</span>
                     <span class="pref-details-chevron" aria-hidden="true">▾</span>
                   </summary>
                   <div class="regex-filter-body">
@@ -4239,7 +4628,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   <div class="range-head">
                     <label for="glass-transparency-pct" class="pref-title">Прозрачность стекла</label>
                     <span class="text-scale-meta">
-                      <span class="pref-note">{prefs.glassTransparency}%</span>
+                      <span class="pref-note" data-essential="true">{prefs.glassTransparency}%</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -4306,7 +4695,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   <div class="range-head">
                     <label for="glass-glare-pct" class="pref-title">Интенсивность бликов</label>
                     <span class="text-scale-meta">
-                      <span class="pref-note">{prefs.glassGlareIntensity}%</span>
+                      <span class="pref-note" data-essential="true">{prefs.glassGlareIntensity}%</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -4701,7 +5090,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   <div class="range-head">
                     <label for="bubble-radius-pct" class="pref-title">Скругление пузырей</label>
                     <span class="text-scale-meta">
-                      <span class="pref-note">{prefs.bubbleRadiusPct}% ({bubblePctToPx(prefs.bubbleRadiusPct).outer}px)</span>
+                      <span class="pref-note" data-essential="true">{prefs.bubbleRadiusPct}% ({bubblePctToPx(prefs.bubbleRadiusPct).outer}px)</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -4747,7 +5136,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   <div class="range-head">
                     <label for="avatar-radius-pct" class="pref-title">Скругление аватаров</label>
                     <span class="text-scale-meta">
-                      <span class="pref-note">{prefs.avatarRadiusPct === 50 ? "Круг (50%)" : `${prefs.avatarRadiusPct}%`}</span>
+                      <span class="pref-note" data-essential="true">{prefs.avatarRadiusPct === 50 ? "Круг (50%)" : `${prefs.avatarRadiusPct}%`}</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -4852,7 +5241,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                 <label class="pref-stack">
                   <span class="pref-row">
                     <span class="pref-title">Размер стикеров</span>
-                    <span class="pref-note">{prefs.stickerSizePx}px</span>
+                    <span class="pref-note" data-essential="true">{prefs.stickerSizePx}px</span>
                   </span>
                   <input
                     use:rangeFill={prefs.stickerSizePx}
@@ -5124,7 +5513,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   <div class="range-head">
                     <label for="text-scale-pct" class="pref-title">Размер текста</label>
                     <span class="text-scale-meta">
-                      <span class="pref-note">{prefs.textScalePct}%</span>
+                      <span class="pref-note" data-essential="true">{prefs.textScalePct}%</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -5293,7 +5682,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       <div class="pref-stack">
                         <div class="range-head">
                           <label for="neural-glow" class="pref-title">Свечение</label>
-                          <span class="pref-note">{Math.round(prefs.neuralTyping.glow * 100)}%</span>
+                          <span class="pref-note" data-essential="true">{Math.round(prefs.neuralTyping.glow * 100)}%</span>
                         </div>
                         <input
                           id="neural-glow"
@@ -5428,9 +5817,107 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
           {/if}
   {#if shouldRenderTab("interface")}
             <SettingsAccordionCard
+              id="interface-notifications"
+              searchKey="interface-notifications"
+              searchNotes="уведомления звуки звук мелодия колокольчик всплывающие карточки легкий встроенный сигнал без задержки"
+              title="Уведомления и звуки"
+              subtitle="Карточки уведомлений, предпросмотр, задержка и звук сигнала"
+              icon="bell"
+              tone="amber"
+              pill={NOTIFY_SOUND_LABELS[prefs.customNotifySound]}
+              pillActive={prefs.customNotifySound !== "mute"}
+              open={isSectionOpen("interface-notifications")}
+              ontoggle={() => toggleSection("interface-notifications")}
+            >
+              <div class="pref-grid-2">
+                <label class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Кастомные уведомления</span>
+                    <span class="pref-note">Всплывающие карточки в стиле приложения вместо системных Windows</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    aria-label="Кастомные уведомления"
+                    checked={prefs.customNotifications}
+                    onchange={(event) => {
+                      prefs.customNotifications = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.customNotifications} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row compact notification-preview-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Предпросмотр карточки</span>
+                    <span class="pref-note">
+                      {prefs.customNotifications
+                        ? "Показывает тестовое всплывающее уведомление"
+                        : "Включите кастомные уведомления, чтобы проверить"}
+                    </span>
+                  </span>
+                  <div class="pref-actions">
+                    <button
+                      type="button"
+                      class="ghost notify-preview-btn"
+                      disabled={!prefs.customNotifications || notifyPreviewBusy}
+                      title={prefs.customNotifications
+                        ? "Показать тестовое уведомление"
+                        : "Включите кастомные уведомления, чтобы проверить"}
+                      onclick={previewCustomNotification}
+                    >
+                      <Icon name="bell" size={14} tone="solid" />
+                      <span>Проверить</span>
+                    </button>
+                  </div>
+                </div>
+                <label class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Без задержки уведомлений</span>
+                    <span class="pref-note">Мгновенно показывает системное уведомление при свёрнутом окне</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    aria-label="Без задержки уведомлений"
+                    checked={prefs.zeroNotifyDelay}
+                    onchange={(event) => {
+                      prefs.zeroNotifyDelay = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.zeroNotifyDelay} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row compact notification-sound-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Звук уведомлений</span>
+                    <span class="pref-note">Лёгкий встроенный сигнал Web Audio (0 МБ в простое)</span>
+                  </span>
+                  <div class="pref-actions">
+                    <Icon name={prefs.customNotifySound === "mute" ? "mute" : "volume"} size={16} tone="solid" />
+                    <select
+                      class="os-select"
+                      aria-label="Звук уведомлений"
+                      value={prefs.customNotifySound}
+                      onchange={(event) => {
+                        prefs.customNotifySound = event.currentTarget.value as NotifySoundPreset;
+                        saveSettings();
+                        playCustomNotifySound(prefs.customNotifySound);
+                      }}
+                    >
+                      {#each NOTIFY_SOUND_PRESETS as preset (preset)}
+                        <option value={preset}>{NOTIFY_SOUND_LABELS[preset]}</option>
+                      {/each}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
               id="interface-folders"
               searchKey="interface-folders"
-              searchNotes="папки расположение сбоку сверху плотность списка чатов дни рождения кольца ждут ответа аватар собеседника лс шапка"
+              searchNotes="папки расположение сбоку сверху плотность списка чатов ширина сбросить колонка разделитель дни рождения кольца ждут ответа аватар собеседника лс шапка"
               title="Папки и список диалогов"
               subtitle="Панель папок, плотность списка, кольца «Ждут ответа» и аватары"
               icon="folder"
@@ -5514,7 +6001,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   <div class="range-head">
                     <label for="list-density-pct" class="pref-title">Плотность списка чатов</label>
                     <span class="text-scale-meta">
-                      <span class="pref-note">{listDensityPctToMetrics(prefs.listDensityPct).rowHeight}px</span>
+                      <span class="pref-note" data-essential="true">{listDensityPctToMetrics(prefs.listDensityPct).rowHeight}px</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -5579,6 +6066,24 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   </span>
                   {@render settingSwitch("showOwedRings", saveSettingsOnly)}
                 </label>
+
+                <div class="pref-row compact" data-search-notes="ширина сбросить список чатов колонка разделитель">
+                  <span class="pref-copy">
+                    <span class="pref-title">Ширина списка чатов</span>
+                    <span class="pref-note">Возвращает панель диалогов к стандартной ширине (360 px)</span>
+                  </span>
+                  <button
+                    type="button"
+                    class="ghost compact-reset"
+                    disabled={!onresetwidth}
+                    onclick={() => {
+                      onresetwidth?.();
+                      showToast("Ширина списка чатов сброшена");
+                    }}
+                  >
+                    Сбросить ширину списка чатов
+                  </button>
+                </div>
 
                 <div class="ghost-subhead">Личные чаты</div>
                 <div class="pref-grid-2">
@@ -5915,7 +6420,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <div class="pref-stack" class:dimmed={!prefs.floatingRoundVideo}>
                       <div class="range-head">
                         <label for="floating-round-scale" class="pref-title">Масштаб плавающего кружка</label>
-                        <span class="pref-note">{prefs.floatingRoundScale}%</span>
+                        <span class="pref-note" data-essential="true">{prefs.floatingRoundScale}%</span>
                       </div>
                       <input
                         id="floating-round-scale"
@@ -6195,6 +6700,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
               open={isSectionOpen("interface-gestures")}
               ontoggle={() => toggleSection("interface-gestures")}
             >
+                <CommandsCatalogEditor value={commandOverrides} context={commandContext} capabilities={commandCapabilities} onChange={onCommandOverridesChange ?? oncommandsChanged} />
+                <CommandsTrainer />
+
                 <div class="pref-grid-2">
                   <label class="pref-stack">
                     <span class="pref-title">Двойной клик: входящее сообщение</span>
@@ -6806,6 +7314,44 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                 </button>
               </div>
             </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="tools-advanced"
+              searchKey="tools-advanced"
+              searchNotes="дополнительные параметры функции наблюдатель thelooker активность собеседник общий чат"
+              title="Дополнительные функции"
+              subtitle="Экспериментальные и технические инструменты (для всех аккаунтов)"
+              icon="settings"
+              tone="slate"
+              pill={prefs.theLookerEnabled ? "Активно" : "Выкл"}
+              pillActive={prefs.theLookerEnabled}
+              open={isSectionOpen("tools-advanced")}
+              ontoggle={() => toggleSection("tools-advanced")}
+            >
+              <p class="dim hint w02-always-warn" role="note">
+                Область: все аккаунты. Функции ниже не входят в Ghost Mode и не сбрасываются его переключателем.
+              </p>
+              <label
+                class="pref-row"
+                use:holdDescription={{
+                  title: "Наблюдатель за чатами (TheLooker)",
+                  text: "Показывает в профиле и шапке ЛС, в каком общем чате собеседник печатает или был активен.",
+                  onshow: (p) => (heldDesc = p),
+                }}
+              >
+                <span class="pref-copy">
+                  <span class="pref-title">Наблюдатель за чатами (TheLooker)</span>
+                  <span class="pref-note">Показывает, в каком общем чате собеседник активен сейчас</span>
+                </span>
+                <input
+                  type="checkbox"
+                  class="sr-only-input"
+                  bind:checked={prefs.theLookerEnabled}
+                  onchange={saveSettings}
+                />
+                <span class="os-switch" class:on={prefs.theLookerEnabled} aria-hidden="true"></span>
+              </label>
+            </SettingsAccordionCard>
           {/if}
   {#if shouldRenderTab("memory")}
             <div class="stage-section">
@@ -7022,7 +7568,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                 <div class="pref-stack">
                   <div class="range-head">
                     <label for="default-jpeg-quality" class="pref-title">Качество JPEG по умолчанию</label>
-                    <span class="pref-note">{prefs.defaultJpegQuality}%</span>
+                    <span class="pref-note" data-essential="true">{prefs.defaultJpegQuality}%</span>
                   </div>
                   <div class="range-control-row">
                     <input
@@ -7126,6 +7672,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <Logo size={18} />
                     <span>project_alpha {formatVersionBadge(version, formatDisplayVersion(version))}</span>
                   </button>
+                  <p class="about-build-meta" data-testid="about-installed-build">
+                    Установлено: <code>{version}</code> · Канал: {updater.channel === "stable" ? "Stable" : "Unstable"}
+                  </p>
                   <div class="updater-inline-controls">
                     <select
                       class="os-select updater-channel-select"
@@ -7249,7 +7798,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
               searchKey="account-device"
               searchNotes="подмена устройства модель система приложение сессия маскировка spoofing"
               title="Подмена устройства (Telegram)"
-              subtitle="Модель, ОС и приложение текущей сессии"
+              subtitle="Техническая маскировка сессии Telegram — не меняет версию установленного приложения"
               icon="smartphone"
               tone="indigo"
               pill={accountDevicePill}
@@ -7529,9 +8078,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     z-index: 1;
     isolation: isolate;
     width: min(calc(904px * var(--ui-scale, 1)), 94vw);
-    height: min(calc(684px * var(--ui-scale, 1)), 88vh);
+    height: auto;
     max-width: 94vw;
-    max-height: 88vh;
+    max-height: min(calc(684px * var(--ui-scale, 1)), 88vh);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -7541,7 +8090,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     --glass-sheet-min: 0.79;
     color: var(--text);
     font-size: var(--fs-md);
-    animation: settings-hub-in var(--dur-modal, 220ms) var(--ease-out-expo) backwards;
+    animation: settings-hub-in calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo) backwards;
   }
 
   @keyframes settings-backdrop-in {
@@ -7552,7 +8101,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   @keyframes settings-hub-in {
     from {
       opacity: 0;
-      transform: translateY(10px) scale(0.975);
+      transform: translateY(6px) scale(0.98);
     }
     to {
       opacity: 1;
@@ -7936,8 +8485,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .rail-tab:hover .cat-badge,
-  .rail-tab.on .cat-badge,
-  .rail-theme-btn:hover .cat-badge {
+  .rail-tab.on .cat-badge {
     transform: scale(1.07);
   }
 
@@ -8135,20 +8683,22 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     min-width: 0;
     overflow-y: auto;
     overflow-x: hidden;
+    scrollbar-gutter: stable;
     overscroll-behavior: contain;
-    padding: 16px 20px 22px;
+    scrollbar-width: thin;
+    padding: 12px 18px 18px;
   }
 
   .stage-panel {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 12px;
     min-width: 0;
     container: settings-stage / inline-size;
   }
 
   .stage-panel.entering {
-    animation: stage-enter-y var(--dur-reveal) var(--ease-out-expo) backwards;
+    animation: stage-enter-y calc(120ms * var(--anim-speed-scale, 1)) var(--ease-out-expo) backwards;
   }
 
   .stage-panel.compact.entering {
@@ -8158,7 +8708,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   @keyframes stage-enter-y {
     from {
       opacity: 0;
-      transform: translate3d(0, calc(var(--dir, 1) * 12px), 0);
+      transform: translate3d(0, calc(var(--dir, 1) * 4px), 0);
     }
     to {
       opacity: 1;
@@ -8169,7 +8719,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   @keyframes stage-enter-x {
     from {
       opacity: 0;
-      transform: translate3d(calc(var(--dir, 1) * 16px), 0, 0);
+      transform: translate3d(calc(var(--dir, 1) * 4px), 0, 0);
     }
     to {
       opacity: 1;
@@ -8180,7 +8730,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   .stage-section {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
 
@@ -8538,8 +9088,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     overflow-wrap: anywhere;
   }
 
-  .settings-hub:not(.show-notes):not(.searching) .pref-copy > .pref-note,
-  .settings-hub:not(.show-notes):not(.searching) :global(.pref-copy > .pref-note) {
+  .settings-hub:not(.show-notes):not(.searching) .pref-note:not([data-essential="true"]):not([role="alert"]):not([role="status"]),
+  .settings-hub:not(.show-notes):not(.searching) :global(.pref-note:not([data-essential="true"]):not([role="alert"]):not([role="status"])),
+  .settings-hub:not(.show-notes):not(.searching) .upload-note:not([data-essential="true"]),
+  .settings-hub:not(.show-notes):not(.searching) :global(.upload-note:not([data-essential="true"])),
+  .settings-hub:not(.show-notes):not(.searching) .dim.hint:not(.w02-always-warn):not([data-essential="true"]):not([role="alert"]):not([role="status"]) {
     display: none;
   }
 
@@ -10587,9 +11140,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     overflow: hidden;
     visibility: hidden;
     transition:
-      grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 200ms ease,
-      visibility 0s linear 240ms;
+      grid-template-rows calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo),
+      opacity calc(150ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      visibility 0s linear calc(180ms * var(--anim-speed-scale, 1));
   }
 
   .card-group > .smooth-collapse:not(.open) {
@@ -10601,8 +11154,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     opacity: 1;
     visibility: visible;
     transition:
-      grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 200ms ease,
+      grid-template-rows calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo),
+      opacity calc(150ms * var(--anim-speed-scale, 1)) var(--ease-ui),
       visibility 0s linear 0s;
   }
 
@@ -10659,6 +11212,183 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   .rail-theme-btn:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+
+  .w02-always-warn {
+    margin: 0;
+    padding: 8px var(--row-pad-x, 12px) 6px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+
+  .about-build-meta {
+    margin: 2px 0 0;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+  }
+
+  .about-build-meta code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.95em;
+    color: var(--text);
+  }
+
+  @container settings-stage (max-width: 639.98px) {
+    .hub-stage :global(.pref-grid-2),
+    .hub-stage :global(.pref-grid-3) {
+      grid-template-columns: 1fr;
+    }
+
+    .hub-stage :global(.pref-grid-2 > *),
+    .hub-stage :global(.pref-grid-3 > *) {
+      border-right: none;
+    }
+
+    .hub-stage :global(.pref-grid-2 > * + *),
+    .hub-stage :global(.pref-grid-3 > * + *) {
+      border-top: 1px solid var(--hairline);
+    }
+  }
+
+  .ghost-hero-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+
+  .ghost-hero-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .ghost-status-text {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  .ghost-status-text.on {
+    color: var(--accent);
+    background: transparent;
+    border: none;
+  }
+
+  .ghost-status-text.partial {
+    color: var(--warning-fg, #f1d38a);
+    background: transparent;
+    border: none;
+  }
+
+  .ghost-status-text.loading {
+    color: var(--text-dim);
+  }
+
+  .ghost-scope-line {
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .ghost-configure-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    padding: 6px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+
+  .ghost-configure-btn:hover {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
+  .ghost-configure-btn:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
+  }
+
+  .ghost-partial-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0 var(--row-pad-x, 12px) 10px;
+  }
+
+  .ghost-action-banner {
+    margin: 0 var(--row-pad-x, 12px) 10px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .ghost-action-banner.err {
+    color: var(--danger);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+  }
+
+  .ghost-action-banner.ok {
+    color: var(--ok);
+    border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent);
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
+  }
+
+  .ghost-inherit-banner {
+    margin: 0;
+    padding: 4px 14px 8px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+
+  .ghost-preset-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 14px 8px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .ghost-preset-title {
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 500;
+    color: var(--text-dim);
+  }
+
+  .ghost-preset-custom {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+
+  .os-switch.partial {
+    background: color-mix(in srgb, var(--warning-fg, #f1d38a) 32%, var(--bg-input));
+  }
+
+  .os-switch.partial::after {
+    transform: translateX(7px);
   }
 
   .ghost-status-pill {
@@ -10743,6 +11473,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     color: var(--text);
   }
 
+  .preset-confirm-target,
   .preset-confirm-desc,
   .preset-confirm-note,
   .preset-confirm-warn,
@@ -10769,6 +11500,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     justify-content: flex-end;
     flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .ghost-hero-row .ghost-master-controls {
+    flex-wrap: nowrap;
+    flex: none;
   }
 
   .ghost-master-controls {
@@ -11016,9 +11752,17 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     transition: transform 510ms linear, opacity 100ms ease;
   }
 
-  :global(:root[data-theme="light"]) .ghost-status-pill {
+  :global(:root[data-theme="light"]) .ghost-status-pill:not(.ghost-status-text) {
     background: rgb(15 23 42 / 6%);
     border-color: rgb(15 23 42 / 10%);
+  }
+
+  :global(:root[data-theme="light"]) .ghost-status-text.on {
+    color: var(--accent);
+  }
+
+  :global(:root[data-theme="light"]) .ghost-status-text.partial {
+    color: var(--warning-fg, #7a5c22);
   }
 
   :global(:root[data-theme="light"]) .ghost-chevron-btn {
@@ -11034,7 +11778,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     .settings-overlay { padding: 8px; }
     .settings-hub {
       width: min(calc(904px * var(--ui-scale, 1)), 100vw - 16px);
-      height: min(calc(684px * var(--ui-scale, 1)), 100vh - 16px);
+      height: auto;
       max-width: calc(100vw - 16px);
       max-height: calc(100vh - 16px);
     }
@@ -11161,6 +11905,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .backdrop,
+    .settings-hub {
+      animation-duration: 0s !important;
+      animation-delay: 0s !important;
+    }
+
     .preview-atm-fade {
       animation: none !important;
     }

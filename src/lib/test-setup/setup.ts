@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, vi } from "vitest";
+import { closeMenu } from "../menu.svelte";
 import { runTestCleanup } from "./cleanup";
 import { resetTauriMock } from "./tauri";
 
@@ -145,6 +146,7 @@ function installGlobals(): void {
 installGlobals();
 
 beforeEach(async () => {
+  closeMenu();
   resetTauriMock();
   document.body.innerHTML = "";
   // A fresh epoch for every test: activateAccount ignores the current slot,
@@ -153,6 +155,12 @@ beforeEach(async () => {
   nextAccount += 1;
   const { activateAccount } = await import("../ipc");
   activateAccount(`test-setup-${nextAccount}`);
+  const [{ downloadRegistry }, { syncedLyricsStore }] = await Promise.all([
+    import("../downloadRegistry.svelte"),
+    import("../syncedLyrics"),
+  ]);
+  downloadRegistry.clearAll();
+  syncedLyricsStore.clear();
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
     get: () => "visible",
@@ -177,6 +185,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  closeMenu();
   runTestCleanup();
   document.body.innerHTML = "";
   vi.restoreAllMocks();

@@ -23,6 +23,7 @@
   let groups = $state.raw<ProfileCommonGroup[]>([]);
   let next = $state<number | null>(0);
   let list = $state<HTMLElement>();
+  let trigger = $state<HTMLButtonElement>();
   let request = 0;
   const visited = new Set<number>();
 
@@ -48,6 +49,15 @@
     } else if (next === 0 || failed) {
       void load();
     }
+  }
+
+  export function close() {
+    if (!open || !available || !current()) return false;
+    toggle();
+    void tick().then(() => {
+      if (available && !open) trigger?.focus({ preventScroll: true });
+    });
+    return true;
   }
 
   async function load(event?: MouseEvent) {
@@ -95,7 +105,7 @@
 {#if available}
   <div class="common-groups">
     <dt>
-      <button class="trigger" type="button" aria-expanded={open} aria-controls={listId} onclick={toggle}>
+      <button bind:this={trigger} class="trigger" type="button" aria-expanded={open} aria-controls={listId} onclick={toggle}>
         <span class="symbol"><Icon name="users" size={18} /></span>
         <span class="name">Общие группы</span>
         <span class="count">{formatCount(count)}</span>

@@ -6,6 +6,14 @@
   import { trapFocusInContainer } from "./overlay";
   import { mediaKeyBlocked } from "./mediaOverlay";
   import { portalToOverlays } from "./portal";
+  import {
+    findActiveLyricIndex,
+    formatLyricTimestamp,
+    lyricsTrackKey,
+    parseSyncedLyrics,
+    syncedLyricsStore,
+    type LyricLine,
+  } from "./syncedLyrics";
 
   let {
     title,
@@ -40,12 +48,21 @@
   let adaptiveAccent = $state<string>("");
   let adaptivePlayIcon = $state<string>("var(--accent-text, #fff)");
   let lyrics = $state<string>("");
+  let syncedLines = $state<LyricLine[]>([]);
+  let lyricsEl = $state<HTMLDivElement>();
   let lyricsState = $state<"idle" | "loading" | "loaded" | "empty" | "error">("idle");
   let lyricsError = $state<string>("");
   let lyricsAbort: AbortController | null = null;
   let seeking = $state(false);
   let seekValue = $state(0);
+  let manualScrollPauseUntil = 0;
+  let lastAutoScrolledIdx = -1;
   const displayPosition = $derived(seeking ? seekValue : position);
+  const activeLyricIndex = $derived(findActiveLyricIndex(syncedLines, displayPosition));
+  const currentLyricsKey = $derived.by(() => {
+    const { artistName, trackName } = parseTrackMeta(title, artist);
+    return trackName ? lyricsTrackKey(artistName, trackName) : "";
+  });
 
   function fmt(sec: number): string {
     const s = Math.max(0, Math.floor(sec));
@@ -150,14 +167,56 @@
     void title;
     void artist;
     void allowLyrics;
+    const key = currentLyricsKey;
     seeking = false;
     seekValue = 0;
+    manualScrollPauseUntil = 0;
+    lastAutoScrolledIdx = -1;
     lyricsAbort?.abort();
     lyricsAbort = null;
-    lyrics = "";
-    lyricsState = "idle";
     lyricsError = "";
+    const cached = allowLyrics && key ? syncedLyricsStore.get(key) : undefined;
+    if (cached && cached.status === "loaded" && (cached.synced.length > 0 || cached.plain)) {
+      syncedLines = cached.synced;
+      lyrics = cached.plain;
+      lyricsState = "loaded";
+    } else if (cached && cached.status === "empty") {
+      syncedLines = [];
+      lyrics = "";
+      lyricsState = "empty";
+    } else {
+      syncedLines = [];
+      lyrics = "";
+      lyricsState = "idle";
+    }
   });
+
+  // Auto-scroll active synced lyric line into view unless user manually scrolled recently.
+  $effect(() => {
+    const idx = activeLyricIndex;
+    const container = lyricsEl;
+    if (!container || syncedLines.length === 0 || idx < 0 || idx === lastAutoScrolledIdx) return;
+    if (Date.now() < manualScrollPauseUntil) return;
+    const target = container.querySelector<HTMLElement>(`[data-lyric-index="${idx}"]`);
+    if (!target) return;
+    lastAutoScrolledIdx = idx;
+    const reduceMotion =
+      document.documentElement.dataset.reducedMotion === "true" ||
+      document.documentElement.dataset.eco === "true" ||
+      (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    target.scrollIntoView?.({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
+  });
+
+  function pauseAutoScroll() {
+    manualScrollPauseUntil = Date.now() + 4000;
+  }
+
+  function seekToLyric(timeSec: number) {
+    manualScrollPauseUntil = 0;
+    lastAutoScrolledIdx = -1;
+    seeking = false;
+    onseek(timeSec);
+  }
 
   function parseTrackMeta(rawTitle: string, rawArtist: string): { artistName: string; trackName: string } {
     const clean = rawTitle.replace(/\.[a-z0-9]{2,5}$/i, "").trim();
@@ -176,6 +235,23 @@
   /** Click-only LRCLIB lyrics lookup (strictly never fires automatically). */
   async function loadLyrics() {
     if (!allowLyrics || lyricsState === "loading") return;
+    const { artistName, trackName } = parseTrackMeta(title, artist);
+    if (!trackName) {
+      syncedLines = [];
+      lyrics = "";
+      lyricsState = "empty";
+      return;
+    }
+    const cacheKey = lyricsTrackKey(artistName, trackName);
+    const cached = syncedLyricsStore.get(cacheKey);
+    if (cached && cached.status === "loaded" && (cached.synced.length > 0 || cached.plain)) {
+      syncedLines = cached.synced;
+      lyrics = cached.plain;
+      lyricsError = "";
+      lyricsState = "loaded";
+      return;
+    }
+
     lyricsAbort?.abort();
     const ac = new AbortController();
     lyricsAbort = ac;
@@ -187,11 +263,6 @@
       ac.abort();
     }, LYRICS_TIMEOUT_MS);
     try {
-      const { artistName, trackName } = parseTrackMeta(title, artist);
-      if (!trackName) {
-        lyricsState = "empty";
-        return;
-      }
       const params = new URLSearchParams({ track_name: trackName });
       if (artistName) params.set("artist_name", artistName);
       if (duration > 1) params.set("duration", String(Math.round(duration)));
@@ -202,8 +273,17 @@
       if (lyricsAbort !== ac) return;
       if (ac.signal.aborted && !timedOut) return;
       if (res.status === 404) {
+        syncedLines = [];
         lyrics = "";
         lyricsState = "empty";
+        syncedLyricsStore.set({
+          key: cacheKey,
+          synced: [],
+          plain: "",
+          status: "empty",
+          error: "",
+          fetchedAt: Date.now(),
+        });
         return;
       }
       if (!res.ok) {
@@ -211,13 +291,33 @@
       }
       const data = (await res.json()) as { plainLyrics?: string; syncedLyrics?: string };
       if (lyricsAbort !== ac) return;
-      const text = (data.plainLyrics || data.syncedLyrics || "").trim();
-      if (!text) {
+      const parsedSynced = parseSyncedLyrics(data.syncedLyrics);
+      const plainText = (data.plainLyrics || data.syncedLyrics || "").trim();
+      if (parsedSynced.length === 0 && !plainText) {
+        syncedLines = [];
         lyrics = "";
         lyricsState = "empty";
+        syncedLyricsStore.set({
+          key: cacheKey,
+          synced: [],
+          plain: "",
+          status: "empty",
+          error: "",
+          fetchedAt: Date.now(),
+        });
       } else {
-        lyrics = text;
+        syncedLines = parsedSynced;
+        lyrics = plainText;
         lyricsState = "loaded";
+        lastAutoScrolledIdx = -1;
+        syncedLyricsStore.set({
+          key: cacheKey,
+          synced: parsedSynced,
+          plain: plainText,
+          status: "loaded",
+          error: "",
+          fetchedAt: Date.now(),
+        });
       }
     } catch (err) {
       if (lyricsAbort !== ac) return;
@@ -381,8 +481,38 @@
       </div>
 
       {#if lyricsState === "loaded"}
-        <div class="fap-lyrics" role="region" aria-label="Текст песни">
-          <pre>{lyrics}</pre>
+        <div
+          class="fap-lyrics"
+          class:synced={syncedLines.length > 0}
+          role="region"
+          aria-label="Текст песни"
+          bind:this={lyricsEl}
+          onwheel={pauseAutoScroll}
+          ontouchmove={pauseAutoScroll}
+          onscroll={() => { if (lyricsEl && lyricsEl.matches(":hover")) pauseAutoScroll(); }}
+        >
+          {#if syncedLines.length > 0}
+            <ul class="fap-lyrics-list">
+              {#each syncedLines as line, idx (`${line.timeSec}-${idx}`)}
+                <li>
+                  <button
+                    type="button"
+                    class="fap-lyric-line"
+                    class:active={idx === activeLyricIndex}
+                    aria-current={idx === activeLyricIndex ? "true" : undefined}
+                    data-lyric-index={idx}
+                    data-lyric-time={line.timeSec}
+                    onclick={() => seekToLyric(line.timeSec)}
+                  >
+                    <span class="fap-lyric-time">{formatLyricTimestamp(line.timeSec)}</span>
+                    <span class="fap-lyric-text">{line.text}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <pre>{lyrics}</pre>
+          {/if}
         </div>
       {:else if lyricsState === "empty"}
         <p class="fap-note">Текст песни в LRCLIB не найден.</p>
@@ -569,6 +699,59 @@
     font-family: inherit;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.5;
+  }
+  .fap-lyrics-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .fap-lyric-line {
+    width: 100%;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-dim);
+    font: inherit;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.45;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color calc(140ms * var(--anim-speed-scale, 1)) ease, color calc(140ms * var(--anim-speed-scale, 1)) ease;
+  }
+  .fap-lyric-line:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .fap-lyric-line:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -1px;
+  }
+  .fap-lyric-line.active {
+    color: var(--text);
+    font-weight: 600;
+    background: color-mix(in srgb, var(--fap-accent, var(--accent)) 18%, transparent);
+  }
+  .fap-lyric-time {
+    flex: none;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
+    color: var(--text-dim);
+    opacity: 0.78;
+  }
+  .fap-lyric-line.active .fap-lyric-time {
+    color: var(--fap-accent, var(--accent));
+    opacity: 1;
+  }
+  .fap-lyric-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .fap-note {
     margin: 0;

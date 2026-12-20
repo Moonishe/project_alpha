@@ -74,3 +74,16 @@ export function visibleSearchMessages(
   }
   return visible;
 }
+
+/** Merge global search pages while preserving order and deduplicating by peerId + messageId. */
+export function mergeGlobalSearchHits(current: FoundMessage[], incoming: FoundMessage[]): FoundMessage[] {
+  const seen = new Set(current.map(({ message }) => `${message.peerId}:${message.id}`));
+  const appended: FoundMessage[] = [];
+  for (const hit of incoming) {
+    const key = `${hit.message.peerId}:${hit.message.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    appended.push(hit);
+  }
+  return appended.length > 0 ? [...current, ...appended] : current;
+}

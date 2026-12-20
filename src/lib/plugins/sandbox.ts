@@ -356,6 +356,7 @@ type GuardState = {
   wordAfterDot: boolean;
   lastWasIncDec: boolean;
   lastCloseParenAllowsRegex: boolean;
+  atLineStart: boolean;
 };
 
 function scanWrapperBalance(
@@ -384,6 +385,7 @@ function scanWrapperBalance(
   let wordAfterDot = initial.wordAfterDot;
   let lastWasIncDec = initial.lastWasIncDec;
   let lastCloseParenAllowsRegex = initial.lastCloseParenAllowsRegex;
+  let atLineStart = initial.atLineStart;
 
   const canStartRegex = () =>
     lastSig === "" ||
@@ -399,11 +401,14 @@ function scanWrapperBalance(
       if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
         inLineComment = false;
         lastWasIncDec = false;
+        atLineStart = true;
       }
       continue;
     }
     if (inBlockComment) {
-      if (ch === "*" && next === "/") {
+      if (ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029") {
+        atLineStart = true;
+      } else if (ch === "*" && next === "/") {
         inBlockComment = false;
         i += 1;
       }
@@ -484,10 +489,17 @@ function scanWrapperBalance(
       i += 1;
       continue;
     }
+    if (ch === "<" && next === "!" && source[i + 2] === "-" && source[i + 3] === "-") {
+      throw new Error("Плагин отклонён wrapper guard: HTML-комментарий '<!--' запрещён");
+    }
+    if (atLineStart && ch === "-" && next === "-" && source[i + 2] === ">") {
+      throw new Error("Плагин отклонён wrapper guard: HTML-комментарий '-->' запрещён");
+    }
     if (ch === "/") {
       if (canStartRegex()) {
         inRegex = true;
         inRegexClass = false;
+        atLineStart = false;
         continue;
       }
       // After `}` (block statement vs object/function expression), JS allows a
@@ -512,15 +524,16 @@ function scanWrapperBalance(
             wordAfterDot,
             lastWasIncDec,
             lastCloseParenAllowsRegex,
+            atLineStart: false,
           },
           true,
           budget,
         );
       }
     }
-    if (ch === "'") { inSingle = true; continue; }
-    if (ch === '"') { inDouble = true; continue; }
-    if (ch === "`") { inTemplate = true; continue; }
+    if (ch === "'") { inSingle = true; atLineStart = false; continue; }
+    if (ch === '"') { inDouble = true; atLineStart = false; continue; }
+    if (ch === "`") { inTemplate = true; atLineStart = false; continue; }
 
     if (/[A-Za-z0-9_$]/.test(ch)) {
       if (!inWord) {
@@ -534,6 +547,7 @@ function scanWrapperBalance(
       lastSig = ch;
       lastWasIncDec = false;
       lastCloseParenAllowsRegex = false;
+      atLineStart = false;
       continue;
     }
     inWord = false;
@@ -543,11 +557,13 @@ function scanWrapperBalance(
         lastWasIncDec = false;
         lastSig = ";";
       }
+      atLineStart = true;
       continue;
     }
     if (/\s/.test(ch)) {
       continue;
     }
+    atLineStart = false;
     if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
       lastWasIncDec = true;
       prevWord = lastWord;
@@ -619,6 +635,7 @@ export function assertNoWrapperBreakout(source: string): void {
       wordAfterDot: false,
       lastWasIncDec: false,
       lastCloseParenAllowsRegex: false,
+      atLineStart: true,
     },
     false,
     { splitsLeft: MAX_AMBIGUOUS_SLASH_SPLITS },

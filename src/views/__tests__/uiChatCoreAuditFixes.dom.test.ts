@@ -84,7 +84,7 @@ describe("ui-chat-core Chat.svelte audit fixes", () => {
   });
 
   it("R08-3: ignores Enter and Escape during IME composition in in-chat search", async () => {
-    stubCommand("search_chat", [makeMessage(10, { text: "hello world" })]);
+    stubCommand("search_chat", { messages: [makeMessage(10, { text: "hello world" })], nextCursor: null, hasMore: false });
     mountChat({
       slot: "111",
       cached: [makeMessage(10, { text: "hello world" })],

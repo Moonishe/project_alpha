@@ -252,3 +252,137 @@ describe("Escape peels the account menu before the drawer", () => {
     expect(document.querySelector(".drawer")).toBeNull();
   });
 });
+
+describe("W04 greeting, menu wording, version footer, and splitter cancel", () => {
+  it("falls back cleanly from empty or placeholder-only names without leaking username when masked", async () => {
+    const prevStreamer = settings.streamerMode;
+    try {
+      const view = render(Main, {
+        props: {
+          me: { id: 42, name: "", username: null, phone: null, photoId: null },
+          onstate: vi.fn(),
+        },
+      });
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Добро пожаловать!");
+
+      // Placeholder-only or control/bidi-only names fall back to safe @username.
+      await view.rerender({
+        me: { id: 42, name: "□□", username: "alice_dev", phone: null, photoId: null },
+        onstate: vi.fn(),
+      });
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Привет, @alice_dev");
+
+      await view.rerender({
+        me: { id: 42, name: "\u202E\u200B", username: "alice_dev", phone: null, photoId: null },
+        onstate: vi.fn(),
+      });
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Привет, @alice_dev");
+
+      // U1: short display names preserve decorative/ancient Unicode cleanly.
+      await view.rerender({
+        me: { id: 42, name: "꧁Имя꧂", username: "ornament", phone: null, photoId: null },
+        onstate: vi.fn(),
+      });
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Привет, ꧁Имя꧂");
+
+      await view.rerender({
+        me: { id: 42, name: "\u{13000}\u{13001}", username: "hiero", phone: null, photoId: null },
+        onstate: vi.fn(),
+      });
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Привет, \u{13000}\u{13001}");
+
+      // Normal Unicode / emoji preserved verbatim.
+      await view.rerender({
+        me: { id: 42, name: "Аня ✨", username: "anya", phone: null, photoId: null },
+        onstate: vi.fn(),
+      });
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Привет, Аня ✨");
+
+      // Hidden identity (streamer mode) never shows name or username.
+      settings.streamerMode = true;
+      await settle();
+      expect(document.querySelector(".empty-title")?.textContent?.trim()).toBe("Выберите чат");
+      expect(document.querySelector(".empty-title")?.textContent).not.toMatch(/Аня|anya/);
+    } finally {
+      settings.streamerMode = prevStreamer;
+    }
+  });
+
+  it("uses clear drawer wording without duplicate alpha marker and keeps solid start-card icons", async () => {
+    const { drawer } = await openDrawer();
+    expect(drawer.querySelector(".drawer-more-toggle")?.textContent).toContain("Дополнительные функции");
+    expect(drawer.querySelector(".drawer-more-toggle")?.textContent).not.toContain("Ещё");
+    const ver = drawer.querySelector(".version")?.textContent?.trim() ?? "";
+    expect(ver).toBe("project_alpha 0.1.0");
+    expect(ver).not.toContain("α");
+    expect(drawer.querySelector(".drawer-id-pill")?.textContent?.trim()).toBe("Копировать ID");
+    expect(drawer.querySelector(".drawer-id-pill")?.textContent).not.toContain("42");
+
+    // Start card primary Quick Switcher icon uses solid tone (no SVG gradient wash-out).
+    pressEscape();
+    await settle();
+    const qsIcon = document.querySelector(".empty-action.primary .ox-icon");
+    expect(qsIcon?.classList.contains("ox-tone-solid")).toBe(true);
+  });
+
+  it("restores pre-drag sidebar width on pointercancel and Escape without saving", async () => {
+    localStorage.setItem("project_alpha.sidebarWidth", "420");
+    mountMain();
+    await settle();
+    const grip = document.querySelector<HTMLElement>(".grip")!;
+    expect(grip.getAttribute("aria-valuenow")).toBe("420");
+
+    grip.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, button: 0, clientX: 420 }));
+    grip.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 1, clientX: 600 }));
+    await new Promise((r) => requestAnimationFrame(r));
+    await settle();
+
+    grip.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 1, clientX: 600 }));
+    await settle();
+    expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("420");
+    expect(grip.getAttribute("aria-valuenow")).toBe("420");
+
+    grip.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 2, button: 0, clientX: 420 }));
+    grip.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 2, clientX: 650 }));
+    await new Promise((r) => requestAnimationFrame(r));
+    await settle();
+
+    pressEscape();
+    await settle();
+    expect(localStorage.getItem("project_alpha.sidebarWidth")).toBe("420");
+    expect(grip.getAttribute("aria-valuenow")).toBe("420");
+  });
+
+  it("D8: collapses accounts by default on low-height viewports while keeping nav reachable and Escape working", async () => {
+    const prevHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 360 });
+    try {
+      const { drawer, opener } = await openDrawer();
+      const toggle = drawer.querySelector<HTMLButtonElement>(".accounts-toggle")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(drawer.querySelector(".accounts-list")).toBeNull();
+
+      // Still expandable with one click.
+      await fireEvent.click(toggle);
+      await settle();
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(drawer.querySelector(".accounts-list")).not.toBeNull();
+
+      // Primary navigation items and footer remain present and Escape still closes the drawer.
+      expect(drawer.querySelector(".drawer-nav-item")).not.toBeNull();
+      expect(drawer.querySelector(".drawer-footer")).not.toBeNull();
+      pressEscape();
+      await settle();
+      expect(drawer.isConnected).toBe(false);
+      expect(document.activeElement === opener).toBe(true);
+    } finally {
+      Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: prevHeight });
+    }
+  });
+});

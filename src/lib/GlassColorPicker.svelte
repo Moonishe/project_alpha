@@ -8,6 +8,7 @@
    */
   import { tick, untrack } from "svelte";
   import { overlayAboveDrawerOpen } from "./overlay";
+  import { OVERLAYS_HOST_SELECTOR } from "./portal";
   import {
     contrastRatio,
     resolveAdaptiveGradient,
@@ -332,11 +333,12 @@
   }
 
   function portalAction(node: HTMLElement) {
-    document.body.appendChild(node);
+    const host = document.querySelector<HTMLElement>(OVERLAYS_HOST_SELECTOR) ?? document.body;
+    host.appendChild(node);
     return {
       destroy() {
-        if (node.parentNode === document.body) {
-          document.body.removeChild(node);
+        if (node.parentNode === host) {
+          host.removeChild(node);
         }
       },
     };

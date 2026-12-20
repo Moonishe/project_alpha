@@ -737,9 +737,10 @@
                 type="button"
                 class="feed-chip"
                 class:on={selectedCategoryId === cat.id}
+                title={`${cat.emoji} ${cat.name}`}
                 aria-pressed={selectedCategoryId === cat.id}
                 onclick={() => selectCategory(cat.id)}
-              >{cat.emoji} {cat.name}</button>
+              ><span class="feed-chip-label">{cat.emoji} {cat.name}</span></button>
               <button
                 type="button"
                 class="feed-chip-x"
@@ -837,7 +838,7 @@
                 aria-pressed={selectedPeerId === ch.peerId}
                 onclick={() => selectChannel(ch.peerId)}
               >
-                {settings.zalgoFilter ? sanitizeDisplayLabel(ch.title) : ch.title}
+                <span class="feed-chip-label" title={settings.zalgoFilter ? sanitizeDisplayLabel(ch.title) : ch.title}>{settings.zalgoFilter ? sanitizeDisplayLabel(ch.title) : ch.title}</span>
                 {#if ch.isLocal}<span class="chip-tag">лок.</span>{/if}
               </button>
               <button
@@ -1092,15 +1093,17 @@
 
   .feed-chips {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    overscroll-behavior-x: contain;
     gap: 6px;
-    overflow-x: auto;
+    max-width: 100%;
     padding-bottom: 2px;
   }
 
   .feed-chip {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     min-height: 32px;
     white-space: nowrap;
     display: inline-flex;
@@ -1114,6 +1117,13 @@
     font: inherit;
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     cursor: pointer;
+  }
+
+  .feed-chip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .feed-chip.on {
@@ -1142,6 +1152,7 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
+    scrollbar-width: thin;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1293,7 +1304,9 @@
     min-width: min(130px, 100%);
   }
   .feed-cat-wrap {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     display: inline-flex;
     align-items: center;
     gap: 2px;
@@ -1369,6 +1382,25 @@
     to { opacity: 1; transform: none; }
   }
   .feed-chip:focus-visible, .feed-chip-x:focus-visible { outline-offset: -3px; }
+
+  @media (forced-colors: active) {
+    .feed-chip,
+    .feed-chip-x,
+    .feed-card {
+      border-color: CanvasText;
+    }
+
+    .feed-chip.on {
+      background: Highlight;
+      border-color: Highlight;
+      color: HighlightText;
+    }
+
+    .feed-chip:focus-visible,
+    .feed-chip-x:focus-visible {
+      outline: 2px solid Highlight;
+    }
+  }
   :global(:root:is([data-eco="true"], [data-hq="false"], [data-reduced-motion="true"], [data-bg-idle="true"])) :is(.feed-card, .feed-rec-card) {
     transition: none;
   }

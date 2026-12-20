@@ -1,5 +1,6 @@
 <script module lang="ts">
   import type { Message as CachedPinnedMessage } from "../lib/ipc";
+  import { mergeChatSearchHits } from "./chat/chatSearch";
 
   const MAX_PINNED_CACHE = 64;
   const pinnedCache = new Map<string, CachedPinnedMessage | null>();
@@ -183,6 +184,17 @@
   import type { ViewerState } from "../lib/MediaViewer.svelte";
   import { portalToOverlays } from "../lib/portal";
   import { lazyComponent } from "../lib/lazy.svelte";
+  import { downloadRegistry } from "../lib/downloadRegistry.svelte";
+  import { isValidPrivacySlot } from "../lib/ghostModeState";
+  import { findActiveLyricIndex, lyricsTrackKey, syncedLyricsStore } from "../lib/syncedLyrics";
+  import {
+    beginMessageSwipe,
+    cancelMessageSwipe,
+    endMessageSwipe,
+    isMessageSwipeTargetInteractive,
+    moveMessageSwipe,
+    type MessageSwipeSession,
+  } from "../lib/gestures/messageSwipe";
   import RoundVideo from "../lib/RoundVideo.svelte";
   import RichText, { type MentionAvatarInfo } from "../lib/RichText.svelte";
   import { rewriteBetterPreviewLinks } from "../lib/betterPreviews";
@@ -224,6 +236,9 @@
   const MediaViewerLazy = lazyComponent(() => import("../lib/MediaViewer.svelte"));
   const CommentsPanelLazy = lazyComponent(() => import("../lib/CommentsPanel.svelte"));
   const FullAudioPlayerModalLazy = lazyComponent(() => import("../lib/FullAudioPlayerModal.svelte"));
+  const LocalPdfViewerModalLazy = lazyComponent(() => import("../lib/LocalPdfViewerModal.svelte"));
+  const SavedSourcesPanelLazy = lazyComponent(() => import("../lib/SavedSourcesPanel.svelte"));
+  const ScheduledQueueModalLazy = lazyComponent(() => import("../lib/ScheduledQueueModal.svelte"));
   const SendFilesLazy = lazyComponent(() => import("../lib/SendFiles.svelte"));
   const PhotoPickerModalLazy = lazyComponent(() => import("../lib/PhotoPickerModal.svelte"));
   const RichEditorModalLazy = lazyComponent(() => import("../lib/RichEditorModal.svelte"));
@@ -362,7 +377,7 @@
     onopenchat: (target: { username?: string; id?: number }) => void;
     onopenprofile?: (id: number) => void;
     /** The user wants to forward these messages of this chat. */
-    onforward: (ids: number[], dropAuthor?: boolean) => void;
+    onforward: (ids: number[], dropAuthor?: boolean, requireConfirmation?: boolean) => void;
     dialog: Dialog;
     /** Account captured by Main when this chat was mounted. */
     slot: string;
@@ -3479,9 +3494,44 @@
     if (current?.busy) return;
     if (current?.path) return reveal(current.path);
     saves[message.id] = { path: "", busy: true, error: "" };
-    const job = startAccountJob(accountSlot);
+    const slot = accountSlot;
+    const job = startAccountJob(slot);
+    const runSave = () => api.saveFile(message.peerId, message.id, slot);
     try {
-      const path = await api.saveFile(message.peerId, message.id, accountSlot);
+      let path: string;
+      if (isValidPrivacySlot(slot)) {
+        let runnerCalled = false;
+        path = await new Promise<string>((resolve, reject) => {
+          const entry = downloadRegistry.startDownload({
+            slot,
+            fileKey: `${message.peerId}:${message.id}`,
+            fileName: message.fileName || kindLabel(message.kind) || "Файл",
+            totalBytes: message.fileSize > 0 ? message.fileSize : null,
+            consumerId: `chat:${message.peerId}:${message.id}`,
+            runner: async ({ reportProgress }) => {
+              runnerCalled = true;
+              try {
+                const savedPath = await runSave();
+                if (message.fileSize > 0) reportProgress(message.fileSize, message.fileSize);
+                resolve(savedPath);
+                return savedPath;
+              } catch (err) {
+                reject(err);
+                throw err;
+              }
+            },
+          });
+          if (!runnerCalled) {
+            if (entry.status === "completed" && entry.localPath) {
+              resolve(entry.localPath);
+            } else {
+              void downloadRegistry.awaitDownload(slot, entry.id).then(resolve, reject);
+            }
+          }
+        });
+      } else {
+        path = await runSave();
+      }
       if (!jobLive(job) || destroyed) return;
       saves[message.id] = { path, busy: false, error: "" };
       showToast(`Файл сохранён: ${path}`, "ok");
@@ -3490,6 +3540,150 @@
       saves[message.id] = { path: "", busy: false, error: describeError(err) };
     }
   }
+
+  let pdfViewer = $state<{ bytes: Uint8Array; fileName: string; message: Message } | null>(null);
+  let pdfLoadingId = $state<number | null>(null);
+  let pdfSeq = 0;
+  let savedSourcesOpen = $state(false);
+  let scheduledQueueOpen = $state(false);
+  let activeMessageSwipe = $state.raw<MessageSwipeSession | null>(null);
+  const blockEReadBlocked = $derived(pdfViewer !== null || savedSourcesOpen || scheduledQueueOpen);
+
+  function cancelActiveMessageSwipe(reason: Parameters<typeof cancelMessageSwipe>[1] = "context-change") {
+    if (!activeMessageSwipe) return;
+    cancelMessageSwipe(activeMessageSwipe, reason);
+    activeMessageSwipe = null;
+  }
+
+  function handleMessageSwipeDown(event: PointerEvent, message: Message) {
+    if (message.kind === "service" || masked || selecting || blockEReadBlocked || modalOpen()) return;
+    const selectionText = typeof window !== "undefined" ? window.getSelection?.()?.toString().trim() ?? "" : "";
+    const rowEl = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    const rect = rowEl?.getBoundingClientRect();
+    // Leave the left mouse drag-select gutter to dragStart (onpointerdowncapture).
+    if (event.pointerType === "mouse" && rect && event.clientX - rect.left <= 44) return;
+    const protectedContent = Boolean(
+      message.exportProtected ||
+      (message as { noforwards?: boolean }).noforwards ||
+      (dialog as { noforwards?: boolean }).noforwards,
+    );
+    const session = beginMessageSwipe({
+      pointerId: event.pointerId,
+      button: event.button,
+      x: event.clientX,
+      y: event.clientY,
+      at: event.timeStamp || Date.now(),
+      width: rect?.width || 360,
+      slot: accountSlot,
+      peerId,
+      messageId: message.id,
+      canReply: !forumTopic?.closed && message.id > 0,
+      canForward: message.id > 0 && !protectedContent,
+      protectedContent,
+      hasTextSelection: selectionText.length > 0,
+      selecting,
+      modalOpen: modalOpen(),
+      blocked: masked || blockEReadBlocked,
+      isInteractiveTarget: isMessageSwipeTargetInteractive(event.target),
+    });
+    if (!session) return;
+    activeMessageSwipe = session;
+    try {
+      rowEl?.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic test events or browsers may reject pointer capture.
+    }
+  }
+
+  function handleMessageSwipeMove(event: PointerEvent) {
+    const session = activeMessageSwipe;
+    if (!session || session.pointerId !== event.pointerId) return;
+    const res = moveMessageSwipe(session, {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      at: event.timeStamp || Date.now(),
+    });
+    if (res.preventDefault) event.preventDefault();
+    activeMessageSwipe = res.state.status === "cancelled" ? null : res.state;
+  }
+
+  function handleMessageSwipeUp(event: PointerEvent, message: Message) {
+    const session = activeMessageSwipe;
+    if (!session || session.pointerId !== event.pointerId) return;
+    activeMessageSwipe = null;
+    const res = endMessageSwipe(session, {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      at: event.timeStamp || Date.now(),
+    });
+    if (!res.action) return;
+    if (res.action.type === "reply") {
+      replyTo = message;
+      void tick().then(() => input?.focus());
+    } else if (res.action.type === "forward") {
+      onforward([message.id], false, true);
+    } else if (res.action.type === "blocked-forward") {
+      showToast("Пересылка запрещена в этом чате", "error");
+    }
+  }
+
+  function isPdfFile(file: Message): boolean {
+    return (file.kind === "document" || file.kind === "file") && /\.pdf$/i.test(file.fileName?.trim() ?? "");
+  }
+
+  async function openLocalPdf(message: Message) {
+    if (message.exportProtected) return;
+    const seq = ++pdfSeq;
+    const slot = accountSlot;
+    const capturedPeer = peerId;
+    const job = startAccountJob(slot);
+    pdfLoadingId = message.id;
+    void LocalPdfViewerModalLazy.load();
+    try {
+      const raw = await api.readLocalPdfBytes(message.peerId, message.id, slot);
+      if (seq !== pdfSeq || destroyed || !jobLive(job) || dialog.id !== capturedPeer) return;
+      const bytes = Array.isArray(raw) ? Uint8Array.from(raw) : null;
+      if (!bytes || bytes.byteLength === 0) {
+        showToast("Локальные данные PDF недоступны", "error");
+        return;
+      }
+      await LocalPdfViewerModalLazy.load();
+      if (seq !== pdfSeq || destroyed || !jobLive(job) || dialog.id !== capturedPeer) return;
+      pdfViewer = { bytes, fileName: message.fileName || "document.pdf", message };
+    } catch (err) {
+      if (seq !== pdfSeq || destroyed || !jobLive(job) || dialog.id !== capturedPeer) return;
+      showToast(describeError(err), "error");
+    } finally {
+      if (seq === pdfSeq) pdfLoadingId = null;
+    }
+  }
+
+  let lyricsCacheRev = $state(0);
+  $effect(() => syncedLyricsStore.subscribe(() => { lyricsCacheRev += 1; }));
+
+  function miniPlayerLyricsKey(rawTitle: string): string {
+    const clean = rawTitle.replace(/\.[a-z0-9]{2,5}$/i, "").trim();
+    const dash = clean.split(/\s+[-–—]\s+/);
+    if (dash.length >= 2) {
+      return lyricsTrackKey(dash[0].trim(), dash.slice(1).join(" - ").trim());
+    }
+    return clean ? lyricsTrackKey("", clean) : "";
+  }
+
+  const activeMiniLyric = $derived.by(() => {
+    void lyricsCacheRev;
+    const msg = activeAudioMessage;
+    const player = activeAudioPlayer;
+    if (!msg || !player || msg.kind !== "audio" || !msg.fileName?.trim()) return "";
+    const key = miniPlayerLyricsKey(msg.fileName);
+    if (!key) return "";
+    const entry = syncedLyricsStore.get(key);
+    if (!entry || entry.status !== "loaded" || entry.synced.length === 0) return "";
+    const idx = findActiveLyricIndex(entry.synced, player.position);
+    return idx >= 0 ? entry.synced[idx].text : "";
+  });
 
   const richDocumentSaves = new Map<string, string>();
 
@@ -4489,7 +4683,10 @@
   let searchRawResults = $state.raw<ChatSearchHit[]>([]);
   let searchTotal = $state(0);
   let searchNextBeforeId = $state<number | null>(null);
+  let searchNextCursor = $state<string | null>(null);
+  let searchHasMore = $state(false);
   let searchLoadingMore = $state(false);
+  let searchLoadError = $state("");
   let searchGen = 0;
   let searchHitIndex = $state(0);
   let searchResultsHidden = $state(false);
@@ -4512,13 +4709,14 @@
     if (searchBusy) return "…";
     if (searchFilter !== "all") {
       const count = searchResults.length;
-      const more = searchNextBeforeId !== null ? "+" : "";
+      const more = searchNextBeforeId !== null || searchHasMore ? "+" : "";
       return count ? `${searchHitIndex + 1}/${count}${more}` : searchQuery.trim() ? `0${more}` : "";
     }
     if (searchResults.length > 0) {
-      return `${searchHitIndex + 1}/${searchResults.length}${searchTotal > searchResults.length ? ` (${searchTotal})` : ""}`;
+      const more = searchNextBeforeId !== null || searchHasMore ? "+" : "";
+      return `${searchHitIndex + 1}/${searchResults.length}${searchTotal > searchResults.length ? ` (${searchTotal})` : more}`;
     }
-    if (searchNextBeforeId !== null) return `0/${searchTotal}`;
+    if (searchNextBeforeId !== null || searchHasMore) return `0/${searchTotal}`;
     return searchQuery.trim() ? "0" : "";
   });
   const searchLabel = $derived(topicId !== null && !searchEveryTopic ? "Поиск в теме" :
@@ -4527,21 +4725,26 @@
 
   $effect(() => {
     void searchRestart;
+    void searchFilter;
     const needle = searchQuery.trim();
     const forumSearch = topicId !== null || onforumresult !== undefined;
     const inTopic = searchEveryTopic ? null : topicId;
+    const capturedPeer = peerId;
+    const capturedSlot = accountSlot;
+    const capturedTopic = topicId;
     const gen = ++searchGen;
     searchRawResults = [];
     searchTotal = 0;
     searchNextBeforeId = null;
+    searchNextCursor = null;
+    searchHasMore = false;
     searchLoadingMore = false;
+    searchLoadError = "";
     searchHitIndex = 0;
     searchResultsHidden = false;
     if (!searchOpen || needle.length < 1) return;
     searchBusy = true;
-    const job = startAccountJob(accountSlot);
-    const capturedPeer = peerId;
-    const capturedTopic = topicId;
+    const job = startAccountJob(capturedSlot);
     let live = true;
     const current = () =>
       live &&
@@ -4551,19 +4754,23 @@
       (forumTopic?.id ?? null) === capturedTopic;
     const timer = setTimeout(() => {
       if (!current()) return;
-      const request = forumSearch
-        ? api.searchForum(accountSlot, capturedPeer, inTopic, needle, null)
-        : api.searchChat(capturedPeer, needle, accountSlot).then((list) => ({
-            hits: list.map((message) => ({ message, topicId: null as number | null })),
-            total: list.length,
-            nextBeforeId: null as number | null,
-          }));
-      void request.then(
+      const request = async () => {
+        if (forumSearch) {
+          const page = await api.searchForum(capturedSlot, capturedPeer, inTopic, needle, null);
+          return { hits: mergeChatSearchHits([], page.hits, capturedPeer), total: page.total, nextBeforeId: page.nextBeforeId, nextCursor: null, hasMore: page.nextBeforeId !== null };
+        }
+        const page = await api.searchChat(capturedPeer, needle, capturedSlot, null);
+        const hits = mergeChatSearchHits([], page.messages.map((message) => ({ message, topicId: null as number | null })), capturedPeer);
+        return { hits, total: hits.length, nextBeforeId: null, nextCursor: page.nextCursor, hasMore: page.hasMore && page.nextCursor !== null };
+      };
+      void request().then(
         (page) => {
           if (!current()) return;
           searchRawResults = page.hits;
           searchTotal = Math.max(page.total, page.hits.length);
           searchNextBeforeId = page.nextBeforeId;
+          searchNextCursor = page.nextCursor;
+          searchHasMore = page.hasMore;
           searchHitIndex = 0;
         },
         (err) => { if (current()) error = describeError(err); },
@@ -4578,11 +4785,12 @@
 
   async function loadMoreSearchResults() {
     const forumSearch = topicId !== null || onforumresult !== undefined;
-    if (!forumSearch || searchLoadingMore || searchNextBeforeId === null) return;
+    if (searchLoadingMore || (forumSearch ? searchNextBeforeId === null : !searchHasMore || searchNextCursor === null)) return;
     const needle = searchQuery.trim();
     if (!needle) return;
     const inTopic = searchEveryTopic ? null : topicId;
     const beforeId = searchNextBeforeId;
+    const cursor = searchNextCursor;
     const gen = searchGen;
     const job = startAccountJob(accountSlot);
     const capturedPeer = peerId;
@@ -4593,22 +4801,26 @@
       dialog.id === capturedPeer &&
       (forumTopic?.id ?? null) === capturedTopic;
     searchLoadingMore = true;
+    searchLoadError = "";
     try {
-      const page = await api.searchForum(accountSlot, capturedPeer, inTopic, needle, beforeId);
-      if (!current()) return;
-      const seen = new Set(searchRawResults.map((h) => `${h.message.peerId}:${h.message.id}`));
-      const appended = page.hits.filter((h) => {
-        const key = `${h.message.peerId}:${h.message.id}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-      searchRawResults = [...searchRawResults, ...appended];
-      searchTotal = Math.max(page.total, searchRawResults.length);
-      searchNextBeforeId =
-        page.nextBeforeId !== null && page.nextBeforeId < beforeId ? page.nextBeforeId : null;
+      if (forumSearch) {
+        const page = await api.searchForum(accountSlot, capturedPeer, inTopic, needle, beforeId);
+        if (!current()) return;
+        searchRawResults = mergeChatSearchHits(searchRawResults, page.hits, capturedPeer);
+        searchTotal = Math.max(page.total, searchRawResults.length);
+        searchNextBeforeId = page.nextBeforeId !== null && beforeId !== null && page.nextBeforeId < beforeId ? page.nextBeforeId : null;
+        searchHasMore = searchNextBeforeId !== null;
+      } else {
+        const page = await api.searchChat(capturedPeer, needle, accountSlot, cursor);
+        if (!current()) return;
+        const incoming = page.messages.map((message) => ({ message, topicId: null as number | null }));
+        searchRawResults = mergeChatSearchHits(searchRawResults, incoming, capturedPeer);
+        searchTotal = searchRawResults.length;
+        searchNextCursor = page.nextCursor;
+        searchHasMore = page.hasMore && page.nextCursor !== null;
+      }
     } catch (err) {
-      if (current()) error = describeError(err);
+      if (current()) searchLoadError = describeError(err);
     } finally {
       if (current()) searchLoadingMore = false;
     }
@@ -4702,6 +4914,24 @@
         label: topicId === null ? "В начало чата" : "В начало темы",
         icon: "chevron-up",
         action: () => void revealMessage(topicId ?? 1),
+      },
+      ...(dialog.kind === "saved"
+        ? [{
+            label: "Источники Избранного",
+            icon: "layers",
+            action: () => {
+              void SavedSourcesPanelLazy.load();
+              savedSourcesOpen = true;
+            },
+          }]
+        : []),
+      {
+        label: "Отложенные сообщения",
+        icon: "calendar-clock",
+        action: () => {
+          void ScheduledQueueModalLazy.load();
+          scheduledQueueOpen = true;
+        },
       },
       ...(onclean && topicId === null
         ? [{ label: "Очистка сообщений", icon: "trash-chat", action: () => onclean?.() }]
@@ -4874,7 +5104,7 @@
     if (event.pointerType !== "mouse" || event.button !== 0) return;
     // A drag launched from the checkbox or interactive elements must not
     // initiate row drag-select.
-    if ((event.target as Element | null)?.closest(".row-check, a, button, input, textarea, select, video, audio")) return;
+    if ((event.target as Element | null)?.closest(".row-check, a, button, input, textarea, select, video, audio, [data-mention-id], [data-mention-username], [data-link]")) return;
     const row = (event.target as Element | null)?.closest("[data-row-key]") as HTMLElement | null;
     if (!row) return;
     const rect = row.getBoundingClientRect();
@@ -6142,7 +6372,7 @@
   // The window subscribes only to the changes that cross the bottom margin.
   // The exact DOM position is still checked when a live message arrives.
   export function notificationPane(id = peerId, topic: number | null = topicId): HTMLElement | undefined {
-    if (id !== peerId || topic !== topicId || readBlocked || navigatingHistory || paneKey !== mountedPaneKey || loading || !atBottom ||
+    if (id !== peerId || topic !== topicId || readBlocked || blockEReadBlocked || navigatingHistory || paneKey !== mountedPaneKey || loading || !atBottom ||
       pinReturn || !jobLive(mountJob) || !scroller?.isConnected || !windowFocused || !pageVisible()) return;
     return scroller;
   }
@@ -6189,7 +6419,7 @@
       deferredForException = false;
       if (ghostProfile) readPending = true;
     }
-    if (readBlocked || navigatingHistory || !windowFocused || !pageVisible() || loading || !atBottom || pinReturn) {
+    if (readBlocked || blockEReadBlocked || navigatingHistory || !windowFocused || !pageVisible() || loading || !atBottom || pinReturn) {
       stopWatchingOverlay();
       return;
     }
@@ -6199,7 +6429,7 @@
   $effect(() => {
     void winTop;
     void overlayRevision;
-    if (localChannel || !onlocalview || !ghostRead || readBlocked || navigatingHistory || loading || !atBottom || pinReturn || !scroller) return;
+    if (localChannel || !onlocalview || !ghostRead || readBlocked || blockEReadBlocked || navigatingHistory || loading || !atBottom || pinReturn || !scroller) return;
     if (!pageVisible() || !windowFocused) return;
     const lastItem = items[items.length - 1];
     if (!lastItem) return;
@@ -6454,6 +6684,12 @@
     // invalidates mountJob first, so an unmount cannot resurrect a purged draft.
     flushDraft();
     destroyed = true;
+    pdfSeq += 1;
+    pdfViewer = null;
+    pdfLoadingId = null;
+    savedSourcesOpen = false;
+    scheduledQueueOpen = false;
+    cancelActiveMessageSwipe("context-change");
     messageSummaryCache.generation += 1;
     messageSummaryCache.values.clear();
     messageSummaryCache.pending.clear();
@@ -6535,8 +6771,17 @@
     searchRawResults = [];
     searchTotal = 0;
     searchNextBeforeId = null;
+    searchNextCursor = null;
+    searchHasMore = false;
+    searchLoadError = "";
     saves = {};
     richDocumentSaves.clear();
+    pdfSeq += 1;
+    pdfViewer = null;
+    pdfLoadingId = null;
+    savedSourcesOpen = false;
+    scheduledQueueOpen = false;
+    cancelActiveMessageSwipe("context-change");
     outgoingQueue = [];
     outboxLoad += 1;
     outboxMutations.clear();
@@ -6747,7 +6992,7 @@
   // history, a hidden pane and a jump to an older post cannot clear it.
   let localReadSent = 0;
   $effect(() => {
-    if (!localChannel || scopeUnread <= 0 || loading || readBlocked || masked || !atBottom || pinReturn || !scroller) return;
+    if (!localChannel || scopeUnread <= 0 || loading || readBlocked || blockEReadBlocked || masked || !atBottom || pinReturn || !scroller) return;
     void winTop;
     void overlayRevision;
     const latest = messages.at(-1)?.id ?? 0;
@@ -7497,7 +7742,7 @@
   /** Files being uploaded right now, shown as a strip above the input. */
   let uploads = $state<{ token: string; name: string; size: number; done: number }[]>([]);
 
-  type FileEntry = { file: File; token: string; asPhoto: boolean; video: string };
+  type FileEntry = { file: File; token: string; asPhoto: boolean; video: string; spoiler?: boolean };
   type OutgoingPayload =
     | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions } }
     | { kind: "voice"; blob: Blob; reply: Message | null }
@@ -7509,6 +7754,7 @@
         reply: Message | null;
         /** Null until metadata probing. A local staging failure keeps all groups. */
         groups: FileEntry[][] | null;
+        itemSpoilers?: boolean[];
       };
   type FailedOutgoing = FailedOutgoingRecord<OutgoingPayload>;
   // Keep editor ownership local to this mount. The durable retry record may
@@ -7635,7 +7881,24 @@
     return raw;
   }
 
-  async function sendFiles(files: File[], caption: string, asPhoto: boolean, bypassConfirm = false) {
+  async function handleSendFiles(
+    files: File[],
+    caption: string,
+    asPhoto: boolean,
+    spoiler = false,
+    itemSpoilers?: boolean[],
+  ) {
+    const resolvedSpoilers = files.map((_, idx) => itemSpoilers?.[idx] ?? Boolean(spoiler));
+    await sendFiles(files, caption, asPhoto, false, resolvedSpoilers);
+  }
+
+  async function sendFiles(
+    files: File[],
+    caption: string,
+    asPhoto: boolean,
+    bypassConfirm = false,
+    itemSpoilers?: boolean[],
+  ) {
     if (!bypassConfirm && files.length > 0) {
       const isSticker = files.some((f) => f.type === "image/webp" || /\.webp$|\.tgs$/i.test(f.name));
       const isGif = files.some((f) => f.type === "image/gif" || /\.gif$/i.test(f.name));
@@ -7661,7 +7924,7 @@
     try {
       if (typeof expandedCaption !== "string") expandedCaption = await expandedCaption;
       if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
-      await sendFilePayload({ kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null }, undefined, scope);
+      await sendFilePayload({ kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null, itemSpoilers }, undefined, scope);
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     }
@@ -7780,6 +8043,7 @@
               token: `${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`,
               asPhoto: photo,
               video: photo ? "" : await videoInfo(file),
+              spoiler: payload.itemSpoilers?.[index] ?? false,
             };
           }),
         );
@@ -8538,7 +8802,7 @@
     }
     const mentions = targets.map((m) => {
       if (m.username) return `@${m.username}`;
-      const name = `${m.firstName} ${m.lastName}`.trim() || "Участник";
+      const name = sanitizeDisplayLabel(`${m.firstName} ${m.lastName}`).trim() || "Участник";
       return `[${escapeLinkLabel(name)}](tg://user?id=${m.id})`;
     });
     const batches: string[][] = [];
@@ -8820,8 +9084,8 @@
   const { syncComposerSelection, formatComposerSelection, handleComposerBlur, applyEdit, insertAtRange, wrapSelection, quoteSelection, composerSelection, openLinkModal, submitLinkModal, composerMenu } = composerEditing;
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.key === "Process" || composerEditing.composerComposing) return;
     if (inlineBotOverlay?.handleKey(event)) return;
-    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     const mod = (event.ctrlKey || event.metaKey) && !event.altKey;
     const submit = event.key === "Enter" && !event.shiftKey && !event.altKey && (!prefs.sendWithCtrlEnter || mod);
     if (masked || event.repeat) {
@@ -9366,7 +9630,7 @@
 <svelte:window
   onpagehide={flushDraft}
   onkeydowncapture={(event) => {
-    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.key === "Process" || (composerEditing.composerComposing && event.target === input)) return;
     if (masked) return;
     const find = (event.ctrlKey || event.metaKey) && event.code === "KeyF" && !event.shiftKey;
     if (!find && (event.key !== "Escape" || event.repeat || document.fullscreenElement)) return;
@@ -9660,7 +9924,7 @@
               По всему форуму
             </button>
           {/if}
-          {#if (searchResults.length > 0 || searchNextBeforeId !== null) && !searchResultsHidden}
+          {#if (searchResults.length > 0 || searchNextBeforeId !== null || searchHasMore || searchLoadError) && !searchResultsHidden}
             <div class="cs-results glass-panel" use:liquidGlass={{ radius: 18, tier: "panel" }}>
               {#each searchResults as hit, idx (`${hit.message.peerId}:${hit.message.id}`)}
                 <button
@@ -9678,7 +9942,19 @@
                   <span class="cs-date">{formatDay(hit.message.date)}</span>
                 </button>
               {/each}
-              {#if searchNextBeforeId !== null}
+              {#if searchLoadError}
+                <div class="cs-load-error" role="alert">
+                  <span>{searchLoadError}</span>
+                  <button
+                    type="button"
+                    class="cs-load-retry"
+                    disabled={searchLoadingMore}
+                    onclick={() => void loadMoreSearchResults()}
+                  >
+                    {searchLoadingMore ? "Загрузка…" : "Повторить"}
+                  </button>
+                </div>
+              {:else if searchNextBeforeId !== null || searchHasMore}
                 <button
                   type="button"
                   class="cs-hit cs-load-more"
@@ -9850,6 +10126,34 @@
           >
             <Icon name="chevron-up" size={18} />
           </button>
+          {#if dialog.kind === "saved"}
+            <button
+              type="button"
+              class="header-icon-btn header-secondary-action"
+              use:squish={{ dragPull: true, scale: 0.9 }}
+              onclick={() => {
+                void SavedSourcesPanelLazy.load();
+                savedSourcesOpen = true;
+              }}
+              aria-label="Источники Избранного"
+              title="Источники Избранного"
+            >
+              <Icon name="layers" size={18} />
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="header-icon-btn header-secondary-action"
+            use:squish={{ dragPull: true, scale: 0.9 }}
+            onclick={() => {
+              void ScheduledQueueModalLazy.load();
+              scheduledQueueOpen = true;
+            }}
+            aria-label="Очередь отложенных сообщений"
+            title="Отложенные сообщения"
+          >
+            <Icon name="calendar-clock" size={18} />
+          </button>
           <button class="header-icon-btn search-btn" bind:this={searchBtnEl} use:squish={{ dragPull: true, scale: 0.93 }} onclick={openSearch} aria-label={searchLabel}>
             <Icon name="search" size={20} strokeWidth={2} />
           </button>
@@ -9995,6 +10299,9 @@
           >
             <span class="amp-title">{trackTitle}</span>
             <span class="amp-time">{formatDuration(player.position)} / {formatDuration(total)}</span>
+            {#if activeMiniLyric}
+              <span class="amp-lyric">{activeMiniLyric}</span>
+            {/if}
           </button>
           <div class="amp-track">
             <div class="amp-progress"><span style:width="{pct}%"></span></div>
@@ -10160,7 +10467,15 @@
           class="row"
           class:selected={selected.has(item.key)}
           data-row-key={item.key}
+          style:transform={activeMessageSwipe?.messageId === message.id && activeMessageSwipe.offsetX !== 0
+            ? `translateX(${activeMessageSwipe.offsetX}px)`
+            : undefined}
           use:observeRow
+          onpointerdown={(event) => handleMessageSwipeDown(event, message)}
+          onpointermove={handleMessageSwipeMove}
+          onpointerup={(event) => handleMessageSwipeUp(event, message)}
+          onpointercancel={() => cancelActiveMessageSwipe("pointer-cancel")}
+          onlostpointercapture={() => cancelActiveMessageSwipe("lost-pointer-capture")}
           ondblclick={(event) => rowDblClick(event, item)}
         >
         {#if (selecting || selected.has(item.key)) && item.first.kind !== "service"}
@@ -10582,6 +10897,19 @@
                         : ""}{file.fileSize > 0 ? formatFileSize(file.fileSize) : ""}
                     {/if}
                   </span>
+                  {#if isPdfFile(file) && !file.exportProtected}
+                    <button
+                      type="button"
+                      class="link small pdf-open-btn"
+                      disabled={pdfLoadingId === file.id}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        void openLocalPdf(file);
+                      }}
+                    >
+                      {pdfLoadingId === file.id ? "Открытие…" : "Открыть PDF"}
+                    </button>
+                  {/if}
                   {#if saveState === "saving" || saveState === "saved"}
                     <span
                       class="file-save-progress glass-progress-track"
@@ -11256,7 +11584,7 @@
   <SendFiles
     files={picked}
     initialCaption={pickedCaption}
-    onsend={sendFiles}
+    onsend={handleSendFiles}
     onadd={() => fileInput?.click()}
     onpick={pick}
     onremove={(index) => {
@@ -11608,6 +11936,47 @@
     busy={pollBusy}
     onsubmit={submitPoll}
     onclose={() => (pollModalOpen = false)}
+  />
+{/if}
+
+{#if !masked && savedSourcesOpen && SavedSourcesPanelLazy.current}
+  {@const SavedSourcesPanel = SavedSourcesPanelLazy.current}
+  <SavedSourcesPanel
+    slot={accountSlot}
+    loadPage={(cursor, tag) => api.savedSourcesPage(cursor, tag, accountSlot)}
+    onselectsource={(item) => {
+      savedSourcesOpen = false;
+      void revealMessage(item.topMessageId);
+    }}
+    onclose={() => { savedSourcesOpen = false; }}
+  />
+{/if}
+
+{#if !masked && scheduledQueueOpen && ScheduledQueueModalLazy.current}
+  {@const ScheduledQueueModal = ScheduledQueueModalLazy.current}
+  <ScheduledQueueModal
+    slot={accountSlot}
+    {peerId}
+    loadQueue={() => api.listScheduledMessages(peerId, accountSlot)}
+    onsendnow={async (id) => {
+      await api.sendScheduledNow(peerId, [id], accountSlot);
+    }}
+    onreschedule={(id, scheduleDate) => api.rescheduleMessage(peerId, id, scheduleDate, accountSlot)}
+    ondelete={async (id) => {
+      await api.deleteScheduledMessages(peerId, [id], accountSlot);
+    }}
+    onclose={() => { scheduledQueueOpen = false; }}
+  />
+{/if}
+
+{#if !masked && pdfViewer && LocalPdfViewerModalLazy.current}
+  {@const PdfModal = LocalPdfViewerModalLazy.current}
+  {@const activePdf = pdfViewer}
+  <PdfModal
+    bytes={activePdf.bytes}
+    fileName={activePdf.fileName}
+    onsavecopy={activePdf.message.exportProtected ? undefined : () => void save(activePdf.message)}
+    onclose={() => { pdfViewer = null; }}
   />
 {/if}
 
@@ -12223,6 +12592,21 @@
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
+  }
+
+  .amp-lyric {
+    max-width: 100%;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    color: var(--accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pdf-open-btn {
+    align-self: flex-start;
+    margin-top: 2px;
+    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
   }
 
   .amp-track {
@@ -12994,19 +13378,19 @@
       transform 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
-  :global(.msg-bubble-col):global([data-arrival]) {
+  :global(.msg-bubble-col[data-arrival]) {
     transform-origin: bottom left;
     animation: msg-silk-in calc(230ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
-  :global(.msg-bubble-col).out:global([data-arrival]) {
+  :global(.msg-bubble-col.out[data-arrival]) {
     transform-origin: bottom right;
     --arrival-rise: 10px;
   }
 
   /* The bottom pin also emits scroll events. Don't freeze a bubble halfway
      through its only entrance when the scroll pause preference is on. */
-  .messages:global([data-scrolling="1"]) :global(.msg-bubble-col):global([data-arrival]) {
+  .messages:global([data-scrolling="1"]) :global(.msg-bubble-col[data-arrival]) {
     animation-play-state: running !important;
   }
 
@@ -13015,13 +13399,13 @@
     to { opacity: 1; transform: none; }
   }
 
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) :global(.msg-bubble-col):global([data-arrival]),
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) :global(.msg-bubble-col[data-arrival]),
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"]) .message.flash)::after {
     animation: none !important;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    :global(.msg-bubble-col):global([data-arrival]),
+    :global(.msg-bubble-col[data-arrival]),
     :global(.message.flash)::after {
       animation: none !important;
     }
@@ -15139,6 +15523,32 @@
   .cs-hit.cs-load-more:disabled {
     opacity: 0.55;
     cursor: default;
+  }
+
+  .cs-load-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--hairline);
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+
+  .cs-load-retry {
+    flex: none;
+    padding: 4px 10px;
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    background: transparent;
+    color: var(--accent);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .cs-load-retry:hover:not(:disabled) {
+    background: var(--bg-hover);
   }
 
   .cs-who {

@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import infoPanelSource from "./InfoPanel.svelte?raw";
+import profileNavSource from "../lib/ProfileNavigation.svelte?raw";
+import { componentCss } from "../lib/test-setup/styleCheck";
 import {
   accountMenuTransition,
   profileBackdropTransition,
@@ -35,9 +38,9 @@ describe("profile and contacts presence", () => {
     const transition = accountMenuTransition(node);
     const enter = transition({ direction: "in" });
     const exit = transition({ direction: "out" });
-    expect(enter.duration).toBe(260);
-    expect(exit.duration).toBe(160);
-    expect(enter.css?.(0, 1)).toBe("opacity: 0; scale: 0.98; translate: -10px 0;");
+    expect(enter.duration).toBe(200);
+    expect(exit.duration).toBe(150);
+    expect(enter.css?.(0, 1)).toBe("opacity: 0; scale: 0.985; translate: -6px 0;");
     for (const t of [0, .25, .6, 1]) expect(enter.css?.(t, 1 - t)).toBe(exit.css?.(t, 1 - t));
     root.dataset.reducedMotion = "true";
     expect(transition({ direction: "in" }).css?.(.5, .5)).toBe("opacity: 0.5;");
@@ -137,5 +140,19 @@ describe("profile and contacts presence", () => {
     } finally {
       action.destroy();
     }
+  });
+
+  it("keeps V1 narrow horizontal nav below 480px container width and gentle docked content entrance with reduced-motion fade", () => {
+    const infoCss = componentCss(infoPanelSource);
+    const navCss = componentCss(profileNavSource);
+
+    expect(infoCss).toContain("@container profile-panel (max-width: 479.98px)");
+    expect(navCss).toContain("@container profile-panel (max-width: 479.98px)");
+    expect(navCss).toContain("@container profile-panel (min-width: 480px)");
+    expect(navCss).not.toContain("@container profile-panel (min-width: 480px) and (min-width: 31em)");
+
+    expect(infoCss).toContain("animation: docked-panel-content-in calc(200ms * var(--anim-speed-scale, 1))");
+    expect(infoCss).toMatch(/@keyframes docked-panel-content-in\s*\{[\s\S]*translate3d\(14px,\s*0,\s*0\)/);
+    expect(infoCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*animation-name:\s*docked-panel-content-fade;/);
   });
 });

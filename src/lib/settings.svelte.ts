@@ -20,9 +20,11 @@ import { AUDIO_CROSSFADE_OPTIONS, type AudioCrossfadeMs } from "./audioCrossfade
 import { setUnicodeShieldEnabled } from "./textSanitize";
 import { normalizeWallpaperOpacity, normalizeWallpaperPattern, wallpaperBackground, WALLPAPER_DEFAULT_OPACITY, type WallpaperPattern } from "./wallpaperPattern";
 import { isWallpaperStorageAvailable, loadWallpaperCustom, normalizeWallpaperCustom, storeWallpaperCustom } from "./wallpaperUpload";
+import { decodeOverrides, hydrateOverrides, type Overrides } from "./commandsCatalog";
 
 const KEY = "project_alpha.settings";
 const LEGACY_KEY = "kyus.settings";
+export const COMMAND_OVERRIDES_PENDING_KEY = "project_alpha.commandOverrides.pending";
 let legacyWallpaperToMigrate = "";
 
 export type TextSize = "small" | "normal" | "large";
@@ -287,6 +289,8 @@ type Stored = {
   inlineMathEnabled: boolean;
   contextQuickActions: QuickContextActionId[];
   doubleRmbAction: DoubleRmbAction;
+  commandOverrides: Overrides;
+  commandOverridesMigrated: boolean;
   // Wave 3C (PluginGuard protection level & SHA-256 blocklist).
   pluginProtectionLevel: PluginProtectionLevel;
   pluginBlockedHashes: string[];
@@ -513,6 +517,8 @@ const DEFAULTS: Stored = {
   inlineMathEnabled: true,
   contextQuickActions: ["reply", "copy", "forward", "pin", "delete"],
   doubleRmbAction: "none",
+  commandOverrides: {},
+  commandOverridesMigrated: false,
   pluginProtectionLevel: "standard",
   pluginBlockedHashes: [],
   feedCategories: [],
@@ -961,7 +967,31 @@ export function listDensityPctToMetrics(pct: number): {
   };
 }
 
-function load(): Stored {
+function readPendingCommandOverrides(): { commandOverrides: Overrides; commandOverridesMigrated: true } | null {
+  try {
+    const raw = localStorage.getItem(COMMAND_OVERRIDES_PENDING_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    const decoded = decodeOverrides(obj.commandOverrides);
+    if (decoded === null) return null;
+    return { commandOverrides: decoded, commandOverridesMigrated: true };
+  } catch {
+    return null;
+  }
+}
+
+function applyPendingCommandOverrides(loaded: Stored): Stored {
+  const pending = readPendingCommandOverrides();
+  if (pending) {
+    loaded.commandOverrides = pending.commandOverrides;
+    loaded.commandOverridesMigrated = pending.commandOverridesMigrated;
+  }
+  return loaded;
+}
+
+export function loadSettings(): Stored {
   let rawStr: string | null = null;
   try {
     rawStr = readMigratedStorage(KEY, LEGACY_KEY);
@@ -973,7 +1003,7 @@ function load(): Stored {
     if (typeof raw.chatWallpaperCustom === "string" && raw.chatWallpaperCustom) {
       legacyWallpaperToMigrate = raw.chatWallpaperCustom;
     }
-    return parseFromRaw(raw);
+    return applyPendingCommandOverrides(parseFromRaw(raw));
   } catch {
     const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (!isTauri && rawStr && rawStr.trim().length > 0) {
@@ -983,7 +1013,7 @@ function load(): Stored {
         // Ignore storage quota/access errors while backing up corrupt settings.
       }
     }
-    return parseFromRaw({});
+    return applyPendingCommandOverrides(parseFromRaw({}));
   }
 }
 
@@ -999,6 +1029,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
     linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
     photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
     neuralTyping: { ...DEFAULT_NEURAL_TYPING },
+    commandOverrides: {},
     quickChatsBarPeersBySlot: {},
   };
   out.textSize = pickEnum(raw.textSize, SIZES, DEFAULTS.textSize);
@@ -1065,6 +1096,15 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
     out.audioCrossfadeMs = raw.audioCrossfadeMs as AudioCrossfadeMs;
   }
   out.doubleRmbAction = pickEnum(raw.doubleRmbAction, DOUBLE_RMB_ACTIONS, DEFAULTS.doubleRmbAction);
+  const catalogRaw = Object.prototype.hasOwnProperty.call(raw, "commandOverrides") ? raw.commandOverrides : undefined;
+  const hydratedCommands = hydrateOverrides(catalogRaw, out.doubleRmbAction, raw.commandOverridesMigrated === true);
+  if (hydratedCommands === null) {
+    out.commandOverrides = {};
+    out.commandOverridesMigrated = true;
+  } else {
+    out.commandOverrides = hydratedCommands.overrides;
+    out.commandOverridesMigrated = hydratedCommands.migrationComplete;
+  }
   if (typeof raw.keywordRadarWords === "string" && raw.keywordRadarWords.length <= 2048) {
     out.keywordRadarWords = raw.keywordRadarWords;
   }
@@ -1250,7 +1290,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   return out;
 }
 
-export const settings = $state<Stored>(load());
+export const settings = $state<Stored>(loadSettings());
 setUnicodeShieldEnabled(settings.zalgoFilter);
 
 let wallpaperStoredInIndexedDb = false;
@@ -1355,6 +1395,7 @@ export const visualTransition = $state({
 let lastAtmosphere: string | null = null;
 let lastTheme: string | null = null;
 let lastAppliedChatBg = "";
+let chatBgReadFrame = 0;
 let themeReadyScheduled = false;
 let atmClearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1591,8 +1632,18 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
   syncDesktopAppearance(document.documentElement, resolveDesktopIcon(iconPack), tray && [...tray.icon]);
   lastPaletteInputs = paletteInputs;
   // Several chat backgrounds reference the active accent or gradient via CSS variables.
+  // Defer the computed read by a frame to avoid forcing synchronous full-document
+  // style recalc right after updating dozens of root variables/attributes.
   if (typeof getComputedStyle === "function") {
-    lastAppliedChatBg = getComputedStyle(document.documentElement).getPropertyValue("--chat-bg").trim();
+    if (typeof requestAnimationFrame === "function") {
+      if (chatBgReadFrame) cancelAnimationFrame(chatBgReadFrame);
+      chatBgReadFrame = requestAnimationFrame(() => {
+        chatBgReadFrame = 0;
+        lastAppliedChatBg = getComputedStyle(document.documentElement).getPropertyValue("--chat-bg").trim();
+      });
+    } else {
+      lastAppliedChatBg = getComputedStyle(document.documentElement).getPropertyValue("--chat-bg").trim();
+    }
   }
 }
 
@@ -1742,7 +1793,9 @@ export function _flushSettingsSecretsForTest(): Promise<void> {
 
 export const settingsStorage = $state({ failed: false });
 
-function persistSettingsNow() {
+type PersistStatus = "written" | "deferred" | "failed";
+
+function persistSettingsNow(): PersistStatus {
   persistTimer.cancel();
   try {
     let settingsCopy: Record<string, unknown> = { ...settings };
@@ -1754,15 +1807,22 @@ function persistSettingsNow() {
       mirrorGroqKeyToVault(settings.groqApiKey);
       // Do not rewrite a legacy plaintext record until a durable copy exists.
       // No new plaintext copy is created. A successful migration flushes the pending preferences.
-      if (!secretsHydrated && JSON.parse(localStorage.getItem(KEY) ?? "{}")?.groqApiKey) return;
+      if (!secretsHydrated && JSON.parse(localStorage.getItem(KEY) ?? "{}")?.groqApiKey) return "deferred";
       const { groqApiKey: _redacted, ...safeCopy } = settingsCopy;
       localStorage.setItem(KEY, JSON.stringify(safeCopy));
     } else {
       localStorage.setItem(KEY, JSON.stringify(settingsCopy));
     }
+    try {
+      localStorage.removeItem(COMMAND_OVERRIDES_PENDING_KEY);
+    } catch {
+      // Ignore cleanup failures after the main settings record is safely written.
+    }
     settingsStorage.failed = false;
+    return "written";
   } catch {
     settingsStorage.failed = true;
+    return "failed";
   }
 }
 
@@ -1781,6 +1841,37 @@ if (typeof window !== "undefined") {
 
 export function saveSettingsOnly() {
   persistSettingsNow();
+}
+
+/** Validates, persists, and propagates write errors for command override changes. */
+export function saveCommandOverrides(next: Overrides): void {
+  const decoded = decodeOverrides(next);
+  if (decoded === null) {
+    throw new Error("Некорректные настройки сочетаний команд.");
+  }
+  const previousOverrides = settings.commandOverrides;
+  const previousMigrated = settings.commandOverridesMigrated;
+  settings.commandOverrides = decoded;
+  settings.commandOverridesMigrated = true;
+  const status = persistSettingsNow();
+  if (status === "deferred") {
+    try {
+      localStorage.setItem(
+        COMMAND_OVERRIDES_PENDING_KEY,
+        JSON.stringify({ commandOverrides: decoded, commandOverridesMigrated: true }),
+      );
+      return;
+    } catch {
+      settings.commandOverrides = previousOverrides;
+      settings.commandOverridesMigrated = previousMigrated;
+      throw new Error("Не удалось сохранить сочетания команд. Проверьте доступ к локальному хранилищу.");
+    }
+  }
+  if (status === "failed") {
+    settings.commandOverrides = previousOverrides;
+    settings.commandOverridesMigrated = previousMigrated;
+    throw new Error("Не удалось сохранить сочетания команд. Проверьте доступ к локальному хранилищу.");
+  }
 }
 
 /** Removes one account's pinned peers while preserving the rest of settings. */
@@ -1820,6 +1911,7 @@ export function getSettingsDefaultsSnapshot(): Record<string, unknown> {
     linkGuardAllowlist: [...DEFAULTS.linkGuardAllowlist],
     photoPickerCustomFolders: [...DEFAULTS.photoPickerCustomFolders],
     neuralTyping: { ...DEFAULT_NEURAL_TYPING },
+    commandOverrides: {},
     quickChatsBarPeersBySlot: {},
   };
 }
@@ -1913,6 +2005,7 @@ export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light"
     linkGuardAllowlist: [...settings.linkGuardAllowlist],
     photoPickerCustomFolders: [...settings.photoPickerCustomFolders],
     neuralTyping: { ...settings.neuralTyping },
+    commandOverrides: JSON.parse(JSON.stringify(settings.commandOverrides)) as Overrides,
     // A portable backup may only include bindings for the displayed account.
     quickChatsBarPeersBySlot: slot ? { [slot]: [...(settings.quickChatsBarPeersBySlot[slot] ?? [])] } : undefined,
     // Redact sensitive API token from portable backups.

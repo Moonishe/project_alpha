@@ -468,4 +468,30 @@ describe("ChannelFeedModal", () => {
     expect(screen.getByText("Нет публикаций по выбранным фильтрам.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Искать в более ранних" })).toBeNull();
   });
+
+  it("renders long channel chips with ellipsis labels, tooltips, and separate hide button without overlapping empty state", async () => {
+    const longTitle = "project_alpha Very Long Channel Updates Feed Name";
+    stubCommand("channel_feed", () => [
+      makePost({ id: 1, peerId: -10055, peerTitle: longTitle, isLocal: false }),
+    ]);
+
+    render(ChannelFeedModal, {
+      props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() },
+    });
+
+    await waitFor(() => expect(screen.getAllByText(longTitle).length).toBeGreaterThanOrEqual(1));
+    const chipBar = screen.getByRole("group", { name: "Фильтр по каналу" });
+    const chipLabel = chipBar.querySelector(".feed-chip-label")!;
+    expect(chipLabel.textContent).toBe(longTitle);
+    expect(chipLabel.getAttribute("title")).toBe(longTitle);
+    const hideBtn = chipBar.querySelector<HTMLButtonElement>(".feed-chip-x")!;
+    expect(hideBtn.getAttribute("aria-label")).toBe(`Скрыть ${longTitle} из ленты`);
+
+    await fireEvent.input(screen.getByPlaceholderText("Поиск по ленте…"), {
+      target: { value: "no-match-anywhere" },
+    });
+    const emptyEl = screen.getByText("Нет публикаций по выбранным фильтрам.");
+    expect(chipBar.contains(emptyEl)).toBe(false);
+    expect(emptyEl.closest(".feed-list")).toBeTruthy();
+  });
 });

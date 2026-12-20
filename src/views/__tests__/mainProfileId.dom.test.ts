@@ -64,8 +64,9 @@ describe("Main drawer profile ID pill", () => {
 
       const pill = document.querySelector<HTMLButtonElement>(".drawer-id-pill");
       expect(pill).not.toBeNull();
-      expect(pill?.textContent?.trim()).toBe("1930060042");
-      expect(pill?.getAttribute("aria-label")).toBe("Скопировать ID 1930060042");
+      expect(pill?.textContent?.trim()).toBe("Копировать ID");
+      expect(pill?.textContent).not.toContain("1930060042");
+      expect(pill?.getAttribute("aria-label")).toBe("Копировать ID");
 
       const seqBefore = toastState.seq;
       await fireEvent.click(pill!);
@@ -82,7 +83,8 @@ describe("Main drawer profile ID pill", () => {
       expect(toastState.seq).toBe(seqBefore);
 
       const nextPill = document.querySelector<HTMLButtonElement>(".drawer-id-pill");
-      expect(nextPill?.textContent?.trim()).toBe("777000");
+      expect(nextPill?.textContent?.trim()).toBe("Копировать ID");
+      expect(nextPill?.textContent).not.toContain("777000");
 
       // Clipboard rejection surfaces error toast for the current account.
       writeText.mockRejectedValueOnce(new Error("denied"));

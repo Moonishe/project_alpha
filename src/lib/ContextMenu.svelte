@@ -739,7 +739,7 @@
 
   /* Keep one pivot for the stack. Parent opacity would break backdrop sampling. */
   .menu.glass-wrap.placed {
-    animation: menu-pop var(--dur-ui, 155ms) var(--ease-out-expo) backwards;
+    animation: menu-pop calc(95ms * var(--anim-speed-scale, 1)) var(--ease-out-expo) backwards;
   }
 
   .strip.glass-surface {
@@ -1112,7 +1112,7 @@
 
   @keyframes menu-pop {
     from {
-      transform: scale(0.968);
+      transform: scale(0.98);
     }
     to {
       transform: none;

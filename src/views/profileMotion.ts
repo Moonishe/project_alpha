@@ -38,7 +38,7 @@ export function profileSheetTransition(node: HTMLElement, options: PresenceOptio
 
 /** Account navigation stays on the left, centered vertically around its origin. */
 export function accountMenuTransition(node: HTMLElement) {
-  return presence(node, true, { enter: 260, exit: 160, scale: .98, offset: -10, axis: "x" });
+  return presence(node, true, { enter: 200, exit: 150, scale: .985, offset: -6, axis: "x" });
 }
 
 export function profileBackdropTransition(node: HTMLElement, options: PresenceOptions = {}) {

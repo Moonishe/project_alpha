@@ -2140,4 +2140,30 @@
     border-color: var(--warning-border);
     background: var(--warning-bg);
   }
+
+  @media (forced-colors: active) {
+    .pm-modal,
+    .pm-card,
+    .pm-banner,
+    .pm-guard-seg,
+    .pm-update-diff,
+    .pm-log-row {
+      border: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+    }
+    .pm-guard-btn.active,
+    .pm-tab.active {
+      border: 1px solid Highlight;
+      background: Highlight;
+      color: HighlightText;
+    }
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
 </style>

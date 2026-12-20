@@ -50,4 +50,28 @@ describe("GlassColorPicker", () => {
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(document.body.querySelector('[data-testid="glass-color-popover"]')).toBeNull();
   });
+
+  it("portals into .app-overlays-root when present so lock inert covers it", async () => {
+    const host = document.createElement("div");
+    host.className = "app-overlays-root";
+    document.body.appendChild(host);
+    try {
+      const { getByTestId } = render(GlassColorPicker, {
+        props: {
+          value: "#3B82F6",
+          label: "Цвет акцента",
+          oninput: vi.fn(),
+          oncommit: vi.fn(),
+        },
+      });
+      await fireEvent.click(getByTestId("glass-color-trigger"));
+      const popover = host.querySelector('[data-testid="glass-color-popover"]');
+      expect(popover).not.toBeNull();
+      expect(popover?.parentElement).toBe(host);
+      await fireEvent.keyDown(window, { key: "Escape" });
+      expect(host.querySelector('[data-testid="glass-color-popover"]')).toBeNull();
+    } finally {
+      host.remove();
+    }
+  });
 });

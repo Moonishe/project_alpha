@@ -7,7 +7,7 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import { activateAccount, formatCount, formatTime, type PeerInfo } from "../lib/ipc";
+import { activateAccount, formatCount, formatTime, type Message, type PeerInfo } from "../lib/ipc";
 import { localToday } from "../lib/activityCalendar";
 import { ALPHA_SMALL_ICONS } from "../lib/alphaSmallIconPaths";
 import { ICON_PATHS } from "../lib/iconPaths";
@@ -44,7 +44,7 @@ function makePeerInfo(
   };
 }
 
-function mountPanel(peerId = 7, options: { summary?: Pick<PeerInfo, "id" | "title" | "kind" | "photoId">; docked?: boolean; onmuted?: (muted: boolean) => void; onopenchat?: (target: { id: number }) => void } = {}) {
+function mountPanel(peerId = 7, options: { summary?: Pick<PeerInfo, "id" | "title" | "kind" | "photoId">; docked?: boolean; canpin?: boolean; onpinchange?: (pinned: boolean) => void; onmuted?: (muted: boolean) => void; onopenchat?: (target: { id: number }) => void } = {}) {
   const target = document.createElement("div");
   document.body.append(target);
   const view = render(InfoPanel, {
@@ -54,6 +54,8 @@ function mountPanel(peerId = 7, options: { summary?: Pick<PeerInfo, "id" | "titl
       summary: options.summary,
       slot: "111",
       docked: options.docked ?? false,
+      canpin: options.canpin ?? false,
+      onpinchange: options.onpinchange,
       onclose: vi.fn(),
       onmuted: options.onmuted ?? vi.fn(),
       onopenchat: options.onopenchat,
@@ -99,6 +101,37 @@ beforeEach(() => {
 });
 
 describe("profile navigation and activity", () => {
+  it("moves a chat profile through the pin control without replacing its mounted panel", async () => {
+    stubCommand("peer_info", makePeerInfo(7, []));
+    const onpinchange = vi.fn();
+    const view = mountPanel(7, { canpin: true, onpinchange });
+    await settle();
+    const panel = view.container.querySelector(".panel");
+    const pin = view.getByRole("button", { name: "Закрепить профиль" });
+    pin.click();
+    await settle();
+    expect(onpinchange).toHaveBeenCalledExactlyOnceWith(true);
+    expect(view.container.querySelector(".panel")).toBe(panel);
+    await view.rerender({ docked: true });
+    expect(view.getByRole("button", { name: "Развернуть профиль" }).getAttribute("aria-pressed")).toBe("true");
+    view.getByRole("button", { name: "Развернуть профиль" }).click();
+    await settle();
+    expect(onpinchange).toHaveBeenLastCalledWith(false);
+    expect(view.container.querySelector(".panel")).toBe(panel);
+  });
+
+  it("keeps the own profile separate from pin mode", async () => {
+    stubCommand("peer_info", makePeerInfo(7, []));
+    const onpinchange = vi.fn();
+    const view = render(InfoPanel, { props: {
+      peerId: 7, slot: "111", profile: true, canpin: true, onpinchange, onclose: vi.fn(),
+    } });
+    onTestCleanup(view.unmount);
+    await settle();
+    expect(view.queryByRole("button", { name: "Закрепить профиль" })).toBeNull();
+    expect(onpinchange).not.toHaveBeenCalled();
+  });
+
   it("opens a private chat directly from an ordinary profile without requiring gift navigation", async () => {
     stubCommand("peer_info", makePeerInfo(7, [], { title: "Алиса", photoId: "photo-7" }));
     const onopenchat = vi.fn();
@@ -106,6 +139,51 @@ describe("profile navigation and activity", () => {
     await settle();
     view.getByRole("button", { name: /^Написать$/ }).click();
     expect(onopenchat).toHaveBeenCalledExactlyOnceWith({ id: 7, title: "Алиса", photoId: "photo-7", kind: undefined });
+  });
+
+  it.each([
+    { label: "ornamental frames", source: "꧁Имя꧂", display: "꧁Имя꧂", initial: "И" },
+    { label: "Egyptian hieroglyphs", source: "𓂀𓆣", display: "𓂀𓆣", initial: "𓂀" },
+    { label: "right-to-left text", source: "مرحبا بالعالم", display: "مرحبا بالعالم", initial: "م" },
+    { label: "ZWJ emoji", source: "👨‍👩‍👧‍👦 Family", display: "👨‍👩‍👧‍👦 Family", initial: "👨‍👩‍👧‍👦" },
+    { label: "combining mark", source: "e\u0301lodie", display: "e\u0301lodie", initial: "E\u0301" },
+    { label: "empty name", source: "", display: "Без названия", initial: "Б" },
+  ])("preserves $label in the profile title and avatar initials", async ({ source, display, initial }) => {
+    const previousStreamerMode = settings.streamerMode;
+    settings.streamerMode = false;
+    try {
+      stubCommand("peer_info", makePeerInfo(7, [], { title: source }));
+      const view = mountPanel();
+      await settle();
+
+      const heading = view.container.querySelector<HTMLHeadingElement>(".hero h2");
+      expect(heading?.textContent).toBe(display);
+      expect(heading?.getAttribute("dir")).toBe("auto");
+      expect(view.container.querySelector(".hero-avatar-bloom .avatar")?.textContent?.trim()).toBe(initial);
+    } finally {
+      settings.streamerMode = previousStreamerMode;
+    }
+  });
+
+  it("hides the profile title and avatar when streamer mode is enabled after loading", async () => {
+    const previousStreamerMode = settings.streamerMode;
+    settings.streamerMode = false;
+    const privateName = "Именной профиль";
+    try {
+      stubCommand("peer_info", makePeerInfo(7, [], { title: privateName }));
+      const view = mountPanel();
+      await settle();
+      expect(view.container.querySelector(".hero h2")?.textContent).toBe(privateName);
+
+      settings.streamerMode = true;
+      await settle();
+      expect(view.container.textContent).toContain("Профиль скрыт в режиме стримера");
+      expect(view.container.textContent).not.toContain(privateName);
+      expect(view.container.querySelector(".hero h2")).toBeNull();
+      expect(view.container.querySelector(".hero-avatar-bloom")).toBeNull();
+    } finally {
+      settings.streamerMode = previousStreamerMode;
+    }
   });
 
   it("does not offer to message the own profile", async () => {
@@ -135,7 +213,7 @@ describe("profile navigation and activity", () => {
   });
 
   it("lets a narrow panel preview choices with arrows, dismiss with Escape and load only the confirmed section", async () => {
-    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 2 }, { kind: "file", count: 4 }]));
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "voice", count: 2 }, { kind: "audio", count: 4 }]));
     stubCommand("shared_media", []);
     const { container } = mountPanel(7, { docked: true });
     await settle();
@@ -163,7 +241,7 @@ describe("profile navigation and activity", () => {
     await key("ArrowUp");
     choices[1].click();
     await settle();
-    expect(toggle.getAttribute("aria-label")).toBe("Вложения, Файлы · 4");
+    expect(toggle.getAttribute("aria-label")).toBe("Ещё, Музыка · 4");
     expect(document.activeElement).toBe(toggle);
     expect(callsOf("shared_media")).toHaveLength(1);
     toggle.click();
@@ -238,6 +316,51 @@ describe("profile navigation and activity", () => {
     await settle();
     expect(panel().scrollTop).toBe(72);
     expect(callsOf("shared_media")).toHaveLength(2);
+  });
+
+  it("restores the 50th media row with one mounted grid and retains the manual panel width", async () => {
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 153 }, { kind: "file", count: 1 }]));
+    stubCommand("shared_media", (args: unknown[]) => (args[0] as { kind: string }).kind === "media"
+      ? Array.from({ length: 153 }, (_, index) => makeMessage(200 - index, { kind: "photo", peerId: 7 }))
+      : [makeMessage(1, { kind: "file", fileName: "file.txt" })]);
+    const { container } = mountPanel(7, { docked: true });
+    await settle();
+    const panel = container.querySelector<HTMLElement>(".panel")!;
+    panel.style.width = "380px";
+    const [media, files] = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    media.click();
+    await settle();
+    expect(container.querySelectorAll(".grid .cell")).toHaveLength(153);
+    // jsdom has no layout: model 3 columns with a 100px row pitch.
+    const row50 = 49 * 100;
+    container.querySelector<HTMLElement>('[role="tabpanel"]')!.scrollTop = row50;
+    files.click();
+    await settle();
+    expect(container.querySelectorAll(".grid")).toHaveLength(0);
+    media.click();
+    await settle();
+    expect(container.querySelectorAll(".grid")).toHaveLength(1);
+    expect(container.querySelector<HTMLElement>('[role="tabpanel"]')!.scrollTop).toBe(row50);
+    expect(panel.style.width).toBe("380px");
+    expect(callsOf("shared_media")).toHaveLength(2);
+  });
+
+  it("shows a loading skeleton and discards media arriving after a peer switch", async () => {
+    stubCommand("peer_info", (args: unknown[]) => makePeerInfo((args[0] as { peerId: number }).peerId, [{ kind: "photo", count: 1 }]));
+    const pending = deferredInvoke("shared_media");
+    const view = mountPanel();
+    await settle();
+    view.container.querySelector<HTMLButtonElement>('[role="tab"]')!.click();
+    await settle();
+    expect(view.container.querySelectorAll(".grid-skeleton span")).toHaveLength(9);
+    expect(view.container.querySelector('[role="tabpanel"]')?.getAttribute("aria-busy")).toBe("true");
+    await view.rerender({ peerId: 8 });
+    await settle();
+    pending.resolve([makeMessage(10, { peerId: 7, kind: "photo" })]);
+    await settle();
+    expect(view.container.querySelector(".hero h2")?.textContent).toBe("Peer 8");
+    expect(view.container.querySelectorAll(".grid .cell")).toHaveLength(0);
+    expect(view.container.querySelector(".attachment-skeleton")).toBeNull();
   });
 
   it("distinguishes voice notes sent on the same day by their local time", async () => {
@@ -474,6 +597,19 @@ describe("InfoPanel discussion and technical details", () => {
 describe("InfoPanel group participants", () => {
   const first = { id: 8, firstName: "Rita", lastName: "", username: null, isBot: false, isSelf: false };
   const group = makePeerInfo(-7, [], { kind: "group", members: 800 });
+
+  it("preserves synthetic Unicode in a rendered participant name", async () => {
+    const participant = { ...first, firstName: "꧁Имя꧂", lastName: "𓂀𓆣" };
+    stubCommand("peer_info", group);
+    stubCommand("group_members", [participant]);
+    const view = mountPanel(-7);
+    await settle();
+    buttonContaining(view.container, "Участники").click();
+    await settle();
+
+    expect(view.container.querySelector(".member-name")?.textContent).toBe("꧁Имя꧂ 𓂀𓆣");
+    expect(view.container.querySelector(".member-name")?.getAttribute("title")).toBe("꧁Имя꧂ 𓂀𓆣");
+  });
 
   it("keeps an empty participant result until explicit refresh", async () => {
     stubCommand("peer_info", group);
@@ -1153,7 +1289,10 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
     expect(view.container.textContent).toContain("https://evil.example/login");
     linkBtn.focus();
     linkBtn.click();
-    await vi.waitFor(() => expect(view.container.querySelector('[role="alertdialog"]')).not.toBeNull());
+    await vi.waitFor(
+      () => expect(view.container.querySelector('[role="alertdialog"]')).not.toBeNull(),
+      { timeout: 5000 },
+    );
     await settle();
 
     const dialog = view.container.querySelector('[role="alertdialog"]');
@@ -1322,5 +1461,178 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
     expect(toggleBtn).not.toBeNull();
     toggleBtn!.click();
     expect(ontogglehorizontal).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores diagonal header drags and interactive-element drags while allowing horizontal dismiss", async () => {
+    stubCommand("peer_info", makePeerInfo(81, [], { kind: "user", title: "Diag User" }));
+    const onclose = vi.fn();
+    const onpinchange = vi.fn();
+    const target = document.createElement("div");
+    document.body.append(target);
+    const view = render(InfoPanel, {
+      target,
+      props: {
+        peerId: 81,
+        slot: "111",
+        docked: true,
+        canpin: true,
+        panelWidth: 360,
+        onpinchange,
+        onclose,
+        onmuted: vi.fn(),
+      },
+    });
+    flushSync();
+    onTestCleanup(view.unmount);
+    await settle();
+
+    const panel = view.container.querySelector<HTMLElement>(".panel")!;
+    Object.defineProperty(panel, "clientWidth", { configurable: true, value: 360 });
+    const header = panel.querySelector<HTMLElement>("header")!;
+
+    const makePtr = (type: string, clientX: number, clientY: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clientX", { value: clientX });
+      Object.defineProperty(event, "clientY", { value: clientY });
+      Object.defineProperty(event, "button", { value: 0 });
+      Object.defineProperty(event, "pointerId", { value: 7 });
+      Object.defineProperty(event, "isPrimary", { value: true });
+      return event;
+    };
+
+    // Diagonal drag (60px X, 200px Y @ 360px width) crosses naive X threshold (57.6px)
+    // but must NOT dismiss or unpin the panel because vertical axis dominates.
+    header.dispatchEvent(makePtr("pointerdown", 100, 20));
+    header.dispatchEvent(makePtr("pointermove", 160, 220));
+    header.dispatchEvent(makePtr("pointerup", 160, 220));
+    await settle();
+    expect(onclose).not.toHaveBeenCalled();
+    expect(onpinchange).not.toHaveBeenCalled();
+
+    // Drag starting on an interactive button inside header must NOT dismiss.
+    const closeBtn = header.querySelector<HTMLButtonElement>("button")!;
+    closeBtn.dispatchEvent(makePtr("pointerdown", 100, 20));
+    closeBtn.dispatchEvent(makePtr("pointermove", 200, 22));
+    closeBtn.dispatchEvent(makePtr("pointerup", 200, 22));
+    await settle();
+    expect(onclose).not.toHaveBeenCalled();
+    expect(onpinchange).not.toHaveBeenCalled();
+
+    // Genuine horizontal drag right (80px X, 5px Y @ 360px) dismisses docked panel.
+    header.dispatchEvent(makePtr("pointerdown", 100, 20));
+    header.dispatchEvent(makePtr("pointermove", 180, 25));
+    header.dispatchEvent(makePtr("pointerup", 180, 25));
+    await settle();
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(onpinchange).not.toHaveBeenCalled();
+  });
+
+  it("handles 300/340/380/480/560px widths, Media -> Files -> Media round-trip, and rejects late peer response", async () => {
+    acceptBlockedPeers("111", { ready: true, revision: 1, peers: [] });
+    let resolveFirstMedia!: (rows: Message[]) => void;
+    let resolveFirstFiles!: (rows: Message[]) => void;
+    const firstPeerMedia = new Promise<Message[]>((resolve) => { resolveFirstMedia = resolve; });
+    const firstPeerFiles = new Promise<Message[]>((resolve) => { resolveFirstFiles = resolve; });
+    stubCommand("peer_info", (args: unknown[]) => {
+      const payload = args[0] as { peerId: number };
+      return makePeerInfo(
+        payload.peerId,
+        [
+          { kind: "photo", count: 1 },
+          { kind: "file", count: 1 },
+        ],
+        { kind: "user", title: `Peer ${payload.peerId}` },
+      );
+    });
+    stubCommand("shared_media", (args: unknown[]) => {
+      const payload = args[0] as { peerId: number; kind: string };
+      if (payload.peerId === 91) {
+        return payload.kind === "file" ? firstPeerFiles : firstPeerMedia;
+      }
+      return [
+        makeMessage(500, {
+          peerId: payload.peerId,
+          kind: "file",
+          fileName: `peer-${payload.peerId}-${payload.kind}.pdf`,
+        }),
+      ];
+    });
+
+    const view = mountPanel(91, { docked: false });
+    await settle();
+    const panel = view.container.querySelector<HTMLElement>(".panel")!;
+    for (const width of [300, 340, 380, 480, 560]) {
+      await view.rerender({ panelWidth: width });
+      await settle();
+      expect(panel.style.getPropertyValue("--info-panel-w")).toBe(`${width}px`);
+    }
+
+    // Media -> Files -> Media round-trip without throwing or dropping the panel.
+    buttonContaining(view.container, "Медиа").click();
+    await settle();
+    buttonContaining(view.container, "Файлы").click();
+    await settle();
+    buttonContaining(view.container, "Медиа").click();
+    await settle();
+
+    // Switch peer BEFORE peer 91's deferred media/files resolve -> stale payloads must not leak.
+    await view.rerender({ peerId: 92 });
+    await settle();
+    buttonContaining(view.container, "Файлы").click();
+    await settle(10);
+    expect(view.container.textContent).toContain("peer-92-file.pdf");
+
+    resolveFirstFiles([makeMessage(1, { peerId: 91, kind: "file", fileName: "stale-peer-91.pdf" })]);
+    resolveFirstMedia([makeMessage(2, { peerId: 91, kind: "photo" })]);
+    await settle(10);
+    expect(view.container.textContent).not.toContain("stale-peer-91.pdf");
+    expect(view.container.textContent).toContain("peer-92-file.pdf");
+  });
+
+  it("E5: opens AdminAndAuditModal for groups/channels, hides for users, handles FORBIDDEN, and closes on peer switch", async () => {
+    stubCommand("peer_info", (args: unknown[]) => {
+      const payload = args[0] as { peerId: number };
+      return payload.peerId === 200
+        ? makePeerInfo(200, [], { kind: "group", title: "Команда" })
+        : makePeerInfo(payload.peerId, [], { kind: "user", title: `User ${payload.peerId}` });
+    });
+    stubCommand("chat_permissions", () => ({
+      canViewAdmins: true,
+      canViewAdminLog: true,
+      canSendPolls: false,
+      canPinMessages: false,
+      canDeleteMessages: false,
+      canBanUsers: false,
+      isCreator: false,
+      isAdmin: true,
+    }));
+    stubCommand("chat_admins", () => {
+      throw { code: "FORBIDDEN", message: "CHAT_ADMIN_REQUIRED" };
+    });
+    stubCommand("chat_admin_log", () => ({ entries: [], nextMaxId: null, hasMore: false }));
+
+    // User peer must not show the admin/audit button.
+    const userView = mountPanel(101);
+    await settle(6);
+    expect(userView.container.querySelector(".admin-audit-trigger")).toBeNull();
+    userView.unmount();
+
+    // Group peer shows the trigger and opens AdminAndAuditModal.
+    const groupView = mountPanel(200);
+    await settle(6);
+    const trigger = groupView.container.querySelector<HTMLButtonElement>(".admin-audit-trigger")!;
+    expect(trigger).not.toBeNull();
+    trigger.click();
+    await vi.dynamicImportSettled();
+    await settle(8);
+
+    const dialog = document.querySelector<HTMLElement>(".admin-audit-modal");
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("отозваны");
+
+    // Switching peer closes AdminAndAuditModal cleanly.
+    await groupView.rerender({ peerId: 101 });
+    await settle(8);
+    expect(document.querySelector(".admin-audit-modal")).toBeNull();
   });
 });

@@ -1,4 +1,6 @@
 import { fireEvent, render } from "@testing-library/svelte";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WhatsNewModal from "../WhatsNewModal.svelte";
 import {
@@ -150,5 +152,41 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
 
     await fireEvent.click(getByTestId("whats-new-open-appearance"));
     expect(onOpenAppearance).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders bundled 0.003 craft-and-speed release cleanly", async () => {
+    const onClose = vi.fn();
+    const onPresented = vi.fn();
+    const onOpenAppearance = vi.fn();
+
+    const { container, getByTestId, getByText } = render(WhatsNewModal, {
+      props: {
+        release: CHANGELOG["0.003"],
+        motion: true,
+        onClose,
+        onPresented,
+        onOpenAppearance,
+      },
+    });
+
+    expect(onPresented).toHaveBeenCalledWith(CHANGELOG["0.003"].semver);
+    expect(getByText(/Версия 0\.003 — «Агора»/)).toBeTruthy();
+    expect(getByText(/Олимпиада I · Боэдромион/)).toBeTruthy();
+    expect(getByTestId("whats-new-hero")).toBeTruthy();
+    expect(container.querySelectorAll(".craft-chip")).toHaveLength(6);
+    expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.003"].changes!.length})`);
+
+    await fireEvent.click(getByTestId("whats-new-open-appearance"));
+    expect(onOpenAppearance).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps craft chips aligned with the user text scale", () => {
+    const source = readFileSync(resolve(process.cwd(), "src/lib/WhatsNewModal.svelte"), "utf8");
+    const block = source.match(/(?:^|[\s}])\.craft-chip\s*\{([^}]*)\}/s)?.[1];
+    expect(block).toBeTruthy();
+    const normalized = block!.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ").trim();
+    expect(normalized).toMatch(
+      /(?:^|;\s*)font-size\s*:\s*calc\(\s*12px\s*\*\s*var\(\s*--text-scale\s*,\s*var\(\s*--scale\s*,\s*1\s*\)\s*\)\s*\)\s*(?:;|$)/,
+    );
   });
 });

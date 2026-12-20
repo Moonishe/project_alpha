@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { api, formatDuration, type ProfileTrack } from "./ipc";
   import { pageVisible } from "./viewport.svelte";
   import { sanitizeDisplayLabel } from "./textSanitize";
@@ -72,6 +72,16 @@
     expanded = !expanded;
     if (expanded && offset === 0) void loadPage();
   }
+
+  export function closePlaylist() {
+    if (!expanded || !valid()) return false;
+    expanded = false;
+    void tick().then(() => {
+      if (valid() && !expanded) panelSummary?.focus({ preventScroll: true });
+    });
+    return true;
+  }
+  let panelSummary = $state<HTMLButtonElement>();
 </script>
 
 <section aria-label="Музыка профиля" class="profile-music"
@@ -87,7 +97,7 @@
         <Icon name={player.status === "pending" ? "loading-ring" : player.active ? "pause" : "play"} size={16} tone="solid" filled />
       </span>
     </button>
-    <button type="button" class="summary" aria-expanded={expanded} aria-label={expanded ? "Свернуть плейлист" : "Открыть плейлист"}
+    <button bind:this={panelSummary} type="button" class="summary" aria-expanded={expanded} aria-label={expanded ? "Свернуть плейлист" : "Открыть плейлист"}
       title={title(track) + " · " + artist(track)} onclick={showTracks}>
       <span class="track-copy">
         <strong dir="auto">{title(track)}</strong>

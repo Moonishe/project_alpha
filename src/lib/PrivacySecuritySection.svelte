@@ -9,6 +9,17 @@
     type AppSettings,
     type SecurityStatus,
   } from "./ipc";
+  import {
+    ALL_ACCOUNT_PRIVACY_LOCK_FIELDS,
+    GHOST_TRIPLE_KEYS,
+    computeGhostModeState,
+    diffResetToDefault,
+    formatMaskedAccountLabel,
+    isAnyFieldBusy,
+    isFieldBusy,
+    isValidPrivacySlot,
+    type GhostBusyFieldMap,
+  } from "./ghostModeState";
 
   import { sanitizeDisplayLabel } from "./textSanitize";
 
@@ -16,6 +27,13 @@
     privacy,
     accounts = [],
     activeSlot = "",
+    selectedSlot: propSelectedSlot,
+    onselectslot,
+    busySlots: propBusySlots,
+    onbusySlotChange,
+    busyFieldsMap: propBusyFieldsMap,
+    onbusyFieldsChange,
+    streamerActive: propStreamerActive = false,
     securityStatus = null,
     section = "all",
     embedded = false,
@@ -26,6 +44,13 @@
     privacy: AppSettings | null;
     accounts?: AccountInfo[];
     activeSlot?: string;
+    selectedSlot?: string;
+    onselectslot?: (slot: string) => void;
+    busySlots?: Record<string, number>;
+    onbusySlotChange?: (slot: string, busy: boolean) => void;
+    busyFieldsMap?: GhostBusyFieldMap;
+    onbusyFieldsChange?: (slot: string, fields: readonly string[], busy: boolean) => void;
+    streamerActive?: boolean;
     securityStatus?: SecurityStatus | null;
     section?: "all" | "ghost" | "security";
     embedded?: boolean;
@@ -34,13 +59,88 @@
     onsecurityUpdated?: (status: SecurityStatus, meta?: { wipedSlots?: string[] }) => void;
   } = $props();
 
-  function formatAccountLabel(acc: AccountInfo): string {
-    const raw = acc.name || acc.username || acc.slot;
-    const clean = sanitizeDisplayLabel(raw) || (acc.username ? `@${acc.username}` : `Слот ${acc.slot}`);
-    return clean;
+  const isMasked = $derived(Boolean(propStreamerActive || privacy?.streamerMode));
+
+  const orderedMaskSlots = $derived.by(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (s: string) => {
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    };
+    for (const acc of accounts) add(acc.slot);
+    if (activeSlot) add(activeSlot);
+    if (privacy?.accountPrivacy) {
+      for (const s of Object.keys(privacy.accountPrivacy)) add(s);
+    }
+    return out;
+  });
+
+  function formatAccountLabel(slotOrAcc: string | AccountInfo): string {
+    const slot = typeof slotOrAcc === "string" ? slotOrAcc : slotOrAcc.slot;
+    return formatMaskedAccountLabel(
+      slot,
+      accounts,
+      isMasked,
+      (raw) => sanitizeDisplayLabel(raw),
+      orderedMaskSlots,
+    );
   }
 
-  let selectedSlot = $state("");
+  let localSelectedSlot = $state("");
+  const isControlledSlot = $derived(onselectslot !== undefined);
+  const selectedSlot = $derived(isControlledSlot ? (propSelectedSlot ?? "") : localSelectedSlot);
+  let localBusyBySlot = $state<Record<string, number>>({});
+  const localFieldBusy = $state<Record<string, Record<string, number>>>({});
+  function isAccountFieldBusy(field: string): boolean {
+    if (!isValidPrivacySlot(selectedSlot)) return false;
+    return (
+      (localFieldBusy[selectedSlot]?.[field] ?? 0) > 0 ||
+      isFieldBusy(propBusyFieldsMap ?? {}, selectedSlot, field)
+    );
+  }
+  const resetBusy = $derived(
+    Boolean(
+      isValidPrivacySlot(selectedSlot) &&
+        ((localBusyBySlot[selectedSlot] ?? 0) > 0 ||
+          (propBusySlots?.[selectedSlot] ?? 0) > 0 ||
+          (localFieldBusy[selectedSlot] &&
+            ALL_ACCOUNT_PRIVACY_LOCK_FIELDS.some((f) => (localFieldBusy[selectedSlot]?.[f] ?? 0) > 0)) ||
+          isAnyFieldBusy(propBusyFieldsMap ?? {}, selectedSlot, ALL_ACCOUNT_PRIVACY_LOCK_FIELDS)),
+    ),
+  );
+  const profileBusy = $derived(resetBusy);
+
+  function setLocalFieldsBusy(slot: string, fields: readonly string[], busy: boolean) {
+    const entry = { ...(localFieldBusy[slot] ?? {}) };
+    for (const f of fields) {
+      const next = (entry[f] ?? 0) + (busy ? 1 : -1);
+      if (next > 0) entry[f] = next;
+      else delete entry[f];
+    }
+    if (Object.keys(entry).length > 0) localFieldBusy[slot] = entry;
+    else delete localFieldBusy[slot];
+    onbusyFieldsChange?.(slot, fields, busy);
+  }
+
+  function setLocalSlotBusy(slot: string, busy: boolean) {
+    const next = { ...localBusyBySlot };
+    const count = (next[slot] ?? 0) + (busy ? 1 : -1);
+    if (count > 0) next[slot] = count;
+    else delete next[slot];
+    localBusyBySlot = next;
+    onbusySlotChange?.(slot, busy);
+  }
+
+  function chooseSlot(next: string) {
+    confirmResetSlot = null;
+    profileError = "";
+    if (onselectslot) onselectslot(next);
+    else localSelectedSlot = next;
+  }
+
   let profileDraft = $state<AccountPrivacyProfile>({
     ghostRead: false,
     ghostTyping: false,
@@ -51,8 +151,8 @@
     cacheRemovedChats: false,
     spoilerChatIds: [],
   });
-  let profileBusy = $state(false);
   let profileError = $state("");
+  let confirmResetSlot = $state<string | null>(null);
 
   let secStatus = $state<SecurityStatus | null>(null);
   let secLoading = $state(true);
@@ -87,23 +187,24 @@
   let hideSettingsDraft = $state(true);
 
   const availableSlots = $derived.by(() => {
-    const map = new Map<string, string>();
-    for (const acc of accounts) {
-      map.set(acc.slot, formatAccountLabel(acc));
-    }
-    if (activeSlot && !map.has(activeSlot)) {
-      map.set(activeSlot, `Текущий слот (${activeSlot})`);
-    }
-    if (privacy?.accountPrivacy) {
-      for (const slot of Object.keys(privacy.accountPrivacy)) {
-        if (!map.has(slot)) map.set(slot, `Слот ${slot}`);
-      }
-    }
-    return [...map.entries()].map(([slot, label]) => ({ slot, label }));
+    return orderedMaskSlots.map((slot) => ({
+      slot,
+      label: formatAccountLabel(slot),
+    }));
   });
 
   const isOverridden = $derived(
-    Boolean(selectedSlot && privacy?.accountPrivacy && selectedSlot in privacy.accountPrivacy),
+    Boolean(
+      isValidPrivacySlot(selectedSlot) &&
+        privacy?.accountPrivacy &&
+        Object.prototype.hasOwnProperty.call(privacy.accountPrivacy, selectedSlot),
+    ),
+  );
+  const selectedGhostState = $derived(computeGhostModeState(privacy, selectedSlot || null));
+  const resetPreview = $derived(
+    confirmResetSlot && confirmResetSlot === selectedSlot
+      ? diffResetToDefault(privacy, selectedSlot)
+      : null,
   );
 
   function globalDefaults(p: AppSettings | null): AccountPrivacyProfile {
@@ -122,11 +223,20 @@
   $effect(() => {
     const valid = availableSlots.some((s) => s.slot === selectedSlot);
     if (!selectedSlot || !valid) {
-      selectedSlot =
+      const next =
         (activeSlot && availableSlots.some((s) => s.slot === activeSlot) ? activeSlot : "") ||
         availableSlots[0]?.slot ||
         "";
+      if (next !== selectedSlot) {
+        if (onselectslot) onselectslot(next);
+        else localSelectedSlot = next;
+      }
     }
+  });
+
+  $effect(() => {
+    void selectedSlot;
+    confirmResetSlot = null;
   });
 
   $effect(() => {
@@ -134,7 +244,9 @@
       profileDraft = globalDefaults(privacy);
       return;
     }
-    const existing = privacy?.accountPrivacy?.[selectedSlot];
+    const existing = isValidPrivacySlot(selectedSlot)
+      ? privacy?.accountPrivacy?.[selectedSlot]
+      : null;
     profileDraft = existing ? { ...existing, spoilerChatIds: [...existing.spoilerChatIds] } : globalDefaults(privacy);
   });
 
@@ -191,47 +303,66 @@
     }
   });
 
-  let profileSeq = 0;
+  let profileSeqBySlot: Record<string, number> = {};
 
   async function updateField(key: Exclude<keyof AccountPrivacyProfile, "spoilerChatIds">, value: boolean) {
-    if (!selectedSlot || profileBusy) return;
+    if (!privacy || !isValidPrivacySlot(selectedSlot) || isAccountFieldBusy(key)) return;
     const reqSlot = selectedSlot;
-    const seq = ++profileSeq;
-    const nextProfile = { ...profileDraft, [key]: value };
-    profileDraft = nextProfile;
-    profileBusy = true;
+    const seq = (profileSeqBySlot[reqSlot] ?? 0) + 1;
+    profileSeqBySlot[reqSlot] = seq;
+    confirmResetSlot = null;
+    profileDraft = { ...profileDraft, [key]: value };
+    setLocalFieldsBusy(reqSlot, [key], true);
     profileError = "";
     try {
-      const updated = await api.setAccountPrivacy(reqSlot, nextProfile, key);
-      if (seq !== profileSeq) return;
+      // G3 row 3: patchAccountPrivacy creates an override for a slot without one
+      // from the latest locked effective profile without mutating global flags.
+      const updated = await api.patchAccountPrivacy(reqSlot, { [key]: value });
+      // G4: always deliver confirmed snapshot before checking visible editor slot.
       onprivacyUpdated?.(updated);
+      if (seq !== profileSeqBySlot[reqSlot]) return;
     } catch (err) {
-      if (selectedSlot === reqSlot && seq === profileSeq) {
+      if (selectedSlot === reqSlot && seq === profileSeqBySlot[reqSlot]) {
         // A newer snapshot can arrive while this write is pending.
         profileDraft = effectivePrivacy(privacy, reqSlot) ?? globalDefaults(privacy);
         profileError = describeError(err);
       }
     } finally {
-      if (seq === profileSeq) profileBusy = false;
+      setLocalFieldsBusy(reqSlot, [key], false);
     }
   }
 
+  function requestResetProfile() {
+    if (!privacy || !isValidPrivacySlot(selectedSlot) || !isOverridden || profileBusy) return;
+    confirmResetSlot = confirmResetSlot === selectedSlot ? null : selectedSlot;
+  }
+
   async function resetProfile() {
-    if (!selectedSlot || profileBusy) return;
+    if (!privacy || !isValidPrivacySlot(selectedSlot) || resetBusy) return;
     const reqSlot = selectedSlot;
-    const seq = ++profileSeq;
-    profileBusy = true;
+    const seq = (profileSeqBySlot[reqSlot] ?? 0) + 1;
+    profileSeqBySlot[reqSlot] = seq;
+    confirmResetSlot = null;
+    // Gap #2: lock ALL account privacy fields so presets & toggles cannot race clearAccountPrivacy.
+    setLocalSlotBusy(reqSlot, true);
+    setLocalFieldsBusy(reqSlot, ALL_ACCOUNT_PRIVACY_LOCK_FIELDS, true);
     profileError = "";
     try {
       const updated = await api.clearAccountPrivacy(reqSlot);
-      if (seq !== profileSeq) return;
+      // Gap #3 & G4: ALWAYS deliver confirmed snapshot even if modal closed/switched mid-flight.
       onprivacyUpdated?.(updated);
+      if (seq !== profileSeqBySlot[reqSlot]) return;
     } catch (err) {
-      if (selectedSlot === reqSlot && seq === profileSeq) {
+      const fresh = await api.getSettings().catch(() => null);
+      if (fresh) {
+        onprivacyUpdated?.(fresh);
+      }
+      if (selectedSlot === reqSlot && seq === profileSeqBySlot[reqSlot]) {
         profileError = describeError(err);
       }
     } finally {
-      if (seq === profileSeq) profileBusy = false;
+      setLocalFieldsBusy(reqSlot, ALL_ACCOUNT_PRIVACY_LOCK_FIELDS, false);
+      setLocalSlotBusy(reqSlot, false);
     }
   }
 
@@ -404,42 +535,96 @@
 </script>
 
 {#snippet ghostBody()}
-  {#if availableSlots.length > 0}
+  {#if !privacy}
+    <div class="sec-note essential" role="status">Проверяем…</div>
+  {:else if availableSlots.length > 0}
     <div class="sec-row">
       <div class="sec-copy">
         <span class="sec-title">Аккаунт</span>
         <span class="sec-note essential">
-          {isOverridden
-            ? `Индивидуальный профиль · Спойлер-чатов: ${spoilerCount}`
-            : spoilerCount > 0
-              ? `Общие настройки Ghost Мода · Спойлер-чатов: ${spoilerCount}`
-              : "Использует общие настройки Ghost Мода"}
+          {#if isOverridden}
+            Свой профиль ({selectedGhostState.statusLabel}{selectedGhostState.statusDetail ? ` · ${selectedGhostState.statusDetail}` : ""}){spoilerCount > 0 ? ` · Спойлер-чатов: ${spoilerCount}` : ""}
+          {:else}
+            Наследует «По умолчанию» ({selectedGhostState.statusLabel}{selectedGhostState.statusDetail ? ` · ${selectedGhostState.statusDetail}` : ""}){spoilerCount > 0 ? ` · Спойлер-чатов: ${spoilerCount}` : ""}
+          {/if}
         </span>
       </div>
       <div class="sec-inline">
-        <select class="os-select" bind:value={selectedSlot} disabled={profileBusy} aria-label="Выбор аккаунта для Ghost-профиля">
+        <select
+          class="os-select"
+          value={selectedSlot}
+          aria-label="Выбор аккаунта для Ghost-профиля"
+          onchange={(e) => chooseSlot(e.currentTarget.value)}
+        >
           {#each availableSlots as item (item.slot)}
             <option value={item.slot}>{item.label}</option>
           {/each}
         </select>
         {#if isOverridden}
-          <button type="button" class="ghost" disabled={profileBusy} onclick={resetProfile}>
-            Сбросить
+          <button
+            type="button"
+            class="ghost"
+            disabled={profileBusy}
+            aria-expanded={Boolean(resetPreview)}
+            onclick={requestResetProfile}
+          >
+            Вернуть «По умолчанию»
           </button>
         {/if}
       </div>
     </div>
 
-    <div class="ghost-subhead">Режим невидимки</div>
+    {#if !isOverridden}
+      <p class="sec-inherit-note" role="note">
+        Изменение любого переключателя ниже создаст индивидуальный профиль только для этого аккаунта. Общие настройки и другие аккаунты не изменятся.
+      </p>
+    {/if}
+
+    {#if resetPreview}
+      <div class="sec-reset-confirm" role="region" aria-label="Подтверждение возврата к настройкам по умолчанию">
+        <div class="sec-title">Вернуть «{formatAccountLabel(selectedSlot)}» к настройкам «По умолчанию»?</div>
+        {#if resetPreview.changes.length > 0}
+          <ul class="sec-reset-list">
+            {#each resetPreview.changes as change (change.key)}
+              <li>
+                <strong>{change.label}:</strong> {change.from ? "вкл" : "выкл"} → {change.to ? "вкл" : "выкл"}
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="sec-note essential">Индивидуальные значения совпадают с настройками по умолчанию — профиль будет удалён, аккаунт снова начнёт наследовать общие значения.</p>
+        {/if}
+        {#if resetPreview.spoilerCount > 0}
+          <p class="sec-note essential">Исключения по спойлер-чатам ({resetPreview.spoilerCount}) сохранятся.</p>
+        {/if}
+        <div class="sec-inline sec-reset-actions">
+          <button type="button" class="ghost" disabled={profileBusy} onclick={() => (confirmResetSlot = null)}>
+            Отмена
+          </button>
+          <button type="button" class="primary" disabled={profileBusy} onclick={resetProfile}>
+            Подтвердить возврат
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <div class="ghost-subhead">Ghost Mode (тройка этого аккаунта)</div>
     <div class="pref-grid-2">
       <label class="pref-row compact">
         <span class="pref-copy"><span class="pref-title">Не отправлять прочтения</span></span>
         <input
           type="checkbox"
           class="sr-only-input"
+          aria-label="Не отправлять прочтения"
           checked={profileDraft.ghostRead}
-          disabled={profileBusy}
-          onchange={(e) => updateField("ghostRead", e.currentTarget.checked)}
+          disabled={isAccountFieldBusy("ghostRead")}
+          aria-busy={isAccountFieldBusy("ghostRead") || undefined}
+          onchange={(e) => {
+            const el = e.currentTarget;
+            void updateField("ghostRead", el.checked).finally(() => {
+              el.checked = profileDraft.ghostRead;
+            });
+          }}
         />
         <span class="os-switch" class:on={profileDraft.ghostRead} aria-hidden="true"></span>
       </label>
@@ -449,7 +634,8 @@
           type="checkbox"
           class="sr-only-input"
           checked={profileDraft.ghostTyping}
-          disabled={profileBusy}
+          disabled={isAccountFieldBusy("ghostTyping")}
+          aria-busy={isAccountFieldBusy("ghostTyping") || undefined}
           onchange={(e) => updateField("ghostTyping", e.currentTarget.checked)}
         />
         <span class="os-switch" class:on={profileDraft.ghostTyping} aria-hidden="true"></span>
@@ -460,11 +646,16 @@
           type="checkbox"
           class="sr-only-input"
           checked={profileDraft.ghostOnline}
-          disabled={profileBusy}
+          disabled={isAccountFieldBusy("ghostOnline")}
+          aria-busy={isAccountFieldBusy("ghostOnline") || undefined}
           onchange={(e) => updateField("ghostOnline", e.currentTarget.checked)}
         />
         <span class="os-switch" class:on={profileDraft.ghostOnline} aria-hidden="true"></span>
       </label>
+    </div>
+
+    <div class="ghost-subhead">Сохранение и исключения (не меняют статус Ghost Mode)</div>
+    <div class="pref-grid-2">
       <label class="pref-row compact">
         <span class="pref-copy">
           <span class="pref-title">Читать после отправки</span>
@@ -474,22 +665,20 @@
           type="checkbox"
           class="sr-only-input"
           checked={profileDraft.markReadAfterSend}
-          disabled={profileBusy}
+          disabled={isAccountFieldBusy("markReadAfterSend")}
+          aria-busy={isAccountFieldBusy("markReadAfterSend") || undefined}
           onchange={(e) => updateField("markReadAfterSend", e.currentTarget.checked)}
         />
         <span class="os-switch" class:on={profileDraft.markReadAfterSend} aria-hidden="true"></span>
       </label>
-    </div>
-
-    <div class="ghost-subhead">Anti-Delete и сохранение</div>
-    <div class="pref-grid-2">
       <label class="pref-row compact">
         <span class="pref-copy"><span class="pref-title">Сохранять удалённые (Anti-Delete)</span></span>
         <input
           type="checkbox"
           class="sr-only-input"
           checked={profileDraft.saveDeleted}
-          disabled={profileBusy}
+          disabled={isAccountFieldBusy("saveDeleted")}
+          aria-busy={isAccountFieldBusy("saveDeleted") || undefined}
           onchange={(e) => updateField("saveDeleted", e.currentTarget.checked)}
         />
         <span class="os-switch" class:on={profileDraft.saveDeleted} aria-hidden="true"></span>
@@ -500,18 +689,20 @@
           type="checkbox"
           class="sr-only-input"
           checked={profileDraft.saveTtl}
-          disabled={profileBusy}
+          disabled={isAccountFieldBusy("saveTtl")}
+          aria-busy={isAccountFieldBusy("saveTtl") || undefined}
           onchange={(e) => updateField("saveTtl", e.currentTarget.checked)}
         />
         <span class="os-switch" class:on={profileDraft.saveTtl} aria-hidden="true"></span>
       </label>
-      <label class="pref-row compact pref-span-full">
+      <label class="pref-row compact">
         <span class="pref-copy"><span class="pref-title">Кэшировать удалённые чаты</span></span>
         <input
           type="checkbox"
           class="sr-only-input"
           checked={profileDraft.cacheRemovedChats}
-          disabled={profileBusy}
+          disabled={isAccountFieldBusy("cacheRemovedChats")}
+          aria-busy={isAccountFieldBusy("cacheRemovedChats") || undefined}
           onchange={(e) => updateField("cacheRemovedChats", e.currentTarget.checked)}
         />
         <span class="os-switch" class:on={profileDraft.cacheRemovedChats} aria-hidden="true"></span>
@@ -657,7 +848,7 @@
       {#if accounts.length > 0}
         <div class="pref-grid-2 sec-acct-grid">
           {#each accounts as acc (acc.slot)}
-            {@const label = formatAccountLabel(acc)}
+            {@const label = formatAccountLabel(acc.slot)}
             {@const hiddenOn = hiddenDraft.includes(acc.slot)}
             <label class="pref-row compact sec-check" title={label}>
               <span class="pref-copy"><span class="pref-title">{label}</span></span>
@@ -682,7 +873,7 @@
           <select class="os-select" bind:value={safeSlotDraft} disabled={secBusy} onchange={() => (secDraftDirty = true)}>
             <option value="">Первый доступный</option>
             {#each accounts.filter((a) => !hiddenDraft.includes(a.slot)) as acc (acc.slot)}
-              <option value={acc.slot}>{formatAccountLabel(acc)}</option>
+              <option value={acc.slot}>{formatAccountLabel(acc.slot)}</option>
             {/each}
           </select>
         </label>
@@ -823,6 +1014,36 @@
   .sec-acct-grid > .sec-check:last-child:nth-child(odd) {
     grid-column: 1 / -1;
     border-right: none;
+  }
+  .sec-inherit-note {
+    margin: 0;
+    padding: 0 var(--row-pad-x, 12px) 10px;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    color: var(--text-dim);
+    line-height: 1.4;
+  }
+  .sec-reset-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0 var(--row-pad-x, 12px) 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-control, 10px);
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--hairline));
+    background: color-mix(in srgb, var(--bg-input) 84%, transparent);
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
+  }
+  .sec-reset-list {
+    margin: 0;
+    padding-inline-start: 1.25em;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--text);
+  }
+  .sec-reset-actions {
+    justify-content: flex-end;
   }
   .sec-err,
   .sec-ok {

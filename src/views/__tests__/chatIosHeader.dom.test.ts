@@ -129,7 +129,7 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
       makeMessage(10, { text: "alpha needle" }),
       makeMessage(20, { text: "beta needle" }),
     ];
-    stubCommand("search_chat", hits);
+    stubCommand("search_chat", { messages: hits, nextCursor: null, hasMore: false });
     stubCommand("history_around", hits);
 
     mountHeaderChat({ cached: hits });
@@ -209,7 +209,7 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
       makeMessage(30, { kind: "text", text: "needle https://example.com" }),
       makeMessage(40, { kind: "voice", text: "needle voice" }),
     ];
-    stubCommand("search_chat", hits);
+    stubCommand("search_chat", { messages: hits, nextCursor: null, hasMore: false });
     const { target } = mountHeaderChat({ cached: hits });
     await settle();
     click("button.search-btn");
@@ -231,6 +231,7 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
     ]) {
       filter!.value = value;
       filter!.dispatchEvent(new Event("change", { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(400);
       await settle();
       expect(results()).toEqual([match]);
       expect(target.querySelector(".cs-count")?.textContent?.trim()).toBe("1/1");

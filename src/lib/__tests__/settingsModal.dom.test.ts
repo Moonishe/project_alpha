@@ -5,7 +5,7 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import { cleanup, fireEvent, render } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import SettingsModal from "../SettingsModal.svelte";
 import { api, type FilterBatchResponse } from "../ipc";
@@ -17,7 +17,9 @@ import { getPasscodeState, setPasscode } from "../passcode";
 import { contrastRatio } from "../test-setup/styleCheck";
 import { saveSettingsPreset } from "../settingsPresets";
 import { toastState } from "../notify.svelte";
+import { parseSettingsDeeplink, SETTINGS_TABS } from "../settingsDeeplink";
 import { makeMessage, makeSettings } from "../test-setup/fixtures";
+import { callsOf, deferredInvoke } from "../test-setup/tauri";
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 4; i += 1) {
@@ -385,7 +387,7 @@ describe("SettingsModal", () => {
     await settleSearch();
     const select = panel.querySelector('select[aria-label="Звук уведомлений"]')!;
     expect(select.closest<HTMLElement>(".stage-section")!.style.display).not.toBe("none");
-    expect(select.closest("[data-search-key]")?.classList.contains("open")).toBe(true);
+    expect(select.closest(".smooth-collapse")?.classList.contains("open")).toBe(true);
     expect(panel.scrollTop).toBe(0);
     const clear = document.querySelector<HTMLButtonElement>(".hub-search-clear")!;
     clear.focus();
@@ -503,7 +505,7 @@ describe("SettingsModal", () => {
     await settle();
     const ghost = () => document.querySelector<HTMLButtonElement>('[aria-label="Свернуть Ghost Мод"]')!;
     expect(ghost()).not.toBeNull();
-    await searchFor("Затирать свои сообщения");
+    await searchFor("Скрывать просмотр Stories");
     await fireEvent.click(ghost());
     expect(ghost()).toBeNull();
     await searchFor("");
@@ -572,7 +574,7 @@ describe("SettingsModal", () => {
     for (const [query, control, hint] of [
       ["DeepL Auth Key", "Движок перевода", "DeepL"],
       ["Свой DoH URL", "Провайдер DoH", "Свой URL"],
-      ["Авто-сохранение View-Once", "Сохранять исчезающие медиа", "исчезающих медиа"],
+      ["Авто-сохранение View-Once", "Сохранять фото и видео однократного просмотра", "однократного просмотра"],
     ]) {
       const stage = await searchFor(query);
       expect(stage.querySelector(".search-hint")?.textContent).toContain(hint);
@@ -912,7 +914,7 @@ describe("SettingsModal", () => {
         await fireEvent.input(view.draft, { target: { value: '{"textScalePct":125}' } });
         await fireEvent.click(view.getByText("Применить JSON"));
         expect(settings.textScalePct).toBe(125);
-        finish([makeMessage(310, { text: '#project_alpha_preset stale\n{"schemaVersion":1,"settings":{"textScalePct":160}}' })]);
+        finish({ messages: [makeMessage(310, { text: '#project_alpha_preset stale\n{"schemaVersion":1,"settings":{"textScalePct":160}}' })], nextCursor: null, hasMore: false });
         await settle();
         expect(settings.textScalePct).toBe(125);
       } finally {
@@ -1036,7 +1038,7 @@ describe("SettingsModal", () => {
     await settle();
     expect(privacyTab.getAttribute("aria-selected")).toBe("true");
     expect(memoryTab.getAttribute("aria-selected")).toBe("false");
-    expect(panel().textContent).toContain("Режим невидимки");
+    expect(panel().textContent).toContain("Ghost Mode");
     expect(panel().textContent).not.toContain("Загрузка и память");
 
     // Interface ("Интерфейс" / "Интерфейс и папки")
@@ -1300,6 +1302,11 @@ describe("SettingsModal", () => {
   it("supports Privacy quick presets, shredBeforeDelete toggle, and compact Auto-Archive hour chips", async () => {
     const toggled: [string, boolean][] = [];
     let currentPrivacy = makeSettings();
+    const patchGlobalSpy = vi.spyOn(api, "patchGlobalPrivacy").mockImplementation(async (patch) => {
+      currentPrivacy = { ...currentPrivacy, ...patch };
+      void view.rerender({ privacy: currentPrivacy });
+      return currentPrivacy;
+    });
     const view = mountSettingsModal("settings", {
       privacy: currentPrivacy,
       ontoggleSetting: (key: string, val: boolean) => {
@@ -1308,36 +1315,61 @@ describe("SettingsModal", () => {
         void view.rerender({ privacy: currentPrivacy });
       },
     });
-    await settle();
+    try {
+      await settle();
 
-    const stealthBtn = [...document.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
-      (b) => b.textContent?.trim() === "Скрытный",
-    )!;
-    await fireEvent.click(stealthBtn);
-    await settle();
-    // Must disclose retention effects before applying (R28-2).
-    expect(toggled).toEqual([]);
-    const confirmRegion = view.getByRole("region", { name: "Подтверждение профиля приватности" });
-    expect(confirmRegion.textContent).toContain("удалённых сообщений");
-    await fireEvent.click(view.getByRole("button", { name: "Применить «Скрытный»" }));
-    await settle();
-    expect(toggled).toContainEqual(["ghostRead", true]);
-    expect(toggled).toContainEqual(["saveDeleted", true]);
-    expect(toggled).toContainEqual(["cacheRemovedChats", true]);
+      const configureBtn = document.querySelector<HTMLButtonElement>("button.ghost-configure-btn");
+      if (configureBtn) {
+        await fireEvent.click(configureBtn);
+        await settle();
+      }
 
-    const shredSwitch = findSwitchByTitle("Затирать свои сообщения перед удалением");
-    await fireEvent.click(shredSwitch);
-    await settle();
-    expect(toggled).toContainEqual(["shredBeforeDelete", true]);
+      const stealthBtn = [...document.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+        (b) => b.textContent?.trim() === "Скрытный",
+      )!;
+      await fireEvent.click(stealthBtn);
+      await settle();
+      // Must disclose retention effects before applying (R28-2).
+      expect(patchGlobalSpy).not.toHaveBeenCalled();
+      const confirmRegion = view.getByRole("region", { name: "Подтверждение профиля приватности" });
+      expect(confirmRegion.textContent).toContain("Сохранять удалённые сообщения: выкл → вкл");
+      expect(confirmRegion.textContent).toContain("Кэшировать удалённые чаты: выкл → вкл");
+      await fireEvent.click(view.getByRole("button", { name: "Применить «Скрытный»" }));
+      await settle();
+      expect(patchGlobalSpy).toHaveBeenCalledTimes(1);
+      expect(patchGlobalSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ghostRead: true,
+          ghostTyping: true,
+          ghostOnline: true,
+          saveDeleted: true,
+          cacheRemovedChats: true,
+        }),
+      );
 
-    await fireEvent.click(findTab("Инструменты"));
-    await settle();
-    const chip30d = [...document.querySelectorAll<HTMLButtonElement>("button.mini-chip")].find(
-      (b) => b.textContent?.trim() === "30д",
-    )!;
-    await fireEvent.click(chip30d);
-    await settle();
-    expect(settings.autoArchiveInactiveHours).toBe(720);
+      const retentionExpand = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Развернуть Сохранение и удаление"]',
+      );
+      if (retentionExpand) {
+        await fireEvent.click(retentionExpand);
+        await settle();
+      }
+      const shredSwitch = findSwitchByTitle("Затирать свои сообщения перед удалением");
+      await fireEvent.click(shredSwitch);
+      await settle();
+      expect(toggled).toContainEqual(["shredBeforeDelete", true]);
+
+      await fireEvent.click(findTab("Инструменты"));
+      await settle();
+      const chip30d = [...document.querySelectorAll<HTMLButtonElement>("button.mini-chip")].find(
+        (b) => b.textContent?.trim() === "30д",
+      )!;
+      await fireEvent.click(chip30d);
+      await settle();
+      expect(settings.autoArchiveInactiveHours).toBe(720);
+    } finally {
+      patchGlobalSpy.mockRestore();
+    }
   });
 
   it("blurs account phone until first click, copies phone on second click, copies username, and switches icon pack", async () => {
@@ -1363,6 +1395,11 @@ describe("SettingsModal", () => {
       });
       await settle();
 
+      await fireEvent.click(findTab("Инструменты"));
+      await settle();
+      const advToggle = document.querySelector<HTMLButtonElement>('[data-search-key="tools-advanced"] .acc-trigger')!;
+      await fireEvent.click(advToggle);
+      await settle();
       const lookerSwitch = findSwitchByTitle("Наблюдатель за чатами (TheLooker)");
       expect(lookerSwitch.checked).toBe(true);
       await fireEvent.click(lookerSwitch);
@@ -1508,6 +1545,14 @@ describe("SettingsModal", () => {
       await fireEvent.input(searchInput, { target: { value: "" } });
       await settle();
 
+      const retentionBtn = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Развернуть Сохранение и удаление"]',
+      );
+      if (retentionBtn) {
+        await fireEvent.click(retentionBtn);
+        await settle();
+      }
+
       const cacheRow = [...document.querySelectorAll<HTMLLabelElement>('label.pref-row[data-has-hold-desc="true"]')].find(
         (el) => el.querySelector(".pref-title")?.textContent?.includes("Кэшировать удалённые чаты"),
       )!;
@@ -1540,32 +1585,56 @@ describe("SettingsModal", () => {
   });
 
   it("supports Ghost Мод master toggle, Щит и защита presets, and new atmosphere swatches", async () => {
-    const toggled: [string, boolean][] = [];
     let currentPrivacy = makeSettings();
+    const patchGlobalSpy = vi.spyOn(api, "patchGlobalPrivacy").mockImplementation(async (patch) => {
+      currentPrivacy = { ...currentPrivacy, ...patch };
+      void view.rerender({ privacy: currentPrivacy });
+      return currentPrivacy;
+    });
     const view = mountSettingsModal("settings", {
       privacy: currentPrivacy,
       ontoggleSetting: (key: string, val: boolean) => {
-        toggled.push([key, val]);
         currentPrivacy = { ...currentPrivacy, [key]: val };
         void view.rerender({ privacy: currentPrivacy });
       },
+      onprivacyUpdated: (next: ReturnType<typeof makeSettings>) => {
+        currentPrivacy = next;
+        void view.rerender({ privacy: currentPrivacy });
+      },
     });
-    await settle();
+    try {
+      await settle();
 
-    const ghostMasterSwitch = document.querySelector<HTMLInputElement>(
-      'label[aria-label="Включить Ghost Мод"] input[type="checkbox"]',
-    )!;
-    expect(ghostMasterSwitch.checked).toBe(true);
-    await fireEvent.click(ghostMasterSwitch);
-    await settle();
-    expect(settings.theLookerEnabled).toBe(false);
-    expect(ghostMasterSwitch.checked).toBe(false);
+      const ghostMasterSwitch = document.querySelector<HTMLInputElement>(
+        '.ghost-master-switch input[type="checkbox"]',
+      )!;
+      // W01: TheLooker alone must NOT turn Ghost Mode status ON or be cleared by Ghost toggle.
+      expect(settings.theLookerEnabled).toBe(true);
+      expect(ghostMasterSwitch.checked).toBe(false);
+      expect(view.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe("Выключен");
 
-    await fireEvent.click(ghostMasterSwitch);
-    await settle();
-    expect(toggled).toContainEqual(["ghostRead", true]);
-    expect(toggled).toContainEqual(["ghostTyping", true]);
-    expect(toggled).toContainEqual(["ghostOnline", true]);
+      await fireEvent.click(ghostMasterSwitch);
+      await settle();
+      expect(patchGlobalSpy).toHaveBeenCalledWith({
+        ghostRead: true,
+        ghostTyping: true,
+        ghostOnline: true,
+      });
+      expect(ghostMasterSwitch.checked).toBe(true);
+      expect(settings.theLookerEnabled).toBe(true);
+
+      await fireEvent.click(ghostMasterSwitch);
+      await settle();
+      expect(patchGlobalSpy).toHaveBeenCalledWith({
+        ghostRead: false,
+        ghostTyping: false,
+        ghostOnline: false,
+      });
+      expect(ghostMasterSwitch.checked).toBe(false);
+      expect(settings.theLookerEnabled).toBe(true);
+    } finally {
+      patchGlobalSpy.mockRestore();
+    }
 
     const shieldGroup = document.querySelector<HTMLElement>('[aria-label="Профили защиты"]')!;
     const strictBtn = [...shieldGroup.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
@@ -1587,8 +1656,8 @@ describe("SettingsModal", () => {
     expect(settings.adBlockEnabled).toBe(false);
     expect(settings.scamRegistryEnabled).toBe(false);
 
-    // Consolidated Privacy tab has 3 unified cards + collapsible Access & Protection + working Ghost/Access sub-tabs.
-    expect(document.querySelectorAll(".stage-panel .stage-section")).toHaveLength(3);
+    // Privacy tab has 4 unified cards: Ghost Mode, Retention (Save & Delete), Security (PIN), and Protection.
+    expect(document.querySelectorAll(".stage-panel .stage-section")).toHaveLength(4);
 
     const accessChevron = document.querySelector<HTMLButtonElement>(
       'button[aria-label="Развернуть Доступ и приватность"]',
@@ -2164,14 +2233,15 @@ describe("SettingsModal", () => {
     }
   });
 
-  it("reflects effective account overrides and ghostStories in Ghost master status without erasing other accounts (R28-1)", async () => {
-    settings.theLookerEnabled = false;
-    const setAccountSpy = vi.spyOn(api, "setAccountPrivacy").mockImplementation(async (slot, profile) => {
+  it("reflects effective account override triple without destroying retention, ghostStories, or other accounts (W01)", async () => {
+    settings.theLookerEnabled = true;
+    const patchAccSpy = vi.spyOn(api, "patchAccountPrivacy").mockImplementation(async (slot, patch) => {
+      const prev = currentPrivacy.accountPrivacy[slot]!;
       return {
         ...currentPrivacy,
         accountPrivacy: {
           ...currentPrivacy.accountPrivacy,
-          [slot]: profile,
+          [slot]: { ...prev, ...patch },
         },
       };
     });
@@ -2184,11 +2254,11 @@ describe("SettingsModal", () => {
           ghostRead: true,
           ghostTyping: false,
           ghostOnline: false,
-          markReadAfterSend: false,
+          markReadAfterSend: true,
           saveDeleted: true,
           saveTtl: false,
-          cacheRemovedChats: false,
-          spoilerChatIds: [],
+          cacheRemovedChats: true,
+          spoilerChatIds: [77],
         },
         "slot-b": {
           ghostRead: true,
@@ -2219,59 +2289,904 @@ describe("SettingsModal", () => {
       });
       await settle();
 
-      const masterInput = document.querySelector<HTMLInputElement>('label[aria-label="Включить Ghost Мод"] input[type="checkbox"]')!;
-      expect(masterInput.checked).toBe(true);
-      expect(view.container.querySelector(".ghost-status-pill")?.textContent?.trim()).toBe("Активен");
-      expect(view.container.textContent).toContain("Профиль аккаунта");
-      expect(view.container.textContent).toContain("Другие аккаунты: 1");
-
-      // Turning master OFF disables current account override + ghostStories, while preserving slot-b override and disclosing it.
-      await fireEvent.click(masterInput);
-      await settle();
-      expect(setAccountSpy).toHaveBeenCalledWith(
-        "slot-a",
-        expect.objectContaining({ ghostRead: false, saveDeleted: false }),
+      const masterInput = document.querySelector<HTMLInputElement>('.ghost-master-switch input[type="checkbox"]')!;
+      expect(masterInput.indeterminate).toBe(true);
+      expect(view.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe(
+        "Частично · 1 из 3 · скрыто прочтение",
       );
-      expect(toggled).toContainEqual(["ghostStories", false]);
-      expect(masterInput.checked).toBe(false);
-      expect(view.container.querySelector(".ghost-status-pill")?.textContent?.trim()).toBe("Выкл (есть др. аккаунты)");
+      expect(view.container.querySelector("#ghost-master-scope-note")?.textContent).toContain("Свой профиль");
+      expect(view.container.querySelector("#ghost-master-scope-note")?.textContent).toContain("истории скрыты для всех аккаунтов");
+      // Editor opens automatically on "account" tab when account has an override.
+      expect(document.querySelector("#ghost-scope-tab-account")?.getAttribute("aria-selected")).toBe("true");
+      // "Настроить ›" is hidden when section is already expanded.
+      expect(document.querySelector("button.ghost-configure-btn")).toBeNull();
+
+      // Explicit partial action disables ONLY the triple via atomic patch_account_privacy.
+      await fireEvent.click(view.getByRole("button", { name: "Выключить все три" }));
+      await settle();
+      expect(patchAccSpy).toHaveBeenCalledWith("slot-a", {
+        ghostRead: false,
+        ghostTyping: false,
+        ghostOnline: false,
+      });
+      expect(toggled).toEqual([]);
+      expect(currentPrivacy.accountPrivacy["slot-a"]).toMatchObject({
+        ghostRead: false,
+        ghostTyping: false,
+        ghostOnline: false,
+        markReadAfterSend: true,
+        saveDeleted: true,
+        cacheRemovedChats: true,
+        spoilerChatIds: [77],
+      });
+      expect(currentPrivacy.ghostStories).toBe(true);
+      expect(settings.theLookerEnabled).toBe(true);
       expect(currentPrivacy.accountPrivacy["slot-b"]?.ghostRead).toBe(true);
+      expect(view.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe("Выключен");
     } finally {
-      setAccountSpy.mockRestore();
+      patchAccSpy.mockRestore();
     }
   });
 
+  it("handles loading, invalid slot, partial enable-all, double-click lock, A->B stale drop, preset custom state, and mid-batch IPC failure (W01)", async () => {
+    // 1. Loading state disables toggle and shows "Проверяем…".
+    const loadingView = mountSettingsModal("settings", { privacy: null, accountSlot: "slot-a" });
+    await settle();
+    expect(loadingView.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe("Проверяем…");
+    expect(loadingView.container.querySelector<HTMLInputElement>('.ghost-master-switch input[type="checkbox"]')!.disabled).toBe(true);
+    cleanup();
+
+    // 2. Invalid slot fails closed without substituting global or another account.
+    const invalidView = mountSettingsModal("settings", {
+      privacy: makeSettings({ ghostRead: true, ghostTyping: true, ghostOnline: true }),
+      accountSlot: "../evil",
+    });
+    await settle();
+    expect(invalidView.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toContain("Неизвестный аккаунт");
+    expect(invalidView.container.querySelector<HTMLInputElement>('.ghost-master-switch input[type="checkbox"]')!.disabled).toBe(true);
+    cleanup();
+
+    // 3. Double-click & A->B switch delivers confirmed snapshot (G4) without leaking A's error/toast to B.
+    const pendingToggle = deferredInvoke<ReturnType<typeof makeSettings>>("patch_account_privacy");
+    const onprivacyUpdated = vi.fn();
+    let currentPrivacy = makeSettings({
+      ghostRead: false,
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: true,
+          ghostTyping: true,
+          ghostOnline: false,
+          markReadAfterSend: false,
+          saveDeleted: true,
+          saveTtl: false,
+          cacheRemovedChats: false,
+          spoilerChatIds: [],
+        },
+      },
+    });
+    const raceView = mountSettingsModal("settings", {
+      accountSlot: "slot-a",
+      privacy: currentPrivacy,
+      onprivacyUpdated,
+    });
+    await settle();
+    const disableAllBtn = raceView.getByRole("button", { name: "Выключить все три" });
+    await fireEvent.click(disableAllBtn);
+    await fireEvent.click(disableAllBtn);
+    expect(callsOf("patch_account_privacy")).toHaveLength(1);
+
+    await raceView.rerender({ accountSlot: "slot-b", privacy: currentPrivacy });
+    await settle();
+    expect(raceView.container.querySelector("#ghost-scope-tab-global")?.getAttribute("aria-selected")).toBe("true");
+    const confirmedA = {
+      ...currentPrivacy,
+      revision: 2,
+      accountPrivacy: {
+        "slot-a": { ...currentPrivacy.accountPrivacy["slot-a"]!, ghostRead: false, ghostTyping: false },
+      },
+    };
+    pendingToggle.resolve(confirmedA);
+    await settle();
+    // G4: confirmed snapshot IS delivered even after switching visible profile.
+    expect(onprivacyUpdated).toHaveBeenCalledWith(confirmedA);
+    cleanup();
+
+    // 4. Atomic global preset failure re-reads confirmed state and reports error (G1).
+    const getSettingsSpy = vi.spyOn(api, "getSettings").mockResolvedValue(makeSettings());
+    const patchFailSpy = vi.spyOn(api, "patchGlobalPrivacy").mockRejectedValue(new Error("Disk full"));
+    const presetPrivacy = makeSettings();
+    const presetView = mountSettingsModal("settings", {
+      privacy: presetPrivacy,
+    });
+    await settle();
+    await fireEvent.click(presetView.getByRole("button", { name: "Настроить ›" }));
+    await settle();
+    const stealthBtn = [...document.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+      (b) => b.textContent?.trim() === "Скрытный",
+    )!;
+    await fireEvent.click(stealthBtn);
+    await settle();
+    await fireEvent.click(presetView.getByRole("button", { name: "Применить «Скрытный»" }));
+    await settle();
+    expect(patchFailSpy).toHaveBeenCalledTimes(1);
+    expect(getSettingsSpy).toHaveBeenCalledTimes(1);
+    const alert = presetView.getByRole("alert");
+    expect(alert.textContent).toContain("Не удалось применить набор");
+    expect(alert.textContent).toContain("Disk full");
+    patchFailSpy.mockRestore();
+    getSettingsSpy.mockRestore();
+    cleanup();
+
+    // 5. Partial enable-all uses explicit atomic patchAccountPrivacy ({ ghostRead: true, ghostTyping: true, ghostOnline: true }).
+    const patchAccSpy = vi.spyOn(api, "patchAccountPrivacy").mockImplementation(async (slot, patch) => {
+      const prev = partialPrivacy.accountPrivacy[slot]!;
+      return {
+        ...partialPrivacy,
+        accountPrivacy: {
+          ...partialPrivacy.accountPrivacy,
+          [slot]: { ...prev, ...patch },
+        },
+      };
+    });
+    const partialPrivacy = makeSettings({
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: true,
+          ghostTyping: true,
+          ghostOnline: false,
+          markReadAfterSend: true,
+          saveDeleted: true,
+          saveTtl: false,
+          cacheRemovedChats: true,
+          spoilerChatIds: [9],
+        },
+      },
+    });
+    const partialView = mountSettingsModal("settings", {
+      accountSlot: "slot-a",
+      privacy: partialPrivacy,
+      onprivacyUpdated: (next: ReturnType<typeof makeSettings>) => {
+        void partialView.rerender({ accountSlot: "slot-a", privacy: next });
+      },
+    });
+    await settle();
+    expect(partialView.container.querySelector(".ghost-preset-custom")?.textContent?.trim()).toBe("Свой");
+    await fireEvent.click(partialView.getByRole("button", { name: "Включить все три" }));
+    await settle();
+    expect(patchAccSpy).toHaveBeenCalledTimes(1);
+    expect(patchAccSpy).toHaveBeenCalledWith("slot-a", {
+      ghostRead: true,
+      ghostTyping: true,
+      ghostOnline: true,
+    });
+    expect(partialView.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe(
+      "Включён · скрыты прочтение, набор и онлайн",
+    );
+    patchAccSpy.mockRestore();
+  });
+
   it("discloses retention and rewriting effects before applying Maximum privacy preset and supports Cancel (R28-2)", async () => {
-    const toggled: [string, boolean][] = [];
+    const patchGlobalSpy = vi.spyOn(api, "patchGlobalPrivacy").mockImplementation(async (patch) => ({
+      ...makeSettings(),
+      ...patch,
+    }));
     const view = mountSettingsModal("settings", {
       privacy: makeSettings(),
-      ontoggleSetting: (key: string, val: boolean) => toggled.push([key, val]),
+    });
+    try {
+      await settle();
+
+      const configureBtn = document.querySelector<HTMLButtonElement>("button.ghost-configure-btn");
+      if (configureBtn) {
+        await fireEvent.click(configureBtn);
+        await settle();
+      }
+
+      const maxBtn = [...document.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+        (b) => b.textContent?.trim() === "Максимум",
+      )!;
+      await fireEvent.click(maxBtn);
+      await settle();
+
+      expect(patchGlobalSpy).not.toHaveBeenCalled();
+      const panel = view.getByRole("region", { name: "Подтверждение профиля приватности" });
+      expect(panel.textContent).toContain("Сохранять исчезающие медиа (View-Once): выкл → вкл");
+      expect(panel.textContent).toContain("Затирать свои сообщения перед удалением: выкл → вкл");
+
+      // Cancelling leaves settings untouched.
+      await fireEvent.click(panel.querySelector<HTMLButtonElement>("button.ghost")!);
+      await settle();
+      expect(patchGlobalSpy).not.toHaveBeenCalled();
+      expect(view.queryByRole("region", { name: "Подтверждение профиля приватности" })).toBeNull();
+
+      // Confirming applies preset through atomic Rust patch_global_privacy.
+      await fireEvent.click(maxBtn);
+      await settle();
+      await fireEvent.click(view.getByRole("button", { name: "Применить «Максимум»" }));
+      await settle();
+      expect(patchGlobalSpy).toHaveBeenCalledTimes(1);
+      expect(patchGlobalSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          saveTtl: true,
+          shredBeforeDelete: true,
+        }),
+      );
+    } finally {
+      patchGlobalSpy.mockRestore();
+    }
+  });
+
+  it("exposes six named sections and a theme action tooltip", async () => {
+    const ontoggleTheme = vi.fn();
+    const view = mountSettingsModal("settings", { ontoggleTheme });
+    expect([...view.container.querySelectorAll('.rail-tab[role="tab"]')].map(tab => tab.getAttribute("aria-label"))).toEqual([
+      "Приватность", "Оформление", "Интерфейс и папки", "Инструменты", "Память и сеть", "Аккаунт и устройство",
+    ]);
+    const button = view.getByRole("button", { name: "Переключить на тёмную тему" });
+    expect(button.getAttribute("title")).toBe("Переключить на тёмную тему");
+    await fireEvent.click(button);
+    expect(ontoggleTheme).toHaveBeenCalledTimes(1);
+    await view.rerender({ theme: "dark" });
+    expect(button.getAttribute("title")).toBe("Переключить на светлую тему");
+  });
+
+  it.each(["project-alpha", "kyus"])("opens and copies settings sections from the %s scheme", async (scheme) => {
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      for (const tab of SETTINGS_TABS) {
+        const initialTab = parseSettingsDeeplink(`${scheme}://settings/${tab}`);
+        expect(initialTab).toBe(tab);
+        const view = mountSettingsModal("settings", { initialTab });
+        await settle();
+        expect(view.container.querySelector(`#settings-tab-${tab}`)?.getAttribute("aria-selected")).toBe("true");
+        await fireEvent.click(view.getByRole("button", { name: "Скопировать ссылку на раздел настроек" }));
+        expect(writeText).toHaveBeenLastCalledWith(`project-alpha://settings/${tab}`);
+        cleanup();
+      }
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  });
+
+  it("organizes Notifications, Retention, TheLooker, Описания, per-tab scrollTop, search synonyms, reset width, and About build metadata (W02)", async () => {
+    const onresetwidth = vi.fn();
+    const view = mountSettingsModal("settings", {
+      privacy: makeSettings(),
+      version: "0.0.3-unstable.1",
+      onresetwidth,
     });
     await settle();
 
-    const maxBtn = [...document.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
-      (b) => b.textContent?.trim() === "Максимум",
+    // 1. "Подписи" renamed to "Описания".
+    const notesBtn = document.querySelector<HTMLButtonElement>("button.hub-notes-btn")!;
+    expect(notesBtn.textContent).toContain("Описания");
+    expect(notesBtn.textContent).not.toContain("Подписи");
+
+    // 2. Ghost Mode no longer contains Notifications or TheLooker.
+    const ghostCard = document.querySelector<HTMLElement>(".ghost-hero-row")!.closest(".stage-section")!;
+    expect(ghostCard.textContent).not.toContain("Звук уведомлений");
+    expect(ghostCard.textContent).not.toContain("TheLooker");
+
+    // 3. Dedicated Retention section shows warning BEFORE toggles regardless of Descriptions setting.
+    const retentionCard = document.querySelector('[data-search-key="retention"]')!;
+    expect(retentionCard.textContent).toContain("Telegram API");
+    const retentionWarning = retentionCard.querySelector('[role="note"]')!;
+    const retentionToggle = retentionCard.querySelector('input[type="checkbox"]')!;
+    expect(retentionWarning.compareDocumentPosition(retentionToggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(retentionWarning.classList.contains("w02-always-warn")).toBe(true);
+
+    // 4. Per-tab scrollTop preserved and search-clear restores prior scroll.
+    const stage = document.querySelector<HTMLElement>(".hub-stage")!;
+    stage.scrollTop = 240;
+    await fireEvent.click(findTab("Интерфейс и папки"));
+    await settle();
+    // Notification sound is available in Interface tab without opening Ghost Mode.
+    const notifTrigger = document.querySelector<HTMLButtonElement>('[data-search-key="interface-notifications"] .acc-trigger')!;
+    await fireEvent.click(notifTrigger);
+    await settle();
+    expect(document.querySelector('select[aria-label="Звук уведомлений"]')).not.toBeNull();
+    expect(document.querySelector('select[aria-label="Звук уведомлений"]')?.closest("[inert], [hidden]")).toBeNull();
+    // Discoverable reset-width button calls W04/W05 callback.
+    await fireEvent.click(view.getByRole("button", { name: "Сбросить ширину списка чатов" }));
+    expect(onresetwidth).toHaveBeenCalledTimes(1);
+
+    // Search "галочки" jumps to ghostRead; clearing returns scrollTop to pre-search spot.
+    stage.scrollTop = 180;
+    const searchInput = document.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+    await searchFor("галочки");
+    await fireEvent.keyDown(searchInput, { key: "Enter" });
+    await settle();
+    expect(document.querySelector('[aria-label="Не отправлять прочтения"]')?.closest("[data-search-hit]")).not.toBeNull();
+    await searchFor("");
+    await settle();
+    expect(stage.scrollTop).toBe(180);
+
+    // Returning to Privacy restores its saved scrollTop.
+    await fireEvent.click(findTab("Приватность"));
+    await settle();
+    expect(stage.scrollTop).toBe(240);
+
+    // Synonyms: "невидимка", "призрак", "звук", "ширина", "сбросить".
+    for (const q of ["невидимка", "призрак", "звук", "ширина", "сбросить"]) {
+      await searchFor(q);
+      const visible = [...stage.querySelectorAll<HTMLElement>(".stage-panel > .stage-section")]
+        .filter((sec) => sec.style.display !== "none");
+      expect(visible.length, `expected search match for "${q}"`).toBeGreaterThan(0);
+    }
+    await searchFor("");
+
+    // About displays exact installed build & channel separately from spoofed device version.
+    await fireEvent.click(findTab("Аккаунт и устройство"));
+    await settle();
+    const buildMeta = view.getByTestId("about-installed-build");
+    expect(buildMeta.textContent).toContain("0.0.3-unstable.1");
+    expect(buildMeta.textContent).toContain("Канал:");
+  });
+
+  it("applies account preset to the dropdown-selected slot, shows recipient, and dismisses confirmation on slot switch (Bug #1)", async () => {
+    const accounts = [
+      { slot: "slot-a", userId: 1, name: "Alpha User", username: "alpha", phone: null, photoId: null, unread: 0, online: true },
+      { slot: "slot-b", userId: 2, name: "Beta User", username: "beta", phone: null, photoId: null, unread: 0, online: true },
+    ];
+    let currentPrivacy = makeSettings({
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: true, ghostTyping: true, ghostOnline: true,
+          markReadAfterSend: false, saveDeleted: true, saveTtl: false, cacheRemovedChats: true, spoilerChatIds: [],
+        },
+        "slot-b": {
+          ghostRead: false, ghostTyping: false, ghostOnline: false,
+          markReadAfterSend: true, saveDeleted: false, saveTtl: false, cacheRemovedChats: false, spoilerChatIds: [42],
+        },
+      },
+    });
+    const patchSpy = vi.spyOn(api, "patchAccountPrivacy").mockImplementation(async (slot, patch) => {
+      const prev = currentPrivacy.accountPrivacy[slot]!;
+      return {
+        ...currentPrivacy,
+        accountPrivacy: { ...currentPrivacy.accountPrivacy, [slot]: { ...prev, ...patch } },
+      };
+    });
+
+    try {
+      const view = mountSettingsModal("settings", {
+        accountSlot: "slot-a",
+        accounts,
+        privacy: currentPrivacy,
+        onprivacyUpdated: (next: ReturnType<typeof makeSettings>) => {
+          currentPrivacy = next;
+          void view.rerender({ accountSlot: "slot-a", accounts, privacy: currentPrivacy });
+        },
+      });
+      await settle();
+
+      // slot-a starts on "Скрытный".
+      const slotSelect = view.getByLabelText("Выбор аккаунта для Ghost-профиля") as HTMLSelectElement;
+      const accountPresetGroup = document.querySelector<HTMLElement>('[aria-label="Набор параметров приватности аккаунта"]')!;
+      const getChip = (name: string) =>
+        [...accountPresetGroup.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+          (b) => b.textContent?.trim() === name,
+        )!;
+      expect(getChip("Скрытный").getAttribute("aria-pressed")).toBe("true");
+
+      // Switch dropdown to slot-b -> preset recalculates to "Обычный".
+      await fireEvent.change(slotSelect, { target: { value: "slot-b" } });
+      await settle();
+      expect(getChip("Обычный").getAttribute("aria-pressed")).toBe("true");
+
+      // Request "Скрытный" -> confirmation must explicitly name Beta User (slot-b).
+      await fireEvent.click(getChip("Скрытный"));
+      await settle();
+      expect(view.getByTestId("preset-confirm-target").textContent).toContain("Beta User");
+
+      // Switching account while confirmation is open dismisses it without writing.
+      await fireEvent.change(slotSelect, { target: { value: "slot-a" } });
+      await settle();
+      expect(view.queryByTestId("preset-confirm-target")).toBeNull();
+      expect(patchSpy).not.toHaveBeenCalled();
+
+      // Switch back to slot-b, request and confirm "Скрытный" -> IPC targets slot-b ONLY.
+      await fireEvent.change(slotSelect, { target: { value: "slot-b" } });
+      await settle();
+      await fireEvent.click(getChip("Скрытный"));
+      await settle();
+      expect(view.getByTestId("preset-confirm-target").textContent).toContain("Beta User");
+      await fireEvent.click(view.getByRole("button", { name: "Применить «Скрытный»" }));
+      await settle();
+
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+      expect(patchSpy).toHaveBeenCalledWith("slot-b", {
+        ghostRead: true,
+        ghostTyping: true,
+        ghostOnline: true,
+        saveDeleted: true,
+        saveTtl: false,
+        cacheRemovedChats: true,
+      });
+      // Concurrent markReadAfterSend and spoilerChatIds on slot-b preserved, slot-a untouched.
+      expect(currentPrivacy.accountPrivacy["slot-b"]?.markReadAfterSend).toBe(true);
+      expect(currentPrivacy.accountPrivacy["slot-b"]?.spoilerChatIds).toEqual([42]);
+    } finally {
+      patchSpy.mockRestore();
+    }
+  });
+
+  it("shares per-slot busy lock between field toggle and preset without blocking another slot (Bug #2)", async () => {
+    const accounts = [
+      { slot: "slot-a", userId: 1, name: "Alpha User", username: "alpha", phone: null, photoId: null, unread: 0, online: true },
+      { slot: "slot-b", userId: 2, name: "Beta User", username: "beta", phone: null, photoId: null, unread: 0, online: true },
+    ];
+    let currentPrivacy = makeSettings({
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: false, ghostTyping: false, ghostOnline: false,
+          markReadAfterSend: false, saveDeleted: false, saveTtl: false, cacheRemovedChats: false, spoilerChatIds: [],
+        },
+        "slot-b": {
+          ghostRead: false, ghostTyping: false, ghostOnline: false,
+          markReadAfterSend: false, saveDeleted: false, saveTtl: false, cacheRemovedChats: false, spoilerChatIds: [],
+        },
+      },
+    });
+    const pendingField = deferredInvoke<ReturnType<typeof makeSettings>>("patch_account_privacy");
+    const patchSpy = vi.spyOn(api, "patchAccountPrivacy");
+
+    try {
+      const view = mountSettingsModal("settings", {
+        accountSlot: "slot-a",
+        accounts,
+        privacy: currentPrivacy,
+        onprivacyUpdated: (next: ReturnType<typeof makeSettings>) => {
+          currentPrivacy = next;
+          void view.rerender({ accountSlot: "slot-a", accounts, privacy: currentPrivacy });
+        },
+      });
+      await settle();
+
+      const slotSelect = view.getByLabelText("Выбор аккаунта для Ghost-профиля") as HTMLSelectElement;
+      const accountPresetGroup = document.querySelector<HTMLElement>('[aria-label="Набор параметров приватности аккаунта"]')!;
+      const stealthChip = () =>
+        [...accountPresetGroup.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+          (b) => b.textContent?.trim() === "Скрытный",
+        )!;
+      const readAfterSend = [...document.querySelectorAll<HTMLLabelElement>("label.pref-row")]
+        .find((el) => el.textContent?.includes("Читать после отправки"))!
+        .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+
+      // Start a slow saveDeleted toggle on slot-a (overlaps preset "Скрытный") -> locks overlapping chip!
+      const saveDeleted = [...document.querySelectorAll<HTMLLabelElement>("label.pref-row")]
+        .find((el) => el.textContent?.includes("Сохранять удалённые (Anti-Delete)"))!
+        .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      await fireEvent.click(saveDeleted);
+      await settle();
+      expect(saveDeleted.disabled).toBe(true);
+      expect(stealthChip().disabled).toBe(true);
+      expect(readAfterSend.disabled).toBe(false);
+
+      // Switching to slot-b keeps slot-b's preset chips enabled.
+      await fireEvent.change(slotSelect, { target: { value: "slot-b" } });
+      await settle();
+      expect(stealthChip().disabled).toBe(false);
+
+      // Switch back to slot-a -> saveDeleted & overlapping preset stay locked until resolved.
+      await fireEvent.change(slotSelect, { target: { value: "slot-a" } });
+      await settle();
+      expect(saveDeleted.disabled).toBe(true);
+      expect(stealthChip().disabled).toBe(true);
+
+      pendingField.resolve({
+        ...currentPrivacy,
+        accountPrivacy: {
+          ...currentPrivacy.accountPrivacy,
+          "slot-a": { ...currentPrivacy.accountPrivacy["slot-a"]!, saveDeleted: true },
+        },
+      });
+      await settle();
+      expect(saveDeleted.disabled).toBe(false);
+      expect(stealthChip().disabled).toBe(false);
+
+      // Apply "Скрытный" -> atomic patch excludes markReadAfterSend.
+      const pendingPreset = deferredInvoke<ReturnType<typeof makeSettings>>("patch_account_privacy");
+      await fireEvent.click(stealthChip());
+      await settle();
+      await fireEvent.click(view.getByRole("button", { name: "Применить «Скрытный»" }));
+      await settle();
+      const sentPatch = patchSpy.mock.calls[patchSpy.mock.calls.length - 1][1];
+      expect("markReadAfterSend" in sentPatch).toBe(false);
+      pendingPreset.resolve({
+        ...currentPrivacy,
+        accountPrivacy: {
+          ...currentPrivacy.accountPrivacy,
+          "slot-a": { ...currentPrivacy.accountPrivacy["slot-a"]!, ...sentPatch },
+        },
+      });
+      await settle();
+      expect(currentPrivacy.accountPrivacy["slot-a"]?.saveDeleted).toBe(true);
+    } finally {
+      patchSpy.mockRestore();
+    }
+  });
+
+  it("auto-selects account scope tab when privacy finishes loading after modal opens and respects manual tab choice (Bug #3)", async () => {
+    const view = mountSettingsModal("settings", {
+      accountSlot: "slot-a",
+      privacy: null,
+    });
+    await settle();
+    expect(view.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe("Проверяем…");
+
+    const loaded = makeSettings({
+      ghostRead: false,
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: true, ghostTyping: false, ghostOnline: false,
+          markReadAfterSend: false, saveDeleted: false, saveTtl: false, cacheRemovedChats: false, spoilerChatIds: [],
+        },
+      },
+    });
+    await view.rerender({ accountSlot: "slot-a", privacy: loaded });
+    await settle();
+
+    expect(view.container.querySelector("#ghost-master-status-note")?.textContent?.trim()).toBe(
+      "Частично · 1 из 3 · скрыто прочтение",
+    );
+    expect(document.querySelector("#ghost-scope-tab-account")?.getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelector("#ghost-scope-tab-global")?.getAttribute("aria-selected")).toBe("false");
+
+    // Manual switch to "По умолчанию" must stick across subsequent privacy updates.
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("#ghost-scope-tab-global")!);
+    await settle();
+    expect(document.querySelector("#ghost-scope-tab-global")?.getAttribute("aria-selected")).toBe("true");
+
+    await view.rerender({
+      accountSlot: "slot-a",
+      privacy: {
+        ...loaded,
+        accountPrivacy: {
+          "slot-a": { ...loaded.accountPrivacy["slot-a"]!, ghostTyping: true },
+        },
+      },
+    });
+    await settle();
+    expect(document.querySelector("#ghost-scope-tab-global")?.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("masks an already-visible preset notice immediately when Streamer Mode turns ON (Role S Gap #1)", async () => {
+    const accounts = [
+      {
+        slot: "slot-secret",
+        userId: 101,
+        name: "Private Name",
+        username: "priv_u",
+        phone: null,
+        photoId: null,
+        unread: 0,
+        online: true,
+      },
+    ];
+    let currentPrivacy = makeSettings({
+      streamerMode: false,
+      accountPrivacy: {
+        "slot-secret": {
+          ghostRead: false,
+          ghostTyping: false,
+          ghostOnline: false,
+          markReadAfterSend: false,
+          saveDeleted: false,
+          saveTtl: false,
+          cacheRemovedChats: false,
+          spoilerChatIds: [],
+        },
+      },
+    });
+    const patchSpy = vi.spyOn(api, "patchAccountPrivacy").mockImplementation(async (slot, patch) => {
+      currentPrivacy = {
+        ...currentPrivacy,
+        revision: (currentPrivacy.revision ?? 1) + 1,
+        accountPrivacy: {
+          ...currentPrivacy.accountPrivacy,
+          [slot]: { ...currentPrivacy.accountPrivacy[slot]!, ...patch },
+        },
+      };
+      return currentPrivacy;
+    });
+
+    try {
+      const view = mountSettingsModal("settings", {
+        accountSlot: "slot-secret",
+        accounts,
+        privacy: currentPrivacy,
+        onprivacyUpdated: (next: ReturnType<typeof makeSettings>) => {
+          currentPrivacy = next;
+          void view.rerender({ accountSlot: "slot-secret", accounts, privacy: currentPrivacy });
+        },
+      });
+      await settle();
+
+      const accountPresetGroup = document.querySelector<HTMLElement>('[aria-label="Набор параметров приватности аккаунта"]')!;
+      const stealthChip = [...accountPresetGroup.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+        (b) => b.textContent?.trim() === "Скрытный",
+      )!;
+      await fireEvent.click(stealthChip);
+      await settle();
+      await fireEvent.click(view.getByRole("button", { name: "Применить «Скрытный»" }));
+      await settle();
+
+      const banner = document.querySelector<HTMLElement>(".ghost-action-banner.ok");
+      expect(banner?.textContent).toContain("Private Name");
+
+      // Turn Streamer Mode ON via privacy snapshot — already-visible notice must re-mask reactively.
+      await view.rerender({
+        accountSlot: "slot-secret",
+        accounts,
+        privacy: { ...currentPrivacy, streamerMode: true },
+      });
+      await settle();
+
+      expect(banner?.textContent).toContain("Аккаунт 1");
+      expect(document.body.textContent).not.toContain("Private Name");
+      expect(document.body.textContent).not.toContain("slot-secret");
+    } finally {
+      patchSpy.mockRestore();
+    }
+  });
+
+  it("blocks presets and confirmation apply on the same slot while clear_account_privacy is in flight, leaving other slots unlocked (Role S Gap #2)", async () => {
+    const accounts = [
+      {
+        slot: "slot-a",
+        userId: 101,
+        name: "Alpha",
+        username: "alpha",
+        phone: null,
+        photoId: null,
+        unread: 0,
+        online: true,
+      },
+      {
+        slot: "slot-b",
+        userId: 202,
+        name: "Beta",
+        username: "beta",
+        phone: null,
+        photoId: null,
+        unread: 0,
+        online: true,
+      },
+    ];
+    let currentPrivacy = makeSettings({
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: true,
+          ghostTyping: false,
+          ghostOnline: false,
+          markReadAfterSend: false,
+          saveDeleted: false,
+          saveTtl: false,
+          cacheRemovedChats: false,
+          spoilerChatIds: [],
+        },
+        "slot-b": {
+          ghostRead: false,
+          ghostTyping: false,
+          ghostOnline: false,
+          markReadAfterSend: false,
+          saveDeleted: false,
+          saveTtl: false,
+          cacheRemovedChats: false,
+          spoilerChatIds: [],
+        },
+      },
+    });
+    const pendingReset = deferredInvoke<ReturnType<typeof makeSettings>>("clear_account_privacy");
+
+    const view = mountSettingsModal("settings", {
+      accountSlot: "slot-a",
+      accounts,
+      privacy: currentPrivacy,
+      onprivacyUpdated: (next: ReturnType<typeof makeSettings>) => {
+        currentPrivacy = next;
+        void view.rerender({ accountSlot: "slot-a", accounts, privacy: currentPrivacy });
+      },
+    });
+    await settle();
+
+    const slotSelect = view.getByLabelText("Выбор аккаунта для Ghost-профиля") as HTMLSelectElement;
+    const presetButtons = () => {
+      const grp = document.querySelector<HTMLElement>('[aria-label="Набор параметров приватности аккаунта"]')!;
+      return [...grp.querySelectorAll<HTMLButtonElement>("button.preset-chip")];
+    };
+
+    // Open a preset confirmation box BEFORE triggering reset.
+    const stealthBtn = presetButtons().find((b) => b.textContent?.trim() === "Скрытный")!;
+    await fireEvent.click(stealthBtn);
+    await settle();
+    const confirmApplyBtn = view.getByRole("button", { name: "Применить «Скрытный»" }) as HTMLButtonElement;
+    expect(confirmApplyBtn.disabled).toBe(false);
+
+    // Start reset-to-default on slot-a.
+    await fireEvent.click(view.getByRole("button", { name: "Вернуть «По умолчанию»" }));
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Подтвердить возврат" }));
+    await settle();
+
+    expect(presetButtons().every((b) => b.disabled)).toBe(true);
+    expect(confirmApplyBtn.disabled).toBe(true);
+    await fireEvent.click(confirmApplyBtn);
+    await settle();
+    expect(callsOf("patch_account_privacy")).toHaveLength(0);
+
+    // Switching to slot-b keeps slot-b's presets enabled.
+    await fireEvent.change(slotSelect, { target: { value: "slot-b" } });
+    await settle();
+    expect(presetButtons().every((b) => !b.disabled)).toBe(true);
+
+    // Resolve reset on slot-a and return to slot-a -> presets unlock cleanly.
+    const cleared = { ...currentPrivacy, revision: (currentPrivacy.revision ?? 1) + 1, accountPrivacy: { "slot-b": currentPrivacy.accountPrivacy["slot-b"]! } };
+    pendingReset.resolve(cleared);
+    await settle();
+    await fireEvent.change(slotSelect, { target: { value: "slot-a" } });
+    await settle();
+    expect(presetButtons().every((b) => !b.disabled)).toBe(true);
+  });
+
+  it("delivers confirmed AppSettings to onprivacyUpdated when modal unmounts mid-save (Role S Gap #3)", async () => {
+    const accounts = [
+      {
+        slot: "slot-a",
+        userId: 101,
+        name: "Alpha",
+        username: "alpha",
+        phone: null,
+        photoId: null,
+        unread: 0,
+        online: true,
+      },
+    ];
+    const initial = makeSettings({
+      revision: 1,
+      accountPrivacy: {
+        "slot-a": {
+          ghostRead: false,
+          ghostTyping: false,
+          ghostOnline: false,
+          markReadAfterSend: false,
+          saveDeleted: false,
+          saveTtl: false,
+          cacheRemovedChats: false,
+          spoilerChatIds: [],
+        },
+      },
+    });
+    const pendingPreset = deferredInvoke<ReturnType<typeof makeSettings>>("patch_account_privacy");
+    const onprivacyUpdated = vi.fn();
+
+    const view = mountSettingsModal("settings", {
+      accountSlot: "slot-a",
+      accounts,
+      privacy: initial,
+      onprivacyUpdated,
+    });
+    await settle();
+
+    const grp = document.querySelector<HTMLElement>('[aria-label="Набор параметров приватности аккаунта"]')!;
+    const stealthBtn = [...grp.querySelectorAll<HTMLButtonElement>("button.preset-chip")].find(
+      (b) => b.textContent?.trim() === "Скрытный",
     )!;
-    await fireEvent.click(maxBtn);
+    await fireEvent.click(stealthBtn);
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Применить «Скрытный»" }));
     await settle();
 
-    expect(toggled).toEqual([]);
-    const panel = view.getByRole("region", { name: "Подтверждение профиля приватности" });
-    expect(panel.textContent).toContain("Исчезающие медиа");
-    expect(panel.textContent).toContain("Перезапись сообщений");
+    // Unmount modal BEFORE IPC resolves.
+    view.unmount();
 
-    // Cancelling leaves settings untouched.
-    await fireEvent.click(panel.querySelector<HTMLButtonElement>("button.ghost")!);
-    await settle();
-    expect(toggled).toEqual([]);
-    expect(view.queryByRole("region", { name: "Подтверждение профиля приватности" })).toBeNull();
+    const confirmed = makeSettings({
+      revision: 2,
+      accountPrivacy: {
+        "slot-a": {
+          ...initial.accountPrivacy["slot-a"]!,
+          ghostRead: true,
+          ghostTyping: true,
+          ghostOnline: true,
+          saveDeleted: true,
+          saveTtl: true,
+          cacheRemovedChats: true,
+        },
+      },
+    });
+    pendingPreset.resolve(confirmed);
+    await waitFor(() => expect(onprivacyUpdated).toHaveBeenCalledTimes(1));
+    expect(onprivacyUpdated).toHaveBeenCalledWith(confirmed);
+  });
 
-    // Confirming applies preset through ontoggleSetting (Rust remains source of truth).
-    await fireEvent.click(maxBtn);
+  it("shows honest demo mode for command editor when unwired, and forwards onCommandOverridesChange with rollback and Escape isolation", async () => {
+    const onclose = vi.fn();
+    const demoView = mountSettingsModal("settings", {
+      initialTab: "interface",
+      onclose,
+    });
     await settle();
-    await fireEvent.click(view.getByRole("button", { name: "Применить «Максимум»" }));
+    const toggle = [...demoView.container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Взаимодействия и текст"),
+    );
+    if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+      await fireEvent.click(toggle);
+      await settle();
+    }
+    expect(demoView.container.querySelector("[data-demo-mode='true']")?.textContent).toContain("Режим демонстрации");
+    demoView.unmount();
+
+    const onCommandOverridesChange = vi.fn(() => Promise.reject(new Error("write blocked")));
+    const wiredView = mountSettingsModal("settings", {
+      initialTab: "interface",
+      commandOverrides: {},
+      commandContext: "navigation",
+      commandCapabilities: { "history.back": true },
+      onCommandOverridesChange,
+      onclose,
+    });
     await settle();
-    expect(toggled).toContainEqual(["saveTtl", true]);
-    expect(toggled).toContainEqual(["shredBeforeDelete", true]);
+    const toggle2 = [...wiredView.container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("Взаимодействия и текст"),
+    );
+    if (toggle2 && toggle2.getAttribute("aria-expanded") !== "true") {
+      await fireEvent.click(toggle2);
+      await settle();
+    }
+    expect(wiredView.container.querySelector("[data-demo-mode='true']")).toBeNull();
+
+    // Start capture and press Escape: capture cancels, SettingsModal stays open.
+    const nextRow = [...wiredView.container.querySelectorAll<HTMLElement>(".command-row")].find((el) =>
+      el.textContent?.includes("chat.next"),
+    )!;
+    const captureBtn = [...nextRow.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Назначить клавишу",
+    )!;
+    await fireEvent.click(captureBtn);
+    await settle();
+    await fireEvent.keyDown(window, { code: "Escape", key: "Escape" });
+    await settle();
+    expect(onclose).not.toHaveBeenCalled();
+
+    // Trigger write failure rollback via SettingsModal prop forwarding.
+    const disableBtn = [...nextRow.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Отключить",
+    )!;
+    await fireEvent.click(disableBtn);
+    await waitFor(() => expect(onCommandOverridesChange).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(wiredView.container.querySelector('[role="alert"]')?.textContent).toContain("write blocked");
+    expect(nextRow.textContent).toContain("Доступно");
+  });
+
+  it("removes duplicate rail theme card and hold hint, keeps adaptive height, and hides non-essential notes while keeping live values visible (D4)", async () => {
+    const view = mountSettingsModal("settings", { initialTab: "appearance" });
+    await settle();
+
+    // No duplicate rail theme card or constant hold hint.
+    expect(document.querySelector(".rail-theme-btn")).toBeNull();
+    expect(document.querySelector(".rail-hold-hint")).toBeNull();
+
+    // Icon-only theme toggle in header still has accessible name + tooltip.
+    const headerThemeBtn = view.getByRole("button", { name: "Переключить на тёмную тему" });
+    expect(headerThemeBtn.closest(".hub-head")).not.toBeNull();
+    expect(headerThemeBtn.getAttribute("title")).toBe("Переключить на тёмную тему");
+
+    // Every rail tab has explicit title + aria-label for compact mode.
+    const tabs = [...document.querySelectorAll<HTMLButtonElement>(".rail-tab")];
+    expect(tabs.length).toBeGreaterThan(0);
+    for (const tab of tabs) {
+      expect(tab.getAttribute("title")).toBeTruthy();
+      expect(tab.getAttribute("aria-label")).toBeTruthy();
+    }
+
+    // Live numeric slider values are marked essential so they remain visible when "Описания" is OFF.
+    const essentialValues = [...document.querySelectorAll<HTMLElement>('.pref-note[data-essential="true"]')];
+    expect(essentialValues.length).toBeGreaterThan(0);
+    expect(essentialValues.some((el) => /%|\bpx\b/.test(el.textContent ?? ""))).toBe(true);
   });
 });

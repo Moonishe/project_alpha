@@ -47,7 +47,8 @@
   import ProfileGifts from "../lib/ProfileGifts.svelte";
   import ProfileActivity from "../lib/ProfileActivity.svelte";
   import ProfileNavigation from "../lib/ProfileNavigation.svelte";
-  import { isUiMotionAllowed } from "../lib/uiMotion";
+  import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
+  import { SWIPE_AXIS_RATIO } from "../lib/gestures/recognizer";
   import { profileBackdropTransition, profileSheetTransition, startSheetIntro, startSheetOutro, watchSheetMotion } from "./profileMotion";
   import SharedAudio from "../lib/SharedAudio.svelte";
   import ProfileCommonGroups from "../lib/ProfileCommonGroups.svelte";
@@ -80,6 +81,7 @@
   const RestrictionsPanelLazy = lazyComponent(() => import("../lib/RestrictionsPanel.svelte"));
   const WelcomeTemplatesPanelLazy = lazyComponent(() => import("../lib/WelcomeTemplatesPanel.svelte"));
   const SignedGiftModalLazy = lazyComponent(() => import("../lib/SignedGiftModal.svelte"));
+  const AdminAndAuditModalLazy = lazyComponent(() => import("../lib/AdminAndAuditModal.svelte"));
   import { filterSharedContent, type QuoteAuthor, type SharedPrivacy } from "../lib/sharedMediaPrivacy";
   import { blockedPeersFor, blockedPeersReady, refreshBlockedPeers, setPeerBlocked } from "../lib/moderation.svelte";
 
@@ -94,6 +96,11 @@
   $effect(() => {
     if (signedGiftOpen && accountSlot && info?.id === peerId && info.kind === "user") {
       void SignedGiftModalLazy.load();
+    }
+  });
+  $effect(() => {
+    if (adminAuditOpen && accountSlot && info?.id === peerId && isGroupLike) {
+      void AdminAndAuditModalLazy.load();
     }
   });
   $effect(() => {
@@ -212,6 +219,8 @@
     panelWidth,
     now = Math.floor(Date.now() / 1000),
     onclose,
+    canpin = false,
+    onpinchange,
     ontogglehorizontal,
     onresizewidth,
     onmuted,
@@ -219,6 +228,7 @@
     onopensender,
     onback,
     onpeermuted,
+    oncreatepoll,
   }: {
     peerId: number;
     /** The active dialog can render immediately while peerInfo loads. */
@@ -235,6 +245,9 @@
     horizontal?: boolean;
     /** User-chosen panel width in pixels (used for overlay sizing). */
     panelWidth?: number;
+    /** Whether this profile can move between the right dock and centered sheet. */
+    canpin?: boolean;
+    onpinchange?: (pinned: boolean) => void;
     /** Main's ticking clock, so "last seen" does not freeze while open. */
     now?: number;
     onclose: () => void;
@@ -247,6 +260,7 @@
     onopensender?: (id: number) => void;
     onback?: () => void;
     onpeermuted?: (peer: number, muted: boolean) => void;
+    oncreatepoll?: () => void;
   } = $props();
 
   let overlayResizing = $state(false);
@@ -356,12 +370,14 @@
     }
   });
   let membersOpen = $state(false);
+  let membersToggle = $state<HTMLButtonElement>();
   let members = $state.raw<GroupMemberRow[]>([]);
   let membersLoaded = $state(false);
   let membersLoading = $state(false);
   let membersError = $state("");
   let technicalOpen = $state(false);
   let signedGiftOpen = $state(false);
+  let adminAuditOpen = $state(false);
   let profileJob: AccountJob;
   let pluginProfileRows = $state.raw<ProfileRenderRow[]>([]);
   let blockBusy = $state(false);
@@ -515,13 +531,19 @@
   let linkOpenSeq = 0;
   let sentinel = $state<HTMLElement>();
   let navigation = $state<ReturnType<typeof ProfileNavigation>>();
+  let musicPanel = $state<ReturnType<typeof ProfileMusic>>();
+  let commonGroupsPanel = $state<ReturnType<typeof ProfileCommonGroups>>();
   let contentEl = $state<HTMLElement>();
+  type HeaderPointer = { id: number; x: number; y: number; header: HTMLElement };
+  let headerPointer: HeaderPointer | null = null;
+  let headerDragging = $state(false);
+  let modeAnimationSequence = 0;
   const tabId = $props.id();
   // A passive, automatically opened column may disappear on small screens.
   // Keep an in-progress profile interaction alive across the breakpoint.
   export function hasOpenContent() {
     return !home || sender !== undefined || avatarViewerOpen || !!viewer || !!pendingLinkConfirm ||
-      signedGiftOpen || !!panelEl?.contains(document.activeElement) || !!panelEl?.querySelector(".profile-gifts[data-detail]");
+      signedGiftOpen || adminAuditOpen || !!panelEl?.contains(document.activeElement) || !!panelEl?.querySelector(".profile-gifts[data-detail]");
   }
 
   let scrollPositions: Partial<Record<SharedKind, number>> = {};
@@ -530,6 +552,93 @@
     if (overlayAboveDrawerOpen(panelEl)) return;
     if (invoker?.isConnected) invoker.focus();
     else navigation?.focusSelection();
+  }
+
+  function canMoveProfile() {
+    return Boolean(canpin && onpinchange && !profile && !onback && info?.id === peerId && profileIsCurrent());
+  }
+
+  async function changePinnedMode(pinned: boolean) {
+    if (!canMoveProfile() || pinned === docked || !panelEl) return;
+    const panel = panelEl;
+    const before = panel.getBoundingClientRect();
+    const scroller = contentEl;
+    const scrollTop = scroller?.scrollTop ?? 0;
+    const sequence = ++modeAnimationSequence;
+    onpinchange?.(pinned);
+    await tick();
+    if (sequence !== modeAnimationSequence || !panel.isConnected || !profileIsCurrent()) return;
+    if (scroller?.isConnected) scroller.scrollTop = scrollTop;
+    if (!isUiMotionAllowed() || typeof panel.animate !== "function") return;
+    const after = panel.getBoundingClientRect();
+    const x = before.left - after.left;
+    const y = before.top - after.top;
+    if (Math.abs(x) < 1 && Math.abs(y) < 1) return;
+    const animation = panel.animate([
+      { transform: `translate(${x}px, ${y}px)` },
+      { transform: "translate(0, 0)" },
+    ], { duration: uiMotionDuration(200), easing: "cubic-bezier(.2,.8,.2,1)" });
+    animation.onfinish = () => { animation.cancel(); };
+  }
+
+  function headerPointerDown(event: PointerEvent) {
+    if (!canMoveProfile() || event.button !== 0 || event.isPrimary === false || headerPointer) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("button, a, input, select, textarea, [role=button], [contenteditable=true], [data-no-profile-drag]")) return;
+    const header = event.currentTarget;
+    if (!(header instanceof HTMLElement)) return;
+    headerPointer = { id: event.pointerId, x: event.clientX, y: event.clientY, header };
+    try { header.setPointerCapture(event.pointerId); } catch { /* Detached test surfaces and old WebViews may not support capture. */ }
+  }
+
+  function headerPointerMove(event: PointerEvent) {
+    if (!headerPointer || event.pointerId !== headerPointer.id) return;
+    const dx = event.clientX - headerPointer.x;
+    const dy = event.clientY - headerPointer.y;
+    if (!headerDragging) {
+      if (Math.abs(dy) >= 7 && Math.abs(dy) >= SWIPE_AXIS_RATIO * Math.abs(dx)) {
+        clearHeaderPointer();
+        return;
+      }
+      if (Math.abs(dx) >= 7 && Math.abs(dx) >= SWIPE_AXIS_RATIO * Math.abs(dy)) {
+        headerDragging = true;
+      }
+    }
+    if (headerDragging) event.preventDefault();
+  }
+
+  function clearHeaderPointer() {
+    const pointer = headerPointer;
+    headerPointer = null;
+    headerDragging = false;
+    if (pointer) {
+      try { if (pointer.header.hasPointerCapture(pointer.id)) pointer.header.releasePointerCapture(pointer.id); } catch { /* Capture may already be lost. */ }
+    }
+  }
+
+  function headerPointerUp(event: PointerEvent) {
+    const pointer = headerPointer;
+    if (!pointer || event.pointerId !== pointer.id) return;
+    const dx = event.clientX - pointer.x;
+    const dy = event.clientY - pointer.y;
+    const threshold = Math.max(56, Math.min(96, (panelEl?.clientWidth || 360) * .16));
+    const dragged = Math.abs(dx) >= threshold && Math.abs(dx) >= SWIPE_AXIS_RATIO * Math.abs(dy);
+    clearHeaderPointer();
+    if (!dragged || !canMoveProfile()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (docked) {
+      if (dx < 0) void changePinnedMode(false);
+      else onclose();
+    } else if (dx > 0) {
+      void changePinnedMode(true);
+    }
+  }
+
+  function togglePinnedFromHeader(event: MouseEvent) {
+    const target = event.target;
+    if (!canMoveProfile() || !(target instanceof Element) || target.closest("button, a, input, select, textarea, [role=button], [contenteditable=true], [data-no-profile-drag]")) return;
+    void changePinnedMode(!docked);
   }
 
   /** Bumped when the peer changes or unmounts so stale responses are ignored. */
@@ -640,6 +749,7 @@
     membersError = "";
     technicalOpen = false;
     signedGiftOpen = false;
+    adminAuditOpen = false;
     profileQr = null;
     copiedField = null;
     if (copiedFieldTimer) {
@@ -1334,6 +1444,12 @@
       return;
     }
     if (event.key !== "Escape" || event.repeat) return;
+    if (headerPointer) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      clearHeaderPointer();
+      return;
+    }
     // Capture + stopImmediate: a VoiceRecorder underneath also listens on the
     // window bubble phase; closing the panel must peel ONE layer, not also
     // cancel the recording (review finding 9). The docked panel owns no layer
@@ -1360,6 +1476,20 @@
     } else if ((!docked || panelEl?.contains(document.activeElement)) && giftsPanel?.closeDetail()) {
       event.preventDefault();
       event.stopImmediatePropagation();
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && giftsPanel?.collapseGallery()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && musicPanel?.closePlaylist()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && commonGroupsPanel?.close()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    } else if ((!docked || panelEl?.contains(document.activeElement)) && membersOpen && groupProfileCurrent()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      membersOpen = false;
+      void tick().then(() => { if (groupProfileCurrent()) membersToggle?.focus({ preventScroll: true }); });
     } else if ((!docked || panelEl?.contains(document.activeElement)) && welcomePanel?.cancelAction()) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1390,6 +1520,7 @@
   data-has-back={!home || onback ? "" : undefined}
   class:docked
   class:horizontal
+  class:profile-dragging={headerDragging}
   class:accent-bg={settings.profileAccentBackground && Boolean(profileTint)}
   style:--profile-tint={settings.profileAccentBackground ? profileTint : undefined}
   style:--info-panel-w={!docked ? `${requestedW}px` : undefined}
@@ -1427,7 +1558,10 @@
       onkeydown={overlayResizeKey}
     ></div>
   {/if}
-  <header>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <header class:dragging={headerDragging}
+    onpointerdown={headerPointerDown} onpointermove={headerPointerMove} onpointerup={headerPointerUp}
+    onpointercancel={clearHeaderPointer} onlostpointercapture={clearHeaderPointer} ondblclick={togglePinnedFromHeader}>
     <div class="panel-heading">
       {#if !home}
         <button type="button" class="sheet-layout-btn" onclick={() => select(null)} aria-label="Вернуться в профиль" title="Вернуться в профиль">
@@ -1460,6 +1594,14 @@
           aria-pressed={horizontal}
         >
           <Icon name="layers" size={15} />
+        </button>
+      {/if}
+      {#if canpin && onpinchange && !profile && !onback}
+        <button type="button" class="sheet-layout-btn" class:active={docked}
+          onclick={() => void changePinnedMode(!docked)}
+          title={docked ? "Развернуть профиль" : "Закрепить профиль"}
+          aria-label={docked ? "Развернуть профиль" : "Закрепить профиль"} aria-pressed={docked}>
+          <Icon name="pin" size={15} />
         </button>
       {/if}
       <button type="button" class="sheet-close-btn" onclick={onclose} aria-label="Закрыть">
@@ -1576,7 +1718,7 @@
     {#if showcase && accountSlot && !masked}
       {#key `${accountSlot}:${info.id}`}
         {#if showcase.music}
-          <ProfileMusic first={showcase.music} peerId={info.id} slot={accountSlot} current={showcaseCurrent} />
+          <ProfileMusic bind:this={musicPanel} first={showcase.music} peerId={info.id} slot={accountSlot} current={showcaseCurrent} />
         {/if}
         {#if showcase.giftCount > 0}
           <ProfileGifts bind:this={giftsPanel} count={showcase.giftCount} peerId={info.id} slot={accountSlot}
@@ -1755,7 +1897,7 @@
         {/if}
         {#if info.commonChats && accountSlot && !masked && onopenchat && info.kind === "user"}
           {#key `${accountSlot}:${info.id}`}
-            <ProfileCommonGroups count={info.commonChats} peerId={info.id} slot={accountSlot} current={showcaseCurrent} {onopenchat} />
+            <ProfileCommonGroups bind:this={commonGroupsPanel} count={info.commonChats} peerId={info.id} slot={accountSlot} current={showcaseCurrent} {onopenchat} />
           {/key}
         {:else if info.commonChats && !masked}
           <div class="row">
@@ -1915,11 +2057,27 @@
       {/key}
     {/if}
 
+    {#if isGroupLike}
+      <div class="card">
+        <button
+          type="button"
+          class="members-toggle admin-audit-trigger"
+          aria-label="Администраторы, журнал и права"
+          onclick={() => (adminAuditOpen = true)}
+        >
+          <span class="ico"><Icon name="shield" size={18} /></span>
+          <span class="members-title">Администраторы и журнал</span>
+          <span class="members-chev" aria-hidden="true">›</span>
+        </button>
+      </div>
+    {/if}
+
     {#if info.kind === "group"}
       <div class="card members-card">
         <button
           type="button"
           class="members-toggle"
+          bind:this={membersToggle}
           aria-expanded={membersOpen}
           onclick={() => void toggleGroupMembers()}
         >
@@ -2084,7 +2242,14 @@
             <button class="retry" onclick={() => { if (active) retryPage(active); }}>Повторить</button>
           </div>
         {/if}
-        {#if current.loading}<p class="dim center">Загрузка…</p>{/if}
+        {#if current.loading}
+          {#if !shared.visible.length}
+            <div class="attachment-skeleton" class:grid-skeleton={active === "media"} aria-hidden="true">
+              {#each Array(active === "media" ? 9 : 5) as _}<span></span>{/each}
+            </div>
+          {/if}
+          <p class="dim center" role="status">Загрузка…</p>
+        {/if}
         {#if active && sharedPrivacy === null}
           <p class="dim center" role="status">{privacyError ? "Не удалось получить настройки приватности." : "Загружаем настройки приватности…"}</p>
           <button class="retry" disabled={checkingPrivacy} onclick={() => void retryPrivacy()}>Проверить настройки</button>
@@ -2145,6 +2310,24 @@
   {@const SignedGiftModal = SignedGiftModalLazy.current}
   {#key `${accountSlot}:${peerId}`}
     <SignedGiftModal slot={accountSlot} recipientId={peerId} recipientName={info.title} onclose={() => (signedGiftOpen = false)} />
+  {/key}
+{/if}
+
+{#if adminAuditOpen && accountSlot && info && info.id === peerId && isGroupLike && AdminAndAuditModalLazy.current}
+  {@const AdminAndAuditModal = AdminAndAuditModalLazy.current}
+  {@const targetId = info.id}
+  {@const targetTitle = info.title}
+  {#key `${accountSlot}:${peerId}`}
+    <AdminAndAuditModal
+      slot={accountSlot}
+      peerId={targetId}
+      chatTitle={targetTitle}
+      loadPermissions={() => api.chatPermissions(targetId, accountSlot)}
+      loadAdmins={(offset = 0) => api.chatAdmins(targetId, offset, 50, accountSlot)}
+      loadAdminLog={(query, maxId) => api.chatAdminLog(targetId, query, maxId, accountSlot, 50)}
+      oncreatepoll={oncreatepoll}
+      onclose={() => (adminAuditOpen = false)}
+    />
   {/key}
 {/if}
 
@@ -2454,6 +2637,9 @@
 
   .panel[hidden], .profile-scroll[hidden], .content[hidden] { display: none; }
   .panel:focus-visible { outline: none; }
+  .panel.profile-dragging { user-select: none; }
+  .panel > header { touch-action: pan-y; }
+  .panel.profile-dragging > header { cursor: grabbing; touch-action: none; }
   .profile-workspace {
     position: relative;
     display: flex;
@@ -2510,6 +2696,55 @@
     border: none;
     border-radius: 0;
     box-shadow: none;
+  }
+
+  .content.showing { animation: attachment-reveal calc(140ms * var(--anim-speed-scale, 1)) ease-out; }
+  @keyframes attachment-reveal {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  .attachment-skeleton { display: grid; gap: 12px; padding: 12px; }
+  .attachment-skeleton span { height: 48px; border-radius: 8px; background: var(--bg-raised); }
+  .attachment-skeleton.grid-skeleton { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .attachment-skeleton.grid-skeleton span { height: auto; aspect-ratio: 1; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .content.showing { animation: none; }
+  @media (prefers-reduced-motion: reduce) { .content.showing { animation: none; } }
+
+  /* Gentle first-mount content reveal for docked InfoPanel (200ms, never animates
+     pane/chat width and never re-triggers when dragging the splitter). */
+  .panel.docked > header,
+  .panel.docked > .profile-workspace {
+    animation: docked-panel-content-in calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo) backwards;
+  }
+
+  @keyframes docked-panel-content-in {
+    from {
+      opacity: 0;
+      transform: translate3d(14px, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes docked-panel-content-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .panel.docked > header,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .panel.docked > .profile-workspace {
+    animation-name: docked-panel-content-fade;
+    transform: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .panel.docked > header,
+    .panel.docked > .profile-workspace {
+      animation-name: docked-panel-content-fade;
+      transform: none;
+    }
   }
 
   header {
@@ -3046,10 +3281,13 @@
     }
   }
 
-  @container profile-panel (max-width: 19em) {
+  @container profile-panel (max-width: 479.98px) {
     .hero { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; gap: 8px; padding: 12px 8px; }
     .profile-name { max-width: 100%; }
     .name-line, .id-chips { justify-content: center; }
+  }
+
+  @container profile-panel (max-width: 19em) {
     .hero h2 { font-size: var(--fs-lg); }
     .mute-switch-row .ico, .mute-switch-sub { display: none; }
     .header-actions { flex: none; }
@@ -3143,7 +3381,9 @@
     padding: 56px 16px;
   }
   .profile-workspace.no-media { flex-direction: column; }
-  @container profile-panel (width < 308px) or (width < 19.5em) {
+  /* Below 480px container width, ProfileNavigation switches to a horizontal bar
+     above the profile body instead of a squeezed vertical icon column. */
+  @container profile-panel (max-width: 479.98px) {
     .profile-workspace { flex-direction: column; }
   }
   @container profile-panel (max-width: 409px) {

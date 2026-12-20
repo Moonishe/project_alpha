@@ -59,37 +59,204 @@ function toastStatus(): HTMLElement | null {
 }
 
 describe("concurrent settings snapshots", () => {
-  it("waits for a pending enable before disabling the same setting", async () => {
+  it("locks the in-flight field until enable settles, then allows disabling cleanly", async () => {
     stubCommand("get_settings", makeSettings());
     mountMain();
     const { read } = await openPrivacy();
     const enable = deferredInvoke("set_setting");
-    const disable = deferredInvoke("set_setting");
+    // G2: overlapping field lock disables the checkbox while the first write is in flight.
     await fireEvent.click(read);
+    expect(read.disabled).toBe(true);
     await fireEvent.click(read);
     expect(callsOf("set_setting")).toHaveLength(1);
+    expect(callsOf("set_setting")[0].args[0]).toEqual({ key: "ghostRead", value: true });
+
     enable.resolve({ ...makeSettings({ ghostRead: true }), revision: 1 });
-    await vi.waitFor(() => expect(callsOf("set_setting")).toHaveLength(2));
+    await vi.waitFor(() => {
+      expect(read.disabled).toBe(false);
+      expect(read.checked).toBe(true);
+      expect(read.nextElementSibling?.classList.contains("on")).toBe(true);
+    });
+
+    const disable = deferredInvoke("set_setting");
+    await fireEvent.click(read);
+    expect(callsOf("set_setting")).toHaveLength(2);
+    expect(callsOf("set_setting")[1].args[0]).toEqual({ key: "ghostRead", value: false });
     disable.resolve({ ...makeSettings(), revision: 2 });
     await vi.waitFor(() => expect(read.nextElementSibling?.classList.contains("on")).toBe(false));
     expect(read.checked).toBe(false);
   });
 
-  it("uses one atomic quick command for each Ghost Mode click", async () => {
+  it("issues one atomic quick command for every Ghost Mode click, including while a toggle is pending", async () => {
     stubCommand("get_settings", makeSettings());
     mountMain();
-    const button = screen.getByRole("button", { name: "Ghost Мод" });
+    const button = screen.getByRole("button", { name: /Ghost Mode/ });
+    await vi.waitFor(() => expect(button.getAttribute("aria-disabled")).not.toBe("true"));
     const enable = deferredInvoke("toggle_account_ghost");
     const disable = deferredInvoke("toggle_account_ghost");
     await fireEvent.click(button);
     await fireEvent.click(button);
     expect(callsOf("get_settings")).toHaveLength(1);
     expect(callsOf("toggle_account_ghost")).toHaveLength(2);
+    expect(callsOf("toggle_account_ghost").map((call) => call.args[0])).toEqual([
+      { slot: "42" },
+      { slot: "42" },
+    ]);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+
     const account = { ...makeSettings(), spoilerChatIds: [] };
+
+    // Responses may arrive out of order: keep the newer revision and stay busy until both settle.
     disable.resolve({ ...makeSettings({ accountPrivacy: { "42": account } }), revision: 2 });
-    enable.resolve({ ...makeSettings({ accountPrivacy: { "42": { ...account, ghostRead: true } } }), revision: 1 });
-    await vi.waitFor(() => expect(toastStatus()?.textContent).toContain("выключен"));
-    expect(button.getAttribute("aria-pressed")).toBe("false");
+    await vi.waitFor(() => expect(button.getAttribute("aria-pressed")).toBe("false"));
+    expect(button.getAttribute("aria-busy")).toBe("true");
+
+    enable.resolve({ ...makeSettings({ accountPrivacy: { "42": { ...account, ghostRead: true, ghostTyping: true, ghostOnline: true } } }), revision: 1 });
+    await vi.waitFor(() => {
+      expect(button.getAttribute("aria-pressed")).toBe("false");
+      expect(button.getAttribute("aria-busy")).toBeNull();
+    });
+    expect(toastStatus()?.textContent).toContain("выключен");
+  });
+
+  it("clears quick Ghost Mode busy state after rejection and accepts a later click", async () => {
+    stubCommand("get_settings", makeSettings());
+    mountMain();
+    const button = screen.getByRole("button", { name: /Ghost Mode/ }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(button.getAttribute("aria-disabled")).not.toBe("true"));
+
+    const failed = deferredInvoke("toggle_account_ghost");
+    await fireEvent.click(button);
+    expect(callsOf("toggle_account_ghost")).toHaveLength(1);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+
+    failed.reject(new Error("offline"));
+    await vi.waitFor(() => {
+      expect(toastStatus()).toBeTruthy();
+      expect(button.getAttribute("aria-busy")).toBeNull();
+    });
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).not.toBe("true");
+
+    const retry = deferredInvoke("toggle_account_ghost");
+    await fireEvent.click(button);
+    expect(callsOf("toggle_account_ghost")).toHaveLength(2);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+
+    retry.resolve({
+      ...makeSettings({
+        accountPrivacy: {
+          "42": {
+            ghostRead: true,
+            ghostTyping: true,
+            ghostOnline: true,
+            markReadAfterSend: false,
+            saveDeleted: false,
+            saveTtl: false,
+            cacheRemovedChats: false,
+            spoilerChatIds: [],
+          },
+        },
+      }),
+      revision: 1,
+    });
+    await vi.waitFor(() => {
+      expect(button.getAttribute("aria-pressed")).toBe("true");
+      expect(button.getAttribute("aria-busy")).toBeNull();
+    });
+  });
+
+  it("tracks quick Ghost Mode pending state per slot so Account A never blocks Account B", async () => {
+    const alice = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
+    const bob = { id: 777, name: "Bob", username: null, phone: null, photoId: null };
+    stubCommand("get_settings", makeSettings());
+    stubCommand("cached_dialogs", () => []);
+    stubCommand("load_dialogs", () => ({ dialogs: [], done: true, start: 0, resync_id: 1 }));
+    stubCommand("folders", () => []);
+    stubCommand("accounts_list", () => [
+      { slot: "42", userId: 42, name: "Alice", username: null, phone: null, photoId: null, unread: 0, online: true },
+      { slot: "777", userId: 777, name: "Bob", username: null, phone: null, photoId: null, unread: 0, online: true },
+    ]);
+    stubCommand("set_active_chat", () => undefined);
+    stubCommand("set_unread", () => undefined);
+    stubCommand("accounts_switch", (args: unknown[]) => ({
+      stage: "ready",
+      me: (args[0] as { slot: string }).slot === "42" ? alice : bob,
+    }));
+
+    render(Main, { props: { me: alice, onstate: vi.fn() } });
+    const btnA = screen.getByRole("button", { name: /Ghost Mode/ }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(btnA.getAttribute("aria-disabled")).not.toBe("true"));
+
+    const toggleA = deferredInvoke("toggle_account_ghost");
+    await fireEvent.click(btnA);
+    expect(callsOf("toggle_account_ghost")).toHaveLength(1);
+    expect(callsOf("toggle_account_ghost")[0].args[0]).toEqual({ slot: "42" });
+    expect(btnA.getAttribute("aria-busy")).toBe("true");
+    expect(btnA.disabled).toBe(false);
+
+    // Switch to Account B via the drawer while Account A's toggle IPC is still pending.
+    await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
+    const bobRow = await vi.waitFor(() => {
+      const el = [...document.querySelectorAll<HTMLElement>(".drawer .account")].find((row) =>
+        row.textContent?.includes("Bob"),
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.click(bobRow.querySelector<HTMLButtonElement>(".account-switch")!);
+    await vi.waitFor(() => {
+      const currentBtn = screen.getByRole("button", { name: /Ghost Mode/ }) as HTMLButtonElement;
+      expect(currentBtn).not.toBe(btnA);
+    });
+    const btnB = screen.getByRole("button", { name: /Ghost Mode/ }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(btnB.getAttribute("aria-disabled")).not.toBe("true"));
+    expect(btnB.getAttribute("aria-busy")).toBeNull();
+    expect(btnB.disabled).toBe(false);
+
+    // Clicking Account B fires immediately without waiting for Account A.
+    const toggleB = deferredInvoke("toggle_account_ghost");
+    await fireEvent.click(btnB);
+    expect(callsOf("toggle_account_ghost")).toHaveLength(2);
+    expect(callsOf("toggle_account_ghost")[1].args[0]).toEqual({ slot: "777" });
+    expect(btnB.getAttribute("aria-busy")).toBe("true");
+    expect(btnB.disabled).toBe(false);
+
+    // Late settlement of Account A must NOT unlock Account B or show a misleading toast for B.
+    const toastBeforeA = toastStatus()?.textContent ?? "";
+    toggleA.resolve({
+      ...makeSettings({
+        accountPrivacy: {
+          "42": {
+            ghostRead: true, ghostTyping: true, ghostOnline: true,
+            markReadAfterSend: false, saveDeleted: false, saveTtl: false, cacheRemovedChats: false, spoilerChatIds: [],
+          },
+        },
+      }),
+      revision: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(btnB.getAttribute("aria-busy")).toBe("true");
+    expect(btnB.disabled).toBe(false);
+    expect(toastStatus()?.textContent ?? "").toBe(toastBeforeA);
+
+    // Settling Account B clears Account B's busy state and updates Account B's button.
+    toggleB.resolve({
+      ...makeSettings({
+        accountPrivacy: {
+          "777": {
+            ghostRead: true, ghostTyping: true, ghostOnline: true,
+            markReadAfterSend: false, saveDeleted: false, saveTtl: false, cacheRemovedChats: false, spoilerChatIds: [],
+          },
+        },
+      }),
+      revision: 2,
+    });
+    await vi.waitFor(() => expect(btnB.getAttribute("aria-pressed")).toBe("true"));
+    expect(btnB.getAttribute("aria-busy")).toBeNull();
+    expect(btnB.disabled).toBe(false);
   });
 
   it.each(["proxy", "device"])("keeps a newer %s edit during an earlier save", async (mode) => {
@@ -125,7 +292,7 @@ describe("concurrent settings snapshots", () => {
     second.reject({ code: "IO", message: "failed", waitSeconds: null });
     await vi.waitFor(() => expect(typing.checked).toBe(false));
     expect(read.nextElementSibling?.classList.contains("on")).toBe(true);
-    expect(screen.getByRole("button", { name: "Ghost Мод" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /Ghost Mode/ }).getAttribute("aria-pressed")).toBe("mixed");
   });
 
   it("uses backend commit order if independent writes execute in reverse order", async () => {

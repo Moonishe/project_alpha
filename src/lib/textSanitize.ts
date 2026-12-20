@@ -251,12 +251,163 @@ export function sanitizeTextWithEntities<T extends { offset: number; length: num
   return { text: out, entities: remapped };
 }
 
+function isShortDisplayDecorativeAllowed(cp: number): boolean {
+  // Preserve legitimate decorative title brackets (꧁ ꧂) and Egyptian Hieroglyphs (𓂀 𓆣)
+  // in short display names while still capping repeats/total count to prevent floods.
+  return cp === 0xa9c1 || cp === 0xa9c2 || (cp >= 0x13000 && cp <= 0x1342f);
+}
+
+function isOrnamentalFrameGlyph(cp: number): boolean {
+  return cp === 0xa9c1 || cp === 0xa9c2;
+}
+
+function isLoneSurrogateCodeUnit(cu: number): boolean {
+  return cu >= 0xd800 && cu <= 0xdfff;
+}
+
+function hasLoneSurrogate(segment: string): boolean {
+  for (let i = 0; i < segment.length; i++) {
+    const cu = segment.charCodeAt(i);
+    if (cu >= 0xd800 && cu <= 0xdbff) {
+      const next = segment.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+      else return true;
+    } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (GRAPHEME_SEGMENTER) {
+    return Array.from(GRAPHEME_SEGMENTER.segment(text), (part) => part.segment);
+  }
+  return Array.from(text);
+}
+
+function sanitizeShortLabelText(raw: string): string {
+  const len = raw.length;
+  let out = "";
+  let markRun = 0;
+  let zwjRun = 0;
+  let vsRun = 0;
+  let wideRun = 0;
+  let brailleBlankRun = 0;
+  let lastDecorativeCp = -1;
+  let decorativeRun = 0;
+  let decorativeTotal = 0;
+
+  let i = 0;
+  while (i < len) {
+    const cp = raw.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = raw.slice(i, i + step);
+
+    // Strip any lone UTF-16 surrogates so initials/labels never carry broken halves.
+    if (step === 1 && isLoneSurrogateCodeUnit(cp)) {
+      i += 1;
+      continue;
+    }
+
+    if (isControlOrZeroWidth(cp)) {
+      i += step;
+      continue;
+    }
+
+    if (isShortDisplayDecorativeAllowed(cp)) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      wideRun = 0;
+      brailleBlankRun = 0;
+      decorativeRun = cp === lastDecorativeCp ? decorativeRun + 1 : 1;
+      lastDecorativeCp = cp;
+      if (decorativeRun <= 2 && decorativeTotal < 6) {
+        out += ch;
+        decorativeTotal += 1;
+      }
+      i += step;
+      continue;
+    }
+
+    lastDecorativeCp = -1;
+    decorativeRun = 0;
+
+    if (isOversizedGlyph(cp)) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      brailleBlankRun = 0;
+      if (wideRun < 3) {
+        out += "□";
+        wideRun += 1;
+      }
+    } else if (isWideDash(cp)) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      brailleBlankRun = 0;
+      if (wideRun < 3) {
+        out += "—";
+        wideRun += 1;
+      }
+    } else if (cp === 0x2800) {
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      wideRun = 0;
+      if (brailleBlankRun < 2) {
+        out += ch;
+        brailleBlankRun += 1;
+      }
+    } else if (cp === 0x200d) {
+      wideRun = 0;
+      brailleBlankRun = 0;
+      if (zwjRun < 1) {
+        out += ch;
+        zwjRun += 1;
+      }
+    } else if (cp === 0xfe0e || cp === 0xfe0f) {
+      wideRun = 0;
+      brailleBlankRun = 0;
+      if (vsRun < 1) {
+        out += ch;
+        vsRun += 1;
+      }
+    } else if (COMBINING_MARK_RE.test(ch)) {
+      wideRun = 0;
+      brailleBlankRun = 0;
+      if (markRun < 2) {
+        out += ch;
+        markRun += 1;
+      }
+    } else {
+      out += ch;
+      markRun = 0;
+      zwjRun = 0;
+      vsRun = 0;
+      wideRun = 0;
+      brailleBlankRun = 0;
+    }
+
+    i += step;
+  }
+
+  return out;
+}
+
 /**
- * Sanitizes a display label (user name, chat title, etc.) by removing bidi
- * override/isolate controls, stripping ASCII/C1 control characters (collapsing
- * tabs/newlines/line-separators and Braille blank runs to spaces), neutralizing
- * oversized glyphs, and capping Zalgo-style combining mark floods while preserving
- * legitimate accents, Cyrillic `ё`/`й`, ZWJ, and emoji VS.
+ * Dedicated short display-name sanitizer (preserves legitimate decorative title
+ * signs like `꧁Имя꧂` and `𓂀𓆣` with strict repeat/count caps while stripping
+ * controls, bidi overrides, Zalgo stacks, lone surrogates, and cuneiform/ligature floods).
+ * Does NOT alter message sanitization or entity offsets.
  */
 export function sanitizeDisplayLabel(raw: string): string {
   if (!raw) return "";
@@ -268,20 +419,29 @@ export function sanitizeDisplayLabel(raw: string): string {
     .replace(NON_SPACE_ASCII_CONTROL_RE, "")
     .replace(TAB_NEWLINE_RE, " ")
     .replace(BRAILLE_BLANK_RUN_RE, " ");
-  return sanitizeTextWithEntities(collapsed, EMPTY_ENTITIES).text;
+  if (!hasZalgoOrControl(collapsed) && !hasLoneSurrogate(collapsed)) {
+    return collapsed;
+  }
+  return sanitizeShortLabelText(collapsed);
 }
 
 /**
- * Extracts a safe uppercase avatar initial from a display title after
- * sanitizing control characters and skipping leading combining marks, spaces,
- * and neutralized oversized placeholders.
+ * Extracts a safe first printable grapheme cluster for avatar initials using
+ * Intl.Segmenter (with surrogate-safe fallback). Keeps ZWJ sequences, variation
+ * selectors, skin-tone modifiers, flag pairs, and combining diacritics intact,
+ * skips invisible/control/placeholder/frame clusters, and bounds uppercase expansion.
  */
 export function safeInitial(title: string): string {
   const clean = sanitizeDisplayLabel(title).trim();
-  for (const ch of clean) {
-    if (ch !== "□" && !NON_BASE_CHAR_RE.test(ch)) {
-      return ch.toUpperCase();
-    }
+  for (const grapheme of splitGraphemes(clean)) {
+    if (!grapheme || hasLoneSurrogate(grapheme)) continue;
+    const hasPrintableBase = Array.from(grapheme).some((cp) => {
+      const code = cp.codePointAt(0)!;
+      return cp !== "□" && !isOrnamentalFrameGlyph(code) && !NON_BASE_CHAR_RE.test(cp);
+    });
+    if (!hasPrintableBase) continue;
+    const upper = grapheme.toUpperCase();
+    return splitGraphemes(upper).length <= 1 ? upper : grapheme;
   }
   return "?";
 }

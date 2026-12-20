@@ -39,11 +39,13 @@
   let albumsFailed = $state(false);
   let albumsLoaded = false;
   let expanded = $state(false);
+  let galleryExpandedByUser = false;
   let selected = $state.raw<ProfileGift | null>(null);
   let hovered = $state<string | null>(null);
   let allowMotion = $state(false);
   let alive = true;
   let backButton = $state<HTMLButtonElement>();
+  let galleryToggle = $state<HTMLButtonElement>();
   let detailPlate = $state<ReturnType<typeof GiftPlate>>();
   let gallery = $state<HTMLDivElement>();
   let section = $state<HTMLElement>();
@@ -206,6 +208,14 @@
     void inspect(null);
     return true;
   }
+  export function collapseGallery() {
+    if (!expanded || selected || !galleryExpandedByUser || !valid()) return false;
+    toggleGallery();
+    void tick().then(() => {
+      if (valid() && !expanded) galleryToggle?.focus({ preventScroll: true });
+    });
+    return true;
+  }
   async function step(delta: number) {
     if (!valid() || !selected) return;
     if (delta > 0 && endOfPage && list.offset) {
@@ -245,6 +255,7 @@
     if (!valid()) return;
     preview(null);
     expanded = !expanded;
+    galleryExpandedByUser = expanded;
     if (!expanded) { changeView(null, false); return; }
     void loadAlbums();
     if (list.gifts.length <= 3 && list.offset) void loadPage();
@@ -334,7 +345,7 @@
         <div class="heading">
           <h3>Подарки <span>{formatCount(album ? (list.total ?? albums.find(a => a.id === album)?.count ?? 0) : list.total ?? count)}</span></h3>
           {#if canExpand}
-            <button type="button" aria-expanded={expanded} onclick={toggleGallery} aria-label={expanded ? "Свернуть подарки" : hasMore ? "Все подарки" : "Коллекции подарков"}>
+            <button bind:this={galleryToggle} type="button" aria-expanded={expanded} onclick={toggleGallery} aria-label={expanded ? "Свернуть подарки" : hasMore ? "Все подарки" : "Коллекции подарков"}>
               {expanded ? "Свернуть" : hasMore ? "Все" : "Коллекции"} <Icon name={expanded ? "chevron-up" : "chevron-down"} size={14} tone="solid" />
             </button>
           {/if}

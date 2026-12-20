@@ -258,13 +258,17 @@ function wallpaperObjectUrl(asset: string, ink: string): string | null {
   }
 }
 
+const SAFE_HEX_INK = /^#[a-f\d]{6}$/i;
+
 export function customWallpaperSvg(value: unknown, ink: string, opacity: number): string | null {
   const asset = normalizeWallpaperCustom(value);
   if (!asset) return null;
+  const safeInk = SAFE_HEX_INK.test(ink) ? ink : "#ffffff";
+  const safeOpacity = Number.isFinite(opacity) ? Math.min(1, Math.max(0, opacity)) : 0;
   const content = asset.startsWith(SVG_PREFIX)
-    ? decodeURIComponent(asset.slice(SVG_PREFIX.length)).replaceAll("currentColor", ink)
-    : "<defs><filter id='ink' color-interpolation-filters='sRGB'><feFlood flood-color='" + ink + "'/><feComposite in2='SourceAlpha' operator='in'/></filter></defs><image width='180' height='180' href='" + asset + "' preserveAspectRatio='xMidYMid meet' filter='url(#ink)'/>";
-  return "<svg xmlns='" + SVG_NS + "' width='180' height='180' viewBox='0 0 180 180' color='" + ink + "' opacity='" + opacity + "'>" + content + "</svg>";
+    ? decodeURIComponent(asset.slice(SVG_PREFIX.length)).replaceAll("currentColor", safeInk)
+    : "<defs><filter id='ink' color-interpolation-filters='sRGB'><feFlood flood-color='" + safeInk + "'/><feComposite in2='SourceAlpha' operator='in'/></filter></defs><image width='180' height='180' href='" + asset + "' preserveAspectRatio='xMidYMid meet' filter='url(#ink)'/>";
+  return "<svg xmlns='" + SVG_NS + "' width='180' height='180' viewBox='0 0 180 180' color='" + safeInk + "' opacity='" + safeOpacity + "'>" + content + "</svg>";
 }
 
 /** WebView2/WebKit blend the cached image without rebuilding its image bytes. */
