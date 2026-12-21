@@ -39,9 +39,6 @@
     "createUpdaterArtifacts": true,
     "publisher": "project_alpha",
     "targets": "all",
-    "resources": {
-      "../LICENSE": "LICENSE"
-    },
     "icon": [
       "icons/system/32x32.png",
       "icons/system/128x128.png",

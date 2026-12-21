@@ -7,7 +7,7 @@
 **Клиент Telegram для компьютера, которому хватает 70 МБ памяти.**<br>
 Rust напрямую говорит по MTProto, окно рисует системный WebView. Без TDLib, Electron и Qt.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#сборка-из-исходников)
+[![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#сборка-из-исходников)
 
 [English](README.md) · **Русский**
 
@@ -169,7 +169,3 @@ cd src-tauri && cargo test -- --ignored  # плюс тесты с сервера
 привести к бану аккаунта; каждая выключена по умолчанию и включается в
 Настройки → Приватность. Спонсорские сообщения в этом клиенте не запрашиваются
 никогда.
-
-## Лицензия
-
-[MIT](LICENSE)
