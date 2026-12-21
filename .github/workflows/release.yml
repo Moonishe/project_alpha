@@ -112,12 +112,33 @@ jobs:
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: v${{ needs.prepare.outputs.version }}
-          releaseName: project_alpha v${{ needs.prepare.outputs.version }} (${{ needs.prepare.outputs.channel == 'unstable' && format('Unstable α {0}', needs.prepare.outputs.display_version) || format('Stable {0}', needs.prepare.outputs.version) }})
+          releaseName: project_alpha ${{ needs.prepare.outputs.display_version }}
           releaseDraft: true
           prerelease: ${{ needs.prepare.outputs.channel == 'unstable' }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Upload standalone Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $exe = "src-tauri/target/$env:TARGET/release/project_alpha.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Standalone executable not found at $exe"
+          }
+          $existing = gh api "repos/${{ github.repository }}/releases/$env:RELEASE_ID/assets" --jq '.[] | select(.name == "project_alpha.exe") | .id'
+          if ($existing) {
+            gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$existing"
+          }
+          gh api -X POST `
+            -H "Content-Type: application/octet-stream" `
+            --input $exe `
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/$env:RELEASE_ID/assets?name=project_alpha.exe" > $null
 
   publish:
     needs: [prepare, build]

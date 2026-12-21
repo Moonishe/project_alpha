@@ -404,7 +404,8 @@ function cmdPrepare(rawChannel) {
     const body = [
       `## project_alpha ${release.displayVersion}`,
       "",
-      "- **Windows**: `project_alpha_*_x64-setup.exe` (NSIS installer with signed updater support).",
+      "- **Windows (portable)**: `project_alpha.exe` (standalone executable, no installer needed).",
+      "- **Windows (installer)**: `project_alpha_*_x64-setup.exe` (NSIS installer with signed updater support).",
       "- **Linux**: `.AppImage` (with signed self-update), `.deb`, or `.rpm`.",
     ].join("\n");
 
