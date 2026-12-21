@@ -1,8 +1,12 @@
 name: Release
 
-# Manual release pipeline for Moonishe/project_alpha (Ellada ecosystem):
+# Release pipeline for Moonishe/project_alpha (Ellada ecosystem):
 # prepare -> build (serialized single writer for latest.json) -> publish & unstable-latest promotion.
 on:
+  push:
+    branches: [main]
+    paths:
+      - release.json
   workflow_dispatch:
     inputs:
       channel:
@@ -25,6 +29,7 @@ jobs:
   prepare:
     runs-on: ubuntu-22.04
     outputs:
+      channel: ${{ steps.chan.outputs.channel }}
       release_id: ${{ steps.prep.outputs.release_id }}
       version: ${{ steps.prep.outputs.version }}
       display_version: ${{ steps.prep.outputs.display_version }}
@@ -33,12 +38,31 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Resolve release channel
+        id: chan
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const input = (process.env.INPUT_CHANNEL || "").trim();
+            let channel = input;
+            if (!channel) {
+              const rel = JSON.parse(fs.readFileSync("release.json", "utf8"));
+              const semver = String(rel.semver || "");
+              channel = /-(unstable|alpha)\./i.test(semver) ? "unstable" : "stable";
+            }
+            if (channel !== "unstable" && channel !== "stable") {
+              throw new Error(`Invalid release channel: ${channel}`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `channel=${channel}\n`);
+          '
       - name: Validate release metadata & create draft
         id: prep
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: node scripts/release.mjs prepare --channel ${{ inputs.channel }}
+        run: node scripts/release.mjs prepare --channel ${{ steps.chan.outputs.channel }}
 
   build:
     needs: prepare
@@ -52,7 +76,7 @@ jobs:
             bundles: nsis
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            bundles: ${{ inputs.channel == 'unstable' && 'appimage,deb' || 'appimage,deb,rpm' }}
+            bundles: ${{ needs.prepare.outputs.channel == 'unstable' && 'appimage,deb' || 'appimage,deb,rpm' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -88,9 +112,9 @@ jobs:
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: v${{ needs.prepare.outputs.version }}
-          releaseName: project_alpha v${{ needs.prepare.outputs.version }} (${{ inputs.channel == 'unstable' && format('Unstable α {0}', needs.prepare.outputs.display_version) || format('Stable {0}', needs.prepare.outputs.version) }})
+          releaseName: project_alpha v${{ needs.prepare.outputs.version }} (${{ needs.prepare.outputs.channel == 'unstable' && format('Unstable α {0}', needs.prepare.outputs.display_version) || format('Stable {0}', needs.prepare.outputs.version) }})
           releaseDraft: true
-          prerelease: ${{ inputs.channel == 'unstable' }}
+          prerelease: ${{ needs.prepare.outputs.channel == 'unstable' }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
@@ -106,4 +130,4 @@ jobs:
       - name: Validate updater manifest & publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release.mjs publish --channel ${{ inputs.channel }} --release-id ${{ needs.prepare.outputs.release_id }}
+        run: node scripts/release.mjs publish --channel ${{ needs.prepare.outputs.channel }} --release-id ${{ needs.prepare.outputs.release_id }}

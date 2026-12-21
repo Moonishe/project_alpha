@@ -126,6 +126,9 @@ windows = { version = "0.62", features = [
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # WKWebView hands macOS voice recordings over as mp4/aac; features are
 # additive to the base diet above.
 [target.'cfg(target_os = "macos")'.dependencies]

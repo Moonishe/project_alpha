@@ -985,8 +985,11 @@ pub async fn install_and_relaunch(
             // On Linux AppImage, explicitly restart into the replaced binary.
             #[cfg(target_os = "linux")]
             app.restart();
-            let _ = app;
-            Ok(())
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = app;
+                Ok(())
+            }
         }
         Ok((Err(err), update, bytes)) => {
             INSTALLING.store(false, Ordering::SeqCst);
