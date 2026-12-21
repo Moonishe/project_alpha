@@ -45,6 +45,9 @@ jobs:
 
       - run: npm ci
 
+      - name: Whitespace check
+        run: git -c core.whitespace=cr-at-eol diff --check
+
       - name: Frontend type check
         run: npm run check
 
