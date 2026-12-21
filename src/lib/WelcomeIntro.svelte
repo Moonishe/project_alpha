@@ -317,19 +317,23 @@
     if (textGreekEl) {
       textGreekEl.style.opacity = s.greekOpacity.toFixed(4);
       if (isMorphing) {
-        const edge = s.lensProgress * 100;
+        const edge = Math.round(s.lensProgress * 100);
         // Tight non-overlapping cutoff right inside the luminous lens core (eliminates double-exposed glyphs).
-        const fadeStart = (edge - 2).toFixed(2);
-        const fadeEnd = (edge + 11).toFixed(2);
+        const fadeStart = edge - 2;
+        const fadeEnd = edge + 11;
         const mask = `linear-gradient(${sweepDeg}deg, transparent ${fadeStart}%, #000 ${fadeEnd}%)`;
-        textGreekEl.style.maskImage = mask;
-        textGreekEl.style.webkitMaskImage = mask;
+        if (textGreekEl.style.maskImage !== mask) {
+          textGreekEl.style.maskImage = mask;
+          textGreekEl.style.webkitMaskImage = mask;
+        }
         const driftX = (isRtlTarget ? 1 : -1) * s.morphProgress * 3.5;
         const scale = 1 - s.morphProgress * 0.018;
         textGreekEl.style.transform = `translate3d(${driftX.toFixed(2)}px, ${s.greekLiftPx.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
       } else {
-        textGreekEl.style.maskImage = "none";
-        textGreekEl.style.webkitMaskImage = "none";
+        if (textGreekEl.style.maskImage !== "none") {
+          textGreekEl.style.maskImage = "none";
+          textGreekEl.style.webkitMaskImage = "none";
+        }
         const settled =
           s.greetingPhase === "greek" &&
           s.greekOpacity >= 0.998 &&
@@ -343,17 +347,21 @@
     if (textLocalEl) {
       textLocalEl.style.opacity = s.localOpacity.toFixed(4);
       if (isMorphing) {
-        const edge = s.lensProgress * 100;
-        const showEnd = (edge - 11).toFixed(2);
-        const showStart = (edge + 2).toFixed(2);
+        const edge = Math.round(s.lensProgress * 100);
+        const showEnd = edge - 11;
+        const showStart = edge + 2;
         const mask = `linear-gradient(${sweepDeg}deg, #000 ${showEnd}%, transparent ${showStart}%)`;
-        textLocalEl.style.maskImage = mask;
-        textLocalEl.style.webkitMaskImage = mask;
+        if (textLocalEl.style.maskImage !== mask) {
+          textLocalEl.style.maskImage = mask;
+          textLocalEl.style.webkitMaskImage = mask;
+        }
         const driftX = (isRtlTarget ? -1 : 1) * (1 - s.morphProgress) * 4;
         textLocalEl.style.transform = `translate3d(${driftX.toFixed(2)}px, ${s.localLiftPx.toFixed(2)}px, 0) scale(${s.localScale.toFixed(4)})`;
       } else {
-        textLocalEl.style.maskImage = "none";
-        textLocalEl.style.webkitMaskImage = "none";
+        if (textLocalEl.style.maskImage !== "none") {
+          textLocalEl.style.maskImage = "none";
+          textLocalEl.style.webkitMaskImage = "none";
+        }
         const settled =
           s.greetingPhase === "local" &&
           s.localOpacity >= 0.998 &&
@@ -366,31 +374,40 @@
     }
 
     // Decorative refractive melt-echo duplicates & travelling glass lens active ONLY inside morph window.
+    // Keep blur radius constant (2px) and modulate intensity via opacity/transform so WebView2/Skia
+    // reuses a single cached blur surface instead of allocating a new GPU texture every frame.
     if (isMorphing) {
       const mi = s.morphIntensity;
-      const edgePct = s.lensProgress * 100;
-      const ghostBlur = (mi * 2.8).toFixed(2);
+      const edgePct = Math.round(s.lensProgress * 100);
       const stretchX = (1 + mi * 0.036).toFixed(4);
       const stretchY = (1 - mi * 0.018).toFixed(4);
 
       if (ghostGreekEl) {
-        const gMask = `linear-gradient(${sweepDeg}deg, transparent ${(edgePct - 7).toFixed(2)}%, #000 ${(edgePct + 3).toFixed(2)}%, transparent ${(edgePct + 16).toFixed(2)}%)`;
+        const gMask = `linear-gradient(${sweepDeg}deg, transparent ${edgePct - 7}%, #000 ${edgePct + 3}%, transparent ${edgePct + 16}%)`;
         const op = mi * (1 - s.morphProgress * 0.65) * 0.46;
         ghostGreekEl.style.visibility = op > 0.004 ? "visible" : "hidden";
         ghostGreekEl.style.opacity = op.toFixed(4);
-        ghostGreekEl.style.filter = `blur(${ghostBlur}px)`;
-        ghostGreekEl.style.maskImage = gMask;
-        ghostGreekEl.style.webkitMaskImage = gMask;
+        if (ghostGreekEl.style.filter !== "blur(2px)") {
+          ghostGreekEl.style.filter = "blur(2px)";
+        }
+        if (ghostGreekEl.style.maskImage !== gMask) {
+          ghostGreekEl.style.maskImage = gMask;
+          ghostGreekEl.style.webkitMaskImage = gMask;
+        }
         ghostGreekEl.style.transform = `scale3d(${stretchX}, ${stretchY}, 1)`;
       }
       if (ghostLocalEl) {
-        const lMask = `linear-gradient(${sweepDeg}deg, transparent ${(edgePct - 16).toFixed(2)}%, #000 ${(edgePct - 3).toFixed(2)}%, transparent ${(edgePct + 7).toFixed(2)}%)`;
+        const lMask = `linear-gradient(${sweepDeg}deg, transparent ${edgePct - 16}%, #000 ${edgePct - 3}%, transparent ${edgePct + 7}%)`;
         const op = mi * (0.35 + s.morphProgress * 0.65) * 0.46;
         ghostLocalEl.style.visibility = op > 0.004 ? "visible" : "hidden";
         ghostLocalEl.style.opacity = op.toFixed(4);
-        ghostLocalEl.style.filter = `blur(${ghostBlur}px)`;
-        ghostLocalEl.style.maskImage = lMask;
-        ghostLocalEl.style.webkitMaskImage = lMask;
+        if (ghostLocalEl.style.filter !== "blur(2px)") {
+          ghostLocalEl.style.filter = "blur(2px)";
+        }
+        if (ghostLocalEl.style.maskImage !== lMask) {
+          ghostLocalEl.style.maskImage = lMask;
+          ghostLocalEl.style.webkitMaskImage = lMask;
+        }
         ghostLocalEl.style.transform = `scale3d(${stretchX}, ${stretchY}, 1)`;
       }
       if (lensClipEl && lensWaveEl) {
@@ -1267,8 +1284,8 @@
       rgb(255 255 255 / 9%) 100%
     );
     border: 1px solid rgb(210 230 255 / 19%);
-    -webkit-backdrop-filter: blur(18px) saturate(160%);
-    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+    backdrop-filter: blur(12px) saturate(140%);
     box-shadow:
       inset 0 1px 0 rgb(255 255 255 / 34%),
       inset 0 -1px 0 rgb(138 192 255 / 16%),
@@ -1450,8 +1467,6 @@
     border-radius: 999px;
     opacity: 0;
     pointer-events: none;
-    -webkit-backdrop-filter: blur(11px) saturate(205%) brightness(1.22);
-    backdrop-filter: blur(11px) saturate(205%) brightness(1.22);
     background: linear-gradient(
       90deg,
       transparent 0%,
@@ -1467,8 +1482,6 @@
   }
 
   :global(:root[data-theme="light"]) .welcome-lens-wave {
-    -webkit-backdrop-filter: blur(6px) saturate(165%) brightness(1.06);
-    backdrop-filter: blur(6px) saturate(165%) brightness(1.06);
     background: linear-gradient(
       90deg,
       transparent 0%,

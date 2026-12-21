@@ -1161,6 +1161,11 @@ input::placeholder {
   color: var(--text-dim);
 }
 
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
 button {
   padding: 8px 14px;
   border: 1px solid transparent;

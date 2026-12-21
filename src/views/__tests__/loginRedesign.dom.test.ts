@@ -230,5 +230,8 @@ describe("Login screen redesign", () => {
     expect(loginSrc).toContain("{#key login.token}");
     expect(loginSrc).toContain("qr-layout");
     expect(loginSrc).toContain("prefers-reduced-motion: reduce");
+    expect(loginSrc).toContain("::-ms-reveal");
+    expect(loginSrc).toContain("max-height: 580px");
+    expect(cardSrc).toContain("max-height: 580px");
   });
 });

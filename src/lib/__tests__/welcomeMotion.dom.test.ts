@@ -581,6 +581,7 @@ describe("WelcomeIntro component lifecycle", () => {
     expect(lensWave.style.transform).toMatch(/scaleX\(/);
     expect(textGreek.style.filter).toBe("");
     expect(textLocal.style.filter).toBe("");
+    expect(container.querySelector<HTMLElement>(".ghost-local")?.style.filter).toBe("blur(2px)");
 
     // Advance into resting `local` phase (~3800 ms) -> transform & mask cleared for sharp DirectWrite.
     for (let t = 2700; t <= 3800; t += 100) stepMs(t);

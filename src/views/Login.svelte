@@ -1047,6 +1047,7 @@
   }
 
   .stage-viewport {
+    min-width: 0;
     overflow: visible;
     display: flex;
     flex-direction: column;
@@ -1058,6 +1059,7 @@
   }
 
   .stage-body {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 16px;
@@ -1073,6 +1075,7 @@
   }
 
   .form-stage {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 16px;
@@ -1326,18 +1329,22 @@
   }
 
   form {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
 
   .field {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
 
   .field > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
     color: var(--text-dim);
     font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     font-weight: 500;
@@ -1345,6 +1352,7 @@
 
   .stage-body input {
     width: 100%;
+    min-width: 0;
     border-radius: var(--radius-control, 12px);
     padding: 10px 12px;
     background:
@@ -1371,13 +1379,22 @@
   .pw-wrap {
     --eye-size: clamp(30px, calc(26px * var(--text-scale, 1)), 46px);
     position: relative;
+    width: 100%;
+    min-width: 0;
     display: flex;
     align-items: center;
     border-radius: var(--radius-control, 12px);
   }
 
   .pw-wrap input {
+    flex: 1 1 auto;
+    min-width: 0;
     padding-right: calc(12px + var(--eye-size));
+  }
+
+  .pw-wrap input::-ms-reveal,
+  .pw-wrap input::-ms-clear {
+    display: none;
   }
 
   .pw-toggle {
@@ -1730,15 +1747,46 @@
   }
 
   .login-footer-links {
-    display: grid;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
     width: 100%;
     min-width: 0;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(168px * var(--text-scale, 1))), 1fr));
     gap: 4px 8px;
   }
 
-  .login-footer-links:has(> :nth-child(4)) {
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(198px * var(--text-scale, 1))), 1fr));
+  .login-footer-links .footer-link {
+    flex: 0 1 auto;
+  }
+
+  @media (max-width: 560px), (max-height: 580px) {
+    .stage-viewport.primary-stage {
+      min-height: 0;
+    }
+
+    .stage-body,
+    .form-stage {
+      gap: 10px;
+    }
+
+    form {
+      gap: 10px;
+    }
+
+    .stage-title {
+      font-size: calc(17px * var(--text-scale, var(--scale, 1)));
+    }
+
+    .login-footer-links {
+      justify-content: center;
+      gap: 2px 6px;
+    }
+
+    .footer-link {
+      padding: 4px 6px;
+      font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    }
   }
 
   .hidden-pin-backdrop {
