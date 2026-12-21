@@ -31,9 +31,9 @@ export const LAST_SEEN_VERSION_KEY = "project_alpha.lastSeenVersion";
 let sessionSeenVersion: string | null = null;
 
 export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
-  "0.004": {
-    version: "0.004",
-    semver: "0.0.4-unstable.1",
+  "0.0.4 unstable": {
+    version: "0.0.4 unstable",
+    semver: "0.0.4-unstable.2",
     layout: "feature",
     hero: "craft-and-speed",
     highlights: [
@@ -42,11 +42,13 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
         text: "Ключи DeepL/LLM перенесены в защищённое хранилище, Worker-песочница блокирует eval/Function/.constructor, а локальный PDF-просмотрщик ограничен 25 МБ и защищён noforwards.",
       },
       {
-        title: "Центр загрузок, свайпы и компактный UI",
-        text: "Честная отмена save_file с очисткой .part, источники «Избранного» с серверным курсором, очередь отложенных без лимита 6, LRC-лирика и адаптация под 360×360.",
+        title: "Центр загрузок, анимации и компактный UI",
+        text: "Честная отмена save_file с очисткой .part, восстановление анимаций после пробуждения WebView2, переходы папок и панелей, дата и время с секундами в каналах.",
       },
     ],
     changes: [
+      "Восстановлены анимации интерфейса после пробуждения WebView2 (motionPolicy/perfEco), добавлены плавные переходы папок, 7 панелей и 6 бэкдропов модалок.",
+      "В списке каналов дата выводится сверху (ДД.ММ.ГГ), серое время с секундами под ней, и выровнена галочка «Прочитано/Отправлено».",
       "Перенос ключей DeepL/LLM в SecretVault, редактирование секретов в IPC и защита KEEP_SECRET_SENTINEL.",
       "Запрет самовыдачи прав плагинов и усиленная runtime-песочница Worker без fallback на new Function.",
       "Центр загрузок с дедупликацией, честной отменой save_file (удаление .part) и безопасным открытием файлов только из загрузок/документов.",
@@ -56,8 +58,8 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
       "Синхронная LRC-лирика в плеере, корректный учёт тихих закреплений и глобального мута групп/каналов, плюс полная адаптация под компактные окна 360×360.",
     ],
   },
-  "0.003": {
-    version: "0.003",
+  "0.0.3 unstable": {
+    version: "0.0.3 unstable",
     semver: "0.0.3-unstable.1",
     layout: "feature",
     hero: "craft-and-speed",
@@ -82,8 +84,8 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
       "Двухпоточный пул чтения SQLite WAL, агрессивная очистка кэшей при простое, возврат плавных анимаций и самовосстановление после Alt+Tab.",
     ],
   },
-  "0.002": {
-    version: "0.002",
+  "0.0.2 unstable": {
+    version: "0.0.2 unstable",
     semver: "0.0.2-unstable.1",
     layout: "feature",
     hero: "adaptive-gradient",
@@ -106,8 +108,8 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
       "Плавная прокрутка колёсиком мыши с регулировкой скорости без влияния на тачпад и с поддержкой Reduced Motion.",
     ],
   },
-  "0.001": {
-    version: "0.001",
+  "0.0.1 unstable": {
+    version: "0.0.1 unstable",
     semver: "0.0.1-alpha.1",
     layout: "feature",
     hero: "adaptive-gradient",
@@ -159,39 +161,50 @@ export function parseBuildNumber(raw: string | null | undefined): number | null 
   if (legacyAlpha) return Number.parseInt(legacyAlpha[1], 10);
   const legacyFour = /^0\.0\.0\.(\d+)$/.exec(clean);
   if (legacyFour) return Number.parseInt(legacyFour[1], 10);
-  const zeroSeries = /^0\.0\.(\d+)(?:-unstable\.\d+)?$/.exec(clean);
+  const zeroSeries = /^0\.0\.(\d+)(?:(?:-unstable\.\d+|\s+unstable))?$/i.exec(clean);
   if (zeroSeries) return Number.parseInt(zeroSeries[1], 10);
   return null;
 }
 
 /**
- * True when the version represents an Unstable release (`-unstable.` / `-alpha.` prerelease
- * or `N % 10 !== 0` in the `0.001 / 0.010` scheme).
+ * True when the version represents an Unstable release (`-unstable.` / `-alpha.` prerelease,
+ * `unstable` suffix, or `N % 10 !== 0`).
  */
 export function isUnstableVersion(raw: string | null | undefined): boolean {
   const clean = (raw ?? "").trim().replace(/^v/i, "").split("+")[0] ?? "";
   if (!clean) return true;
-  if (clean.includes("-")) return true;
+  if (clean.includes("-") || /\bunstable\b/i.test(clean)) return true;
   const n = parseBuildNumber(clean);
   if (n !== null) return n % 10 !== 0;
   return false;
 }
 
 /**
- * Maps machine SemVer (`0.0.2-unstable.1`, `0.0.10`, `0.0.110`, legacy `0.0.1-alpha.1`)
- * to the compact 3-decimal display version (`0.002`, `0.010`, `0.110`, `0.001`).
+ * Maps machine SemVer (`0.0.4-unstable.2`, `0.0.10`, legacy `0.0.1-alpha.1` / `0.002`)
+ * to the readable version label (`0.0.4 unstable`, `0.0.10`, `0.0.1 unstable`, `0.0.2 unstable`).
  */
 export function formatDisplayVersion(raw: string | null | undefined): string {
   const clean = (raw ?? "").trim().replace(/^v/i, "").split("+")[0] ?? "";
   if (!clean) return releaseMeta.displayVersion;
-  const n = parseBuildNumber(clean);
-  if (n !== null) return formatBuildNumber(n);
   if (clean === releaseMeta.semver) return releaseMeta.displayVersion;
+  const alreadyLabeled = /^(\d+\.\d+\.\d+)\s+unstable$/i.exec(clean);
+  if (alreadyLabeled) return `${alreadyLabeled[1]} unstable`;
+  const prerelease = /^(\d+\.\d+\.\d+)-(?:unstable|alpha)\.\d+$/i.exec(clean);
+  if (prerelease) return `${prerelease[1]} unstable`;
+  const stableCore = /^(\d+\.\d+\.\d+)$/.exec(clean);
+  if (stableCore) return stableCore[1];
+  const n = parseBuildNumber(clean);
+  if (n !== null) {
+    const major = Math.floor(n / 1000);
+    const patch = n % 1000;
+    const base = `${major}.0.${patch}`;
+    return isUnstableVersion(clean) ? `${base} unstable` : base;
+  }
   return clean;
 }
 
 /**
- * Formats the user-facing version label cleanly (`0.001`, `0.002`, `0.010`, `0.020`, `0.100`, `0.110`).
+ * Formats the user-facing version label cleanly (`0.0.4 unstable`, `0.0.10`, ...).
  */
 export function formatVersionBadge(semverOrRaw: string | null | undefined, displayOverride?: string): string {
   if (displayOverride && displayOverride.trim()) return formatDisplayVersion(displayOverride);
@@ -278,6 +291,12 @@ export function buildPreviewChangelogEntry(
 function normalizeSeenIdentity(raw: string | null | undefined): string {
   const clean = (raw ?? "").trim().replace(/^v/i, "").split("+")[0] ?? "";
   if (!clean) return releaseMeta.semver;
+  if (clean === releaseMeta.displayVersion) return releaseMeta.semver;
+  // Migrate readable display markers (`0.0.2 unstable` -> `0.0.2-unstable.1`)
+  const labeledUnstable = /^(\d+\.\d+\.\d+)\s+unstable$/i.exec(clean);
+  if (labeledUnstable) {
+    return labeledUnstable[1] === "0.0.1" ? "0.0.1-alpha.1" : `${labeledUnstable[1]}-unstable.1`;
+  }
   // Migrate legacy 4-segment display markers (`0.0.0.1` -> `0.0.1-alpha.1`)
   const legacyFour = /^0\.0\.0\.(\d+)$/.exec(clean);
   if (legacyFour) return `0.0.1-alpha.${Number.parseInt(legacyFour[1], 10)}`;

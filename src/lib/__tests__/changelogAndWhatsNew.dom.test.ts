@@ -25,17 +25,18 @@ beforeEach(() => {
 });
 
 describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
-  it("maps machine SemVer to 0.001 / 0.010 display versions and orders across channels monotonically", () => {
-    expect(formatDisplayVersion("0.0.1-alpha.1")).toBe("0.001");
-    expect(formatDisplayVersion("0.0.1-unstable.1")).toBe("0.001");
-    expect(formatDisplayVersion("0.0.2-unstable.1")).toBe("0.002");
-    expect(formatDisplayVersion("0.0.10")).toBe("0.010");
-    expect(formatDisplayVersion("0.0.20")).toBe("0.020");
-    expect(formatDisplayVersion("0.0.100")).toBe("0.100");
-    expect(formatDisplayVersion("0.0.110")).toBe("0.110");
-    expect(formatVersionBadge("0.0.2-unstable.1")).toBe("0.002");
-    expect(formatVersionBadge("0.0.10")).toBe("0.010");
-    expect(formatVersionBadge("0.0.10+build.42")).toBe("0.010");
+  it("maps machine SemVer to readable display versions and orders across channels monotonically", () => {
+    expect(formatDisplayVersion("0.0.1-alpha.1")).toBe("0.0.1 unstable");
+    expect(formatDisplayVersion("0.0.1-unstable.1")).toBe("0.0.1 unstable");
+    expect(formatDisplayVersion("0.0.2-unstable.1")).toBe("0.0.2 unstable");
+    expect(formatDisplayVersion("0.0.4-unstable.2")).toBe("0.0.4 unstable");
+    expect(formatDisplayVersion("0.0.10")).toBe("0.0.10");
+    expect(formatDisplayVersion("0.0.20")).toBe("0.0.20");
+    expect(formatDisplayVersion("0.0.100")).toBe("0.0.100");
+    expect(formatDisplayVersion("0.0.110")).toBe("0.0.110");
+    expect(formatVersionBadge("0.0.2-unstable.1")).toBe("0.0.2 unstable");
+    expect(formatVersionBadge("0.0.10")).toBe("0.0.10");
+    expect(formatVersionBadge("0.0.10+build.42")).toBe("0.0.10");
     expect(isUnstableVersion("0.0.2-unstable.1")).toBe(true);
     expect(isUnstableVersion("0.0.10")).toBe(false);
     expect(isUnstableVersion("0.100")).toBe(false);
@@ -76,7 +77,7 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     markVersionSeen(entry.semver);
     expect(shouldShowWhatsNew(version)).toBe(false);
     expect(getBundledChangelog("0.0.1-alpha.2").semver).toBe("0.0.1-alpha.2");
-    expect(getBundledChangelog("0.002")).toBe(CHANGELOG["0.002"]);
+    expect(getBundledChangelog("0.002")).toBe(CHANGELOG["0.0.2 unstable"]);
   });
 
   it.each(["whats-new-backdrop", "whats-new-err-backdrop"])("registers %s above the menu and chat", (name) => {
@@ -123,14 +124,14 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     }
   });
 
-  it("renders bundled 0.001 header without codename/calendar, interactive hero reaction, and Appearance CTA", async () => {
+  it("renders bundled 0.0.1 unstable header without codename/calendar, interactive hero reaction, and Appearance CTA", async () => {
     const onClose = vi.fn();
     const onPresented = vi.fn();
     const onOpenAppearance = vi.fn();
 
     const { container, getByTestId, getByText } = render(WhatsNewModal, {
       props: {
-        release: CHANGELOG["0.001"],
+        release: CHANGELOG["0.0.1 unstable"],
         motion: true,
         onClose,
         onPresented,
@@ -139,7 +140,7 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     });
 
     expect(onPresented).toHaveBeenCalledWith("0.0.1-alpha.1");
-    expect(getByText("Версия 0.001")).toBeTruthy();
+    expect(getByText("Версия 0.0.1 unstable")).toBeTruthy();
     expect(container.querySelector(".whats-new__calendar")).toBeNull();
     expect(getByTestId("whats-new-hero")).toBeTruthy();
     expect(getByTestId("whats-new-all-changes")).toBeTruthy();
@@ -154,14 +155,14 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     expect(onOpenAppearance).toHaveBeenCalledTimes(1);
   });
 
-  it("renders bundled 0.003 craft-and-speed release cleanly", async () => {
+  it("renders bundled 0.0.3 unstable craft-and-speed release cleanly", async () => {
     const onClose = vi.fn();
     const onPresented = vi.fn();
     const onOpenAppearance = vi.fn();
 
     const { container, getByTestId, getByText } = render(WhatsNewModal, {
       props: {
-        release: CHANGELOG["0.003"],
+        release: CHANGELOG["0.0.3 unstable"],
         motion: true,
         onClose,
         onPresented,
@@ -169,22 +170,22 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
       },
     });
 
-    expect(onPresented).toHaveBeenCalledWith(CHANGELOG["0.003"].semver);
-    expect(getByText("Версия 0.003", { selector: "h2" })).toBeTruthy();
+    expect(onPresented).toHaveBeenCalledWith(CHANGELOG["0.0.3 unstable"].semver);
+    expect(getByText("Версия 0.0.3 unstable", { selector: "h2" })).toBeTruthy();
     expect(container.querySelector(".whats-new__calendar")).toBeNull();
     expect(getByTestId("whats-new-hero")).toBeTruthy();
     expect(container.querySelectorAll(".craft-chip")).toHaveLength(6);
-    expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.003"].changes!.length})`);
+    expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.0.3 unstable"].changes!.length})`);
 
     await fireEvent.click(getByTestId("whats-new-open-appearance"));
     expect(onOpenAppearance).toHaveBeenCalledTimes(1);
   });
 
-  it("renders bundled 0.004 release cleanly without codename or Greek calendar", async () => {
+  it("renders bundled 0.0.4 unstable release cleanly without codename or Greek calendar", async () => {
     const onPresented = vi.fn();
     const { container, getByTestId, getByText } = render(WhatsNewModal, {
       props: {
-        release: CHANGELOG["0.004"],
+        release: CHANGELOG["0.0.4 unstable"],
         motion: true,
         onClose: vi.fn(),
         onPresented,
@@ -192,12 +193,12 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
       },
     });
 
-    expect(onPresented).toHaveBeenCalledWith("0.0.4-unstable.1");
-    expect(getByText("Версия 0.004", { selector: "h2" })).toBeTruthy();
+    expect(onPresented).toHaveBeenCalledWith("0.0.4-unstable.2");
+    expect(getByText("Версия 0.0.4 unstable", { selector: "h2" })).toBeTruthy();
     expect(container.querySelector(".whats-new__calendar")).toBeNull();
-    expect(getByText("Версия 0.004", { selector: ".release-hero__badge" })).toBeTruthy();
+    expect(getByText("Версия 0.0.4 unstable", { selector: ".release-hero__badge" })).toBeTruthy();
     expect(container.querySelectorAll(".craft-chip")).toHaveLength(6);
-    expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.004"].changes!.length})`);
+    expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.0.4 unstable"].changes!.length})`);
   });
 
   it("keeps craft chips aligned with the user text scale", () => {

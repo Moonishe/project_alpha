@@ -101,8 +101,6 @@ function validateVersions(channel) {
   const coreRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
   const unstableRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(unstable|alpha)\.(0|[1-9]\d*)$/;
 
-  const formatThreeDigit = (n) => `${Math.floor(n / 1000)}.${String(n % 1000).padStart(3, "0")}`;
-
   if (normalizedChannel === "unstable") {
     const m = unstableRe.exec(semver);
     if (!m) {
@@ -114,10 +112,10 @@ function validateVersions(channel) {
       const n = Number(m[3]);
       if (n <= 0 || n % 10 === 0) {
         throw new Error(
-          `Unstable 0.0.N-unstable.1 release cannot use a multiple of 10 (reserved for Stable): got '${semver}'`,
+          `Unstable 0.0.N-unstable.M release cannot use a multiple of 10 (reserved for Stable): got '${semver}'`,
         );
       }
-      const expectedDisplay = formatThreeDigit(n);
+      const expectedDisplay = `${m[1]}.${m[2]}.${m[3]} unstable`;
       if (release.displayVersion !== expectedDisplay) {
         throw new Error(
           `release.json displayVersion mismatch: expected '${expectedDisplay}' for '${semver}', got '${release.displayVersion}'`,
@@ -133,10 +131,10 @@ function validateVersions(channel) {
       const n = Number(m[3]);
       if (n <= 0 || n % 10 !== 0) {
         throw new Error(
-          `Stable 0.0.N release must be a multiple of 10 (e.g. 0.0.10 -> 0.010, 0.0.20 -> 0.020), got '${semver}'`,
+          `Stable 0.0.N release must be a multiple of 10 (e.g. 0.0.10, 0.0.20), got '${semver}'`,
         );
       }
-      const expectedDisplay = formatThreeDigit(n);
+      const expectedDisplay = `${m[1]}.${m[2]}.${m[3]}`;
       if (release.displayVersion !== expectedDisplay) {
         throw new Error(
           `release.json displayVersion mismatch: expected '${expectedDisplay}' for '${semver}', got '${release.displayVersion}'`,
@@ -305,7 +303,7 @@ function formatManifestNotes(release, relBody) {
   if (typeof relBody === "string" && relBody.trim()) {
     return relBody.trim();
   }
-  return `project_alpha ${release.semver}`;
+  return `project_alpha ${release.displayVersion || release.semver}`;
 }
 
 function ensureTagAtExpectedSha(repo, tag, expectedSha) {
@@ -420,7 +418,7 @@ function cmdPrepare(rawChannel) {
         "-f",
         `target_commitish=${expectedSha || "main"}`,
         "-f",
-        `name=project_alpha ${tag} (${channel === "unstable" ? `Unstable ${release.displayVersion}` : `Stable ${release.semver}`})`,
+        `name=project_alpha ${release.displayVersion}`,
         "-f",
         `body=${body}`,
         "-F",

@@ -176,7 +176,7 @@
         <article class="release-hero release-hero--craft" data-testid="whats-new-hero">
           <div class="release-hero__copy">
             <span class="release-hero__badge">Версия {release.version}</span>
-            {#if release.version === "0.004"}
+            {#if release.semver.startsWith("0.0.4")}
               <h3>Защита секретов, центр загрузок и компактный комфорт</h3>
               <p>
                 Ключи DeepL и LLM в SecretVault, усиленная песочница плагинов, честная отмена загрузок, локальный PDF с лимитом 25 МБ и адаптация под 360×360.
@@ -189,7 +189,7 @@
             {/if}
           </div>
           <div class="craft-chips" aria-label={`Ключевые новинки ${release.version}`}>
-            {#if release.version === "0.004"}
+            {#if release.semver.startsWith("0.0.4")}
               <span class="craft-chip"><Icon name="shield" size={14} /> SecretVault</span>
               <span class="craft-chip"><Icon name="download" size={14} /> Отмена загрузок</span>
               <span class="craft-chip"><Icon name="file" size={14} /> PDF 25 МБ</span>

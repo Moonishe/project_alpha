@@ -7706,7 +7706,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <div class="updater-inline-status error" role="alert">{updater.channelError}</div>
                   {/if}
                   {#if updater.state.kind === "available"}
-                    {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
+                    {@const verLabel = formatVersionBadge(updater.state.release.version, updater.state.release.displayVersion)}
                     <div class="updater-inline-status" role="status">
                       <span>Доступна {verLabel}{updater.state.release.manualOnly ? "" : " · после загрузки приложение перезапустится"}</span>
                       {#if updater.state.release.manualOnly}
@@ -7722,7 +7722,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       {/if}
                     </div>
                   {:else if updater.state.kind === "downloading"}
-                    {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
+                    {@const verLabel = formatVersionBadge(updater.state.release.version, updater.state.release.displayVersion)}
                     {@const pct =
                       updater.state.totalBytes && updater.state.totalBytes > 0
                         ? Math.min(100, Math.round((updater.state.receivedBytes / updater.state.totalBytes) * 100))
@@ -7755,7 +7755,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       </button>
                     </div>
                   {:else if updater.state.kind === "ready_to_install"}
-                    {@const verLabel = updater.state.release.version.includes("-") ? `α ${updater.state.release.displayVersion}` : updater.state.release.displayVersion}
+                    {@const verLabel = formatVersionBadge(updater.state.release.version, updater.state.release.displayVersion)}
                     <div class="updater-inline-status" role="status">
                       <span>Готово · {verLabel} · потребуется перезапуск</span>
                       <button

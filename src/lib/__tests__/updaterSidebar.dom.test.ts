@@ -12,7 +12,7 @@ import { formatBytesRu, updater, type UpdateRelease } from "../updater.svelte";
 const SAMPLE_RELEASE: UpdateRelease = {
   id: "upd-42",
   version: "0.0.2-unstable.1",
-  displayVersion: "0.002",
+  displayVersion: "0.0.2 unstable",
   sizeBytes: 14_200_000,
   notes: ["Улучшенная палитра стекла", "Исправлена стабильность трея"],
 };
@@ -95,7 +95,7 @@ describe("SidebarUpdateCard", () => {
     });
 
     expect(getByTestId("sidebar-update-card")).toBeTruthy();
-    expect(getByTestId("sidebar-update-card").textContent).toContain("0.002");
+    expect(getByTestId("sidebar-update-card").textContent).toContain("0.0.2 unstable");
 
     // Expand inline changelog preview and open full What's New modal.
     await fireEvent.click(getByText("Изменения"));
