@@ -175,19 +175,35 @@
       {:else if release.layout === "feature" && release.hero === "craft-and-speed"}
         <article class="release-hero release-hero--craft" data-testid="whats-new-hero">
           <div class="release-hero__copy">
-            <span class="release-hero__badge">Эллада 0.003 · Агора</span>
-            <h3>Инлайн-боты, формулы, AI-редактор и облегчённый движок</h3>
-            <p>
-              Крупное обновление возможностей чата и настроек: быстрый композер с живым форматированием, умная очистка памяти и сниженный расход ОЗУ.
-            </p>
+            <span class="release-hero__badge">Эллада {release.version} · {release.title}</span>
+            {#if release.version === "0.004"}
+              <h3>Защита секретов, центр загрузок и компактный комфорт</h3>
+              <p>
+                Ключи DeepL и LLM в SecretVault, усиленная песочница плагинов, честная отмена загрузок, локальный PDF с лимитом 25 МБ и адаптация под 360×360.
+              </p>
+            {:else}
+              <h3>Инлайн-боты, формулы, AI-редактор и облегчённый движок</h3>
+              <p>
+                Крупное обновление возможностей чата и настроек: быстрый композер с живым форматированием, умная очистка памяти и сниженный расход ОЗУ.
+              </p>
+            {/if}
           </div>
-          <div class="craft-chips" aria-label="Ключевые новинки 0.003">
-            <span class="craft-chip"><Icon name="at" size={14} /> Инлайн-боты</span>
-            <span class="craft-chip"><Icon name="edit" size={14} /> Замена медиа</span>
-            <span class="craft-chip"><Icon name="code" size={14} /> LaTeX и 30+ языков</span>
-            <span class="craft-chip"><Icon name="zap" size={14} /> AI-саммари</span>
-            <span class="craft-chip"><Icon name="database" size={14} /> Кружок кэша</span>
-            <span class="craft-chip"><Icon name="palette" size={14} /> Обои и спойлеры</span>
+          <div class="craft-chips" aria-label={`Ключевые новинки ${release.version}`}>
+            {#if release.version === "0.004"}
+              <span class="craft-chip"><Icon name="shield" size={14} /> SecretVault</span>
+              <span class="craft-chip"><Icon name="download" size={14} /> Отмена загрузок</span>
+              <span class="craft-chip"><Icon name="file" size={14} /> PDF 25 МБ</span>
+              <span class="craft-chip"><Icon name="forward" size={14} /> Свайпы и Undo</span>
+              <span class="craft-chip"><Icon name="music" size={14} /> LRC-лирика</span>
+              <span class="craft-chip"><Icon name="sliders" size={14} /> 360×360 UI</span>
+            {:else}
+              <span class="craft-chip"><Icon name="at" size={14} /> Инлайн-боты</span>
+              <span class="craft-chip"><Icon name="edit" size={14} /> Замена медиа</span>
+              <span class="craft-chip"><Icon name="code" size={14} /> LaTeX и 30+ языков</span>
+              <span class="craft-chip"><Icon name="zap" size={14} /> AI-саммари</span>
+              <span class="craft-chip"><Icon name="database" size={14} /> Кружок кэша</span>
+              <span class="craft-chip"><Icon name="palette" size={14} /> Обои и спойлеры</span>
+            {/if}
           </div>
           <div class="release-hero__footer">
             <button

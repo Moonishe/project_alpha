@@ -180,6 +180,26 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     expect(onOpenAppearance).toHaveBeenCalledTimes(1);
   });
 
+  it("renders bundled 0.004 «Акрополь» release with Пианепсион calendar", async () => {
+    const onPresented = vi.fn();
+    const { container, getByTestId, getByText } = render(WhatsNewModal, {
+      props: {
+        release: CHANGELOG["0.004"],
+        motion: true,
+        onClose: vi.fn(),
+        onPresented,
+        onOpenAppearance: vi.fn(),
+      },
+    });
+
+    expect(onPresented).toHaveBeenCalledWith("0.0.4-unstable.1");
+    expect(getByText(/Версия 0\.004 — «Акрополь»/)).toBeTruthy();
+    expect(getByText(/Олимпиада I · Пианепсион/)).toBeTruthy();
+    expect(getByText("Эллада 0.004 · Акрополь")).toBeTruthy();
+    expect(container.querySelectorAll(".craft-chip")).toHaveLength(6);
+    expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.004"].changes!.length})`);
+  });
+
   it("keeps craft chips aligned with the user text scale", () => {
     const source = readFileSync(resolve(process.cwd(), "src/lib/WhatsNewModal.svelte"), "utf8");
     const block = source.match(/(?:^|[\s}])\.craft-chip\s*\{([^}]*)\}/s)?.[1];
