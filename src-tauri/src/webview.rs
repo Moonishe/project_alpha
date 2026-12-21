@@ -15,9 +15,13 @@ use std::time::Duration;
 
 use tauri::{Emitter, Manager, Runtime, Window};
 
-/// Whether the low target is currently set, so repeated resize events while
-/// minimized cost nothing.
+/// Whether WebView2 is currently at the LOW memory target (either minimized
+/// or continuously unfocused past `DEEP_IDLE_LOW_MEM_DELAY`).
 static LOW: AtomicBool = AtomicBool::new(false);
+/// Whether the main window is currently minimized (tracked separately from
+/// `LOW` so deep background idle cannot suppress a subsequent minimize event's
+/// `project_alpha:eco` transition, and unfocused resizes remain no-ops).
+static MINIMIZED: AtomicBool = AtomicBool::new(false);
 static BLUR_LOW: AtomicBool = AtomicBool::new(false);
 static FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BLUR_TIMER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
@@ -69,7 +73,7 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             if !should_apply_blur_trim(
                 generation,
                 FOCUS_GENERATION.load(Ordering::SeqCst),
-                LOW.load(Ordering::SeqCst),
+                MINIMIZED.load(Ordering::SeqCst),
             ) || BLUR_LOW.load(Ordering::SeqCst)
             {
                 return;
@@ -94,7 +98,7 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             if !should_apply_blur_trim(
                 generation,
                 FOCUS_GENERATION.load(Ordering::SeqCst),
-                LOW.load(Ordering::SeqCst),
+                MINIMIZED.load(Ordering::SeqCst),
             ) {
                 return;
             }
@@ -123,6 +127,7 @@ pub fn on_destroyed<R: Runtime>(window: &Window<R>) {
     }
     advance_focus_generation();
     BLUR_LOW.store(false, Ordering::SeqCst);
+    MINIMIZED.store(false, Ordering::SeqCst);
     LOW.store(false, Ordering::SeqCst);
     // RAM wave 1: the window is gone (closed to tray) — release SQLite's clean
     // cache pages too, then trim the working set once the async shrink finishes.
@@ -136,7 +141,7 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     let Ok(minimized) = window.is_minimized() else {
         return;
     };
-    if LOW.swap(minimized, Ordering::SeqCst) == minimized {
+    if MINIMIZED.swap(minimized, Ordering::SeqCst) == minimized {
         return;
     }
     let generation = advance_focus_generation();
@@ -144,8 +149,10 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
         let _ = window.emit("project_alpha:bg-idle", false);
     }
     let _ = window.emit("project_alpha:eco", minimized);
-    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-        set_low_memory(&webview, minimized);
+    if LOW.swap(minimized, Ordering::SeqCst) != minimized {
+        if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+            set_low_memory(&webview, minimized);
+        }
     }
     if minimized {
         // RAM wave 1: nobody is looking — release SQLite's clean cache pages on
@@ -170,6 +177,7 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
         BLUR_LOW.store(false, Ordering::SeqCst);
         let _ = window.emit("project_alpha:bg-idle", false);
         if should_clear_low_on_focus(focused, window.is_minimized().unwrap_or(false)) {
+            MINIMIZED.store(false, Ordering::SeqCst);
             if LOW.swap(false, Ordering::SeqCst) {
                 if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
                     set_low_memory(&webview, false);
@@ -179,7 +187,7 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
         }
         return;
     }
-    if LOW.load(Ordering::SeqCst) {
+    if MINIMIZED.load(Ordering::SeqCst) {
         return;
     }
     schedule_blur_trim(
@@ -402,6 +410,29 @@ mod blur_tests {
         }
         assert!(!super::is_blur_idle());
         assert!(!super::is_low_memory());
+    }
+
+    #[test]
+    fn deep_idle_low_memory_does_not_suppress_minimize_transition() {
+        use super::{LOW, MINIMIZED};
+        use std::sync::atomic::Ordering;
+
+        // Simulate 90s deep background idle: WebView2 is LOW, window is NOT minimized.
+        MINIMIZED.store(false, Ordering::SeqCst);
+        LOW.store(true, Ordering::SeqCst);
+
+        // An unfocused resize while not minimized stays a no-op (MINIMIZED was already false).
+        assert!(!MINIMIZED.swap(false, Ordering::SeqCst));
+        assert!(LOW.load(Ordering::SeqCst));
+
+        // A subsequent minimize must still observe a state transition (false -> true)
+        // so `project_alpha:eco` is emitted even though `LOW` was already set.
+        assert!(!MINIMIZED.swap(true, Ordering::SeqCst));
+        assert!(MINIMIZED.load(Ordering::SeqCst));
+
+        // Clean up global flags for sibling tests.
+        MINIMIZED.store(false, Ordering::SeqCst);
+        LOW.store(false, Ordering::SeqCst);
     }
 
     #[test]
