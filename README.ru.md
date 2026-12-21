@@ -7,9 +7,7 @@
 **Клиент Telegram для компьютера, которому хватает 70 МБ памяти.**<br>
 Rust напрямую говорит по MTProto, окно рисует системный WebView. Без TDLib, Electron и Qt.
 
-[![Экосистема Эллада](https://img.shields.io/badge/Эллада-α_0.0.0.1_«Исток»-7ba7f0?style=flat-square)](https://github.com/Moonishe/Ellada) [![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#сборка-из-исходников)
-
-Часть экосистемы **[Эллада (Ἑλλάς)](https://github.com/Moonishe/Ellada)** · *Олимпиада I · Гекатомбеон (`Ὀλυμπιὰς Αʹ · Ἑκατομβαιών`)*
+[![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#сборка-из-исходников)
 
 [English](README.md) · **Русский**
 
@@ -84,8 +82,8 @@ Rust напрямую говорит по MTProto, окно рисует сис�
 </td>
 <td valign="top">
 
-**🖥️ Компьютер и Fluid Liquid Glass 2.0**
-- Adaptive Gradient 2.0 (OKLCH, контраст WCAG ≥ 4.5:1), иконки «Эллада», греческий морф
+**🖥️ Компьютер и интерфейс**
+- Adaptive Gradient (OKLCH, контраст WCAG ≥ 4.5:1), наборы иконок и анимация печати
 - Несколько аккаунтов онлайн, кольца «должен ответить», работа из трея (~5 МБ ОЗУ)
 - ПКМ-команды **Wiki / GitHub** и стеклянная панель `lookup-card` (`.wiki` / `.gh`) через прокси
 - Подписанные обновления в боковом меню (`α`-логотип) и офлайн-окно «Что нового»
@@ -170,13 +168,8 @@ cd src-tauri && cargo test -- --ignored  # плюс тесты с сервера
 [условия использования API](https://core.telegram.org/api/terms) и могут
 привести к бану аккаунта; каждая выключена по умолчанию и включается в
 Настройки → Приватность. Спонсорские сообщения в этом клиенте не запрашиваются
-никогда. Проект остаётся под исходной [лицензией MIT](LICENSE)
-с указанием автора — Timon2306.
+никогда.
 
 ## Лицензия
 
-[MIT](LICENSE) © Timon2306
-
-project_alpha можно свободно использовать, менять и распространять, в том числе в своих
-проектах. Условие одно: в каждой копии и каждом проекте на основе этого кода нужно
-сохранить уведомление об авторских правах из [LICENSE](LICENSE) с указанием автора — Timon2306.
+[MIT](LICENSE)

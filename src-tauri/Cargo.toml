@@ -2,7 +2,7 @@
 name = "project_alpha"
 version = "0.0.4-unstable.2"
 description = "Ultralight Telegram desktop client"
-authors = ["Timon2306"]
+authors = ["Moonishe"]
 license = "MIT"
 edition = "2024"
 

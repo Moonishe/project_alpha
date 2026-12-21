@@ -7,9 +7,7 @@
 **A Telegram desktop client that fits in 70 MB of RAM.**<br>
 Rust talks MTProto directly, the window is the system WebView. No TDLib, no Electron, no Qt.
 
-[![Ellada Ecosystem](https://img.shields.io/badge/Ellada-α_0.0.0.1_«Исток»-7ba7f0?style=flat-square)](https://github.com/Moonishe/Ellada) [![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#build-from-source)
-
-Part of the **[Ellada (Ἑλλάς)](https://github.com/Moonishe/Ellada)** Fluid Liquid Glass desktop ecosystem · *Olympiad I · Hecatombaeon (`Ὀλυμπιὰς Αʹ · Ἑκατομβαιών`)*
+[![License: MIT](https://img.shields.io/badge/license-MIT-2a8cf0?style=flat-square)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#build-from-source)
 
 **English** · [Русский](README.ru.md)
 
@@ -84,8 +82,8 @@ The executable is about 7 MB. The live figure is always in the window title.
 </td>
 <td valign="top">
 
-**🖥️ Desktop & Fluid Liquid Glass 2.0**
-- OKLCH Adaptive Gradient 2.0 (WCAG ≥ 4.5:1), Hellas icon pack, Greek-morph welcome & typing
+**🖥️ Desktop & UI**
+- OKLCH Adaptive Gradient (WCAG ≥ 4.5:1), custom icon packs & typing animations
 - Several accounts, all online, unread badges, owed-reply rings, and tray mode (~5 MB RAM)
 - Right-click **Commands (Wiki / GitHub)** & interactive glass `lookup-card` (`.wiki` / `.gh`) over your proxy
 - Signed Tauri v2 updates in the sidebar (`AlphaLiquidEmblem`) + offline «What's New» modal
@@ -185,13 +183,8 @@ deleted for everyone and keeping self-destructing media. These features
 violate the [API Terms of Service](https://core.telegram.org/api/terms) and
 can lead to an account ban; each is off by default and enabled in
 Settings → Приватность. Sponsored messages are never requested in this
-client. The project stays under the original [MIT license](LICENSE),
-crediting Timon2306.
+client.
 
 ## License
 
-[MIT](LICENSE) © Timon2306
-
-Use, change and share project_alpha freely, including in your own projects. The one
-condition: keep the copyright notice from [LICENSE](LICENSE), crediting
-Timon2306, in every copy and every project based on this code.
+[MIT](LICENSE)
