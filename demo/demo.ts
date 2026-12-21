@@ -1070,6 +1070,8 @@ mockIPC((cmd, args) => {
     }
     case "cancel_download":
       return true;
+    case "cancel_save_file":
+      return true;
     case "open_downloaded_file": {
       const path = typeof a.path === "string" ? a.path.trim() : "";
       if (!path) throw new Error("Не указан путь к скачанному файлу.");

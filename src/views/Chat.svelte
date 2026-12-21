@@ -3496,7 +3496,8 @@
     saves[message.id] = { path: "", busy: true, error: "" };
     const slot = accountSlot;
     const job = startAccountJob(slot);
-    const runSave = () => api.saveFile(message.peerId, message.id, slot);
+    const cancelToken = `save:${slot}:${message.peerId}:${message.id}:${Date.now()}:${++saveCancelSeq}`;
+    const runSave = () => api.saveFile(message.peerId, message.id, slot, cancelToken);
     try {
       let path: string;
       if (isValidPrivacySlot(slot)) {
@@ -3508,6 +3509,9 @@
             fileName: message.fileName || kindLabel(message.kind) || "Файл",
             totalBytes: message.fileSize > 0 ? message.fileSize : null,
             consumerId: `chat:${message.peerId}:${message.id}`,
+            onCancel: () => {
+              void api.cancelSaveFile(cancelToken).catch(() => {});
+            },
             runner: async ({ reportProgress }) => {
               runnerCalled = true;
               try {
@@ -3544,6 +3548,7 @@
   let pdfViewer = $state<{ bytes: Uint8Array; fileName: string; message: Message } | null>(null);
   let pdfLoadingId = $state<number | null>(null);
   let pdfSeq = 0;
+  let saveCancelSeq = 0;
   let savedSourcesOpen = $state(false);
   let scheduledQueueOpen = $state(false);
   let activeMessageSwipe = $state.raw<MessageSwipeSession | null>(null);

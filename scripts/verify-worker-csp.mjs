@@ -100,6 +100,8 @@ const PROBE_PLUGIN = {
         try { eval("1+1"); } catch (e) { evalErr = { name: e.name, message: String(e.message) }; }
         let fnErr = null;
         try { new Function("return 1")(); } catch (e) { fnErr = { name: e.name, message: String(e.message) }; }
+        let ctorErr = null;
+        try { (() => {}).constructor("return 1")(); } catch (e) { ctorErr = { name: e.name, message: String(e.message) }; }
         return {
           action: "modify",
           text: JSON.stringify({
@@ -110,6 +112,7 @@ const PROBE_PLUGIN = {
             leakedProto,
             evalErr,
             fnErr,
+            ctorErr,
           }),
         };
       },
@@ -154,10 +157,34 @@ window.__runHostChecks = async () => {
     // Sibling real Blob Worker must remain alive and responsive after hung worker termination.
     const siblingAfter = await host.callHook("csp-probe", "onSendMessage", { text: "after-kill" });
 
+    // Plain Blob Worker probe (no PluginSandboxHost lockdown) proves raw production CSP causality.
+    const rawCspProbe = await new Promise((resolve) => {
+      const code = \`
+        let evalErr = null;
+        try { eval("1+1"); } catch (e) { evalErr = { name: e.name, message: String(e.message) }; }
+        let fnErr = null;
+        try { new Function("return 1")(); } catch (e) { fnErr = { name: e.name, message: String(e.message) }; }
+        self.postMessage({ evalErr, fnErr });
+      \`;
+      const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+      const w = new Worker(url);
+      w.onmessage = (ev) => {
+        w.terminate();
+        URL.revokeObjectURL(url);
+        resolve(ev.data);
+      };
+      w.onerror = (ev) => {
+        w.terminate();
+        URL.revokeObjectURL(url);
+        resolve({ evalErr: { name: "Error", message: String(ev.message || "worker error") }, fnErr: null });
+      };
+    });
+
     return {
       syncErrors: syncRes.errors,
       syncMenus: syncRes.menus,
       parsed,
+      rawCspProbe,
       hungDisposed,
       strikes,
       siblingInput: JSON.parse(siblingAfter.text).input,
@@ -223,15 +250,22 @@ window.__runHostChecks = async () => {
     assert(cspRes.parsed.input === "ping" && cspRes.parsed.greeting === "hello", "hook round-trip failed");
     assert(cspRes.parsed.leakedSelf.length === 0, `leaked globals on self: ${cspRes.parsed.leakedSelf}`);
     assert(cspRes.parsed.leakedProto.length === 0, `leaked globals on proto: ${cspRes.parsed.leakedProto}`);
+    const isRuntimeOrCspBlock = (err) => err?.name === "TypeError" || err?.name === "EvalError";
+    assert(isRuntimeOrCspBlock(cspRes.parsed.evalErr), `eval() not blocked in sandbox (CSP): ${JSON.stringify(cspRes.parsed.evalErr)}`);
+    assert(isRuntimeOrCspBlock(cspRes.parsed.fnErr), `new Function() not blocked in sandbox (CSP): ${JSON.stringify(cspRes.parsed.fnErr)}`);
+    assert(isRuntimeOrCspBlock(cspRes.parsed.ctorErr), `arrow.constructor() not blocked in sandbox (CSP): ${JSON.stringify(cspRes.parsed.ctorErr)}`);
+    assert(isRuntimeOrCspBlock(noCspRes.parsed.evalErr), `eval() not blocked by runtime lockdown (no-CSP): ${JSON.stringify(noCspRes.parsed.evalErr)}`);
+    assert(isRuntimeOrCspBlock(noCspRes.parsed.fnErr), `new Function() not blocked by runtime lockdown (no-CSP): ${JSON.stringify(noCspRes.parsed.fnErr)}`);
+    assert(isRuntimeOrCspBlock(noCspRes.parsed.ctorErr), `arrow.constructor() not blocked by runtime lockdown (no-CSP): ${JSON.stringify(noCspRes.parsed.ctorErr)}`);
     assert(
-      cspRes.parsed.evalErr?.name === "EvalError" && /Content Security Policy/i.test(cspRes.parsed.evalErr.message),
-      `eval() not blocked specifically by CSP: ${JSON.stringify(cspRes.parsed.evalErr)}`,
+      cspRes.rawCspProbe.evalErr?.name === "EvalError" && /Content Security Policy/i.test(cspRes.rawCspProbe.evalErr.message),
+      `raw worker eval() not blocked specifically by CSP: ${JSON.stringify(cspRes.rawCspProbe.evalErr)}`,
     );
     assert(
-      cspRes.parsed.fnErr?.name === "EvalError" && /Content Security Policy/i.test(cspRes.parsed.fnErr.message),
-      `new Function() not blocked specifically by CSP: ${JSON.stringify(cspRes.parsed.fnErr)}`,
+      cspRes.rawCspProbe.fnErr?.name === "EvalError" && /Content Security Policy/i.test(cspRes.rawCspProbe.fnErr.message),
+      `raw worker new Function() not blocked specifically by CSP: ${JSON.stringify(cspRes.rawCspProbe.fnErr)}`,
     );
-    assert(noCspRes.parsed.evalErr === null && noCspRes.parsed.fnErr === null, "no-CSP control failed to prove CSP causality");
+    assert(noCspRes.rawCspProbe.evalErr === null && noCspRes.rawCspProbe.fnErr === null, "no-CSP raw worker control failed to prove CSP causality");
     assert(cspRes.hungDisposed === true, "production PluginSandboxHost watchdog did not terminate spinning Blob Worker");
     assert(cspRes.strikes.length === 1 && cspRes.strikes[0].id === "hung-probe", "watchdog did not emit timeout strike");
     assert(cspRes.siblingInput === "after-kill", "sibling Blob Worker failed after terminating hung worker");

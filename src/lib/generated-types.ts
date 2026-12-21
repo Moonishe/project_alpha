@@ -214,7 +214,7 @@ mediaRouteMode: string,
 /**
  * Proxy ID used when `media_route_mode == "proxy"`.
  */
-mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, translationDeeplKey: string, llmProvider: string, llmBaseUrl: string, llmModel: string, llmApiKeys: string, llmSystemPrompt: string,
+mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, hasTranslationDeeplKey: boolean, translationDeeplKey?: string, llmProvider: string, llmBaseUrl: string, llmModel: string, hasLlmApiKeys: boolean, llmApiKeys?: string, llmSystemPrompt: string,
 /**
  * Explicit consent to send drafts to the configured LLM. Never implied by translation settings.
  */

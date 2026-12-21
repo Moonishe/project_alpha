@@ -46,6 +46,18 @@ const ALLOWED_PERMISSIONS: [&str; 7] = [
     "filters",
 ];
 
+const DANGEROUS_PERMISSIONS: [&str; 3] = ["messages.read", "messages.send", "filters"];
+
+const ALLOWED_BUILTINS: [&str; 0] = [];
+
+fn is_allowed_builtin(id: &str) -> bool {
+    ALLOWED_BUILTINS.contains(&id)
+}
+
+fn is_dangerous_permission(perm: &str) -> bool {
+    DANGEROUS_PERMISSIONS.contains(&perm)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct RegistryMeta {
@@ -437,7 +449,8 @@ impl PluginStore {
         let id = validate_plugin_id(&input.id)?;
         validate_source(&input.source)?;
         let permissions = sanitize_permissions(&input.permissions);
-        let granted_permissions = sanitize_grants(&input.granted_permissions, &permissions);
+        // Never trust installer-supplied builtin flag for arbitrary IDs.
+        let is_builtin = input.builtin && is_allowed_builtin(&id);
         let name = clip_str(&input.name, 64, &id);
         let version = clip_str(&input.version, 24, "1.0.0");
         let author = clip_str(&input.author, 64, "Unknown");
@@ -460,19 +473,23 @@ impl PluginStore {
         let now = current_unix_sec();
         let meta = if let Some(idx) = existing_idx {
             let entry = &mut reg.plugins[idx];
+            // On update, keep ONLY the intersection of previously user-approved grants
+            // with the newly declared permissions; never auto-grant newly declared ones.
+            let retained_grants = sanitize_grants(&entry.granted_permissions, &permissions);
             entry.script_rev = new_rev;
             entry.name = name;
             entry.version = version;
             entry.author = author;
             entry.description = description;
             entry.enabled = input.enabled;
-            entry.builtin = input.builtin;
+            entry.builtin = entry.builtin && is_allowed_builtin(&id);
             entry.permissions = permissions;
-            entry.granted_permissions = granted_permissions;
+            entry.granted_permissions = retained_grants;
             entry.crash_strikes = 0;
             entry.last_error = None;
             entry.clone()
         } else {
+            // Newly installed non-builtin plugins ALWAYS start with zero granted permissions.
             let entry = RegistryMeta {
                 id: id.clone(),
                 script_rev: new_rev,
@@ -482,9 +499,9 @@ impl PluginStore {
                 description,
                 enabled: input.enabled,
                 pinned: false,
-                builtin: input.builtin,
+                builtin: is_builtin,
                 permissions,
-                granted_permissions,
+                granted_permissions: Vec::new(),
                 settings: serde_json::Map::new(),
                 crash_strikes: 0,
                 last_error: None,
@@ -541,8 +558,41 @@ impl PluginStore {
         let Some(idx) = reg.plugins.iter().position(|p| p.id == id) else {
             return Err(UiError::new("PLUGIN_NOT_FOUND", "plugin not found"));
         };
-        let sanitized = sanitize_grants(&grants, &reg.plugins[idx].permissions);
-        reg.plugins[idx].granted_permissions = sanitized;
+        let declared_set: HashSet<&str> = reg.plugins[idx]
+            .permissions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut seen = HashSet::new();
+        let mut validated = Vec::new();
+        for raw in &grants {
+            let perm = raw.trim();
+            if perm.is_empty() {
+                continue;
+            }
+            if !ALLOWED_PERMISSIONS.contains(&perm) {
+                return Err(UiError::new(
+                    "FORBIDDEN",
+                    format!("unknown plugin permission: {perm}"),
+                ));
+            }
+            if perm != "ui" && !declared_set.contains(perm) {
+                return Err(UiError::new(
+                    "FORBIDDEN",
+                    format!("permission was not declared by plugin: {perm}"),
+                ));
+            }
+            if reg.safe_mode && is_dangerous_permission(perm) {
+                return Err(UiError::new(
+                    "FORBIDDEN",
+                    format!("cannot grant dangerous permission in safe mode: {perm}"),
+                ));
+            }
+            if seen.insert(perm.to_owned()) {
+                validated.push(perm.to_owned());
+            }
+        }
+        reg.plugins[idx].granted_permissions = validated;
         let updated = reg.plugins[idx].clone();
         self.write_registry_locked(&reg)?;
         Ok(self.to_record_locked(&updated))
@@ -736,7 +786,8 @@ impl PluginStore {
                 ));
             }
             let permissions = sanitize_permissions(&p.permissions);
-            let granted_permissions = sanitize_grants(&p.granted_permissions, &permissions);
+            // Untrusted backups must never auto-grant dangerous permissions.
+            let granted_permissions = Vec::new();
             let meta = RegistryMeta {
                 id,
                 name: clip_str(&p.name, 64, &p.id),
@@ -832,7 +883,10 @@ mod tests {
         assert_eq!(installed.id, "calc-one");
         assert!(installed.enabled);
         assert_eq!(installed.permissions, vec!["ui", "messages.send"]);
-        assert_eq!(installed.granted_permissions, vec!["ui", "messages.send"]);
+        // Newly installed plugins must NEVER self-grant permissions via IPC.
+        assert!(installed.granted_permissions.is_empty());
+        let granted = store.set_grants("calc-one", vec!["ui".into(), "messages.send".into()]).unwrap();
+        assert_eq!(granted.granted_permissions, vec!["ui", "messages.send"]);
 
         let snap = store.list().unwrap();
         assert_eq!(snap.plugins.len(), 1);
@@ -960,10 +1014,11 @@ mod tests {
         let (dir, store) = temp_store("versioned_update");
         let id = "sample";
         store.install(sample_input(id)).unwrap();
+        store.set_grants(id, vec!["ui".into()]).unwrap();
 
         let mut update = sample_input(id);
         update.source = "return { version: 2 };".into();
-        update.granted_permissions = vec!["ui".into()];
+        update.granted_permissions = vec!["ui".into(), "messages.send".into()];
         let committed = store.install(update).unwrap();
         assert_eq!(committed.source, "return { version: 2 };");
         assert_eq!(committed.granted_permissions, vec!["ui"]);
@@ -984,6 +1039,7 @@ mod tests {
 
         let mut rejected = sample_input(id);
         rejected.source = "return { version: 3 };".into();
+        rejected.description = "A slightly longer description to exceed MAX_REGISTRY_BYTES".into();
         rejected.granted_permissions = vec!["ui".into(), "messages.send".into()];
         assert!(store.install(rejected).is_err());
 
@@ -993,6 +1049,78 @@ mod tests {
         assert_eq!(record.source, committed.source);
         assert_eq!(record.granted_permissions, committed.granted_permissions);
         assert!(!store.script_path_for(id, 3).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn install_rejects_self_granted_and_forged_builtin_and_set_grants_enforces_policy() {
+        let (dir, store) = temp_store("perm_hardening");
+        let mut forged = sample_input("evil-plugin");
+        forged.builtin = true;
+        forged.permissions = vec!["ui".into(), "messages.send".into()];
+        forged.granted_permissions = vec!["ui".into(), "messages.send".into(), "messages.read".into()];
+
+        let installed = store.install(forged).unwrap();
+        assert!(!installed.builtin, "arbitrary IPC install must not forge builtin: true");
+        assert!(
+            installed.granted_permissions.is_empty(),
+            "installer must not self-assign granted_permissions"
+        );
+
+        // Undeclared permission must fail with FORBIDDEN.
+        assert_eq!(
+            store.set_grants("evil-plugin", vec!["filters".into()]).unwrap_err().code,
+            "FORBIDDEN"
+        );
+        // Unknown permission must fail with FORBIDDEN.
+        assert_eq!(
+            store.set_grants("evil-plugin", vec!["root.exec".into()]).unwrap_err().code,
+            "FORBIDDEN"
+        );
+
+        // Safe mode blocks dangerous grants with FORBIDDEN.
+        store.set_safe_mode(true).unwrap();
+        assert_eq!(
+            store.set_grants("evil-plugin", vec!["messages.send".into()]).unwrap_err().code,
+            "FORBIDDEN"
+        );
+        // Non-dangerous ui grant still works in safe mode.
+        let ui_only = store.set_grants("evil-plugin", vec!["ui".into()]).unwrap();
+        assert_eq!(ui_only.granted_permissions, vec!["ui"]);
+
+        // Updating with new declared permissions must not auto-grant them.
+        let mut expanded = sample_input("evil-plugin");
+        expanded.permissions = vec!["ui".into(), "messages.send".into(), "filters".into()];
+        expanded.granted_permissions = vec!["ui".into(), "messages.send".into(), "filters".into()];
+        let updated = store.install(expanded).unwrap();
+        assert_eq!(updated.granted_permissions, vec!["ui"]);
+
+        // Importing a backup resets granted_permissions to empty.
+        let backup = serde_json::json!({
+            "schemaVersion": 1,
+            "safeMode": false,
+            "plugins": [{
+                "id": "backed-up",
+                "name": "Backed Up",
+                "version": "1.0.0",
+                "author": "A",
+                "description": "",
+                "enabled": true,
+                "pinned": false,
+                "builtin": false,
+                "permissions": ["ui", "messages.send"],
+                "grantedPermissions": ["ui", "messages.send"],
+                "settings": {},
+                "crashStrikes": 0,
+                "lastError": null,
+                "source": "return {};",
+                "installedAt": 1
+            }]
+        });
+        let imported = store.import_backup(&backup.to_string()).unwrap();
+        let bp = imported.plugins.iter().find(|p| p.id == "backed-up").unwrap();
+        assert!(bp.granted_permissions.is_empty());
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

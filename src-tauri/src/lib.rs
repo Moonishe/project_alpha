@@ -233,7 +233,15 @@ pub fn run() {
             let plugin_store = plugins::PluginStore::new(config_dir.join("plugins"));
             app.manage(plugin_store);
             app.manage(currency::CurrencyCache::new(config_dir.join("currency-rates.json")));
-            app.manage(vault::SecretVault::new(config_dir.clone()));
+            let secret_vault = vault::SecretVault::new(config_dir.clone());
+            if let Err(err) = app
+                .state::<tg::Telegram>()
+                .settings
+                .migrate_secrets_to_vault(&secret_vault)
+            {
+                eprintln!("secret migration warning: {}", err.code);
+            }
+            app.manage(secret_vault);
             app.manage(vault::AppPasscodeStore::new(config_dir.clone()));
             #[cfg(windows)]
             windows_shell::init_recording_mute_recovery(&config_dir);
@@ -544,6 +552,7 @@ pub fn run() {
             commands::cancel_download,
             commands::deleted_media_path,
             commands::save_file,
+            commands::cancel_save_file,
             commands::read_local_pdf_bytes,
             commands::open_downloaded_file,
             commands::saved_sources_page,

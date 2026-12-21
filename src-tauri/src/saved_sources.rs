@@ -740,4 +740,36 @@ mod tests {
             (false, None)
         );
     }
+
+    #[test]
+    fn saved_sources_handles_three_consecutive_empty_pages_before_match() {
+        let pages: Vec<(bool, Option<(i32, i32, i64)>)> = vec![
+            (true, Some((1_700_000_300, 30, -1001))),
+            (true, Some((1_700_000_200, 20, -1002))),
+            (true, Some((1_700_000_100, 10, -1003))),
+        ];
+        let mut expected_cursor: Option<String> = None;
+        for (server_has_more, last_scanned) in pages {
+            let (has_more, cursor) =
+                finalize_saved_sources_cursor(&[], false, server_has_more, last_scanned);
+            assert!(has_more);
+            assert!(cursor.is_some());
+            assert_ne!(cursor, expected_cursor);
+            expected_cursor = cursor;
+        }
+        let found = vec![build_saved_source_item(
+            -1004,
+            Some("Rare".into()),
+            "channel",
+            4,
+            1_700_000_050,
+            "match".into(),
+            false,
+            vec!["Редкий".into()],
+        )];
+        let (done_more, done_cursor) =
+            finalize_saved_sources_cursor(&found, false, false, Some((1_700_000_050, 4, -1004)));
+        assert!(!done_more);
+        assert_eq!(done_cursor, None);
+    }
 }

@@ -87,6 +87,13 @@ export function isSandboxDisposedError(err: unknown): boolean {
  * (`WorkerGlobalScope.prototype` / `DedicatedWorkerGlobalScope.prototype`), captures a private
  * message transport, and locks `self.postMessage` / `self.onmessage` before executing plugin code.
  */
+let forceProductionNoWorkerFailClosed = false;
+
+/** Test-only hook to verify production fail-closed behavior when Worker is unavailable. */
+export function setForceProductionNoWorkerForTests(enabled: boolean): void {
+  forceProductionNoWorkerFailClosed = enabled;
+}
+
 export function buildWorkerScript(plugin: ActiveSandboxPlugin): string {
   const pluginIdLit = JSON.stringify(plugin.id);
   return `"use strict";
@@ -108,7 +115,30 @@ const __projectAlphaPlugin = (() => {
     "Worker",
     "navigator",
     "close",
+    "eval",
+    "Function",
+    "WebAssembly",
   ];
+  const _fnCall = Function.prototype.call;
+  const fnProtos = [
+    Function.prototype,
+    Object.getPrototypeOf(async function () {}),
+    Object.getPrototypeOf(function* () {}),
+    Object.getPrototypeOf(async function* () {}),
+  ];
+  const blockCtor = () => {
+    throw new TypeError("Function constructor is blocked in plugin sandbox");
+  };
+  for (const fp of fnProtos) {
+    if (!fp) continue;
+    try {
+      Object.defineProperty(fp, "constructor", {
+        get: blockCtor,
+        set: blockCtor,
+        configurable: false,
+      });
+    } catch {}
+  }
   const targets = [];
   let proto = self;
   for (let i = 0; i < 4 && proto; i++) {
@@ -220,7 +250,7 @@ const __projectAlphaPlugin = (() => {
       ? Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get ?? null
       : null;
   const _readMsgEventData = _getMsgEventData
-    ? Function.prototype.call.bind(_getMsgEventData)
+    ? _fnCall.bind(_getMsgEventData)
     : null;
 
   addListener("message", async (ev) => {
@@ -1078,7 +1108,7 @@ export class PluginSandboxHost {
       return { menus, errors };
     }
 
-    const isTestEnv = Boolean(
+    const isTestEnv = !forceProductionNoWorkerFailClosed && Boolean(
       (import.meta as { env?: { MODE?: string } }).env?.MODE === "test" ||
         (typeof process !== "undefined" && process.env?.VITEST),
     );
@@ -1133,8 +1163,28 @@ export class PluginSandboxHost {
             if (has("menus") && item && rawMenus.length < 64) rawMenus.push({ ...item, pluginId: p.id });
           },
         });
-        const factory = new Function("sdk", `"use strict";\n${p.source}`) as (s: typeof sdk) => SandboxHooks;
-        const hooks = factory(sdk);
+        const blocked = () => {
+          throw new TypeError("Dynamic code execution is blocked in plugin sandbox");
+        };
+        const factory = new Function(
+          "sdk",
+          "Function",
+          "globalThis",
+          "self",
+          "window",
+          "document",
+          "WebAssembly",
+          `"use strict";\n${p.source}`,
+        ) as (
+          s: typeof sdk,
+          _Fn: typeof blocked,
+          _globalThis: undefined,
+          _self: undefined,
+          _window: undefined,
+          _document: undefined,
+          _wasm: undefined,
+        ) => SandboxHooks;
+        const hooks = factory(sdk, blocked, undefined, undefined, undefined, undefined, undefined);
         if (hooks && typeof hooks === "object") {
           const pluginMenus = normalizePluginMenus(p.id, p.grantedPermissions, rawMenus);
           this.inMemory.set(p.id, { source: p.source, permsKey, settingsKey, menus: pluginMenus, hooks, draftBox });

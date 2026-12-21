@@ -352,11 +352,13 @@ export type AppSettings = {
   translationProvider: string;
   translationTargetLang: string;
   translationKeepMarkdown: boolean;
-  translationDeeplKey: string;
+  hasTranslationDeeplKey: boolean;
+  translationDeeplKey?: string;
   llmProvider: string;
   llmBaseUrl: string;
   llmModel: string;
-  llmApiKeys: string;
+  hasLlmApiKeys: boolean;
+  llmApiKeys?: string;
   llmSystemPrompt: string;
   aiComposeEnabled: boolean;
   llmTemperatureTenths: number;
@@ -2382,8 +2384,15 @@ export const api = {
     invoke<ScheduledMessageItem>("reschedule_message", { slot, peerId, id, scheduleDate }),
   peerPresence: (peerId: number, slot = currentAccountSlot) => invoke<Presence | null>("peer_presence", { slot, peerId }),
   /** Resolves to the actual path in Downloads or Documents/project_alpha. */
-  saveFile: (peerId: number, messageId: number, slot: string) =>
-    invoke<string>("save_file", { slot, peerId, messageId }),
+  saveFile: (peerId: number, messageId: number, slot = currentAccountSlot, cancelToken?: string) =>
+    invoke<string>("save_file", {
+      slot,
+      peerId,
+      messageId,
+      ...(cancelToken === undefined ? {} : { cancelToken }),
+    }),
+  cancelSaveFile: (cancelToken: string) =>
+    invoke<boolean>("cancel_save_file", { cancelToken }),
   readLocalPdfBytes: (peerId: number, messageId: number, slot: string) =>
     invoke<number[]>("read_local_pdf_bytes", { slot, peerId, messageId }),
   openDownloadedFile: (path: string) =>

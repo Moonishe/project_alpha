@@ -669,8 +669,26 @@ pub async fn translate_message(
     provider_override: Option<&str>,
     force: bool,
 ) -> Result<TranslatedMessage, UiError> {
+    translate_message_with_vault(tg, None, slot, peer_id, message_id, target_lang, provider_override, force).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_message_with_vault(
+    tg: &Telegram,
+    vault: Option<&crate::vault::SecretVault>,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    target_lang: Option<&str>,
+    provider_override: Option<&str>,
+    force: bool,
+) -> Result<TranslatedMessage, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let settings = tg.settings.snapshot();
+    let raw_settings = tg.settings.get();
+    let settings = match vault {
+        Some(v) => tg.settings.hydrate_translation_secrets(raw_settings, v),
+        None => raw_settings,
+    };
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings)?;
 
@@ -748,8 +766,23 @@ pub async fn translate_poll(
     message_id: i32,
     target_lang: Option<&str>,
 ) -> Result<TranslatedPoll, UiError> {
+    translate_poll_with_vault(tg, None, slot, peer_id, message_id, target_lang).await
+}
+
+pub async fn translate_poll_with_vault(
+    tg: &Telegram,
+    vault: Option<&crate::vault::SecretVault>,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    target_lang: Option<&str>,
+) -> Result<TranslatedPoll, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let settings = tg.settings.snapshot();
+    let raw_settings = tg.settings.get();
+    let settings = match vault {
+        Some(v) => tg.settings.hydrate_translation_secrets(raw_settings, v),
+        None => raw_settings,
+    };
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(None, &settings)?;
 
@@ -803,7 +836,22 @@ pub async fn translate_text(
     target_lang: Option<&str>,
     provider_override: Option<&str>,
 ) -> Result<TranslatedMessage, UiError> {
-    let settings = tg.settings.snapshot();
+    translate_text_with_vault(tg, None, slot, text, target_lang, provider_override).await
+}
+
+pub async fn translate_text_with_vault(
+    tg: &Telegram,
+    vault: Option<&crate::vault::SecretVault>,
+    slot: Option<&str>,
+    text: &str,
+    target_lang: Option<&str>,
+    provider_override: Option<&str>,
+) -> Result<TranslatedMessage, UiError> {
+    let raw_settings = tg.settings.get();
+    let settings = match vault {
+        Some(v) => tg.settings.hydrate_translation_secrets(raw_settings, v),
+        None => raw_settings,
+    };
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings)?;
     if text.trim().is_empty() {

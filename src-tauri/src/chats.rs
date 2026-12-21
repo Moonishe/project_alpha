@@ -2453,6 +2453,49 @@ async fn download_to_boosted_guarded(
     boost: u8,
     lease: Option<crate::media_cache::Lease>,
 ) -> Result<(), UiError> {
+    download_to_boosted_guarded_capped(client, media, path, progress, cancel, boost, lease, None)
+        .await
+}
+
+pub(crate) fn check_pdf_metadata_size(size: Option<u64>, max_bytes: u64) -> Result<(), UiError> {
+    if let Some(actual) = size {
+        if actual > max_bytes {
+            return Err(UiError::new(
+                "PDF_TOO_LARGE",
+                format!("PDF exceeds maximum allowed size ({actual} > {max_bytes} bytes)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_pdf_stream_size(
+    written: u64,
+    chunk_len: u64,
+    max_bytes: u64,
+) -> Result<u64, UiError> {
+    let next = written.checked_add(chunk_len).ok_or_else(|| {
+        UiError::new("PDF_TOO_LARGE", "PDF download exceeded maximum supported size")
+    })?;
+    if next > max_bytes {
+        return Err(UiError::new(
+            "PDF_TOO_LARGE",
+            format!("PDF download exceeded maximum allowed size ({next} > {max_bytes} bytes)"),
+        ));
+    }
+    Ok(next)
+}
+
+async fn download_to_boosted_guarded_capped(
+    client: &grammers_client::Client,
+    media: &grammers_client::media::Media,
+    path: &std::path::Path,
+    progress: impl Fn(u64),
+    cancel: Option<std::sync::Arc<crate::download::CancelToken>>,
+    boost: u8,
+    lease: Option<crate::media_cache::Lease>,
+    max_bytes_cap: Option<u64>,
+) -> Result<(), UiError> {
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     /// grammers' chunk size for `iter_download`.
@@ -2463,6 +2506,9 @@ async fn download_to_boosted_guarded(
     }
 
     let known_size = media.size().map(|size| size as u64);
+    if let Some(cap) = max_bytes_cap {
+        check_pdf_metadata_size(known_size, cap)?;
+    }
     let Some(size) = known_size.filter(|size| *size > CHUNK) else {
         // Small or of unknown size: one request after another is fine. Each
         // chunk still lands via the blocking pool, at its sequential offset.
@@ -2501,12 +2547,16 @@ async fn download_to_boosted_guarded(
                 break;
             };
             let len = chunk.len() as u64;
-            let next_done = done.checked_add(len).ok_or_else(|| {
-                UiError::new(
-                    "MEDIA_TOO_LARGE",
-                    "download exceeded maximum supported file size",
-                )
-            })?;
+            let next_done = if let Some(cap) = max_bytes_cap {
+                check_pdf_stream_size(done, len, cap)?
+            } else {
+                done.checked_add(len).ok_or_else(|| {
+                    UiError::new(
+                        "MEDIA_TOO_LARGE",
+                        "download exceeded maximum supported file size",
+                    )
+                })?
+            };
             if next_done > max_bytes {
                 return Err(UiError::new(
                     "MEDIA_TOO_LARGE",
@@ -3039,6 +3089,274 @@ async fn exportable_message(
     Ok((Some(peer?), Some(message?.ok_or_else(no_file)?)))
 }
 
+/// Downloads a PDF message into the per-slot cache while enforcing `max_bytes`
+/// both before starting (cached DB metadata, cached file size, Telegram media
+/// size) and during chunk streaming. Removes partial files on any failure.
+#[allow(dead_code)]
+pub(crate) async fn download_pdf_bounded(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    max_bytes: u64,
+) -> Result<String, UiError> {
+    let (slot, lease) = tg
+        .begin_message_cache_access(slot, peer_id, message_id)
+        .await?;
+    let handles = tg.handles_for(&slot).await?;
+    let dir = tg.cache_dir_for(&slot).join("files");
+
+    // Refuse protected/noforwards PDFs before touching cache or network.
+    check_cached_export_denial_async(&handles.db, peer_id, message_id).await?;
+
+    // Pre-download metadata check from the local SQLite cache.
+    let cached_size = crate::store::with_db_read_async(&handles.db, move |conn| {
+        cache::get_message_checked(conn, peer_id, message_id).map(|row| row.map(|r| r.file_size))
+    })
+    .await
+    .ok()
+    .flatten()
+    .filter(|&s| s > 0)
+    .map(|s| s as u64);
+    check_pdf_metadata_size(cached_size, max_bytes)?;
+
+    if let Some(path) = cached_message_file(&dir, peer_id, message_id, &lease).await {
+        let len = tokio::fs::metadata(&path).await.ok().map(|m| m.len());
+        check_pdf_metadata_size(len, max_bytes)?;
+        return Ok(path);
+    }
+
+    let (peer, message) = file_message(&handles, peer_id, message_id).await?;
+    if raw_message_export_protection(&message.raw) == Some(true) {
+        return Err(UiError::new(
+            "MEDIA_PROTECTED",
+            "Этот файл защищён от сохранения",
+        ));
+    }
+    let allow_ttl = tg.settings.privacy_for(&handles.slot).save_ttl;
+    let media = message.media().ok_or_else(no_picture)?;
+    let info = media::describe_media(&message, Some(&media), allow_ttl);
+    let media_size = media.size().map(|s| s as u64);
+    check_pdf_metadata_size(media_size, max_bytes)?;
+
+    let ext = info.file_ext.unwrap_or("pdf");
+    let _permit = tg
+        .file_downloads
+        .acquire()
+        .await
+        .map_err(UiError::internal)?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(format!("{peer_id}_{message_id}.{ext}"));
+    let download_client = handles.media_client().clone();
+    let refresh_client = handles.client.clone();
+    let boost = tg.settings.snapshot().download_boost;
+    let download_lease = lease.clone();
+    let partial = download_with_recovery(
+        media,
+        &path,
+        move |media, partial| {
+            let client = download_client.clone();
+            let lease = download_lease.clone();
+            async move {
+                download_to_boosted_guarded_capped(
+                    &client,
+                    &media,
+                    &partial,
+                    |_| {},
+                    None,
+                    boost,
+                    Some(lease),
+                    Some(max_bytes),
+                )
+                .await
+            }
+        },
+        move |_| {
+            let client = refresh_client.clone();
+            async move {
+                let Some(fresh) = refetched_media(&client, peer, message_id, false).await? else {
+                    return Ok(None);
+                };
+                if fresh.ephemeral && !allow_ttl {
+                    return Ok(None);
+                }
+                check_pdf_metadata_size(fresh.media.size().map(|s| s as u64), max_bytes)?;
+                Ok(Some(fresh.media))
+            }
+        },
+    )
+    .await?;
+
+    let _slot_db = tg.lock_slot_db(&handles.slot).await;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
+    }
+    tokio::fs::rename(&partial, &path).await?;
+    lease.mark_cache_path_fresh(&path)?;
+    Ok(path_string(path))
+}
+
+#[derive(Clone)]
+pub(crate) struct SaveCancelHandle {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl SaveCancelHandle {
+    fn new() -> Self {
+        Self {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), UiError> {
+        if self.is_cancelled() {
+            return Err(UiError::new("CANCELLED", "download cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn save_cancel_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, SaveCancelHandle>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, SaveCancelHandle>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn register_save_cancel(token: &str) -> SaveCancelHandle {
+    let mut map = save_cancel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(token) {
+        return existing.clone();
+    }
+    let handle = SaveCancelHandle::new();
+    map.insert(token.to_owned(), handle.clone());
+    handle
+}
+
+pub(crate) fn cancel_save_token(token: &str) -> bool {
+    let handle = save_cancel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .cloned();
+    if let Some(h) = handle {
+        h.cancel();
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn finish_save_cancel(token: &str) {
+    save_cancel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(token);
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_save_cancelled(token: &str) -> bool {
+    save_cancel_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .is_some_and(SaveCancelHandle::is_cancelled)
+}
+
+struct SaveCancelGuard {
+    token: Option<String>,
+}
+
+impl Drop for SaveCancelGuard {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+            finish_save_cancel(&tok);
+        }
+    }
+}
+
+pub(crate) fn copy_file_cancellable(
+    source: &std::path::Path,
+    partial: &std::path::Path,
+    cancel: Option<&SaveCancelHandle>,
+) -> Result<(), UiError> {
+    use std::io::{Read, Write};
+    if let Some(h) = cancel {
+        h.check()?;
+    }
+    let result = (|| -> Result<(), UiError> {
+        let mut reader = std::fs::File::open(source)?;
+        let mut writer = std::fs::File::create(partial)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if let Some(h) = cancel {
+                h.check()?;
+            }
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        if let Some(h) = cancel {
+            h.check()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(partial);
+    }
+    result
+}
+
+pub(crate) fn publish_export_cancellable(
+    partial: &std::path::Path,
+    path: &std::path::Path,
+    cancel: Option<&SaveCancelHandle>,
+) -> Result<(), UiError> {
+    if let Some(h) = cancel {
+        if let Err(err) = h.check() {
+            let _ = std::fs::remove_file(partial);
+            return Err(err);
+        }
+    }
+    if let Err(err) = std::fs::rename(partial, path) {
+        let _ = std::fs::remove_file(partial);
+        return Err(UiError::from(err));
+    }
+    Ok(())
+}
+
 /// Copies the attachment of a message into `dir` under its own name (made
 /// unique) and returns the full path. Self-destructing media is refused, as
 /// official clients do.
@@ -3049,6 +3367,34 @@ pub(crate) async fn save_file(
     message_id: i32,
     folders: ExportFolders,
 ) -> Result<String, UiError> {
+    save_file_cancellable(tg, slot, peer_id, message_id, folders, None).await
+}
+
+/// Cancellable variant of `save_file`. When `cancel_token` is supplied, the
+/// save checks cancellation before starting, aborts during network download or
+/// chunked copy, checks again right before the final `fs::rename`, and cleans
+/// up any `.part` / reservation files on cancellation.
+pub(crate) async fn save_file_cancellable(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+    message_id: i32,
+    folders: ExportFolders,
+    cancel_token: Option<&str>,
+) -> Result<String, UiError> {
+    let cancel_handle = cancel_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(register_save_cancel);
+    let _cancel_guard = SaveCancelGuard {
+        token: cancel_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned),
+    };
+    if let Some(h) = &cancel_handle {
+        h.check()?;
+    }
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     // Local-first: preserved/deleted media and already played files can be
     // exported offline. Only a miss is worth a Telegram fetch.
@@ -3065,6 +3411,9 @@ pub(crate) async fn save_file(
     .map(|attachment| (attachment, lease));
     let (peer, message) =
         exportable_message(tg, &handles, peer_id, message_id, local.is_some()).await?;
+    if let Some(h) = &cancel_handle {
+        h.check()?;
+    }
     if let Some(((source, ephemeral), lease)) = local {
         if ephemeral && !tg.settings.privacy_for(&handles.slot).save_ttl {
             return Err(UiError::new(
@@ -3099,11 +3448,12 @@ pub(crate) async fn save_file(
         // atomicity and the cleanup exactly as before.
         let db = handles.db.clone();
         let copy_lease = lease.clone();
+        let copy_cancel = cancel_handle.clone();
         let (path, partial) = tauri::async_runtime::spawn_blocking(move || {
             let _lease = copy_lease;
             let (path, partial) = reserve_export_path(&folders, &name)?;
             let copied = (|| -> Result<(), UiError> {
-                std::fs::copy(&source, &partial)?;
+                copy_file_cancellable(&source, &partial, copy_cancel.as_ref())?;
                 check_cached_export_denial(&db, peer_id, message_id)?;
                 Ok(())
             })();
@@ -3122,12 +3472,10 @@ pub(crate) async fn save_file(
                 "account slot changed during export",
             ));
         }
+        let rename_cancel = cancel_handle.clone();
         let path = tauri::async_runtime::spawn_blocking(move || {
             let _lease = lease;
-            if let Err(err) = std::fs::rename(&partial, &path) {
-                let _ = std::fs::remove_file(&partial);
-                return Err(UiError::from(err));
-            }
+            publish_export_cancellable(&partial, &path, rename_cancel.as_ref())?;
             mark_downloaded_file_motw(&path);
             Ok::<_, UiError>(path)
         })
@@ -3169,6 +3517,9 @@ pub(crate) async fn save_file(
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
+    if let Some(h) = &cancel_handle {
+        h.check()?;
+    }
     // mkdir + atomic name reservation are sync fs ops; keep them off the
     // async workers (the download itself already writes via the blocking pool).
     // `reservation` (`.oxipart`) holds the final name across retries (C18)
@@ -3180,12 +3531,27 @@ pub(crate) async fn save_file(
     let download_client = handles.media_client().clone();
     let refresh_client = handles.client.clone();
     let boost = tg.settings.snapshot().download_boost;
+    let dl_cancel_token = cancel_handle
+        .as_ref()
+        .map(|_| std::sync::Arc::new(crate::download::CancelToken::new()));
+    let cancel_bridge = cancel_handle.clone().zip(dl_cancel_token.clone()).map(
+        |(handle, token)| {
+            tokio::spawn(async move {
+                handle.wait_cancelled().await;
+                token.cancel();
+            })
+        },
+    );
+    let dl_cancel_for_recovery = dl_cancel_token.clone();
     let partial = match download_with_recovery(
         media,
         &path,
         move |media, partial| {
             let client = download_client.clone();
-            async move { download_to_boosted(&client, &media, &partial, |_| {}, None, boost).await }
+            let cancel = dl_cancel_for_recovery.clone();
+            async move {
+                download_to_boosted(&client, &media, &partial, |_| {}, cancel, boost).await
+            }
         },
         move |_| {
             let client = refresh_client.clone();
@@ -3211,10 +3577,16 @@ pub(crate) async fn save_file(
     {
         Ok(partial) => partial,
         Err(err) => {
+            if let Some(task) = cancel_bridge {
+                task.abort();
+            }
             let _ = std::fs::remove_file(&reservation);
             return Err(err);
         }
     };
+    if let Some(task) = cancel_bridge {
+        task.abort();
+    }
     // A logout during the download must not publish the file.
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         let _ = std::fs::remove_file(&partial);
@@ -3228,9 +3600,10 @@ pub(crate) async fn save_file(
         let reservation = reservation.clone();
         let path = path.clone();
         let db = handles.db.clone();
+        let rename_cancel = cancel_handle.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let result = check_cached_export_denial(&db, peer_id, message_id)
-                .and_then(|_| std::fs::rename(&partial, &path).map_err(UiError::from));
+                .and_then(|_| publish_export_cancellable(&partial, &path, rename_cancel.as_ref()));
             let _ = std::fs::remove_file(&reservation);
             if result.is_ok() {
                 mark_downloaded_file_motw(&path);
@@ -10879,5 +11252,66 @@ mod dialog_cursor_tests {
         // Explicit silent: Some(false) without mute_until also stays unmuted.
         let explicit_not_silent = make_settings(Some(false), None);
         assert_eq!(super::effective_mute_until(&explicit_not_silent, "group", defaults), 0);
+    }
+
+    #[test]
+    fn pdf_size_caps_check_boundary_values() {
+        let max = 1024u64;
+        assert!(super::check_pdf_metadata_size(None, max).is_ok());
+        assert!(super::check_pdf_metadata_size(Some(max - 1), max).is_ok());
+        assert!(super::check_pdf_metadata_size(Some(max), max).is_ok());
+        let over = super::check_pdf_metadata_size(Some(max + 1), max).unwrap_err();
+        assert_eq!(over.code, "PDF_TOO_LARGE");
+
+        assert_eq!(super::check_pdf_stream_size(max - 1, 0, max).unwrap(), max - 1);
+        assert_eq!(super::check_pdf_stream_size(max - 1, 1, max).unwrap(), max);
+        let stream_over = super::check_pdf_stream_size(max, 1, max).unwrap_err();
+        assert_eq!(stream_over.code, "PDF_TOO_LARGE");
+        let overflow = super::check_pdf_stream_size(u64::MAX, 1, max).unwrap_err();
+        assert_eq!(overflow.code, "PDF_TOO_LARGE");
+    }
+
+    #[test]
+    fn cancellable_save_cleans_partial_and_ignores_post_completion_cancel() {
+        let dir = std::env::temp_dir().join(format!("oxigram-save-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("src.bin");
+        let partial = dir.join("out.bin.part");
+        let target = dir.join("out.bin");
+        std::fs::write(&source, vec![7u8; 128 * 1024]).unwrap();
+
+        // 1) Cancel before start.
+        let tok1 = "save-test-before-start";
+        let h1 = super::register_save_cancel(tok1);
+        assert!(super::cancel_save_token(tok1));
+        let err = super::copy_file_cancellable(&source, &partial, Some(&h1)).unwrap_err();
+        assert_eq!(err.code, "CANCELLED");
+        assert!(!partial.exists());
+        assert!(!target.exists());
+        super::finish_save_cancel(tok1);
+
+        // 2) Cancel before final publish rename removes `.part` and never creates target.
+        let tok2 = "save-test-before-rename";
+        let h2 = super::register_save_cancel(tok2);
+        super::copy_file_cancellable(&source, &partial, Some(&h2)).unwrap();
+        assert!(partial.exists());
+        assert!(super::cancel_save_token(tok2));
+        let err = super::publish_export_cancellable(&partial, &target, Some(&h2)).unwrap_err();
+        assert_eq!(err.code, "CANCELLED");
+        assert!(!partial.exists());
+        assert!(!target.exists());
+        super::finish_save_cancel(tok2);
+
+        // 3) Complete save, then cancel after completion -> no-op, target stays intact.
+        let tok3 = "save-test-after-done";
+        let h3 = super::register_save_cancel(tok3);
+        super::copy_file_cancellable(&source, &partial, Some(&h3)).unwrap();
+        super::publish_export_cancellable(&partial, &target, Some(&h3)).unwrap();
+        super::finish_save_cancel(tok3);
+        assert!(!super::cancel_save_token(tok3));
+        assert!(target.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

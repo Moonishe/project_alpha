@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("@tauri-apps/api/core", async () => (await import("../test-setup/tauri")).tauriCoreMock());
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import TranslationSettingsSection from "../TranslationSettingsSection.svelte";
 import { makeSettings } from "../test-setup/fixtures";
+import { callsOf, stubCommand } from "../test-setup/tauri";
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 4; i += 1) {
@@ -77,5 +79,36 @@ describe("TranslationSettingsSection LLM key masking (R40-1)", () => {
     await settle();
     expect(view.container.querySelector("textarea#tr-llm-keys")).toBeNull();
     expect(view.container.textContent).not.toContain("sk-new-line-1");
+  });
+
+  it("shows vaulted status when backend redacts plaintext LLM keys and sets hasLlmApiKeys", async () => {
+    const privacy = makeSettings({
+      translationProvider: "llm",
+      llmProvider: "openai",
+      llmApiKeys: "",
+      hasLlmApiKeys: true,
+      llmModel: "gpt-4o-mini",
+    });
+
+    const view = render(TranslationSettingsSection, {
+      props: { privacy, open: true },
+    });
+    await settle();
+
+    expect(view.container.textContent).toContain("ключ сохранён в хранилище");
+    expect(view.container.textContent).not.toContain("API-ключи не заданы");
+
+    // Saving unrelated settings without editing masked key sends KEEP_SECRET_SENTINEL ("__KEEP__").
+    stubCommand("set_translation_settings", (args: unknown[]) => ({
+      ...privacy,
+      ...((args[0] as { settings?: Record<string, unknown> })?.settings ?? {}),
+      llmApiKeys: "",
+      hasLlmApiKeys: true,
+    }));
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить переводчик" }));
+    await settle();
+    const saveCall = callsOf("set_translation_settings")[0];
+    expect(saveCall).toBeTruthy();
+    expect(JSON.stringify(saveCall.args)).toContain('"llmApiKeys":"__KEEP__"');
   });
 });

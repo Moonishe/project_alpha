@@ -1736,14 +1736,12 @@ pub async fn read_local_pdf_bytes(
 ) -> Result<Vec<u8>, UiError> {
     ensure_main_window(&window)?;
     let validated_slot = resolve_validated_pdf_slot(slot.as_deref())?;
-    let cached_path = chats::message_file_with_mode(
+    let cached_path = chats::download_pdf_bounded(
         &tg,
         Some(&validated_slot),
         peer_id,
         message_id,
-        false,
-        None,
-        |_| {},
+        MAX_LOCAL_PDF_BYTES as u64,
     )
     .await?;
     let path = std::path::PathBuf::from(cached_path);
@@ -1761,16 +1759,27 @@ pub async fn save_file(
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
+    cancel_token: Option<String>,
 ) -> Result<String, UiError> {
     ensure_main_window(&window)?;
-    chats::save_file(
+    chats::save_file_cancellable(
         &tg,
         slot.as_deref(),
         peer_id,
         message_id,
         media_export_folders(&app, false),
+        cancel_token.as_deref(),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn cancel_save_file(
+    window: tauri::Window,
+    cancel_token: String,
+) -> Result<bool, UiError> {
+    ensure_main_window(&window)?;
+    Ok(chats::cancel_save_token(&cancel_token))
 }
 
 #[tauri::command]
@@ -1928,7 +1937,13 @@ fn redact_settings_with_security(
     settings
 }
 
-fn redact_settings_for_ui(tg: &Telegram, settings: AppSettings) -> AppSettings {
+fn redact_settings_for_ui(tg: &Telegram, mut settings: AppSettings) -> AppSettings {
+    settings.has_translation_deepl_key = settings.has_translation_deepl_key
+        || !settings.translation_deepl_key.trim().is_empty();
+    settings.has_llm_api_keys = settings.has_llm_api_keys
+        || !settings.llm_api_keys.trim().is_empty();
+    settings.translation_deepl_key.clear();
+    settings.llm_api_keys.clear();
     redact_settings_with_security(&tg.security, settings)
 }
 
@@ -1937,9 +1952,21 @@ fn redact_settings_for_ui(tg: &Telegram, settings: AppSettings) -> AppSettings {
 pub fn get_settings(
     window: tauri::Window,
     tg: State<'_, Telegram>,
+    vault: State<'_, crate::vault::SecretVault>,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
-    Ok(redact_settings_for_ui(&tg, tg.settings.get()))
+    let mut settings = tg.settings.get();
+    if !settings.has_translation_deepl_key {
+        if let Ok(Some(v)) = vault.get(crate::settings::VAULT_DEEPL_KEY) {
+            settings.has_translation_deepl_key = !v.trim().is_empty();
+        }
+    }
+    if !settings.has_llm_api_keys {
+        if let Ok(Some(v)) = vault.get(crate::settings::VAULT_LLM_KEYS) {
+            settings.has_llm_api_keys = !v.trim().is_empty();
+        }
+    }
+    Ok(redact_settings_for_ui(&tg, settings))
 }
 
 #[tauri::command]
@@ -3732,6 +3759,7 @@ pub async fn security_set_hidden_config(
 pub async fn translate_message(
     window: tauri::Window,
     tg: State<'_, Telegram>,
+    vault: State<'_, crate::vault::SecretVault>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
@@ -3740,8 +3768,9 @@ pub async fn translate_message(
     force: Option<bool>,
 ) -> Result<crate::translate::TranslatedMessage, UiError> {
     ensure_main_window(&window)?;
-    crate::translate::translate_message(
+    crate::translate::translate_message_with_vault(
         &tg,
+        Some(&*vault),
         slot.as_deref(),
         peer_id,
         message_id,
@@ -3756,14 +3785,16 @@ pub async fn translate_message(
 pub async fn translate_poll(
     window: tauri::Window,
     tg: State<'_, Telegram>,
+    vault: State<'_, crate::vault::SecretVault>,
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
     target_lang: Option<String>,
 ) -> Result<crate::translate::TranslatedPoll, UiError> {
     ensure_main_window(&window)?;
-    crate::translate::translate_poll(
+    crate::translate::translate_poll_with_vault(
         &tg,
+        Some(&*vault),
         slot.as_deref(),
         peer_id,
         message_id,
@@ -3776,14 +3807,16 @@ pub async fn translate_poll(
 pub async fn translate_text(
     window: tauri::Window,
     tg: State<'_, Telegram>,
+    vault: State<'_, crate::vault::SecretVault>,
     slot: Option<String>,
     text: String,
     target_lang: Option<String>,
     provider: Option<String>,
 ) -> Result<crate::translate::TranslatedMessage, UiError> {
     ensure_main_window(&window)?;
-    crate::translate::translate_text(
+    crate::translate::translate_text_with_vault(
         &tg,
+        Some(&*vault),
         slot.as_deref(),
         &text,
         target_lang.as_deref(),
@@ -3797,6 +3830,7 @@ pub async fn translate_text(
 pub async fn set_translation_settings(
     window: tauri::Window,
     tg: State<'_, Telegram>,
+    vault: State<'_, crate::vault::SecretVault>,
     translation_provider: String,
     translation_target_lang: String,
     translation_keep_markdown: bool,
@@ -3809,7 +3843,8 @@ pub async fn set_translation_settings(
     llm_temperature_tenths: u8,
 ) -> Result<AppSettings, UiError> {
     ensure_main_window(&window)?;
-    let updated = tg.settings.set_translation_settings(
+    let updated = tg.settings.set_translation_settings_with_vault(
+        &vault,
         &translation_provider,
         &translation_target_lang,
         translation_keep_markdown,
@@ -4528,6 +4563,12 @@ const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
     "wsf", "wsh", "scr", "pif", "lnk", "hta", "reg", "cpl", "app", "command", "sh",
 ];
 
+fn is_unc_path(raw: &str) -> bool {
+    raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || raw.to_ascii_uppercase().starts_with(r"\\?\UNC\")
+}
+
 fn validate_downloaded_file_path_in_roots(
     raw_path: &str,
     allowed_roots: &[std::path::PathBuf],
@@ -4536,6 +4577,9 @@ fn validate_downloaded_file_path_in_roots(
     if trimmed.is_empty() {
         return Err(UiError::new("INVALID_PATH", "Путь к файлу не указан"));
     }
+    if is_unc_path(trimmed) {
+        return Err(UiError::new("FORBIDDEN", "Открытие сетевых (UNC) путей запрещено"));
+    }
     if allowed_roots.is_empty() {
         return Err(UiError::new(
             "FORBIDDEN",
@@ -4543,6 +4587,12 @@ fn validate_downloaded_file_path_in_roots(
         ));
     }
     let path = std::path::Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(UiError::new("FORBIDDEN", "Обход каталогов (..) запрещён"));
+    }
     let metadata = std::fs::metadata(path)
         .map_err(|_| UiError::new("NOT_FOUND", "Файл не найден"))?;
     if !metadata.is_file() {
@@ -4582,8 +4632,11 @@ pub async fn open_downloaded_file(
         .filter_map(|dir| std::fs::canonicalize(dir).ok())
         .collect();
     let canonical = validate_downloaded_file_path_in_roots(&path, &allowed_roots)?;
+    // Re-validate immediately before handing the canonical path to the OS opener.
+    let rechecked =
+        validate_downloaded_file_path_in_roots(&canonical.to_string_lossy(), &allowed_roots)?;
     tauri_plugin_opener::OpenerExt::opener(&app)
-        .open_path(canonical.to_string_lossy(), None::<&str>)
+        .open_path(rechecked.to_string_lossy(), None::<&str>)
         .map_err(|e| UiError::new("OPEN_FAILED", format!("Не удалось открыть файл: {e}")))
 }
 
@@ -4687,6 +4740,52 @@ mod pdf_command_tests {
                 .code,
             "FORBIDDEN"
         );
+
+        // UNC paths are explicitly rejected.
+        for unc in [r"\\server\share\file.pdf", "//server/share/file.pdf", r"\\?\UNC\server\share\file.pdf"] {
+            assert_eq!(
+                validate_downloaded_file_path_in_roots(unc, &allowed_roots)
+                    .unwrap_err()
+                    .code,
+                "FORBIDDEN",
+                "expected UNC path {unc} to be blocked"
+            );
+        }
+
+        // Parent directory traversal (..) is explicitly rejected.
+        let traversal = allowed_dir.join("..").join("outside").join("secret.pdf");
+        assert_eq!(
+            validate_downloaded_file_path_in_roots(&traversal.to_string_lossy(), &allowed_roots)
+                .unwrap_err()
+                .code,
+            "FORBIDDEN"
+        );
+
+        // Symlink resolving outside allowed roots is blocked when OS permits creating symlinks.
+        #[cfg(windows)]
+        {
+            let link_path = allowed_dir.join("escape.pdf");
+            if std::os::windows::fs::symlink_file(&outside_file, &link_path).is_ok() {
+                assert_eq!(
+                    validate_downloaded_file_path_in_roots(&link_path.to_string_lossy(), &allowed_roots)
+                        .unwrap_err()
+                        .code,
+                    "FORBIDDEN"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            let link_path = allowed_dir.join("escape.pdf");
+            if std::os::unix::fs::symlink(&outside_file, &link_path).is_ok() {
+                assert_eq!(
+                    validate_downloaded_file_path_in_roots(&link_path.to_string_lossy(), &allowed_roots)
+                        .unwrap_err()
+                        .code,
+                    "FORBIDDEN"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

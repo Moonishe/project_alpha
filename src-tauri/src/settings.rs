@@ -16,6 +16,10 @@ use crate::error::UiError;
 
 const FILE_NAME: &str = "settings.json";
 
+pub const VAULT_DEEPL_KEY: &str = "translation_deepl_key";
+pub const VAULT_LLM_KEYS: &str = "llm_api_keys";
+pub const KEEP_SECRET_SENTINEL: &str = "__KEEP__";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export)]
@@ -147,6 +151,9 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub translation_keep_markdown: bool,
     #[serde(default)]
+    pub has_translation_deepl_key: bool,
+    #[serde(default, skip_serializing)]
+    #[ts(as = "Option<String>", optional)]
     pub translation_deepl_key: String,
     #[serde(default = "default_llm_provider")]
     pub llm_provider: String,
@@ -155,6 +162,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub llm_model: String,
     #[serde(default)]
+    pub has_llm_api_keys: bool,
+    #[serde(default, skip_serializing)]
+    #[ts(as = "Option<String>", optional)]
     pub llm_api_keys: String,
     #[serde(default)]
     pub llm_system_prompt: String,
@@ -364,10 +374,12 @@ impl Default for AppSettings {
             translation_provider: default_translation_provider(),
             translation_target_lang: default_translation_lang(),
             translation_keep_markdown: true,
+            has_translation_deepl_key: false,
             translation_deepl_key: String::new(),
             llm_provider: default_llm_provider(),
             llm_base_url: String::new(),
             llm_model: String::new(),
+            has_llm_api_keys: false,
             llm_api_keys: String::new(),
             llm_system_prompt: String::new(),
             ai_compose_enabled: false,
@@ -1419,6 +1431,156 @@ impl Settings {
         Ok(current)
     }
 
+    /// One-time migration moving legacy plaintext DeepL / LLM keys from `settings.json`
+    /// into `SecretVault` and scrubbing them from disk.
+    pub fn migrate_secrets_to_vault(
+        &self,
+        vault: &crate::vault::SecretVault,
+    ) -> Result<bool, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        let mut migrated = false;
+
+        let deepl = current.translation_deepl_key.trim().to_owned();
+        if !deepl.is_empty() {
+            vault.set(VAULT_DEEPL_KEY, &deepl)?;
+            current.has_translation_deepl_key = true;
+            current.translation_deepl_key.clear();
+            migrated = true;
+        }
+        let llm = current.llm_api_keys.trim().to_owned();
+        if !llm.is_empty() {
+            vault.set(VAULT_LLM_KEYS, &llm)?;
+            current.has_llm_api_keys = true;
+            current.llm_api_keys.clear();
+            migrated = true;
+        }
+        if migrated {
+            self.persist(&mut current, cached)?;
+        }
+        Ok(migrated)
+    }
+
+    /// Populates an in-memory copy of `AppSettings` with DeepL/LLM keys from `SecretVault`
+    /// for translation requests without writing them to `settings.json` or IPC responses.
+    pub fn hydrate_translation_secrets(
+        &self,
+        mut settings: AppSettings,
+        vault: &crate::vault::SecretVault,
+    ) -> AppSettings {
+        if let Ok(Some(deepl)) = vault.get(VAULT_DEEPL_KEY) {
+            if !deepl.trim().is_empty() {
+                settings.has_translation_deepl_key = true;
+                if settings.translation_deepl_key.trim().is_empty() {
+                    settings.translation_deepl_key = deepl;
+                }
+            }
+        }
+        if let Ok(Some(llm)) = vault.get(VAULT_LLM_KEYS) {
+            if !llm.trim().is_empty() {
+                settings.has_llm_api_keys = true;
+                if settings.llm_api_keys.trim().is_empty() {
+                    settings.llm_api_keys = llm;
+                }
+            }
+        }
+        settings
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_translation_settings_with_vault(
+        &self,
+        vault: &crate::vault::SecretVault,
+        translation_provider: &str,
+        translation_target_lang: &str,
+        translation_keep_markdown: bool,
+        translation_deepl_key: &str,
+        llm_provider: &str,
+        llm_base_url: &str,
+        llm_model: &str,
+        llm_api_keys: &str,
+        llm_system_prompt: &str,
+        llm_temperature_tenths: u8,
+    ) -> Result<AppSettings, UiError> {
+        let mut cached = self.lock();
+        let mut current = self.ensure_loaded_locked(&mut cached);
+        current.translation_provider =
+            match translation_provider.trim().to_ascii_lowercase().as_str() {
+                "telegram" | "google" | "yandex" | "microsoft" | "deepl" | "llm" => {
+                    translation_provider.trim().to_ascii_lowercase()
+                }
+                _ => "google".to_owned(),
+            };
+        let lang = translation_target_lang.trim().to_ascii_lowercase();
+        current.translation_target_lang = if lang.is_empty() {
+            "ru".to_owned()
+        } else {
+            lang
+        };
+        current.translation_keep_markdown = translation_keep_markdown;
+
+        let deepl_in = translation_deepl_key.trim();
+        let existing_deepl = vault.get(VAULT_DEEPL_KEY).ok().flatten().unwrap_or_default();
+        let next_deepl = if deepl_in == KEEP_SECRET_SENTINEL {
+            existing_deepl
+        } else {
+            deepl_in.to_owned()
+        };
+        if next_deepl.is_empty() {
+            let _ = vault.delete(VAULT_DEEPL_KEY);
+            current.has_translation_deepl_key = false;
+        } else {
+            vault.set(VAULT_DEEPL_KEY, &next_deepl)?;
+            current.has_translation_deepl_key = true;
+        }
+        current.translation_deepl_key.clear();
+
+        let llm_provider = match llm_provider.trim().to_ascii_lowercase().as_str() {
+            "openai" | "gemini" | "groq" | "deepseek" | "openrouter" | "custom" => {
+                llm_provider.trim().to_ascii_lowercase()
+            }
+            _ => "openai".to_owned(),
+        };
+        crate::translate::validate_llm_config(&llm_provider, llm_base_url, llm_model)?;
+        let endpoint_changed = llm_provider == "custom"
+            && current.llm_base_url.trim() != llm_base_url.trim()
+            && match (
+                url::Url::parse(current.llm_base_url.trim()),
+                url::Url::parse(llm_base_url.trim()),
+            ) {
+                (Ok(old), Ok(new)) => old != new,
+                _ => true,
+            };
+        let key_destination_changed = llm_provider != current.llm_provider || endpoint_changed;
+        let existing_llm = vault.get(VAULT_LLM_KEYS).ok().flatten().unwrap_or_default();
+        let llm_in = llm_api_keys.trim();
+        let same_nonempty_key = !existing_llm.trim().is_empty()
+            && (llm_in == KEEP_SECRET_SENTINEL || llm_in == existing_llm.trim());
+        current.llm_provider = llm_provider;
+        current.llm_base_url = llm_base_url.trim().to_owned();
+        current.llm_model = llm_model.trim().to_owned();
+        let next_llm = if key_destination_changed && same_nonempty_key {
+            String::new()
+        } else if llm_in == KEEP_SECRET_SENTINEL {
+            existing_llm
+        } else {
+            llm_in.to_owned()
+        };
+        if next_llm.is_empty() {
+            let _ = vault.delete(VAULT_LLM_KEYS);
+            current.has_llm_api_keys = false;
+        } else {
+            vault.set(VAULT_LLM_KEYS, &next_llm)?;
+            current.has_llm_api_keys = true;
+        }
+        current.llm_api_keys.clear();
+
+        current.llm_system_prompt = llm_system_prompt.trim().to_owned();
+        current.llm_temperature_tenths = llm_temperature_tenths.min(20);
+        self.persist(&mut current, cached)?;
+        Ok(current)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_translation_settings(
         &self,
@@ -1450,6 +1612,7 @@ impl Settings {
         };
         current.translation_keep_markdown = translation_keep_markdown;
         current.translation_deepl_key = translation_deepl_key.trim().to_owned();
+        current.has_translation_deepl_key = !current.translation_deepl_key.is_empty();
         let llm_provider = match llm_provider.trim().to_ascii_lowercase().as_str() {
             "openai" | "gemini" | "groq" | "deepseek" | "openrouter" | "custom" => {
                 llm_provider.trim().to_ascii_lowercase()
@@ -1477,6 +1640,7 @@ impl Settings {
         } else {
             llm_api_keys.trim().to_owned()
         };
+        current.has_llm_api_keys = !current.llm_api_keys.is_empty();
         current.llm_system_prompt = llm_system_prompt.trim().to_owned();
         current.llm_temperature_tenths = llm_temperature_tenths.min(20);
         self.persist(&mut current, cached)?;
@@ -2226,10 +2390,12 @@ mod tests {
             translation_provider,
             translation_target_lang,
             translation_keep_markdown,
+            has_translation_deepl_key,
             translation_deepl_key,
             llm_provider,
             llm_base_url,
             llm_model,
+            has_llm_api_keys,
             llm_api_keys,
             llm_system_prompt,
             ai_compose_enabled,
@@ -2274,6 +2440,8 @@ mod tests {
             !lazy_accounts,
             "lazy accounts are opt-in: off keeps every account live"
         );
+        assert!(!has_translation_deepl_key);
+        assert!(!has_llm_api_keys);
         assert!(!auto_mute_new_chats, "automatic muting is opt-in");
         assert!(!hide_blocked_messages);
         assert!(!hide_blocked_replies);
@@ -2892,6 +3060,67 @@ mod tests {
         assert!(switched.llm_api_keys.is_empty());
 
         drop(settings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_translation_keys_to_vault_and_scrubs_settings_json() {
+        let dir = dir("vault-migrate-translate");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "translationDeeplKey": "deepl-super-secret:fx",
+            "llmApiKeys": "sk-legacy-llm-secret",
+            "llmProvider": "openai"
+        });
+        std::fs::write(dir.join(FILE_NAME), serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+        let settings = Settings::new(dir.clone());
+        let vault = crate::vault::SecretVault::new(dir.clone());
+        assert!(settings.migrate_secrets_to_vault(&vault).unwrap());
+
+        assert_eq!(vault.get(VAULT_DEEPL_KEY).unwrap().as_deref(), Some("deepl-super-secret:fx"));
+        assert_eq!(vault.get(VAULT_LLM_KEYS).unwrap().as_deref(), Some("sk-legacy-llm-secret"));
+
+        let disk = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!disk.contains("deepl-super-secret:fx"), "settings.json must not retain DeepL key");
+        assert!(!disk.contains("sk-legacy-llm-secret"), "settings.json must not retain LLM key");
+
+        let snap = settings.get();
+        assert!(snap.has_translation_deepl_key);
+        assert!(snap.has_llm_api_keys);
+        assert!(snap.translation_deepl_key.is_empty());
+        assert!(snap.llm_api_keys.is_empty());
+
+        let ipc_json = serde_json::to_string(&snap).unwrap();
+        assert!(!ipc_json.contains("deepl-super-secret:fx"));
+        assert!(!ipc_json.contains("sk-legacy-llm-secret"));
+
+        // Hydrate for translate.rs keeps plaintext in memory only.
+        let hydrated = settings.hydrate_translation_secrets(snap, &vault);
+        assert_eq!(hydrated.translation_deepl_key, "deepl-super-secret:fx");
+        assert_eq!(hydrated.llm_api_keys, "sk-legacy-llm-secret");
+
+        // Switching LLM provider with KEEP_SECRET_SENTINEL wipes vaulted LLM key.
+        let switched = settings
+            .set_translation_settings_with_vault(
+                &vault,
+                "llm",
+                "ru",
+                true,
+                KEEP_SECRET_SENTINEL,
+                "groq",
+                "",
+                "",
+                KEEP_SECRET_SENTINEL,
+                "",
+                3,
+            )
+            .unwrap();
+        assert!(switched.has_translation_deepl_key, "unrelated DeepL key must be preserved");
+        assert!(!switched.has_llm_api_keys, "LLM key must be wiped on provider change");
+        assert_eq!(vault.get(VAULT_LLM_KEYS).unwrap(), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -222,4 +222,49 @@ describe("Chat Wave B PDF viewer, download registry, and mini-player lyrics", ()
     expect(fetchSpy).not.toHaveBeenCalled();
     view.unmount();
   });
+
+  it("passes cancelToken to save_file and invokes cancel_save_file when cancelled via downloadRegistry", async () => {
+    let resolveSave!: (path: string) => void;
+    stubCommand(
+      "save_file",
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    stubCommand("cancel_save_file", () => true);
+
+    const view = renderChat([
+      makeMessage(61, {
+        peerId,
+        kind: "document",
+        fileName: "big-video.mp4",
+        fileSize: 50_000_000,
+        text: "",
+      }),
+    ]);
+
+    const saveBtn = await view.findByRole("button", { name: "Сохранить в «Загрузки»" });
+    await fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(downloadRegistry.activeItems("1")).toHaveLength(1);
+    });
+    const saveCall = callsOf("save_file")[0];
+    expect(saveCall).toBeTruthy();
+    const token = (saveCall.args[0] as { cancelToken?: string })?.cancelToken;
+    expect(typeof token).toBe("string");
+    expect(token!.length).toBeGreaterThan(0);
+
+    const active = downloadRegistry.activeItems("1")[0];
+    downloadRegistry.cancelDownload("1", active.id);
+    await waitFor(() => {
+      expect(callsOf("cancel_save_file")).toHaveLength(1);
+    });
+    expect((callsOf("cancel_save_file")[0].args[0] as { cancelToken?: string })?.cancelToken).toBe(token);
+
+    resolveSave("C:\\Downloads\\big-video.mp4");
+    await tick();
+    view.unmount();
+  });
 });

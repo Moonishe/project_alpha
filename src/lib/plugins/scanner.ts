@@ -161,6 +161,8 @@ const RISKY_RULES: {
   { re: /\b__TAURI(?:_INTERNALS)?__\b/, severity: "high", pattern: "__TAURI__", reason: "Попытка прямого доступа к Tauri IPC" },
   { re: /\beval\s*\(|\(\s*0\s*,\s*eval\s*\)/, severity: "high", pattern: "eval()", reason: "Динамическое выполнение кода запрещено" },
   { re: /\bnew\s+Function\b|\bFunction\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b/, severity: "high", pattern: "Function()", reason: "Динамический конструктор функций заблокирован" },
+  { re: /(?:\bglobalThis|\bself|\bwindow)\s*\[\s*(?:["'`][^"'`]*["'`]\s*\+\s*)+["'`][^"'`]*["'`]\s*\]/, severity: "high", pattern: "Computed global access", reason: "Динамический доступ к глобальному объекту заблокирован" },
+  { re: /\.\s*constructor\s*\(/, severity: "high", pattern: "constructor()", reason: "Косвенный вызов конструктора функций заблокирован" },
   { re: /\bimportScripts\s*\(/, severity: "high", pattern: "importScripts", reason: "Загрузка внешних скриптов запрещена" },
   { re: /\bimport\s*\(/, severity: "high", pattern: "import()", reason: "Динамический импорт модулей заблокирован" },
   { re: /\bfetch\s*\(/, severity: "high", pattern: "fetch()", reason: "Сетевые запросы из песочницы заблокированы" },

@@ -22,13 +22,16 @@
   let provider = $state("google");
   let targetLang = $state("ru");
   let keepMarkdown = $state(true);
+  const KEEP_SECRET_SENTINEL = "__KEEP__";
   let deeplKey = $state("");
+  let deeplKeyEdited = $state(false);
   let showDeeplKey = $state(false);
   let llmProvider = $state("openai");
   const hasBaseUrl = $derived(llmProvider === "custom" || llmProvider === "openai" || llmProvider === "gemini");
   let llmBaseUrl = $state("");
   let llmModel = $state("");
   let llmApiKeys = $state("");
+  let llmKeysEdited = $state(false);
   let showLlmKeys = $state(false);
   let llmKeysTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let llmSystemPrompt = $state("");
@@ -39,6 +42,10 @@
       .split(/[,\r\n]+/)
       .map((k) => k.trim())
       .filter(Boolean).length,
+  );
+  const hasVaultedDeeplKey = $derived(Boolean(privacy?.hasTranslationDeeplKey));
+  const hasVaultedLlmKeys = $derived(
+    Boolean(privacy?.hasLlmApiKeys) && llmProvider === (privacy?.llmProvider || "openai"),
   );
 
   $effect(() => {
@@ -113,10 +120,12 @@
     targetLang = norm.targetLang;
     keepMarkdown = norm.keepMarkdown;
     deeplKey = norm.deeplKey;
+    deeplKeyEdited = false;
     llmProvider = norm.llmProvider;
     llmBaseUrl = norm.llmBaseUrl;
     llmModel = norm.llmModel;
     llmApiKeys = norm.llmApiKeys;
+    llmKeysEdited = false;
     llmSystemPrompt = norm.llmSystemPrompt;
     llmTempTenths = norm.llmTempTenths;
     llmDrafts = {
@@ -162,18 +171,26 @@
     error = "";
     notice = "";
     try {
+      const deeplPayload = hasVaultedDeeplKey && !deeplKeyEdited && !deeplKey
+        ? KEEP_SECRET_SENTINEL
+        : deeplKey;
+      const llmPayload = hasVaultedLlmKeys && !llmKeysEdited && !llmApiKeys
+        ? KEEP_SECRET_SENTINEL
+        : llmApiKeys;
       const updated = await api.setTranslationSettings({
         translationProvider: provider,
         translationTargetLang: targetLang,
         translationKeepMarkdown: keepMarkdown,
-        translationDeeplKey: deeplKey,
+        translationDeeplKey: deeplPayload,
         llmProvider,
         llmBaseUrl,
         llmModel,
-        llmApiKeys,
+        llmApiKeys: llmPayload,
         llmSystemPrompt,
         llmTemperatureTenths: llmTempTenths,
       });
+      deeplKeyEdited = false;
+      llmKeysEdited = false;
       trDirty = false;
       onprivacyUpdated?.(updated);
       notice = "Настройки переводчика сохранены";
@@ -260,6 +277,10 @@
             class="os-input"
             type={showDeeplKey ? "text" : "password"}
             bind:value={deeplKey}
+            oninput={() => {
+              deeplKeyEdited = true;
+              trDirty = true;
+            }}
             disabled={saving}
             placeholder="xxxx-xxxx:fx"
             autocomplete="off"
@@ -341,6 +362,10 @@
             class="os-input tr-area"
             rows="2"
             bind:value={llmApiKeys}
+            oninput={() => {
+              llmKeysEdited = true;
+              trDirty = true;
+            }}
             disabled={saving}
             placeholder="sk-..., sk-..."
             autocomplete="off"
@@ -351,6 +376,9 @@
             {#if llmKeyCount > 0}
               <span class="tr-keys-dots" aria-hidden="true">••••••••••••</span>
               <span class="tr-keys-count">сохранено ключей: {llmKeyCount}</span>
+            {:else if hasVaultedLlmKeys}
+              <span class="tr-keys-dots" aria-hidden="true">••••••••••••</span>
+              <span class="tr-keys-count">ключ сохранён в хранилище</span>
             {:else}
               <span class="tr-keys-empty">API-ключи не заданы</span>
             {/if}

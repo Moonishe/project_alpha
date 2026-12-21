@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 pub const STABLE_ENDPOINT: &str =
@@ -518,16 +518,40 @@ async fn check_endpoint(
     }
 }
 
+pub(crate) fn validate_updater_window(
+    label: &str,
+    main_window_present: bool,
+) -> Result<(), UpdaterError> {
+    if label != "main" || !main_window_present {
+        return Err(UpdaterError::new(
+            "forbidden",
+            "Команда обновления доступна только из главного окна приложения.",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_updater_main_window(window: &tauri::Window) -> Result<(), UpdaterError> {
+    let main_present = window.app_handle().get_webview_window("main").is_some();
+    validate_updater_window(window.label(), main_present)
+}
+
 #[tauri::command]
-pub async fn updater_status(service: State<'_, UpdaterService>) -> Result<UpdaterSnapshot, UpdaterError> {
+pub async fn updater_status(
+    window: tauri::Window,
+    service: State<'_, UpdaterService>,
+) -> Result<UpdaterSnapshot, UpdaterError> {
+    ensure_updater_main_window(&window)?;
     Ok(service.snapshot())
 }
 
 #[tauri::command]
 pub async fn updater_set_channel(
+    window: tauri::Window,
     service: State<'_, UpdaterService>,
     channel: ReleaseChannel,
 ) -> Result<UpdaterSnapshot, UpdaterError> {
+    ensure_updater_main_window(&window)?;
     let mut g = service.inner.lock();
     if matches!(
         g.phase,
@@ -558,11 +582,13 @@ pub async fn updater_set_channel(
 
 #[tauri::command]
 pub async fn updater_check(
+    window: tauri::Window,
     app: AppHandle,
     service: State<'_, UpdaterService>,
     tg: State<'_, crate::tg::Telegram>,
     channel: ReleaseChannel,
 ) -> Result<CheckReply, UpdaterError> {
+    ensure_updater_main_window(&window)?;
     let op_gen = {
         let mut g = service.inner.lock();
         if !g.enabled {
@@ -671,11 +697,13 @@ pub async fn updater_check(
 
 #[tauri::command]
 pub async fn updater_download(
+    window: tauri::Window,
     service: State<'_, UpdaterService>,
     tg: State<'_, crate::tg::Telegram>,
     update_id: String,
     progress: Channel<UpdateEvent>,
 ) -> Result<(), UpdaterError> {
+    ensure_updater_main_window(&window)?;
     let current_proxy = crate::net::http_client::resolve_http_proxy_url(&tg.settings)
         .map_err(|err| UpdaterError::new("network", err.message))?;
 
@@ -873,7 +901,11 @@ pub async fn updater_download(
 }
 
 #[tauri::command]
-pub fn updater_cancel_download(service: State<'_, UpdaterService>) -> Result<(), UpdaterError> {
+pub fn updater_cancel_download(
+    window: tauri::Window,
+    service: State<'_, UpdaterService>,
+) -> Result<(), UpdaterError> {
+    ensure_updater_main_window(&window)?;
     let mut g = service.inner.lock();
     if g.phase == UpdaterPhase::Downloading {
         g.download_cancelled = true;
@@ -887,10 +919,12 @@ pub fn updater_cancel_download(service: State<'_, UpdaterService>) -> Result<(),
 
 #[tauri::command]
 pub async fn install_and_relaunch(
+    window: tauri::Window,
     app: AppHandle,
     service: State<'_, UpdaterService>,
     update_id: String,
 ) -> Result<(), UpdaterError> {
+    ensure_updater_main_window(&window)?;
     if !self_update_supported() {
         return Err(UpdaterError::new(
             "unsupported",
@@ -1157,5 +1191,15 @@ mod tests {
         assert!(!snap.enabled);
         assert_eq!(snap.phase, UpdaterPhase::Disabled);
         assert_eq!(snap.disabled_reason.as_deref(), Some("pubkey not configured"));
+    }
+
+    #[test]
+    fn updater_commands_reject_non_main_or_missing_window() {
+        assert!(validate_updater_window("main", true).is_ok());
+        for label in ["notify-popup", "", "evil", "Main"] {
+            assert_eq!(validate_updater_window(label, true).unwrap_err().code, "forbidden");
+        }
+        // Pre-creation or post-close: main window not present.
+        assert_eq!(validate_updater_window("main", false).unwrap_err().code, "forbidden");
     }
 }

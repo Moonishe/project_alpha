@@ -194,4 +194,43 @@ describe("SavedSourcesPanel (E4)", () => {
     await settle(6);
     expect(screen.getByText("Найденный редкий источник")).toBeTruthy();
   });
+
+  it("distinguishes 3 consecutive empty pages with hasMore from terminal exhaustion before finding a match on page 4", async () => {
+    const emptyPages: Record<string, SavedSourcesPage> = {
+      start: { items: [], hasMore: true, nextCursor: "sd:v2:300:3:3", availableTags: ["Редкий"] },
+      "sd:v2:300:3:3": { items: [], hasMore: true, nextCursor: "sd:v2:200:2:2", availableTags: ["Редкий"] },
+      "sd:v2:200:2:2": { items: [], hasMore: true, nextCursor: "sd:v2:100:1:1", availableTags: ["Редкий"] },
+      "sd:v2:100:1:1": {
+        items: [makeSource({ peerId: 909, topMessageId: 77, title: "Матч на 4-й странице", tags: ["Редкий"] })],
+        hasMore: false,
+        nextCursor: null,
+        availableTags: ["Редкий"],
+      },
+    };
+    const loadPage = vi.fn(async (cursor: string | null, tag: string | null): Promise<SavedSourcesPage> => {
+      if (tag === "Редкий") {
+        return emptyPages[cursor ?? "start"];
+      }
+      return { items: [], hasMore: false, nextCursor: null, availableTags: ["Редкий"] };
+    });
+
+    render(SavedSourcesPanel, {
+      props: { slot: "42", loadPage, onselectsource: vi.fn(), onclose: vi.fn() },
+    });
+    await settle(6);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Редкий" }));
+    await settle(6);
+
+    for (const expectedCursor of ["sd:v2:300:3:3", "sd:v2:200:2:2", "sd:v2:100:1:1"]) {
+      expect(screen.getByText("В просмотренных источниках по этому тегу совпадений пока нет.")).toBeTruthy();
+      expect(screen.queryByText("По выбранному тегу источников пока нет.")).toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "Искать дальше" }));
+      await settle(6);
+      expect(loadPage).toHaveBeenLastCalledWith(expectedCursor, "Редкий");
+    }
+
+    expect(screen.getByText("Матч на 4-й странице")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Искать дальше" })).toBeNull();
+  });
 });
