@@ -3,6 +3,11 @@ import { flushSync } from "svelte";
 
 const tauriListeners = new Map<string, (event: { payload: unknown }) => void>();
 const unlistenSpy = vi.fn();
+const invokeMock = vi.fn(async (_cmd: string) => undefined as unknown);
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (cmd: string) => invokeMock(cmd),
+}));
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (eventName: string, handler: (event: { payload: unknown }) => void) => {
@@ -28,6 +33,8 @@ describe("perfEco coordinator", () => {
   afterEach(() => {
     tauriListeners.clear();
     unlistenSpy.mockClear();
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue(undefined);
     delete document.documentElement.dataset.eco;
     delete document.documentElement.dataset.bgIdle;
     delete document.documentElement.dataset.hq;
@@ -223,5 +230,154 @@ describe("perfEco coordinator", () => {
     forgetMediaUrls();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("heals stale hidden visibilityState on pointerdown, keydown, and wheel", async () => {
+    const { initPerfEco } = await import("../perfEco.svelte");
+    const stop = initPerfEco();
+    try {
+      for (const evt of [
+        new PointerEvent("pointerdown", { bubbles: true }),
+        new KeyboardEvent("keydown", { key: "a", bubbles: true }),
+        new WheelEvent("wheel", { deltaY: 10, bubbles: true }),
+      ]) {
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => "hidden",
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+        flushSync();
+        expect(document.documentElement.dataset.eco).toBe("true");
+
+        window.dispatchEvent(evt);
+        flushSync();
+        expect(document.documentElement.dataset.eco).toBe("false");
+        expect(document.documentElement.dataset.bgIdle).toBe("false");
+      }
+    } finally {
+      stop();
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+    }
+  });
+
+  it("clears bgIdle on pointermove, wheel, and keydown", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    const { initPerfEco } = await import("../perfEco.svelte");
+    const stop = initPerfEco();
+    try {
+      await vi.waitFor(() => expect(tauriListeners.has("project_alpha:bg-idle")).toBe(true));
+      for (const evt of [
+        new PointerEvent("pointermove", { bubbles: true }),
+        new WheelEvent("wheel", { deltaY: 12, bubbles: true }),
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      ]) {
+        tauriListeners.get("project_alpha:bg-idle")?.({ payload: true });
+        expect(document.documentElement.dataset.bgIdle).toBe("true");
+        window.dispatchEvent(evt);
+        expect(document.documentElement.dataset.bgIdle).toBe("false");
+      }
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([
+    { event: "project_alpha:eco", field: "eco", state: true },
+    { event: "project_alpha:bg-idle", field: "bgIdle", state: true },
+  ])("ignores a stale startup snapshot after a newer $event event", async ({ event, field, state }) => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+
+    let resolveSnapshot!: (value: {
+      minimized: boolean;
+      visible: boolean;
+      focused: boolean;
+      bgIdle: boolean;
+    }) => void;
+    const delayedSnapshot = new Promise<{
+      minimized: boolean;
+      visible: boolean;
+      focused: boolean;
+      bgIdle: boolean;
+    }>((resolve) => {
+      resolveSnapshot = resolve;
+    });
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "window_motion_state" ? delayedSnapshot : undefined,
+    );
+
+    const { initPerfEco } = await import("../perfEco.svelte");
+    const stop = initPerfEco();
+    try {
+      await vi.waitFor(() => {
+        expect(tauriListeners.has("project_alpha:eco")).toBe(true);
+        expect(tauriListeners.has("project_alpha:bg-idle")).toBe(true);
+        expect(invokeMock).toHaveBeenCalledWith("window_motion_state");
+      });
+
+      tauriListeners.get(event)?.({ payload: state });
+      flushSync();
+      expect(document.documentElement.dataset[field as "eco" | "bgIdle"]).toBe("true");
+
+      resolveSnapshot({ minimized: false, visible: true, focused: true, bgIdle: false });
+      const invokeResult = invokeMock.mock.results.find((result) => result.type === "return")?.value;
+      await invokeResult;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      flushSync();
+
+      expect(document.documentElement.dataset[field as "eco" | "bgIdle"]).toBe("true");
+    } finally {
+      stop();
+    }
+  });
+
+  it("heals startup hidden eco immediately via Tauri window_motion_state", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    flushSync();
+
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "window_motion_state"
+        ? { minimized: false, visible: true, focused: true, bgIdle: false }
+        : undefined,
+    );
+
+    const { initPerfEco } = await import("../perfEco.svelte");
+    const { getMotionPolicySnapshot, isEcoOrIdle } = await import("../motionPolicy");
+    const stop = initPerfEco();
+    try {
+      await vi.waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith("window_motion_state");
+        expect(document.documentElement.dataset.eco).toBe("false");
+        expect(document.documentElement.dataset.bgIdle).toBe("false");
+        expect(isEcoOrIdle()).toBe(false);
+        expect(getMotionPolicySnapshot()).toMatchObject({
+          eco: false,
+          bgIdle: false,
+          hidden: false,
+          restricted: false,
+        });
+      });
+    } finally {
+      stop();
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+    }
   });
 });

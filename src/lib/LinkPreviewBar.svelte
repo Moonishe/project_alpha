@@ -42,7 +42,10 @@
 </div>
 
 <style>
-  .link-preview-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 8px 6px; padding: 8px 12px; border-inline-start: 3px solid var(--accent); border-radius: 10px; background: var(--bg-raised); color: var(--text); min-width: 0; }
+  .link-preview-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 8px 6px; padding: 8px 12px; border-inline-start: 3px solid var(--accent); border-radius: 10px; background: var(--bg-raised); color: var(--text); min-width: 0; animation: link-preview-in var(--dur-ui, 155ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) backwards; }
+  @keyframes link-preview-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .link-preview-bar { animation-duration: 0s !important; }
+  @media (prefers-reduced-motion: reduce) { .link-preview-bar { animation-duration: 0s !important; } }
   .preview-copy { display: grid; flex: 1 1 140px; min-width: 0; gap: 2px; font-size: 12px; }
   .preview-copy strong, .preview-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .preview-copy span { color: var(--text-dim); }

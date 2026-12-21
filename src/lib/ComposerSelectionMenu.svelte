@@ -118,11 +118,13 @@
     pointer-events: auto;
     visibility: hidden;
   }
-  .composer-selection-menu.ready { visibility: visible; }
+  .composer-selection-menu.ready { visibility: visible; animation: sel-menu-in var(--dur-ui, 155ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) backwards; }
+  @keyframes sel-menu-in { from { opacity: 0; transform: translateY(4px) scale(0.97); } to { opacity: 1; transform: none; } }
   button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 1px solid transparent; border-radius: 9px; color: var(--text); background: transparent; cursor: pointer; transition: background-color 120ms ease; }
   button:hover { background: var(--hover-quiet, color-mix(in srgb, var(--text) 7%, transparent)); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .composer-selection-menu.ready { animation-duration: 0s !important; }
   :global(:root[data-reduced-motion="true"]) button, :global(:root[data-eco="true"]) button { transition: none; }
-  @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .composer-selection-menu.ready { animation-duration: 0s !important; } button { transition: none; } }
   @media (forced-colors: active) { .composer-selection-menu { background: Canvas; border-color: ButtonText; } }
 </style>

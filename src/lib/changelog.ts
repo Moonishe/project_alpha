@@ -1,8 +1,8 @@
 /**
- * Bundled offline-first changelog and Ellada Ancient Greek calendar version mapping.
+ * Bundled offline-first changelog and version mapping.
  *
  * Machine SemVer (`0.0.1-alpha.1`) is preserved for Cargo/Tauri updater ordering,
- * while the UI displays the Ellada four-segment alpha era (`0.0.0.1` · «Исток»).
+ * while the UI displays compact release versions (`0.001`, `0.002`, ...).
  */
 import releaseMeta from "../../release.json";
 
@@ -14,7 +14,7 @@ export interface ChangelogHighlight {
 export interface ChangelogEntry {
   readonly version: string;
   readonly semver: string;
-  readonly title: string;
+  readonly title?: string;
   readonly calendar?: {
     readonly russian: string;
     readonly ancientGreek: string;
@@ -34,11 +34,6 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
   "0.004": {
     version: "0.004",
     semver: "0.0.4-unstable.1",
-    title: "Акрополь",
-    calendar: {
-      russian: "Олимпиада I · Пианепсион",
-      ancientGreek: "Ὀλυμπιὰς Αʹ · Πυανεψιών",
-    },
     layout: "feature",
     hero: "craft-and-speed",
     highlights: [
@@ -64,11 +59,6 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
   "0.003": {
     version: "0.003",
     semver: "0.0.3-unstable.1",
-    title: "Агора",
-    calendar: {
-      russian: "Олимпиада I · Боэдромион",
-      ancientGreek: "Ὀλυμπιὰς Αʹ · Βοηδρομιών",
-    },
     layout: "feature",
     hero: "craft-and-speed",
     highlights: [
@@ -95,11 +85,6 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
   "0.002": {
     version: "0.002",
     semver: "0.0.2-unstable.1",
-    title: "Рассвет",
-    calendar: {
-      russian: "Олимпиада I · Метагейтнион",
-      ancientGreek: "Ὀλυμπιὰς Αʹ · Μεταγειτνιών",
-    },
     layout: "feature",
     hero: "adaptive-gradient",
     highlights: [
@@ -124,11 +109,6 @@ export const CHANGELOG: Readonly<Record<string, ChangelogEntry>> = {
   "0.001": {
     version: "0.001",
     semver: "0.0.1-alpha.1",
-    title: "Исток",
-    calendar: {
-      russian: "Олимпиада I · Гекатомбеон",
-      ancientGreek: "Ὀλυμπιὰς Αʹ · Ἑκατομβαιών",
-    },
     layout: "feature",
     hero: "adaptive-gradient",
     highlights: [
@@ -286,11 +266,6 @@ export function buildPreviewChangelogEntry(
   return {
     version: display,
     semver: version,
-    title: "Новое обновление",
-    calendar: {
-      russian: "Эллада · Новая сборка",
-      ancientGreek: "Ἑλλάς · Νέα ἔκδοσις",
-    },
     layout: "compact",
     highlights: [],
     changes:

@@ -11,7 +11,7 @@
   import { liquidGlass } from "./liquidGlass";
   import { pluginEngine } from "./plugins/engine.svelte";
   import { settings as prefs } from "./settings.svelte";
-  import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
+  import { isEcoOrIdle, subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
 
   let {
     privacy = null,
@@ -40,8 +40,7 @@
     if (!account || !prefs.showPillStack) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const isPaused = () =>
-      document.visibilityState !== "visible" || document.documentElement.dataset.eco === "true";
+    const isPaused = () => isEcoOrIdle();
     function refresh() {
       if (!alive || isPaused() || scanning === refresh) return;
       if (scanning) {

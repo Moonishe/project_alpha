@@ -14,10 +14,10 @@
   import { folderIdAtPoint, planFolderDrop } from '../lib/folderDrop';
   import { reconcileDialogSelection, updateDialogSelection } from '../lib/dialogSelection';
   import { beginGesture, moveGesture, tickGesture, endGesture, consumeSuppressedClick, evaluateDialogSwipe, type GestureSession, type GestureTransition, type SuppressedClickToken } from '../lib/gestures/recognizer';
-  import { isUiMotionAllowed } from "../lib/uiMotion";
+  import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
   import { beginGhostReadExceptions, canReadUnderGhost } from "../lib/ghostReadExceptions.svelte";
   import { computeGhostModeState } from "../lib/ghostModeState";
-  import { formatCount, formatListDate, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type GlobalSearchFilter, type PeerStoryGroup, type SecurityStatus, describeError } from "../lib/ipc";
+  import { formatCount, formatListDate, formatShortDate, formatTime, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type GlobalSearchFilter, type PeerStoryGroup, type SecurityStatus, describeError } from "../lib/ipc";
   import { clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
@@ -1494,6 +1494,38 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     };
   });
 
+  let lastAnimatedStageScope: string | null = null;
+  let stageAnimation: Animation | null = null;
+  $effect(() => {
+    const scope = showArchive ? "archive" : `folder:${activeFolderId}`;
+    const prev = lastAnimatedStageScope;
+    lastAnimatedStageScope = scope;
+    if (prev === null || prev === scope) return;
+    const stage = untrack(() => listStageEl);
+    stageAnimation?.cancel();
+    stageAnimation = null;
+    if (!stage || !isUiMotionAllowed() || typeof stage.animate !== "function") return;
+    const anim = stage.animate(
+      [
+        { opacity: 0, transform: "translate3d(0, 4px, 0)" },
+        { opacity: 1, transform: "translate3d(0, 0, 0)" },
+      ],
+      { duration: uiMotionDuration(155), easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+    );
+    stageAnimation = anim;
+    anim.finished
+      .catch(() => {})
+      .finally(() => {
+        if (stageAnimation === anim) stageAnimation = null;
+      });
+    return () => {
+      if (stageAnimation === anim) {
+        anim.cancel();
+        stageAnimation = null;
+      }
+    };
+  });
+
   const activeFolderMatcher = $derived(folderMatchers.get(activeFolderId));
   const folderPinRank = $derived(folder?.pinnedPeers?.length
     ? new Map(folder.pinnedPeers.map((id, i) => [id, i])) : null);
@@ -2942,14 +2974,19 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
             </span>
           {/if}
         </span>
-        <span class="meta-top">
+        <span class="meta-top" class:channel-meta={dialog.kind === "channel"}>
           {#if dialog.lastOutgoing && (dialog.kind === "user" || dialog.kind === "group")}
             {@const read = dialog.lastId > 0 && dialog.lastId <= dialog.readOutbox}
             <span class="ticks" role="img" aria-label={read ? "Прочитано" : "Отправлено"}>
               <Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" animate={false} />
             </span>
           {/if}
-          <span class="date">{formatListDate(dialog.lastDate)}</span>
+          <span class="date" dir={dialog.kind === "channel" ? "ltr" : undefined}>
+            {dialog.kind === "channel" ? formatShortDate(dialog.lastDate) : formatListDate(dialog.lastDate)}
+          </span>
+          {#if dialog.kind === "channel" && dialog.lastDate}
+            <span class="channel-time" dir="ltr">{formatTime(dialog.lastDate)}</span>
+          {/if}
         </span>
       </span>
       <span class="bottom">
@@ -3582,7 +3619,14 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
                   <span class="body" aria-hidden={compact && !compactSearchOpen}>
                     <span class="top">
                       <span class="title">{sanitizeDisplayLabel(dialogTitle(dragDialog))}</span>
-                      <span class="date">{formatListDate(dragDialog.lastDate)}</span>
+                      {#if dragDialog.kind === "channel"}
+                        <span class="meta-top channel-meta">
+                          <span class="date" dir="ltr">{formatShortDate(dragDialog.lastDate)}</span>
+                          {#if dragDialog.lastDate}<span class="channel-time" dir="ltr">{formatTime(dragDialog.lastDate)}</span>{/if}
+                        </span>
+                      {:else}
+                        <span class="date">{formatListDate(dragDialog.lastDate)}</span>
+                      {/if}
                     </span>
                     <span class="bottom">
                       <span class="preview" class:spoiler-blur={spoilerChatIds.has(dragDialog.id)}>
@@ -4253,14 +4297,41 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     color: var(--text-dim);
   }
 
+  .meta-top {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 2px;
+  }
+
+  .channel-meta {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 1px;
+    line-height: 1.05;
+  }
+
+  .channel-meta .date {
+    unicode-bidi: isolate;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .channel-time {
+    color: var(--text-dim);
+    font-size: calc(10px * var(--text-scale, var(--scale, 1)));
+    font-variant-numeric: tabular-nums;
+    line-height: 1.05;
+    white-space: nowrap;
+    unicode-bidi: isolate;
+  }
+
   .ticks {
     display: flex;
     align-items: center;
     justify-content: center;
     flex: none;
-    width: calc(16px * clamp(0.75, var(--text-scale, var(--scale, 1)), 1.5));
-    height: 11px;
-    margin-right: -4px;
+    width: 16px;
+    height: 16px;
     color: var(--accent);
   }
 
@@ -4279,6 +4350,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
 
   .dialog.active .preview,
   .dialog.active .date,
+  .dialog.active .channel-time,
   .dialog.active .you,
   .dialog.active .pin,
   .dialog.active .muted-icon {
@@ -4287,6 +4359,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
 
   :global(:root[data-theme="light"]) .dialog.active .preview,
   :global(:root[data-theme="light"]) .dialog.active .date,
+  :global(:root[data-theme="light"]) .dialog.active .channel-time,
   :global(:root[data-theme="light"]) .dialog.active .you,
   :global(:root[data-theme="light"]) .dialog.active .pin,
   :global(:root[data-theme="light"]) .dialog.active .muted-icon {

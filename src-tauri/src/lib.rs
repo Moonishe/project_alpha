@@ -555,6 +555,7 @@ pub fn run() {
             commands::cancel_save_file,
             commands::read_local_pdf_bytes,
             commands::open_downloaded_file,
+            commands::window_motion_state,
             commands::saved_sources_page,
             commands::chat_permissions,
             commands::chat_admins,

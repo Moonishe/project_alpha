@@ -7,6 +7,8 @@
  * the last subscriber unsubscribes.
  */
 
+import { pageVisible } from "../viewport.svelte";
+
 export interface MotionPolicySnapshot {
   reducedMotion: boolean;
   eco: boolean;
@@ -52,12 +54,25 @@ export function isReducedMotion(): boolean {
   }
 }
 
+/**
+ * Returns true when the document should be treated as hidden.
+ * When WebView2 fails to update `document.visibilityState` on show/wake, `perfEco`
+ * heals `pageVisible()` via `window_motion_state` or user input and sets `data-eco="false"`.
+ */
+function isDocumentHidden(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.visibilityState !== "hidden") return false;
+  const ds = document.documentElement?.dataset;
+  if (ds?.eco === "false" && pageVisible()) return false;
+  return true;
+}
+
 /** Returns true when eco, background-idle, or hidden visibility suspends motion. */
 export function isEcoOrIdle(): boolean {
   if (typeof document === "undefined") return false;
   const ds = document.documentElement?.dataset;
   if (ds?.eco === "true" || ds?.bgIdle === "true") return true;
-  return document.visibilityState === "hidden";
+  return isDocumentHidden();
 }
 
 /** Returns true when any motion-restriction policy (reduced-motion, eco, bgIdle, hidden) is active. */
@@ -70,7 +85,7 @@ export function getMotionPolicySnapshot(): MotionPolicySnapshot {
   const ds = typeof document !== "undefined" ? document.documentElement?.dataset : undefined;
   const eco = ds?.eco === "true";
   const bgIdle = ds?.bgIdle === "true";
-  const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  const hidden = isDocumentHidden();
   const reducedMotion = isReducedMotion();
   return {
     reducedMotion,

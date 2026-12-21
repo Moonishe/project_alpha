@@ -5,7 +5,7 @@
   import { blockedPeersFor } from "./moderation.svelte";
   import { watchChatActivity } from "./chatActivityUpdates";
   import { settings } from "./settings.svelte";
-  import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
+  import { isEcoOrIdle, subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
   import { activityFilters } from "./adBlock";
   import { api, errorCode, type ChatActivityDay, type PublicActivity, type PublicActivityProvider, type PeerInfo } from "./ipc";
   import { chatDays, localToday, getActivityProfile, humanDuration, normalizeActivityLogin, SERVICES,
@@ -92,7 +92,7 @@
     let scheduledFor = 0;
     let lastHistoryRefresh = -Infinity;
     const isCurrent = () => alive && account === slot && id === peerId && source === "chat" && !filtered && current();
-    const paused = () => document.visibilityState !== "visible" || document.documentElement.dataset.eco === "true";
+    const paused = () => isEcoOrIdle();
     // Give isolated changes a fast response. On busy channels, leave time
     // between annual scans. Deletion checks can bring an existing timer forward.
     function scheduleRefresh(urgent: boolean) {

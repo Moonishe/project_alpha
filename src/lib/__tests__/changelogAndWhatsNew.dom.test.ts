@@ -123,12 +123,12 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     }
   });
 
-  it("renders Ellada Attic calendar header, interactive hero reaction, and Appearance CTA", async () => {
+  it("renders bundled 0.001 header without codename/calendar, interactive hero reaction, and Appearance CTA", async () => {
     const onClose = vi.fn();
     const onPresented = vi.fn();
     const onOpenAppearance = vi.fn();
 
-    const { getByTestId, getByText } = render(WhatsNewModal, {
+    const { container, getByTestId, getByText } = render(WhatsNewModal, {
       props: {
         release: CHANGELOG["0.001"],
         motion: true,
@@ -139,8 +139,8 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     });
 
     expect(onPresented).toHaveBeenCalledWith("0.0.1-alpha.1");
-    expect(getByText(/Версия 0\.001 — «Исток»/)).toBeTruthy();
-    expect(getByText(/Олимпиада I · Гекатомбеон/)).toBeTruthy();
+    expect(getByText("Версия 0.001")).toBeTruthy();
+    expect(container.querySelector(".whats-new__calendar")).toBeNull();
     expect(getByTestId("whats-new-hero")).toBeTruthy();
     expect(getByTestId("whats-new-all-changes")).toBeTruthy();
 
@@ -170,8 +170,8 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     });
 
     expect(onPresented).toHaveBeenCalledWith(CHANGELOG["0.003"].semver);
-    expect(getByText(/Версия 0\.003 — «Агора»/)).toBeTruthy();
-    expect(getByText(/Олимпиада I · Боэдромион/)).toBeTruthy();
+    expect(getByText("Версия 0.003", { selector: "h2" })).toBeTruthy();
+    expect(container.querySelector(".whats-new__calendar")).toBeNull();
     expect(getByTestId("whats-new-hero")).toBeTruthy();
     expect(container.querySelectorAll(".craft-chip")).toHaveLength(6);
     expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.003"].changes!.length})`);
@@ -180,7 +180,7 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     expect(onOpenAppearance).toHaveBeenCalledTimes(1);
   });
 
-  it("renders bundled 0.004 «Акрополь» release with Пианепсион calendar", async () => {
+  it("renders bundled 0.004 release cleanly without codename or Greek calendar", async () => {
     const onPresented = vi.fn();
     const { container, getByTestId, getByText } = render(WhatsNewModal, {
       props: {
@@ -193,9 +193,9 @@ describe("0.001 / 0.010 changelog & WhatsNewModal", () => {
     });
 
     expect(onPresented).toHaveBeenCalledWith("0.0.4-unstable.1");
-    expect(getByText(/Версия 0\.004 — «Акрополь»/)).toBeTruthy();
-    expect(getByText(/Олимпиада I · Пианепсион/)).toBeTruthy();
-    expect(getByText("Эллада 0.004 · Акрополь")).toBeTruthy();
+    expect(getByText("Версия 0.004", { selector: "h2" })).toBeTruthy();
+    expect(container.querySelector(".whats-new__calendar")).toBeNull();
+    expect(getByText("Версия 0.004", { selector: ".release-hero__badge" })).toBeTruthy();
     expect(container.querySelectorAll(".craft-chip")).toHaveLength(6);
     expect(getByTestId("whats-new-all-changes").textContent).toContain(`(${CHANGELOG["0.004"].changes!.length})`);
   });

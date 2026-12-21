@@ -285,7 +285,7 @@
   --ease-bloom: cubic-bezier(0.34, 1.32, 0.64, 1);
   --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --ease-release: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --ease-release: var(--ease-out-expo);
   --dur-press: calc(80ms * var(--anim-speed-scale, 1));
   --dur-release: calc(210ms * var(--anim-speed-scale, 1));
   --dur-ui: calc(155ms * var(--anim-speed-scale, 1));
@@ -2892,7 +2892,10 @@ button.pref-row:active:not(:disabled),
    the full-screen wrapper and expose a separate panel and scrim. Component
    transitions take priority over these zero-specificity defaults. */
 @supports (scale: 1) {
-  :where(.modal-backdrop, .backdrop, .revisions-backdrop) {
+  :where(
+    .modal-backdrop, .backdrop, .revisions-backdrop, .ss-backdrop, .aa-backdrop, .sq-backdrop, .dl-backdrop, .local-pdf-backdrop,
+    .round-report-backdrop, .spam-confirm-backdrop, .hidden-pin-backdrop, .qs-fallback-backdrop, .whats-new-err-backdrop, .confirm-backdrop
+  ) {
     animation: ui-backdrop-in var(--dur-ui) var(--ease-ui) backwards;
   }
 
@@ -2907,7 +2910,9 @@ button.pref-row:active:not(:disabled),
 }
 
 :root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"]) :where(
-  .modal-backdrop, .backdrop, .revisions-backdrop, .comments-backdrop, .editor-backdrop, .gift-backdrop,
+  .modal-backdrop, .backdrop, .revisions-backdrop, .ss-backdrop, .aa-backdrop, .sq-backdrop, .dl-backdrop, .local-pdf-backdrop,
+  .round-report-backdrop, .spam-confirm-backdrop, .hidden-pin-backdrop, .qs-fallback-backdrop, .whats-new-err-backdrop, .confirm-backdrop,
+  .comments-backdrop, .editor-backdrop, .gift-backdrop,
   .net-backdrop, .iv-backdrop, .dlp-backdrop, .qrp-backdrop, .stories-backdrop,
   [aria-modal="true"], .revisions-box, .link-modal-box, .whats-new-err-card, .lock-card, .comments-box,
   .rich-editor > form, .gift-checkout > form
@@ -2918,7 +2923,11 @@ button.pref-row:active:not(:disabled),
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :where(.modal-backdrop, .backdrop, .revisions-backdrop, [aria-modal="true"], .revisions-box, .link-modal-box, .whats-new-err-card) {
+  :where(
+    .modal-backdrop, .backdrop, .revisions-backdrop, .ss-backdrop, .aa-backdrop, .sq-backdrop, .dl-backdrop, .local-pdf-backdrop,
+    .round-report-backdrop, .spam-confirm-backdrop, .hidden-pin-backdrop, .qs-fallback-backdrop, .whats-new-err-backdrop, .confirm-backdrop,
+    [aria-modal="true"], .revisions-box, .link-modal-box, .whats-new-err-card
+  ) {
     animation-duration: 0s !important;
     animation-delay: 0s !important;
   }

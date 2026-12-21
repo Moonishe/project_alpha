@@ -70,7 +70,7 @@
       <div class="whats-new__heading">
         <span class="whats-new__kicker">Что нового</span>
         <h2 id="{uid}-title" class="whats-new__title">
-          Версия {formatVersionBadge(release.semver, release.version)} — «{release.title}»
+          Версия {formatVersionBadge(release.semver, release.version)}{release.title ? ` — ${release.title}` : ""}
         </h2>
         {#if release.calendar}
           <div class="whats-new__calendar">
@@ -94,7 +94,7 @@
       {#if release.layout === "feature" && release.hero === "adaptive-gradient"}
         <article class="release-hero" data-testid="whats-new-hero">
           <div class="release-hero__copy">
-            <span class="release-hero__badge">Эллада · Adaptive Gradient 2.0</span>
+            <span class="release-hero__badge">Adaptive Gradient 2.0</span>
             <h3>Живой градиент в иконках, реакциях и системном трее</h3>
             <p>
               Движок OKLCH автоматически сохраняет контраст и подстраивает палитру под тёмную и светлую темы.
@@ -108,7 +108,7 @@
                   <Icon name="chat" size={20} />
                 </span>
                 <div class="demo-chat-lines">
-                  <span class="demo-chat-title">Жидкое стекло и Эллада</span>
+                  <span class="demo-chat-title">Жидкое стекло</span>
                   <span class="demo-chat-sub">Градиент выбранной темы в реальном времени</span>
                 </div>
               </div>
@@ -175,7 +175,7 @@
       {:else if release.layout === "feature" && release.hero === "craft-and-speed"}
         <article class="release-hero release-hero--craft" data-testid="whats-new-hero">
           <div class="release-hero__copy">
-            <span class="release-hero__badge">Эллада {release.version} · {release.title}</span>
+            <span class="release-hero__badge">Версия {release.version}</span>
             {#if release.version === "0.004"}
               <h3>Защита секретов, центр загрузок и компактный комфорт</h3>
               <p>

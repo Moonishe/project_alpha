@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import type { Dialog, Folder, FoundMessage, PeerStoryGroup, SearchGlobalPage, TypingState } from "../lib/ipc";
+import { formatShortDate, formatTime, setShowSeconds } from "../lib/ipc";
 import { chatOrderKey } from "../lib/chatOrder";
 import { prepareStories } from "../lib/dialogStories";
 import { folderOrderKey } from "../lib/folderOrder";
@@ -2167,6 +2168,13 @@ describe("W05 dialog row hierarchy, pinned divider, folders, and scroll anchor",
         kind: "user",
         lastText: "Привет",
       }),
+      makeDialog({
+        id: 12,
+        kind: "group",
+        lastOutgoing: true,
+        lastId: 6,
+        readOutbox: 5,
+      }),
     ];
     const view = mountList({
       slot: "w05-meta",
@@ -2176,7 +2184,9 @@ describe("W05 dialog row hierarchy, pinned divider, folders, and scroll anchor",
 
     const row10 = view.target.querySelector<HTMLElement>('.dialog[data-dialog-id="10"]')!;
     expect(row10.querySelector(".meta-top .date")).not.toBeNull();
-    expect(row10.querySelector(".meta-top .ticks")).not.toBeNull();
+    expect(row10.querySelector('.meta-top .ticks[role="img"][aria-label="Прочитано"]')).not.toBeNull();
+    const row12 = view.target.querySelector<HTMLElement>('.dialog[data-dialog-id="12"]')!;
+    expect(row12.querySelector('.meta-top .ticks[role="img"][aria-label="Отправлено"]')).not.toBeNull();
     expect(row10.querySelector(".meta-bottom .unread")?.textContent?.trim()).toBe("999+");
     expect(row10.querySelector(".meta-bottom .reaction-badge")).not.toBeNull();
     expect(row10.querySelector(".meta-bottom .pin")).not.toBeNull();
@@ -2185,7 +2195,39 @@ describe("W05 dialog row hierarchy, pinned divider, folders, and scroll anchor",
     const row11 = view.target.querySelector<HTMLElement>('.dialog[data-dialog-id="11"]')!;
     expect(row11.querySelector(".preview .draft")?.textContent).toContain("Черновик:");
     expect(row11.querySelector(".preview")?.textContent).toContain("Черновой ответ");
+    expect(row11.querySelector(".meta-top .ticks")).toBeNull();
     view.unmount();
+
+    // Channels show the date above a muted time with seconds without changing virtual row geometry.
+    const previousDensity = settings.listDensity;
+    const previousScale = settings.textScalePct;
+    const timestamp = 1_750_000_020;
+    try {
+      settings.listDensity = "compact";
+      settings.textScalePct = 100;
+      setShowSeconds(true);
+      const channelView = mountList({
+        slot: "w05-channel-meta",
+        dialogs: [makeDialog({ id: 12, kind: "channel", lastDate: timestamp })],
+      });
+      const channelRow = channelView.target.querySelector<HTMLElement>('.dialog[data-dialog-id="12"]')!;
+      const channelDate = channelRow.querySelector<HTMLElement>(".meta-top.channel-meta .date");
+      const channelTime = channelRow.querySelector<HTMLElement>(".meta-top.channel-meta .channel-time");
+      expect(channelDate?.textContent?.trim()).toBe(formatShortDate(timestamp));
+      expect(channelTime?.textContent?.trim()).toBe(formatTime(timestamp));
+      expect(channelTime?.textContent?.trim()).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+      expect(channelRow.querySelector(".meta-top .ticks")).toBeNull();
+      expect(channelRow.closest(".row")?.getAttribute("style")).toContain("height: 54px");
+      setShowSeconds(false);
+      flushSync();
+      expect(channelTime?.textContent?.trim()).toMatch(/^\d{2}:\d{2}$/);
+      expect(channelRow.closest(".row")?.getAttribute("style")).toContain("height: 54px");
+      channelView.unmount();
+    } finally {
+      setShowSeconds(false);
+      settings.listDensity = previousDensity;
+      settings.textScalePct = previousScale;
+    }
 
     // Folder tab exposes full title & unread count in aria-label and caps >999 as 999+.
     const manyUnread = Array.from({ length: 1005 }, (_, i) =>

@@ -4640,6 +4640,26 @@ pub async fn open_downloaded_file(
         .map_err(|e| UiError::new("OPEN_FAILED", format!("Не удалось открыть файл: {e}")))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowMotionState {
+    pub minimized: bool,
+    pub visible: bool,
+    pub focused: bool,
+    pub bg_idle: bool,
+}
+
+#[tauri::command]
+pub fn window_motion_state(window: tauri::Window) -> Result<WindowMotionState, UiError> {
+    ensure_main_window(&window)?;
+    Ok(WindowMotionState {
+        minimized: window.is_minimized().unwrap_or(false),
+        visible: window.is_visible().unwrap_or(true),
+        focused: window.is_focused().unwrap_or(true),
+        bg_idle: crate::webview::is_blur_idle(),
+    })
+}
+
 #[cfg(test)]
 mod pdf_command_tests {
     use super::*;

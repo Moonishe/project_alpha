@@ -61,8 +61,11 @@
   <span>{label}</span><button type="button" disabled={busy} aria-busy={busy} onclick={onundo}>{busy ? "Отменяем…" : actionLabel}</button><button type="button" aria-label={dismissLabel} disabled={busy} onclick={ondismiss}>×</button>
 </div>
 <style>
-  .archive-undo { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: var(--z-toast, 80); display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 32px); padding: 12px 16px; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-raised); color: var(--text); box-shadow: var(--glass-shadow); }
+  .archive-undo { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: var(--z-toast, 80); display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 32px); padding: 12px 16px; border: 1px solid var(--border); border-radius: 16px; background: var(--bg-raised); color: var(--text); box-shadow: var(--glass-shadow); animation: archive-undo-in var(--dur-reveal, 200ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) backwards; }
+  @keyframes archive-undo-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
   span { overflow-wrap: anywhere; } button { color: var(--accent); background: transparent; border: 0; cursor: pointer; min-height: 32px; } button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .archive-undo { animation-duration: 0s !important; }
+  @media (prefers-reduced-motion: reduce) { .archive-undo { animation-duration: 0s !important; } }
   @media (forced-colors: active) {
     .archive-undo { border: 2px solid CanvasText; background: Canvas; color: CanvasText; box-shadow: none; forced-color-adjust: auto; }
     button { color: ButtonText; border: 1px solid ButtonText; }

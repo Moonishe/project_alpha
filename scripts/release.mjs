@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Release orchestration for Moonishe/project_alpha (Ellada ecosystem).
+ * Release orchestration for Moonishe/project_alpha.
  *
  * Commands:
  *   npm run build:msi [-- --dry-run]  (local Windows installer only)
@@ -305,7 +305,7 @@ function formatManifestNotes(release, relBody) {
   if (typeof relBody === "string" && relBody.trim()) {
     return relBody.trim();
   }
-  return `project_alpha ${release.semver} — «${release.codename}»`;
+  return `project_alpha ${release.semver}`;
 }
 
 function ensureTagAtExpectedSha(repo, tag, expectedSha) {
@@ -404,8 +404,7 @@ function cmdPrepare(rawChannel) {
     releaseId = match.id;
   } else {
     const body = [
-      `## project_alpha — Эллада α ${release.displayVersion} («${release.codename}»)`,
-      `${release.calendar.russian} · ${release.calendar.ancientGreek}`,
+      `## project_alpha ${release.displayVersion}`,
       "",
       "- **Windows**: `project_alpha_*_x64-setup.exe` (NSIS installer with signed updater support).",
       "- **Linux**: `.AppImage` (with signed self-update), `.deb`, or `.rpm`.",
@@ -421,7 +420,7 @@ function cmdPrepare(rawChannel) {
         "-f",
         `target_commitish=${expectedSha || "main"}`,
         "-f",
-        `name=project_alpha ${tag} (${channel === "unstable" ? `Unstable α ${release.displayVersion}` : `Stable ${release.semver}`})`,
+        `name=project_alpha ${tag} (${channel === "unstable" ? `Unstable ${release.displayVersion}` : `Stable ${release.semver}`})`,
         "-f",
         `body=${body}`,
         "-F",

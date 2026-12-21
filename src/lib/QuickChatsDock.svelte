@@ -206,6 +206,20 @@
     -webkit-backdrop-filter: blur(14px) saturate(1.25);
     backdrop-filter: blur(14px) saturate(1.25);
     z-index: 6;
+    animation: dock-in var(--dur-ui, 155ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+  }
+
+  @keyframes dock-in {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .quick-chats-dock {
+    animation-duration: 0s !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .quick-chats-dock { animation-duration: 0s !important; }
   }
 
   .dock-scroll {

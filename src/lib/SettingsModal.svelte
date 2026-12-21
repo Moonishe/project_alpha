@@ -2314,6 +2314,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const savedScroll = tabScrollPositions.get(next) ?? 0;
     void tick().then(() => {
       if (seq !== tabSwitchSeq) return;
+      const stagePanel = hubStageEl?.querySelector<HTMLElement>(".stage-panel");
+      void stagePanel?.offsetWidth;
       if (isUiMotionAllowed()) enteringTab = true;
       restoreStageScroll(hubStageEl, savedScroll);
       railSpring?.sync(railEl?.querySelector<HTMLElement>(".rail-tab.on") ?? null);

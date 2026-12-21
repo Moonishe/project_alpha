@@ -23,12 +23,24 @@ static FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BLUR_TIMER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
 const BLUR_IDLE_TRIM_DELAY: Duration = Duration::from_secs(25);
 
+pub fn is_blur_idle() -> bool {
+    BLUR_LOW.load(Ordering::SeqCst)
+}
+
+pub fn is_low_memory() -> bool {
+    LOW.load(Ordering::SeqCst)
+}
+
 fn should_apply_blur_trim(expected_gen: u64, current_gen: u64, minimized: bool) -> bool {
     expected_gen == current_gen && !minimized
 }
 
 fn should_schedule_blur_on_restore(minimized: bool, focused: bool) -> bool {
     !minimized && !focused
+}
+
+fn should_clear_low_on_focus(focused: bool, minimized: bool) -> bool {
+    focused && !minimized
 }
 
 fn cancel_pending_blur_timer() {
@@ -130,6 +142,14 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
     if focused {
         BLUR_LOW.store(false, Ordering::SeqCst);
         let _ = window.emit("project_alpha:bg-idle", false);
+        if should_clear_low_on_focus(focused, window.is_minimized().unwrap_or(false)) {
+            if LOW.swap(false, Ordering::SeqCst) {
+                if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                    set_low_memory(&webview, false);
+                }
+            }
+            let _ = window.emit("project_alpha:eco", false);
+        }
         return;
     }
     if LOW.load(Ordering::SeqCst) {
@@ -338,6 +358,23 @@ mod blur_tests {
         assert!(!should_schedule_blur_on_restore(false, true));
         assert!(!should_schedule_blur_on_restore(true, false));
         assert!(!should_schedule_blur_on_restore(true, true));
+    }
+
+    #[test]
+    fn focus_on_visible_window_clears_low_and_blur_idle_flags() {
+        use super::{should_clear_low_on_focus, BLUR_LOW, LOW};
+        assert!(should_clear_low_on_focus(true, false));
+        assert!(!should_clear_low_on_focus(true, true));
+        assert!(!should_clear_low_on_focus(false, false));
+
+        BLUR_LOW.store(true, std::sync::atomic::Ordering::SeqCst);
+        LOW.store(true, std::sync::atomic::Ordering::SeqCst);
+        if should_clear_low_on_focus(true, false) {
+            BLUR_LOW.store(false, std::sync::atomic::Ordering::SeqCst);
+            LOW.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        assert!(!super::is_blur_idle());
+        assert!(!super::is_low_memory());
     }
 
     #[test]

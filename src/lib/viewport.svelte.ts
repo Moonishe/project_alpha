@@ -35,14 +35,22 @@ if (typeof document !== "undefined") {
     visibleState = document.visibilityState === "visible";
   };
   const wakeIfHidden = () => {
-    if (!visibleState && document.visibilityState === "visible") visibleState = true;
+    if (!visibleState && (document.visibilityState === "visible" || document.hasFocus?.())) {
+      visibleState = true;
+    }
+  };
+  const wakeOnInput = () => {
+    if (!visibleState) visibleState = true;
   };
   update();
   document.addEventListener("visibilitychange", update);
   if (typeof window !== "undefined") {
-    window.addEventListener("focus", update, { passive: true });
+    window.addEventListener("focus", wakeIfHidden, { passive: true });
     window.addEventListener("pageshow", update, { passive: true });
-    window.addEventListener("pointerdown", wakeIfHidden, { passive: true, capture: true });
+    window.addEventListener("pointerdown", wakeOnInput, { passive: true, capture: true });
+    window.addEventListener("keydown", wakeOnInput, { passive: true, capture: true });
+    window.addEventListener("wheel", wakeOnInput, { passive: true, capture: true });
+    window.addEventListener("pointermove", wakeOnInput, { passive: true, capture: true });
   }
 }
 
@@ -52,6 +60,11 @@ if (typeof document !== "undefined") {
  */
 export function pageVisible(): boolean {
   return visibleState;
+}
+
+/** Explicitly marks the page visible (e.g. when Tauri reports a visible unminimized window). */
+export function markPageVisible(): void {
+  if (!visibleState) visibleState = true;
 }
 
 /** Svelte attachment for looping CSS effects that can keep the compositor busy off screen. */

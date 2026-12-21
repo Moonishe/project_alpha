@@ -2397,6 +2397,8 @@ export const api = {
     invoke<number[]>("read_local_pdf_bytes", { slot, peerId, messageId }),
   openDownloadedFile: (path: string) =>
     invoke<void>("open_downloaded_file", { path }),
+  windowMotionState: () =>
+    invoke<{ minimized: boolean; visible: boolean; focused: boolean; bgIdle: boolean }>("window_motion_state"),
   saveRichDocument: (peerId: number, messageId: number, documentId: string, slot: string) =>
     invoke<string>("save_rich_document", { slot, peerId, messageId, documentId }),
   loadRichMessage: (peerId: number, messageId: number, slot: string) =>
@@ -2921,6 +2923,12 @@ export function formatDay(unixSeconds: number): string {
   return dayFormat.format(unixSeconds * 1000);
 }
 
+/** Short numeric calendar date for compact list metadata. */
+export function formatShortDate(unixSeconds: number): string {
+  if (!Number.isFinite(unixSeconds) || !unixSeconds) return "";
+  return shortDayFormat.format(unixSeconds * 1000);
+}
+
 // `new Date + toDateString` per message pair per rebuild is the hot
 // allocation in Chat's items derivation. Keyed by the timestamp itself:
 // folding to a local day number is wrong across timezones/DST, and chats
@@ -2965,7 +2973,7 @@ export function formatListDate(unixSeconds: number): string {
   if (!Number.isFinite(unixSeconds) || !unixSeconds) return "";
   return dayKey(unixSeconds) === currentDayString()
     ? formatTime(unixSeconds)
-    : shortDayFormat.format(unixSeconds * 1000);
+    : formatShortDate(unixSeconds);
 }
 
 /** Channels and supergroups number their messages per chat; elsewhere IDs are account-wide.

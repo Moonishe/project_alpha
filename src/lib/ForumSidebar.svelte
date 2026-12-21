@@ -159,6 +159,20 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    animation: forum-sidebar-in var(--dur-ui, 155ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+  }
+
+  @keyframes forum-sidebar-in {
+    from { opacity: 0; transform: translateX(-6px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .forum-sidebar {
+    animation-duration: 0s !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .forum-sidebar { animation-duration: 0s !important; }
   }
 
   header {

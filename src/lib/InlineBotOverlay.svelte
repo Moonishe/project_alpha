@@ -120,7 +120,10 @@
 {/if}
 
 <style>
-  .inline-bot-overlay { position: relative; z-index: var(--z-picker, 40); width: 100%; max-height: min(430px, 52vh); overflow: hidden; display: flex; flex-direction: column; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 14px; color: var(--text); background: var(--bg-raised); box-shadow: var(--glass-shadow); }
+  .inline-bot-overlay { position: relative; z-index: var(--z-picker, 40); width: 100%; max-height: min(430px, 52vh); overflow: hidden; display: flex; flex-direction: column; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 14px; color: var(--text); background: var(--bg-raised); box-shadow: var(--glass-shadow); animation: inline-bot-in var(--dur-reveal, 200ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) backwards; }
+  @keyframes inline-bot-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .inline-bot-overlay { animation-duration: 0s !important; }
+  @media (prefers-reduced-motion: reduce) { .inline-bot-overlay { animation-duration: 0s !important; } }
   header { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
   header strong { font-size: 13px; } header > span { margin-left: auto; color: var(--text-dim); font-size: 11px; }
   .inline-close { width: 28px; height: 28px; color: var(--text-dim); font-size: 22px; background: transparent; border: 0; cursor: pointer; }

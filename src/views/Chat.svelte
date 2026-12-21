@@ -13471,16 +13471,14 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    animation: row-check-in 220ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+    animation: row-check-fade-in calc(120ms * var(--anim-speed-scale, 1)) ease-out both;
     transition:
-      background-color 180ms ease,
-      border-color 180ms ease,
-      color 180ms ease,
-      transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+      background-color calc(150ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease-out),
+      border-color calc(150ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease-out),
+      color calc(150ms * var(--anim-speed-scale, 1)) var(--ease-ui, ease-out);
   }
 
   .row-check:hover {
-    transform: scale(1.08);
     border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
   }
 
@@ -13494,38 +13492,20 @@
     background: var(--accent);
     border-color: var(--accent);
     color: var(--accent-text);
-    animation: check-pop 240ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
   }
 
   .row-check :global(.ox-icon) {
     opacity: 0;
+    transition: opacity calc(120ms * var(--anim-speed-scale, 1)) ease-out;
   }
 
   .row-check.on :global(.ox-icon) {
     opacity: 1;
   }
 
-  @keyframes row-check-in {
-    from {
-      opacity: 0;
-      transform: translateX(-10px) scale(0.6);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  @keyframes check-pop {
-    0% {
-      transform: scale(0.84);
-    }
-    60% {
-      transform: scale(1.12);
-    }
-    100% {
-      transform: scale(1);
-    }
+  @keyframes row-check-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
 
   /* Text selection fights a drag-select: while selecting (or dragging) the
@@ -14791,7 +14771,7 @@
     overflow: visible;
     z-index: 9;
     cursor: pointer;
-    animation: orb-pop-in 240ms cubic-bezier(0.22, 1.38, 0.36, 1) both;
+    animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
   .to-reactions.with-bottom {
@@ -14828,16 +14808,12 @@
     color: var(--text);
     overflow: visible;
     z-index: 9;
-    animation: orb-pop-in 240ms cubic-bezier(0.22, 1.38, 0.36, 1) both;
+    animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
   @keyframes orb-pop-in {
-    from {
-      transform: translateY(14px) scale(0.72);
-    }
-    to {
-      transform: translateY(0) scale(1);
-    }
+    from { opacity: 0; transform: translateY(5px) scale(0.95); }
+    to { opacity: 1; transform: none; }
   }
 
   .orb-surface {
@@ -14859,7 +14835,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: transform 200ms cubic-bezier(0.22, 1.4, 0.36, 1);
+    transition: transform 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
 
   .to-bottom:hover .orb-chevron {
@@ -14881,16 +14857,12 @@
     box-shadow:
       0 0 0 2px var(--glass-panel-solid),
       0 1px 2px rgb(0 0 0 / 12%);
-    animation: badge-pop 240ms cubic-bezier(0.22, 1.5, 0.36, 1) both;
+    animation: badge-pop 120ms ease-out both;
   }
 
   @keyframes badge-pop {
-    from {
-      transform: scale(0.6);
-    }
-    to {
-      transform: scale(1);
-    }
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
 
   .error {
@@ -16623,6 +16595,17 @@
     :global(.message.flash)::after {
       animation-duration: 0.01s;
     }
+
+    .to-bottom,
+    .to-reactions,
+    .badge {
+      animation: motion-fade-in 110ms ease-out both !important;
+    }
+  }
+
+  @keyframes motion-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
 
   .translation-box {

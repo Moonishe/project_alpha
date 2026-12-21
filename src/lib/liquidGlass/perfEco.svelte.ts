@@ -5,7 +5,7 @@
  * evicting SVG filters and stopping rAF spring loops whenever hidden/minimized.
  */
 
-import { pageVisible } from "../viewport.svelte";
+import { markPageVisible, pageVisible } from "../viewport.svelte";
 import { evictUnreferencedAvatars } from "../ipc";
 import { evictAllGlass, refreshAllGlass } from "./optics";
 import { notifyMotionPolicyChange } from "./motionPolicy";
@@ -59,6 +59,8 @@ function applyEcoState(): void {
 export function initPerfEco(): () => void {
   let disposed = false;
   const unlisteners: Array<() => void> = [];
+  // Async startup snapshots may arrive after newer native events or user input.
+  let motionRevision = 0;
 
   applyEcoState();
 
@@ -78,6 +80,7 @@ export function initPerfEco(): () => void {
 
     const unlisten = await listen<boolean>(name, (event) => {
       if (disposed) return;
+      motionRevision += 1;
       update(Boolean(event.payload));
       applyEcoState();
     });
@@ -89,9 +92,17 @@ export function initPerfEco(): () => void {
     }
   }
 
-  const healOnInteraction = () => {
-    if (disposed || typeof document === "undefined" || document.visibilityState !== "visible") return;
-    if (!rustBgIdle && !rustMinimized) return;
+  const healOnInteraction = (event?: Event) => {
+    if (disposed || typeof document === "undefined") return;
+    const isInputEvent = Boolean(event && event.type !== "focus");
+    const canHeal =
+      document.visibilityState === "visible" ||
+      document.hasFocus?.() ||
+      isInputEvent;
+    if (!canHeal) return;
+    motionRevision += 1;
+    if (!rustBgIdle && !rustMinimized && !currentEco && !currentBgIdle) return;
+    markPageVisible();
     rustBgIdle = false;
     rustMinimized = false;
     applyEcoState();
@@ -100,23 +111,51 @@ export function initPerfEco(): () => void {
   if (typeof window !== "undefined") {
     window.addEventListener("focus", healOnInteraction, { passive: true });
     window.addEventListener("pointerdown", healOnInteraction, { passive: true, capture: true });
+    window.addEventListener("keydown", healOnInteraction, { passive: true, capture: true });
+    window.addEventListener("wheel", healOnInteraction, { passive: true, capture: true });
+    window.addEventListener("pointermove", healOnInteraction, { passive: true, capture: true });
     unlisteners.push(() => {
       window.removeEventListener("focus", healOnInteraction);
       window.removeEventListener("pointerdown", healOnInteraction, true);
+      window.removeEventListener("keydown", healOnInteraction, true);
+      window.removeEventListener("wheel", healOnInteraction, true);
+      window.removeEventListener("pointermove", healOnInteraction, true);
     });
   }
 
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    void register("project_alpha:eco", (value) => {
+    const ecoRegistration = register("project_alpha:eco", (value) => {
       rustMinimized = value;
     }).catch(() => {
       // Running without event capability; visibilitychange still governs eco.
     });
-    void register("project_alpha:bg-idle", (value) => {
+    const bgIdleRegistration = register("project_alpha:bg-idle", (value) => {
       rustBgIdle = value;
     }).catch(() => {
       // Running without event capability; visibilitychange still governs eco.
     });
+    void Promise.all([ecoRegistration, bgIdleRegistration])
+      .then(async () => {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const snapshotRevision = motionRevision;
+        const state = await invoke<{
+          minimized: boolean;
+          visible: boolean;
+          focused: boolean;
+          bgIdle: boolean;
+        }>("window_motion_state");
+        return { snapshotRevision, state };
+      })
+      .then(({ snapshotRevision, state }) => {
+        if (disposed || snapshotRevision !== motionRevision || !state || state.minimized || !state.visible) return;
+        rustMinimized = false;
+        rustBgIdle = Boolean(state.bgIdle && !state.focused);
+        markPageVisible();
+        applyEcoState();
+      })
+      .catch(() => {
+        // Older mocks/environments may not register window_motion_state.
+      });
   }
 
   return () => {
