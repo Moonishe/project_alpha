@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { subscribeMediaInvalidation } from "./ipc";
 
-  const MAX_ACTIVE_LOOPS = 4;
+  const MAX_ACTIVE_LOOPS = 2;
   const activeLoops = new Set<symbol>();
   const waitQueue = new Set<() => void>();
 
@@ -152,6 +152,21 @@
       }
       if (entry.refs === 0) revokePhotoBlob(entry.url);
     }
+  }
+
+  /** Evicts only unreferenced (`refs === 0`) idle photo blobs while keeping mounted photos intact. */
+  export function evictIdlePhotos(): number {
+    let evicted = 0;
+    for (const [key, entry] of photoIdleCache) {
+      if (!entry.idle || entry.refs > 0) continue;
+      photoIdleCache.delete(key);
+      photoIdleBytes -= entry.bytes;
+      photoIdleCount -= 1;
+      entry.idle = false;
+      revokePhotoBlob(entry.url);
+      evicted += 1;
+    }
+    return evicted;
   }
 
   export function getPhotoIdleCacheStats() {
@@ -736,7 +751,7 @@
     <span class="spoiler-label"><Icon name="eye-off" size={22} />Скрытое медиа</span>
   {:else if loops && loopSrc && hasLoopSlot}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video use:videoLifecycle bind:this={video} src={loopSrc} muted loop playsinline preload="auto" poster={src ?? undefined}></video>
+    <video use:videoLifecycle bind:this={video} src={loopSrc} muted loop playsinline preload="metadata" poster={src ?? undefined}></video>
   {:else if src}
     <img class="loaded-img" {src} alt="" draggable="false" decoding="async" onerror={handleImgError} />
   {:else if placeholder}

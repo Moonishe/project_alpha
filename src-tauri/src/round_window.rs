@@ -444,7 +444,18 @@ fn open_or_update_in_memory(
     .inner_size(logical_size, logical_size)
     .position(target_x as f64 / sf, target_y as f64 / sf);
     #[cfg(windows)]
-    let win = win.additional_browser_args("--autoplay-policy=no-user-gesture-required");
+    let win = {
+        let browser_args = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .or_else(|| app.config().app.windows.first())
+            .and_then(|w| w.additional_browser_args.as_deref())
+            .unwrap_or("--autoplay-policy=no-user-gesture-required");
+        win.additional_browser_args(browser_args)
+    };
     let win = win
     .build()
     .map_err(|e| UiError::new("ROUND_WINDOW_OPEN_FAILED", e.to_string()))?;

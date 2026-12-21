@@ -208,28 +208,57 @@ fn rewrite_media_paths_conn(
     if !has_path {
         return Ok(());
     }
-    let mut select = tx.prepare(
-        "SELECT rowid, media_path FROM messages WHERE media_path IS NOT NULL AND media_path != ''",
-    )?;
-    let rows = select.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-    let mut updates = Vec::new();
-    for row in rows {
-        let (rowid, path) = row?;
+    let rewrite_path = |path: &str| -> Option<String> {
         for (from, to) in &pairs {
             if let Some(rest) = path.strip_prefix(from.as_str()) {
                 if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-                    updates.push((rowid, format!("{to}{rest}")));
-                    break;
+                    return Some(format!("{to}{rest}"));
                 }
             }
         }
-    }
-    drop(select);
-    for (rowid, next_path) in updates {
-        tx.execute(
-            "UPDATE messages SET media_path = ?1 WHERE rowid = ?2",
-            rusqlite::params![next_path, rowid],
+        None
+    };
+
+    if let Ok(mut select) = tx.prepare(
+        "SELECT rowid, media_path FROM messages WHERE media_path IS NOT NULL AND media_path != ''",
+    ) {
+        let rows = select.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (rowid, path) = row?;
+            if let Some(next_path) = rewrite_path(&path) {
+                updates.push((rowid, next_path));
+            }
+        }
+        drop(select);
+        for (rowid, next_path) in updates {
+            tx.execute(
+                "UPDATE messages SET media_path = ?1 WHERE rowid = ?2",
+                rusqlite::params![next_path, rowid],
+            )?;
+        }
+    } else {
+        // WITHOUT ROWID messages tables key rows by (peer_id, id).
+        let mut select = tx.prepare(
+            "SELECT peer_id, id, media_path FROM messages WHERE media_path IS NOT NULL AND media_path != ''",
         )?;
+        let rows = select.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (peer_id, id, path) = row?;
+            if let Some(next_path) = rewrite_path(&path) {
+                updates.push((peer_id, id, next_path));
+            }
+        }
+        drop(select);
+        for (peer_id, id, next_path) in updates {
+            tx.execute(
+                "UPDATE messages SET media_path = ?1 WHERE peer_id = ?2 AND id = ?3",
+                rusqlite::params![next_path, peer_id, id],
+            )?;
+        }
     }
     tx.commit()
 }
@@ -296,9 +325,15 @@ fn snapshot_sqlite_db(
         }
         drop(src_conn);
 
-        {
+        let rewrite_res = (|| -> Result<(), UiError> {
             let conn = rusqlite::Connection::open(&snap).map_err(UiError::internal)?;
-            rewrite_media_paths_conn(&conn, src_cache, dst_cache).map_err(UiError::internal)?;
+            rewrite_media_paths_conn(&conn, src_cache, dst_cache).map_err(UiError::internal)
+        })();
+        if let Err(err) = rewrite_res {
+            for p in [&snap, &snap_wal, &snap_shm] {
+                let _ = fs::remove_file(p);
+            }
+            return Err(err);
         }
     } else {
         fs::copy(src_db, &snap)?;
@@ -1330,6 +1365,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unchanged, 2);
+    }
+
+    #[test]
+    fn media_rewrite_handles_without_rowid_messages_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages(peer_id INTEGER NOT NULL, id INTEGER NOT NULL, media_path TEXT, PRIMARY KEY(peer_id, id)) WITHOUT ROWID;
+             INSERT INTO messages VALUES (100, 1, '/old/media/a.jpg'), (100, 2, '/other/b.jpg');",
+        )
+        .unwrap();
+        rewrite_media_paths_conn(&conn, Path::new("/old"), Path::new("/new")).unwrap();
+        let a: String = conn
+            .query_row("SELECT media_path FROM messages WHERE peer_id = 100 AND id = 1", [], |r| r.get(0))
+            .unwrap();
+        let b: String = conn
+            .query_row("SELECT media_path FROM messages WHERE peer_id = 100 AND id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(a, "/new/media/a.jpg");
+        assert_eq!(b, "/other/b.jpg");
     }
 
     #[test]

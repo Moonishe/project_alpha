@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, tick } from "svelte";
 import MessageImage, {
   clearPhotoIdleCache,
+  evictIdlePhotos,
   getPhotoIdleCacheStats,
 } from "../MessageImage.svelte";
 import { forgetMediaUrls, sizedImageUrl } from "../ipc";
@@ -222,5 +223,33 @@ describe("MessageImage photo idle cache", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:sized-1");
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:sized-2");
     expect(URL.revokeObjectURL).not.toHaveBeenCalledWith("blob:sized-3");
+  });
+
+  it("evictIdlePhotos revokes unreferenced blobs while preserving mounted photos", async () => {
+    let seq = 0;
+    vi.mocked(sizedImageUrl).mockImplementation(async (_url, _w, _sig, onEncoded) => {
+      onEncoded?.(2048);
+      return `blob:evict-${++seq}`;
+    });
+
+    const mounted = render(MessageImage, { props: { message: makeMessage(21, photo), slot: "slot-a" } });
+    const idleView = render(MessageImage, { props: { message: makeMessage(22, photo), slot: "slot-a" } });
+    flushSync();
+    fire("400px", true);
+    await vi.waitFor(() => {
+      expect(mounted.container.querySelector("img")?.getAttribute("src")).toBe("blob:evict-1");
+      expect(idleView.container.querySelector("img")?.getAttribute("src")).toBe("blob:evict-2");
+    });
+
+    idleView.unmount();
+    await settle();
+    expect(evictIdlePhotos()).toBe(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:evict-2");
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith("blob:evict-1");
+    expect(getPhotoIdleCacheStats().idleEntries).toBe(0);
+    expect(getPhotoIdleCacheStats().totalEntries).toBe(1);
+
+    mounted.unmount();
+    await settle();
   });
 });

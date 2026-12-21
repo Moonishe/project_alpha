@@ -7,6 +7,7 @@
 
 import { markPageVisible, pageVisible } from "../viewport.svelte";
 import { evictUnreferencedAvatars } from "../ipc";
+import { evictIdlePhotos } from "../MessageImage.svelte";
 import { evictAllGlass, refreshAllGlass } from "./optics";
 import { notifyMotionPolicyChange } from "./motionPolicy";
 import { pauseAllSprings } from "./spring";
@@ -44,14 +45,18 @@ function applyEcoState(): void {
   if (nextEco !== wasEco || nextBgIdle !== wasBgIdle || nextSuspended !== wasSuspended) {
     notifyMotionPolicyChange();
   }
-  // Only evict glass SVG filters and avatars when the window is actually hidden
-  // or minimized (`eco`). Doing this on mere Alt+Tab (`bg-idle`) causes visible
-  // icon/glass flickering and full-UI re-rasterization when focus returns.
+  // Evict glass filters only when hidden/minimized (`eco`) so Alt+Tab never
+  // flickers visible chrome; unreferenced (`refs === 0`) off-screen avatars and
+  // idle photo blobs are safe to release on both `eco` and `bg-idle`.
   if (nextEco && !wasEco) {
     evictAllGlass();
     evictUnreferencedAvatars();
+    evictIdlePhotos();
   } else if (!nextEco && wasEco) {
     refreshAllGlass();
+  } else if (nextBgIdle && !wasBgIdle) {
+    evictUnreferencedAvatars();
+    evictIdlePhotos();
   }
 }
 

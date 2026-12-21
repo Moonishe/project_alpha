@@ -178,7 +178,7 @@
   import ClientBadges from "../lib/ClientBadges.svelte";
   import CustomEmoji from "../lib/CustomEmoji.svelte";
   import { settings as prefs, saveSettings, visualTransition } from "../lib/settings.svelte";
-  import MessageImage from "../lib/MessageImage.svelte";
+  import MessageImage, { evictIdlePhotos } from "../lib/MessageImage.svelte";
   import { canReplaceMessageMedia } from "../lib/mediaEditing";
   import { allowMessageCacheLoad, beginMessageCacheEviction, messageCacheState } from "../lib/messageMediaCache.svelte";
   import type { ViewerState } from "../lib/MediaViewer.svelte";
@@ -2115,7 +2115,7 @@
   // at the actual position for the read and upward-scroll guards until tick().
   let renderTail = $state(false);
   const tailTop = $derived(Math.max(0, layout.total + topInset + bottomInset - winHeight));
-  const renderTop = $derived(renderTail ? tailTop : winTop);
+  const renderTop = $derived(renderTail ? tailTop : Math.min(winTop, tailTop));
   // Primitive window edges: Svelte 5 skips the windowed/#each recompute while
   // these numbers are unchanged, so a scroll inside the window stays cheap.
   const winStart = $derived(
@@ -2497,6 +2497,7 @@
       cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;
     }
+    evictIdlePhotos();
   });
   // use:observeRow on every row replaces the querySelectorAll observe/unobserve
   // effect: the action observes the row when it mounts and unobserves it on
@@ -10520,7 +10521,7 @@
           {#if adHidden}
             <button
               type="button"
-              class="ad-hidden-pill glass-surface"
+              class="ad-hidden-pill"
               title={regexReason || adCheck.reason}
               onclick={(e) => {
                 e.stopPropagation();
@@ -10534,7 +10535,7 @@
           {:else if pluginHidden}
             <button
               type="button"
-              class="ad-hidden-pill glass-surface"
+              class="ad-hidden-pill"
               onclick={(e) => {
                 e.stopPropagation();
                 const nextSet = new Set(revealedPluginIds);
@@ -10550,7 +10551,7 @@
             {#if (adCheck.isAd || Boolean(regexReason)) && revealedAdIds.has(message.id)}
               <button
                 type="button"
-                class="ad-hidden-pill glass-surface"
+                class="ad-hidden-pill"
                 onclick={(e) => {
                   e.stopPropagation();
                   const nextSet = new Set(revealedAdIds);
@@ -11092,6 +11093,7 @@
       cumHeights={layout.cum}
       totalHeight={layout.total}
       onscrub={scrubToItemIndex}
+      onjump={(messageId) => void revealMessage(messageId)}
     />
   {/if}
 
@@ -11335,7 +11337,7 @@
         <span class="ms-desc">{inlineMathHint.expr} (Tab или пробел)</span>
       </button>
     {/if}
-    <footer inert={masked} class:has-bar={editing || replyTo}>
+    <footer inert={masked} class:has-bar={editing || replyTo} class:has-link-preview={draftPreview && !masked}>
       {#if draftPreview && !masked}
         <LinkPreviewBar slot={accountSlot} options={draftPreview} onchange={changeDraftPreview} />
       {/if}
@@ -15226,6 +15228,11 @@
     border-top: none;
   }
 
+  footer.has-link-preview {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
   .unread-divider {
     display: flex;
     justify-content: center;
@@ -16313,7 +16320,7 @@
     margin: 4px 0;
     padding: 6px 12px;
     border-radius: 999px;
-    border: none;
+    border: 1px solid var(--contour-edge);
     background: var(--glass-bg-elevated);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

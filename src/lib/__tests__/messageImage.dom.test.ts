@@ -1,11 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../test-setup/tauri");
   return mock.tauriCoreMock();
 });
 
-import { render } from "@testing-library/svelte";
+import { cleanup, render } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import MessageImage from "../MessageImage.svelte";
 import { makeMessage } from "../test-setup/fixtures";
@@ -58,6 +58,10 @@ beforeEach(() => {
   HTMLVideoElement.prototype.pause = vi.fn();
   settings.autoplayGifs = true;
   stubCommand("message_file", () => "asset://loop.mp4");
+});
+
+afterEach(() => {
+  cleanup();
 });
 
 describe("MessageImage loop memory", () => {

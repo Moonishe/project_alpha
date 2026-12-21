@@ -22,6 +22,10 @@ static BLUR_LOW: AtomicBool = AtomicBool::new(false);
 static FOCUS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BLUR_TIMER: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
 const BLUR_IDLE_TRIM_DELAY: Duration = Duration::from_secs(25);
+/// After remaining continuously unfocused past `BLUR_IDLE_TRIM_DELAY` (90 s total),
+/// ask WebView2 to enter its low memory target so background `renderer` + `gpu-process`
+/// caches shrink without causing flicker during short Alt-Tab switches.
+const DEEP_IDLE_LOW_MEM_DELAY: Duration = Duration::from_secs(65);
 
 pub fn is_blur_idle() -> bool {
     BLUR_LOW.load(Ordering::SeqCst)
@@ -60,6 +64,7 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
     let task = tauri::async_runtime::spawn(async move {
         tokio::time::sleep(BLUR_IDLE_TRIM_DELAY).await;
         let main_app = app.clone();
+        let label_first = label.clone();
         let _ = app.run_on_main_thread(move || {
             if !should_apply_blur_trim(
                 generation,
@@ -69,7 +74,7 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             {
                 return;
             }
-            let Some(webview) = main_app.get_webview_window(&label) else {
+            let Some(webview) = main_app.get_webview_window(&label_first) else {
                 return;
             };
             if webview.is_focused().unwrap_or(true) || webview.is_minimized().unwrap_or(true) {
@@ -78,9 +83,31 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             BLUR_LOW.store(true, Ordering::SeqCst);
             let _ = webview.emit("project_alpha:bg-idle", true);
             // Keep WebView2 GPU textures and glyph caches warm while the window is
-            // merely unfocused (Alt+Tab while still visible); only trim backend SQLite
-            // caches so returning focus never flickers or re-rasterizes the whole UI.
+            // briefly unfocused (Alt+Tab while still visible); only trim backend SQLite
+            // caches first so returning focus quickly never flickers or re-rasterizes.
             shrink_sqlite_caches(&main_app);
+        });
+
+        tokio::time::sleep(DEEP_IDLE_LOW_MEM_DELAY).await;
+        let deep_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !should_apply_blur_trim(
+                generation,
+                FOCUS_GENERATION.load(Ordering::SeqCst),
+                LOW.load(Ordering::SeqCst),
+            ) {
+                return;
+            }
+            let Some(webview) = deep_app.get_webview_window(&label) else {
+                return;
+            };
+            if webview.is_focused().unwrap_or(true) || webview.is_minimized().unwrap_or(true) {
+                return;
+            }
+            if !LOW.swap(true, Ordering::SeqCst) {
+                set_low_memory(&webview, true);
+            }
+            shrink_sqlite_caches(&deep_app);
         });
     });
     if let Some(prev) = BLUR_TIMER.lock().replace(task) {
