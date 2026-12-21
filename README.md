@@ -4,8 +4,8 @@
 
 # project_alpha
 
-**A Telegram desktop client that fits in 70 MB of RAM.**<br>
-Rust talks MTProto directly, the window is the system WebView. No TDLib, no Electron, no Qt.
+**A unique native Telegram desktop client written in Rust.**<br>
+Direct MTProto implementation without TDLib, Electron, or Qt — paired with a fast Svelte 5 interface running in your OS WebView.
 
 [![Rust](https://img.shields.io/badge/Rust-grammers-dea584?style=flat-square&logo=rust&logoColor=white)](https://codeberg.org/Lonami/grammers) [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app) [![Svelte 5](https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev) [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)](#build-from-source)
 
@@ -22,13 +22,12 @@ Rust talks MTProto directly, the window is the system WebView. No TDLib, no Elec
 
 ## Why
 
-Official desktop clients keep a lot in memory: a big media cache, a whole UI
-toolkit, sometimes a bundled browser. project_alpha keeps only what is on screen.
-The network and the database live in a small Rust process; the interface is a
-plain Svelte page drawn by the WebView your OS already has. Close the window
-and the WebView is destroyed: project_alpha keeps receiving messages from the tray
-for about 5 MB. Every additional online account costs about 2–4 MB — no
-extra WebView appears.
+project_alpha is a custom Telegram desktop client built from the ground up on a
+pure Rust MTProto core (`grammers`) and local SQLite cache, with a lightweight
+Svelte 5 interface rendered by the system WebView instead of bundling Electron,
+Qt, or TDLib. When you close the window to the tray, the WebView is destroyed
+while the Rust backend keeps receiving messages and notifications across all
+accounts in the background without spawning extra WebViews.
 
 By default every account stays online and rings from the tray. An optional
 «Экономия памяти» toggle (`lazyAccounts`, off by default) keeps only the active
@@ -37,11 +36,10 @@ counters are recomputed from the local cache about once a minute, and new
 messages or tray notifications arrive only once the account is connected again.
 An in-flight send started just before switching accounts may not complete.
 The setting is saved and applied on the next app launch; closing to the tray
-does not restart the process. Enable it only if you prefer the smaller footprint
-over always-on badges.
+does not restart the process. Enable it only if you prefer lower background
+activity over always-on badges.
 
-
-The executable is about 7 MB. The live figure is always in the window title.
+Live process memory usage can be inspected right in the window title.
 
 ## Features
 
@@ -84,7 +82,7 @@ The executable is about 7 MB. The live figure is always in the window title.
 
 **🖥️ Desktop & UI**
 - OKLCH Adaptive Gradient (WCAG ≥ 4.5:1), custom icon packs & typing animations
-- Several accounts, all online, unread badges, owed-reply rings, and tray mode (~5 MB RAM)
+- Several accounts, all online, unread badges, owed-reply rings, and background tray mode
 - Right-click **Commands (Wiki / GitHub)** & interactive glass `lookup-card` (`.wiki` / `.gh`) over your proxy
 - Signed Tauri v2 updates in the sidebar (`AlphaLiquidEmblem`) + offline «What's New» modal
 - Light and dark themes, Glass Color Picker, and full `reduced-motion` / `eco` / `bg-idle` parity
