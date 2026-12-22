@@ -103,13 +103,13 @@ pub fn run() {
     // Ensure rustls always has an explicit CryptoProvider installed globally
     // before any WebSocket/TLS client (e.g. TG WS-Proxy) runs.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // Small runtime: a few workers with 512 KB stacks instead of the default
-    // one 2 MB-stack worker per core (which reserves tens of MB of stacks).
-    // The blocking pool still handles transcode/eviction off the workers.
+    // Keep a bounded worker count without constraining workers to an unusually
+    // small stack; deeper request-processing paths need more headroom in debug
+    // builds. The blocking pool still handles transcode/eviction off workers.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .max_blocking_threads(12)
-        .thread_stack_size(512 * 1024)
+        .thread_stack_size(2 * 1024 * 1024)
         .enable_all()
         .build()
         .expect("tokio runtime");
