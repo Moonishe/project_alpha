@@ -382,7 +382,9 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
             if n == 0 {
                 encode_frame_into(FRAME_CLOSE, STREAM_ID, &[], &mut frame);
                 let _ = ws.send_binary(&frame).await;
-                break;
+                // A TCP read half-close only ends the client's upload. Keep
+                // the downstream reader alive so the remote can flush its reply.
+                std::future::pending::<()>().await;
             }
             encode_frame_into(FRAME_DATA, STREAM_ID, &buf[..n], &mut frame);
             if ws.send_binary(&frame).await.is_err() {
@@ -470,10 +472,12 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
         loop {
             let n = c_read.read(&mut buf).await.map_err(|_| ())?;
             if n == 0 {
-                return tx
-                    .send(encode_frame(FRAME_CLOSE, STREAM_ID, &[]))
+                tx.send(encode_frame(FRAME_CLOSE, STREAM_ID, &[]))
                     .await
-                    .map_err(|_| ());
+                    .map_err(|_| ())?;
+                // Keep `up_side` pending until downstream finishes. Otherwise
+                // the outer select would drop `down_task` on a client half-close.
+                return std::future::pending::<Result<(), ()>>().await;
             }
             tx.send(encode_frame(FRAME_DATA, STREAM_ID, &buf[..n]))
                 .await
