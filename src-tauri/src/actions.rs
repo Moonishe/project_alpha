@@ -73,6 +73,7 @@ where
     Ok(())
 }
 
+#[cfg(test)]
 fn cache_sent_rows_with(
     rows: &[MessageRow],
     save: impl FnOnce(&[MessageRow]) -> Result<(), UiError>,
@@ -1145,6 +1146,7 @@ fn clear_unresolved_media_edit_cache(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn edit_message(
     tg: &Telegram,
     slot: Option<&str>,
@@ -4026,6 +4028,7 @@ async fn upload_source(
 
 /// Temp file holding a chunk-staged upload, keyed by account + token. Both are
 /// restricted to filename-safe characters so neither can escape the temp dir.
+#[cfg(test)]
 pub fn staging_path(slot: &str, token: &str) -> Result<std::path::PathBuf, UiError> {
     staging_path_for_generation(slot, token, 0)
 }
@@ -4175,6 +4178,7 @@ fn purge_staged_files(slot: &str, generation: u64) {
     }
 }
 
+#[cfg(test)]
 pub fn stage_chunk(slot: &str, token: &str, bytes: &[u8], offset: u64) -> Result<u64, UiError> {
     stage_chunk_for_generation(slot, token, bytes, offset, 0)
 }
@@ -4278,6 +4282,7 @@ fn stage_chunk_for_generation_with_quota(
 }
 
 /// Removes a staged upload's temp file (best effort, after send or on error).
+#[cfg(test)]
 pub async fn discard_staged(slot: &str, token: &str) {
     discard_staged_for_generation(slot, token, 0).await;
 }

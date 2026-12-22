@@ -622,6 +622,7 @@ fn open_validated_media_file(path: &Path) -> Result<fs::File, UiError> {
     Ok(file)
 }
 
+#[cfg(test)]
 pub(crate) fn read_validated_media_file(path: &Path) -> Result<Vec<u8>, UiError> {
     let file = open_validated_media_file(path)?;
     let size = file.metadata()?.len();

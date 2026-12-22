@@ -821,6 +821,7 @@ impl UiSink {
     }
 
     /// Forward only confirmed IDs, after the preview and badge are durable.
+    #[cfg(test)]
     pub(crate) fn commit_local_deletion(
         &self,
         db: &Db,
@@ -831,6 +832,7 @@ impl UiSink {
         self.commit_local_deletion_with_snapshots(db, peer_id, ids, save, &[])
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_local_deletion_with_snapshots(
         &self,
         db: &Db,

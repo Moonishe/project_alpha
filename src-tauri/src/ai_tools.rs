@@ -392,6 +392,7 @@ pub async fn compose_text_with_ai(
     Ok(AiTextResult { text, entities })
 }
 
+#[cfg(test)]
 fn compose_settings_snapshot(
     tg: &Telegram,
     vault: &crate::vault::SecretVault,

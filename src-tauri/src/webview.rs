@@ -35,6 +35,7 @@ pub fn is_blur_idle() -> bool {
     BLUR_LOW.load(Ordering::SeqCst)
 }
 
+#[cfg(test)]
 pub fn is_low_memory() -> bool {
     LOW.load(Ordering::SeqCst)
 }

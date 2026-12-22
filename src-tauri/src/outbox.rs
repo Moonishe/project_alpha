@@ -334,6 +334,7 @@ fn next_ready_filtered(db: &Db, now: i64, blocked_peers: &[i64]) -> Result<Optio
     next_ready_with_fairness(db, now, blocked_peers, false)
 }
 
+#[cfg(test)]
 fn next_ready_with_fairness(
     db: &Db,
     now: i64,
