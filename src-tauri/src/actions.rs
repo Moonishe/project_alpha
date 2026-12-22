@@ -4344,8 +4344,7 @@ fn prune_staging(folder: &std::path::Path, now: std::time::SystemTime) {
         if !staging && !copy {
             continue;
         }
-        let stale = entry
-            .metadata()
+        let stale = std::fs::symlink_metadata(entry.path())
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
@@ -7024,13 +7023,41 @@ mod tests {
             std::fs::File::options().write(true).open(path).unwrap()
                 .set_modified(now - Duration::from_secs(7200)).unwrap();
         }
+        #[cfg(unix)]
+        let linked = {
+            use std::os::unix::fs::symlink;
+            let target = root.join("fresh-target");
+            std::fs::write(&target, b"fresh target").unwrap();
+            let linked = root.join("project_alpha-upload-31.63.part");
+            symlink(target, &linked).unwrap();
+            linked
+        };
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::fs::symlink_file;
+            let target = root.join("fresh-target");
+            std::fs::write(&target, b"fresh target").unwrap();
+            let linked = root.join("project_alpha-upload-31.63.part");
+            if symlink_file(target, &linked).is_err() {
+                std::fs::remove_dir_all(&root).unwrap();
+                return;
+            }
+            linked
+        };
+        let future = now + Duration::from_secs(7200);
+        std::fs::File::options().write(true).open(&fresh).unwrap()
+            .set_modified(future).unwrap();
+        std::fs::File::options().write(true).open(linked.parent().unwrap().join("fresh-target")).unwrap()
+            .set_modified(future).unwrap();
         assert!(super::claim_staging_prune(&last, start + super::STAGING_PRUNE_INTERVAL));
-        super::prune_staging(&root, now);
+        super::prune_staging(&root, future);
         assert!(!old.exists());
+        assert!(!linked.exists(), "stale staging symlink is removed even when its target is fresh");
         for path in [&fresh, &queued] {
             assert_eq!(std::fs::read(path).unwrap(), b"test");
             std::fs::remove_file(path).unwrap();
         }
+        std::fs::remove_file(root.join("fresh-target")).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 
