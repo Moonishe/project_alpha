@@ -415,6 +415,7 @@ pub async fn send_file(
         reply_to: parse_optional_header(&header("x-reply-to"), "invalid reply id")?,
         topic_id: parse_topic_header(&header("x-topic-id"))?,
         as_photo: header("x-as-photo") == "1",
+        spoiler: header("x-spoiler") == "1",
         token: header("x-token"),
         video: actions::parse_video(&header("x-video")),
         silent: header("x-silent") == "1",
@@ -1442,7 +1443,7 @@ pub async fn edit_message_media(
     // caller-supplied filesystem paths never reach the uploader.
     actions::staging_path_for_generation(&slot, &token, generation)?;
     let file = actions::OutgoingFile { peer_id, name, caption, reply_to: None, topic_id: None,
-        as_photo: !as_file, token: token.clone(), video: actions::parse_video(&video), silent: false, schedule_date: None };
+        as_photo: !as_file, spoiler, token: token.clone(), video: actions::parse_video(&video), silent: false, schedule_date: None };
     let result = actions::edit_message_media(&tg, &slot, message_id, file, spoiler, link_preview, generation).await;
     actions::discard_staged_for_generation(&slot, &token, generation).await;
     result

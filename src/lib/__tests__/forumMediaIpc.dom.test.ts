@@ -40,7 +40,7 @@ it("captures the slot generation before staging the first file chunk", async () 
   });
   const file = new File(["payload"], "payload.bin");
   const send = api.sendFile(42, file, {
-    caption: "", asPhoto: false, video: "", replyTo: null, token: "token",
+    caption: "", asPhoto: false, spoiler: true, video: "", replyTo: null, token: "token",
   }, "slot-a");
 
   expect(callsOf("staging_generation")).toHaveLength(1);
@@ -52,7 +52,7 @@ it("captures the slot generation before staging the first file chunk", async () 
     headers: { "x-slot": "slot-a", "x-generation": "7", "x-offset": "0" },
   });
   expect(callsOf("send_file")[0].args[1]).toMatchObject({
-    headers: { "x-generation": "7", "x-staged": "1" },
+    headers: { "x-generation": "7", "x-staged": "1", "x-spoiler": "1" },
   });
 });
 

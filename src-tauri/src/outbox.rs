@@ -1319,6 +1319,7 @@ async fn deliver(
                     reply_to: job.reply_to,
                     topic_id: job.topic_id,
                     as_photo: file.as_photo,
+                    spoiler: file.spoiler,
                     token: file.token.clone(),
                     video: actions::parse_video(&file.video),
                     silent: false,

@@ -2303,6 +2303,7 @@ export const api = {
     options: {
       caption: string;
       asPhoto: boolean;
+      spoiler?: boolean;
       /** From `videoInfo`: sends the file as a playable video. */
       video: string;
       replyTo: number | null;
@@ -2322,6 +2323,7 @@ export const api = {
         "x-name": encodeURIComponent(file.name || "file"),
         "x-caption": encodeURIComponent(options.caption),
         "x-as-photo": options.asPhoto ? "1" : "0",
+        "x-spoiler": options.spoiler ? "1" : "0",
         "x-reply-to": options.replyTo === null ? "" : String(options.replyTo),
         ...(options.topicId === undefined ? {} : { "x-topic-id": String(options.topicId) }),
         "x-token": options.token,

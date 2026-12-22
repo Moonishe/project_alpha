@@ -3622,6 +3622,7 @@ pub struct OutgoingFile {
     pub topic_id: Option<i32>,
     /// Send a picture compressed as a photo rather than as a file.
     pub as_photo: bool,
+    pub spoiler: bool,
     /// Ties upload progress events to this file.
     pub token: String,
     /// For a video the window could read: seconds, width, height. With it
@@ -3676,9 +3677,9 @@ async fn send_file_inner(
         })
         .unwrap_or_default();
     let raw_media = if file.as_photo {
-        raw_uploaded_photo(uploaded.clone(), false)
+        raw_uploaded_photo(uploaded.clone(), file.spoiler)
     } else {
-        raw_uploaded_document(uploaded.clone(), mime_for_name(&file.name), raw_attributes, false)
+        raw_uploaded_document(uploaded.clone(), mime_for_name(&file.name), raw_attributes, file.spoiler)
     };
     let message = InputMessage::new()
         .text(caption.clone())
@@ -4200,16 +4201,6 @@ fn purge_staged_files(slot: &str, generation: u64) {
         let Some(name) = name.to_str() else { continue };
         let retired = if let Some((owner, file_generation)) = upload_owner(name) {
             owner == slot_hex && file_generation.is_some_and(|g| g < generation)
-        } else if let Some(body) = name
-            .strip_prefix(&format!("kyus-upload-{slot}-"))
-            .and_then(|value| value.strip_suffix(".part"))
-            .filter(|token| valid_staging_key(token.as_bytes()))
-        {
-            // The old unencoded format had no generation. Its slot is the
-            // prefix, so only files belonging to this slot are safe to remove
-            // during account retirement. Keep the token check to avoid
-            // deleting a similarly named user file.
-            !body.is_empty()
         } else {
             false
         };
@@ -6494,6 +6485,21 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn uploaded_photo_and_document_keep_the_requested_spoiler_flag() {
+        use grammers_client::tl;
+        let photo = super::raw_uploaded_photo(uploaded_file("photo.jpg"), true);
+        assert!(matches!(photo, tl::enums::InputMedia::UploadedPhoto(media) if media.spoiler));
+
+        let document = super::raw_uploaded_document(
+            uploaded_file("video.mp4"),
+            "video/mp4".to_owned(),
+            Vec::new(),
+            true,
+        );
+        assert!(matches!(document, tl::enums::InputMedia::UploadedDocument(media) if media.spoiler));
+    }
+
     fn new_echo(id: i32, user: i64, scheduled: bool) -> grammers_client::tl::enums::Update {
         use grammers_client::tl;
         let sender = tl::types::PeerUser { user_id: 917 }.into();
@@ -6808,6 +6814,7 @@ mod tests {
             reply_to: None,
             topic_id: None,
             as_photo: false,
+            spoiler: false,
             token: "caption".to_owned(),
             video: None,
             silent: false,
@@ -7166,16 +7173,39 @@ mod tests {
         }
 
         assert!(!old_path.exists(), "retired upload is purged");
-        assert!(!legacy_path.exists(), "retired legacy upload is purged");
+        assert_eq!(
+            std::fs::read(&legacy_path).unwrap(),
+            b"legacy bytes",
+            "ambiguous unencoded legacy slot names are preserved"
+        );
         assert_eq!(std::fs::read(&current_path).unwrap(), b"new bytes");
         assert_eq!(std::fs::read(&other_path).unwrap(), b"other bytes");
         assert_eq!(std::fs::read(&other_legacy).unwrap(), b"keep");
         let _ = std::fs::remove_file(current_path);
         let _ = std::fs::remove_file(other_path);
         let _ = std::fs::remove_file(other_legacy);
+        let _ = std::fs::remove_file(legacy_path);
         let saved = std::fs::read(&backup);
         let _ = std::fs::remove_file(backup);
         assert_eq!(saved.unwrap(), b"keep");
+    }
+
+    #[test]
+    fn retired_slot_purge_preserves_ambiguous_legacy_prefixes() {
+        let suffix = format!("{}-{}", std::process::id(), rand::random::<u64>());
+        let slot = format!("legacy-{suffix}");
+        let longer_slot = format!("{slot}-child");
+        let shorter_file = std::env::temp_dir().join(format!("kyus-upload-{slot}-token.part"));
+        let longer_file = std::env::temp_dir().join(format!("kyus-upload-{longer_slot}-token.part"));
+        std::fs::write(&shorter_file, b"short").unwrap();
+        std::fs::write(&longer_file, b"long").unwrap();
+
+        super::purge_staged_files(&slot, 1);
+
+        assert_eq!(std::fs::read(&shorter_file).unwrap(), b"short");
+        assert_eq!(std::fs::read(&longer_file).unwrap(), b"long");
+        let _ = std::fs::remove_file(shorter_file);
+        let _ = std::fs::remove_file(longer_file);
     }
 
     #[tokio::test]
