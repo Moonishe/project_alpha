@@ -368,6 +368,10 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
         return;
     };
 
+    relay_websocket(client, ws).await;
+}
+
+async fn relay_websocket(client: TcpStream, ws: RawWebSocket) {
     if ws.send_binary(&encode_frame(FRAME_OPEN, STREAM_ID, &[])).await.is_err() {
         return;
     }
@@ -619,6 +623,98 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
 
+    async fn client_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (bridge, _) = listener.accept().await.unwrap();
+        (client, bridge)
+    }
+
+    async fn read_ws_frame(peer: &mut (impl tokio::io::AsyncRead + Unpin), opcode: u8) -> Vec<u8> {
+        let mut header = [0; 2];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 0x80 | opcode);
+        assert_ne!(header[1] & 0x80, 0);
+        let len = usize::from(header[1] & 0x7f);
+        assert!(len <= 125, "expected a short frame");
+        let mut mask = [0; 4];
+        peer.read_exact(&mut mask).await.unwrap();
+        let mut payload = vec![0; len];
+        peer.read_exact(&mut payload).await.unwrap();
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % mask.len()];
+        }
+        payload
+    }
+
+    #[tokio::test]
+    async fn websocket_half_close_preserves_the_relay_reply() {
+        let (mut client, bridge) = client_pair().await;
+        let (local, mut peer) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(local);
+        let ws = RawWebSocket::from_test_io(read, write);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(relay_websocket(bridge, ws), async {
+                assert_eq!(read_ws_frame(&mut peer, 2).await, encode_frame(FRAME_OPEN, STREAM_ID, &[]));
+                client.write_all(b"request").await.unwrap();
+                client.shutdown().await.unwrap();
+
+                let mut request = Vec::new();
+                loop {
+                    let mut frame = read_ws_frame(&mut peer, 2).await;
+                    let frames = decode_frames(&mut frame).unwrap();
+                    let [(kind, stream, payload)] = frames.as_slice() else {
+                        panic!("expected a single WebProxy frame");
+                    };
+                    assert_eq!(*stream, STREAM_ID);
+                    match *kind {
+                        FRAME_DATA => request.extend_from_slice(payload),
+                        FRAME_CLOSE if payload.is_empty() => break,
+                        other => panic!("unexpected WebProxy frame {other}"),
+                    }
+                }
+                assert_eq!(request, b"request");
+
+                // The relay starts its response only after seeing the upload close.
+                let mut payload = encode_frame(FRAME_DATA, STREAM_ID, b"late reply");
+                payload.extend(encode_frame(FRAME_CLOSE, STREAM_ID, &[]));
+                peer.write_all(&[0x82, u8::try_from(payload.len()).unwrap()]).await.unwrap();
+                peer.write_all(&payload).await.unwrap();
+                assert!(read_ws_frame(&mut peer, 8).await.is_empty());
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, b"late reply");
+            });
+        })
+        .await
+        .expect("WebSocket relay did not deliver the late reply and finish");
+    }
+
+    #[tokio::test]
+    async fn websocket_half_close_stops_on_close_frame_write_failure() {
+        let (mut client, bridge) = client_pair().await;
+        let (reader, upstream_sender) = tokio::io::duplex(1024);
+        let (writer, mut upstream_receiver) = tokio::io::duplex(1024);
+        let ws = RawWebSocket::from_test_io(reader, writer);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(relay_websocket(bridge, ws), async {
+                assert_eq!(read_ws_frame(&mut upstream_receiver, 2).await, encode_frame(FRAME_OPEN, STREAM_ID, &[]));
+                // Break only the relay's write side. The downstream read then
+                // stays pending and cannot independently finish the bridge.
+                drop(upstream_receiver);
+                client.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).await.unwrap();
+                assert!(received.is_empty());
+                drop(upstream_sender);
+            });
+        })
+        .await
+        .expect("WebSocket relay kept waiting after the close frame write failed");
+    }
+
     #[derive(Clone, Copy)]
     enum HalfCloseReply {
         Data,
@@ -690,9 +786,7 @@ mod tests {
             }
         });
 
-        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(front.local_addr().unwrap()).await.unwrap();
-        let (bridge_socket, _) = front.accept().await.unwrap();
+        let (mut client, bridge_socket) = client_pair().await;
         let sess = WebProxySession {
             host: relay_addr.ip().to_string(),
             port: relay_addr.port(),

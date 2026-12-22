@@ -241,6 +241,26 @@ pub struct RawWebSocket {
 }
 
 impl RawWebSocket {
+    #[cfg(test)]
+    pub(super) fn from_test_io(
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Self {
+            reader: Mutex::new(ReaderState {
+                reader: BufReader::new(Box::new(reader)),
+                scratch: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            writer: Mutex::new(WriterState {
+                stream: Box::new(writer),
+                buf: Vec::new(),
+                policy: BurstBufferPolicy::default(),
+            }),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     pub async fn connect_tls(
         tcp: TcpStream,
         sni_host: &str,
