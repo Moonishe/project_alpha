@@ -771,7 +771,10 @@ pub fn compute_accept_key(ws_key: &str) -> String {
 
 pub fn encode_client_frame_into(opcode: u8, payload: &[u8], out: &mut Vec<u8>) {
     let len = payload.len();
-    let header_len = 2 + if len < 126 { 0 } else if len <= 65535 { 2 } else { 8 } + 4;
+    // Every client frame carries a four-byte masking key. Keep it outside the
+    // length-extension branch so short and medium frames reserve the complete
+    // header in one allocation as well.
+    let header_len = client_frame_header_len(len);
     out.reserve(header_len + len);
     out.push(0x80 | (opcode & 0x0f));
     if len < 126 {
@@ -791,6 +794,16 @@ pub fn encode_client_frame_into(opcode: u8, payload: &[u8], out: &mut Vec<u8>) {
     for (i, b) in out[start..].iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
+}
+
+fn client_frame_header_len(payload_len: usize) -> usize {
+    2 + (if payload_len < 126 {
+        0
+    } else if payload_len <= 65535 {
+        2
+    } else {
+        8
+    }) + 4
 }
 
 pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -819,6 +832,19 @@ mod tests {
             .map(|(i, b)| b ^ mask[i & 3])
             .collect();
         assert_eq!(&decoded, b"hello");
+    }
+
+    #[test]
+    fn client_frame_reserves_the_mask_for_every_length_encoding() {
+        for len in [125, 126, 65_535, 65_536] {
+            let expected = client_frame_header_len(len) + len;
+            let mut frame = Vec::new();
+            frame.reserve(expected);
+            let initial_capacity = frame.capacity();
+            encode_client_frame_into(OP_BINARY, &vec![0; len], &mut frame);
+            assert_eq!(frame.len(), expected);
+            assert_eq!(frame.capacity(), initial_capacity);
+        }
     }
 
     #[test]
