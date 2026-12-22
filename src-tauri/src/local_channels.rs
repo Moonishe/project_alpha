@@ -354,7 +354,10 @@ pub async fn refresh_local_channels(
             });
         }
     }
-    let channels = chats::with_db_async(&handles.db, |conn| cache::list_local_channels(conn)).await?;
+    let channels = chats::with_db_async(&handles.db, |conn| {
+        cache::list_local_channels_for_refresh(conn)
+    })
+    .await?;
 
     let mut refreshed = 0i32;
     let mut new_messages = 0i32;
@@ -375,7 +378,7 @@ pub async fn refresh_local_channels(
         Some(wait)
     };
 
-    'channels: for (idx, row) in channels.iter().enumerate() {
+    'channels: for (idx, (row, subscription_id)) in channels.iter().enumerate() {
         if !tg.slot_is_current(&handles.slot, handles.generation) {
             break 'channels;
         }
@@ -391,8 +394,9 @@ pub async fn refresh_local_channels(
 
         let current_channel = (*row).clone();
         let snapshot_row = current_channel.clone();
+        let snapshot_subscription_id = subscription_id.clone();
         let Some(snapshot) = chats::with_db_async(&handles.db, move |conn| {
-            cache::local_channel_snapshot(conn, &snapshot_row)
+            cache::local_channel_refresh_snapshot(conn, &snapshot_row, &snapshot_subscription_id)
         })
         .await?
         else {
@@ -632,12 +636,17 @@ pub async fn refresh_local_channels(
         let save_deleted = tg.settings.privacy_for(&handles.slot).save_deleted;
         let reconcile_ts = now_unix();
         let peer_id = row.peer_id;
+        let commit_subscription_id = subscription_id.clone();
         let generation_guard = tg.slot_generation_guard(&handles.slot, handles.generation);
         let unread_delta = chats::with_db_async(&handles.db, move |conn| {
             generation_guard
                 .run_if_current(|| {
                     let tx = conn.transaction()?;
-                    if !cache::local_channel_is_current(&tx, &current_channel)? {
+                    if !cache::local_channel_refresh_is_current(
+                        &tx,
+                        &current_channel,
+                        &commit_subscription_id,
+                    )? {
                         return Ok(None);
                     }
                     let delta = cache::save_local_channel_page_in_tx(

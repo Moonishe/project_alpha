@@ -205,7 +205,7 @@ where
     .map_err(crate::error::UiError::internal)?
 }
 
-const SCHEMA_VERSION: i64 = 50;
+const SCHEMA_VERSION: i64 = 51;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -1390,6 +1390,18 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch("ALTER TABLE messages ADD COLUMN media_identity TEXT;")?;
         }
     }
+    if version < 51 {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_channels') WHERE name = 'subscription_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(
+                "ALTER TABLE local_channels ADD COLUMN subscription_id BLOB NOT NULL DEFAULT X'';",
+            )?;
+        }
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1616,6 +1628,30 @@ mod tests {
         assert_eq!(row.text, "legacy service");
         assert_eq!(row.service, None);
         assert!(!row.media_spoiler);
+    }
+
+    #[test]
+    fn v50_local_channel_subscription_identity_migration_preserves_rows_and_reopens() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO local_channels (peer_id, access_hash, username, title, added_at)
+             VALUES (9001, 123, 'test', 'Test', 1);
+             ALTER TABLE local_channels DROP COLUMN subscription_id;
+             PRAGMA user_version = 50;",
+        )
+        .unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        let (username, subscription_id): (String, Vec<u8>) = conn
+            .query_row(
+                "SELECT username, subscription_id FROM local_channels WHERE peer_id = 9001",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(username, "test");
+        assert!(subscription_id.is_empty());
     }
 
     #[test]
