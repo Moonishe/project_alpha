@@ -777,18 +777,28 @@ pub async fn join_channel(
     peer_id: i64,
 ) -> Result<ChannelStatus, UiError> {
     let handles = handles_for_action(tg, slot).await?;
+    let subscription_id = chats::with_db_async(&handles.db, move |conn| {
+        cache::local_channel_subscription_id(conn, peer_id)
+    })
+    .await?;
     let peer_ref = chats::resolve_peer(&handles, peer_id).await?;
     let request = tl::functions::channels::JoinChannel {
         channel: (&peer_ref).into(),
     };
     let _ = handles.client.invoke(&request).await?;
-    if let Err(err) = chats::with_db_async(&handles.db, move |conn| cache::remove_local_channel(conn, peer_id)).await {
-        tracing::warn!(
-            slot = %handles.slot,
-            peer_id,
-            "joined channel on Telegram, but removing local_channels entry failed: {}",
-            err.message
-        );
+    if let Some(subscription_id) = subscription_id {
+        if let Err(err) = chats::with_db_async(&handles.db, move |conn| {
+            cache::remove_local_channel_subscription(conn, peer_id, &subscription_id)
+        })
+        .await
+        {
+            tracing::warn!(
+                slot = %handles.slot,
+                peer_id,
+                "joined channel on Telegram, but removing local_channels entry failed: {}",
+                err.message
+            );
+        }
     }
     channel_status_with_handles(&handles, peer_id).await
 }
