@@ -36,46 +36,229 @@ function extractTag(source: string, tag: string): string {
   return m2?.[1]?.trim() ?? "";
 }
 
-/**
- * Strips JS comments outside string literals so comment-obfuscated syntax like
- * `import/*x* /(...)` or `eval/*x* /(...)` cannot evade static RISKY_RULES.
- */
-function stripJsCommentsForScan(source: string): string {
+/** Masks comments and literal text while retaining executable template expressions. */
+function maskNonExecutableTextForScan(source: string): string {
+  type Frame = {
+    kind: "code";
+    interpolation?: boolean;
+    braceDepth?: number;
+    canStartRegex: boolean;
+    pendingControlParen?: boolean;
+    controlParens?: boolean[];
+  } | { kind: "template" };
+  const frames: Frame[] = [{ kind: "code", canStartRegex: true, controlParens: [] }];
   let out = "";
   let i = 0;
-  const n = source.length;
-  while (i < n) {
+  const blank = (value: string) => value.replace(/[^\r\n\u2028\u2029]/g, " ");
+  const controlKeywords = new Set(["catch", "for", "if", "switch", "while", "with"]);
+  const expressionPrefixKeywords = new Set([
+    "await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield",
+  ]);
+
+  while (i < source.length) {
+    const frame = frames[frames.length - 1];
     const ch = source[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < n) {
-        const c = source[i];
-        out += c;
+
+    if (frame.kind === "template") {
+      if (ch === "\\") {
+        const next = source[i + 1] ?? "";
+        out += blank(ch + next);
+        i += next ? 2 : 1;
+      } else if (ch === "`") {
+        out += " ";
+        frames.pop();
         i += 1;
-        if (c === "\\" && i < n) {
-          out += source[i];
-          i += 1;
-          continue;
-        }
-        if (c === quote) break;
+      } else if (ch === "$" && source[i + 1] === "{") {
+        out += "  ";
+        frames.push({ kind: "code", interpolation: true, braceDepth: 0, canStartRegex: true, controlParens: [] });
+        i += 2;
+      } else {
+        out += blank(ch);
+        i += 1;
       }
       continue;
     }
-    if (ch === "/" && source[i + 1] === "/") {
+
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let literal = ch;
+      i += 1;
+      while (i < source.length) {
+        const current = source[i];
+        literal += current;
+        i += 1;
+        if (current === "\\" && i < source.length) {
+          literal += source[i];
+          i += 1;
+          continue;
+        }
+        if (current === quote) break;
+      }
+      const literalValue = literal.slice(1, -1);
+      const context = out.slice(-512);
+      const nextCode = source.slice(i);
+      const inComputedProperty = /\[[^\]]*$/.test(context) && /^\s*\]/.test(nextCode);
+      const inDynamicGlobalLookup = /\b(?:globalThis|self|window)\s*(?:\?\.\s*)?\[[^\]]*$/.test(context);
+      const inReflectLookup = /\bReflect\s*\.\s*get\s*\([^)]*$/.test(context);
+      const securityRelevantLiteral =
+        (literalValue === "constructor" && (inComputedProperty || inReflectLookup)) ||
+        inDynamicGlobalLookup ||
+        (["eval", "Function", "importScripts"].includes(literalValue) && inReflectLookup);
+      out += securityRelevantLiteral ? literal : blank(literal);
+      frame.canStartRegex = false;
+      continue;
+    }
+    if (ch === "`") {
       out += " ";
+      frame.canStartRegex = false;
+      frames.push({ kind: "template" });
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      out += "  ";
       i += 2;
-      while (i < n && source[i] !== "\n" && source[i] !== "\r") i += 1;
+      while (i < source.length && !/[\r\n\u2028\u2029]/.test(source[i])) {
+        out += " ";
+        i += 1;
+      }
       continue;
     }
     if (ch === "/" && source[i + 1] === "*") {
-      out += " ";
+      out += "  ";
       i += 2;
-      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
-      if (i < n) i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+        out += blank(source[i]);
+        i += 1;
+      }
+      if (i < source.length) {
+        out += "  ";
+        i += 2;
+      }
       continue;
     }
+    if (ch === "/" && frame.canStartRegex) {
+      // Regex bodies are non-executable text too. Lex them before scanning
+      // template interpolation braces: `/}/` must not close `${...}` early.
+      let end = i + 1;
+      let inCharacterClass = false;
+      let closed = false;
+      while (end < source.length) {
+        const current = source[end];
+        if (current === "\\") {
+          end += Math.min(2, source.length - end);
+          continue;
+        }
+        if (/[\r\n\u2028\u2029]/.test(current)) break;
+        if (current === "[") inCharacterClass = true;
+        else if (current === "]") inCharacterClass = false;
+        else if (current === "/" && !inCharacterClass) {
+          end += 1;
+          while (/[a-z]/i.test(source[end] ?? "")) end += 1;
+          closed = true;
+          break;
+        }
+        end += 1;
+      }
+      if (closed) {
+        out += blank(source.slice(i, end));
+        i = end;
+        frame.canStartRegex = false;
+        continue;
+      }
+    }
+    if (ch === "/") {
+      // A slash after an expression is division; the right operand may start
+      // with a regex literal (`1 / /}/.test(...)`).
+      out += ch;
+      i += 1;
+      frame.canStartRegex = true;
+      frame.pendingControlParen = false;
+      continue;
+    }
+    if (frame.interpolation && ch === "}") {
+      if (frame.braceDepth === 0) {
+        out += " ";
+        frames.pop();
+      } else {
+        frame.braceDepth = (frame.braceDepth ?? 0) - 1;
+        out += ch;
+      }
+      i += 1;
+      continue;
+    }
+    if (frame.interpolation && ch === "{") {
+      frame.braceDepth = (frame.braceDepth ?? 0) + 1;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (/[\w$]/.test(source[i] ?? "")) i += 1;
+      const identifier = source.slice(start, i);
+      out += identifier;
+      frame.canStartRegex = expressionPrefixKeywords.has(identifier);
+      frame.pendingControlParen = controlKeywords.has(identifier);
+      continue;
+    }
+    if (/\d/.test(ch) || (ch === "." && /\d/.test(source[i + 1] ?? ""))) {
+      const start = i;
+      i += 1;
+      while (/[\w.]/.test(source[i] ?? "")) i += 1;
+      out += source.slice(start, i);
+      frame.canStartRegex = false;
+      frame.pendingControlParen = false;
+      continue;
+    }
+    if (ch === "(") {
+      frame.controlParens ??= [];
+      frame.controlParens.push(frame.pendingControlParen ?? false);
+      frame.pendingControlParen = false;
+      frame.canStartRegex = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      frame.canStartRegex = frame.controlParens?.pop() ?? false;
+      frame.pendingControlParen = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "[" || ch === "{" || ch === "," || ch === ";" || ch === ":" || ch === "?" || ch === "=" ||
+        ch === "!" || ch === "~" || ch === "+" || ch === "-" || ch === "*" || ch === "%" || ch === "&" ||
+        ch === "|" || ch === "^" || ch === "<" || ch === ">") {
+      frame.canStartRegex = true;
+      frame.pendingControlParen = false;
+      out += ch;
+      i += 1;
+      if ((ch === "=" && source[i] === ">") || ((ch === "+" || ch === "-") && source[i] === ch)) {
+        // Arrow bodies can begin with an expression; ++/-- are postfix when
+        // the previous token was an expression, so conservatively treat them
+        // as completed expressions here.
+        out += source[i];
+        i += 1;
+        frame.canStartRegex = ch === "=";
+      }
+      continue;
+    }
+    if (ch === "]" || ch === "}" || ch === ".") {
+      frame.canStartRegex = false;
+      frame.pendingControlParen = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    frame.canStartRegex = false;
+    frame.pendingControlParen = false;
     out += ch;
     i += 1;
   }
@@ -159,12 +342,20 @@ const RISKY_RULES: {
   reason: string;
 }[] = [
   { re: /\b__TAURI(?:_INTERNALS)?__\b/, severity: "high", pattern: "__TAURI__", reason: "Попытка прямого доступа к Tauri IPC" },
-  { re: /\beval\s*\(|\(\s*0\s*,\s*eval\s*\)/, severity: "high", pattern: "eval()", reason: "Динамическое выполнение кода запрещено" },
-  { re: /\bnew\s+Function\b|\bFunction\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b/, severity: "high", pattern: "Function()", reason: "Динамический конструктор функций заблокирован" },
-  { re: /(?:\bglobalThis|\bself|\bwindow)\s*\[\s*(?:["'`][^"'`]*["'`]\s*\+\s*)+["'`][^"'`]*["'`]\s*\]/, severity: "high", pattern: "Computed global access", reason: "Динамический доступ к глобальному объекту заблокирован" },
-  { re: /\.\s*constructor\s*\(/, severity: "high", pattern: "constructor()", reason: "Косвенный вызов конструктора функций заблокирован" },
+  { re: /\beval\s*(?:\?\.\s*)?\(|\(\s*0\s*,\s*eval\s*\)/, severity: "high", pattern: "eval()", reason: "Динамическое выполнение кода запрещено" },
+  { re: /\bnew\s+Function\b|\bFunction\s*(?:\?\.\s*)?\(|\(\s*0\s*,\s*Function\s*\)\s*\(|\bReflect\s*\.\s*construct\s*\(\s*Function\b/, severity: "high", pattern: "Function()", reason: "Динамический конструктор функций заблокирован" },
+  { re: /\b(?:const|let|var)\s+[$\w]+\s*=\s*(?:eval|Function)\b/, severity: "high", pattern: "Dynamic-code alias", reason: "Ссылка на динамическое выполнение кода запрещена" },
+  { re: /(?:\bglobalThis|\bself|\bwindow)\s*(?:\?\.\s*)?\[\s*(?:["'`][^"'`]*["'`]\s*\+\s*)+["'`][^"'`]*["'`]\s*\]/, severity: "high", pattern: "Computed global access", reason: "Динамический доступ к глобальному объекту заблокирован" },
+  { re: /(?:\bglobalThis|\bself|\bwindow)\s*(?:(?:\.|\?\.)\s*(?:Function|eval)\b|(?:\?\.\s*)?\[\s*["'`](?:Function|eval)["'`]\s*\])/, severity: "high", pattern: "Global dynamic-code access", reason: "Косвенный доступ к динамическому выполнению кода заблокирован" },
+  { re: /\bReflect\s*\.\s*get\s*\(\s*(?:globalThis|self|window)\s*,\s*["'`](?:Function|eval)["'`]\s*\)/, severity: "high", pattern: "Reflect.get dynamic-code access", reason: "Косвенный доступ к динамическому выполнению кода заблокирован" },
+  {
+    re: /\.\s*constructor\b|\[\s*["'`]constructor["'`]\s*\]|\bReflect\s*\.\s*get\s*\([^)]*["'`]constructor["'`]/,
+    severity: "high",
+    pattern: "constructor()",
+    reason: "Доступ к конструктору функций заблокирован",
+  },
   { re: /\bimportScripts\s*\(/, severity: "high", pattern: "importScripts", reason: "Загрузка внешних скриптов запрещена" },
-  { re: /\bimport\s*\(/, severity: "high", pattern: "import()", reason: "Динамический импорт модулей заблокирован" },
+  { re: /\bimport\s*(?:(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*(?:\r?\n|$)))?\s*\(/, severity: "high", pattern: "import()", reason: "Динамический импорт модулей заблокирован" },
   { re: /\bfetch\s*\(/, severity: "high", pattern: "fetch()", reason: "Сетевые запросы из песочницы заблокированы" },
   { re: /\bXMLHttpRequest\b/, severity: "high", pattern: "XMLHttpRequest", reason: "Сетевые запросы XHR заблокированы" },
   { re: /\bWebSocket\b/, severity: "high", pattern: "WebSocket", reason: "Прямые сокеты из песочницы заблокированы" },
@@ -277,10 +468,24 @@ export function scanPluginSource(
   const manifest = parsePluginManifest(source);
   const findings: PluginScanFinding[] = [];
 
-  const scanTarget = stripJsCommentsForScan(source);
+  const executableTarget = maskNonExecutableTextForScan(source);
+  const dynamicCodePatterns = new Set([
+    "eval()",
+    "Function()",
+    "Dynamic-code alias",
+    "constructor()",
+    "importScripts",
+    "import()",
+    "Global dynamic-code access",
+    "Reflect.get dynamic-code access",
+    "Computed global access",
+  ]);
   for (const rule of RISKY_RULES) {
     if (!levelIncludes(level, rule.minLevel)) continue;
-    if (rule.re.test(scanTarget) || rule.re.test(source)) {
+    // Scan executable tokens for every rule so documentation strings cannot
+    // look like code. The lexer retains quoted property names only where they
+    // participate in a computed security-sensitive lookup.
+    if (rule.re.test(executableTarget)) {
       findings.push({
         severity: rule.severity,
         pattern: rule.pattern,
@@ -339,7 +544,11 @@ export function scanPluginSource(
       ? "medium"
       : "low";
 
-  if (valid && level === "maximum" && hasHigh) {
+  const hasDynamicCode = findings.some((f) => dynamicCodePatterns.has(f.pattern));
+  if (valid && hasDynamicCode) {
+    valid = false;
+    validationError = "Динамическое выполнение и загрузка кода в плагинах запрещены.";
+  } else if (valid && level === "maximum" && hasHigh) {
     valid = false;
     validationError = "Уровень защиты «Максимум» блокирует плагины с опасными вызовами.";
   }

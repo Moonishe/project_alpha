@@ -41,6 +41,14 @@ class FakeMediaRecorder {
     this.state = "recording";
     this.ondataavailable?.({ data: new Blob(["head"]) });
   }
+  pause(): void {
+    if (this.state !== "recording") throw new DOMException("The recorder is not recording", "InvalidStateError");
+    this.state = "paused";
+  }
+  resume(): void {
+    if (this.state !== "paused") throw new DOMException("The recorder is not paused", "InvalidStateError");
+    this.state = "recording";
+  }
   requestData(): void {
     if (this.state === "inactive") {
       throw new DOMException("The recorder is inactive", "InvalidStateError");
@@ -110,6 +118,22 @@ afterEach(() => {
 });
 
 describe("VoiceRecorder 10-minute auto-stop", () => {
+  it("pauses and resumes capture without counting paused time", async () => {
+    const { view } = mountRecorder();
+    await settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await fireEvent.click(screen.getByRole("button", { name: "Приостановить запись" }));
+    expect(FakeMediaRecorder.instances[0].state).toBe("paused");
+    expect(view.container.querySelector('.mic[data-state="paused"]')?.getAttribute("aria-label")).toBe("Запись приостановлена");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(document.querySelector(".time")?.textContent).toBe("0:02");
+
+    await fireEvent.click(screen.getByRole("button", { name: "Продолжить запись" }));
+    expect(FakeMediaRecorder.instances[0].state).toBe("recording");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(document.querySelector(".time")?.textContent).toBe("0:03");
+  });
+
   it("stops at 600000 ms into a ready state whose Отправить still sends the chunks", async () => {
     const { view, onsend } = mountRecorder();
     await settle();

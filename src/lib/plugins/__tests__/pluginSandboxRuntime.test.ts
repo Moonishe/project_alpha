@@ -4,6 +4,7 @@ import {
   buildWorkerScript,
   PluginSandboxHost,
   setForceProductionNoWorkerForTests,
+  PLUGIN_WIRE_MAX_BYTES,
   type ActiveSandboxPlugin,
 } from "../sandbox";
 import { scanPluginSource } from "../scanner";
@@ -21,6 +22,11 @@ function runWorkerScript(source: string): Promise<{ ok: boolean; error?: string;
   return new Promise((resolve) => {
     let messageHandler: ((ev: { data: unknown }) => void) | null = null;
     const sandboxGlobal: Record<string, unknown> = {
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      queueMicrotask,
       postMessage(msg: { reqId?: number; ok?: boolean; error?: string; result?: unknown }) {
         if (msg?.reqId === 1) {
           resolve({
@@ -45,6 +51,50 @@ function runWorkerScript(source: string): Promise<{ ok: boolean; error?: string;
           reqId: 1,
           type: "sync",
           plugin: { grantedPermissions: ["ui"], settings: {} },
+        },
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}
+
+function runWorkerHook(source: string): Promise<{
+  ok: boolean;
+  error?: string;
+  result?: unknown;
+  context?: Record<string, unknown>;
+}> {
+  return new Promise((resolve) => {
+    let messageHandler: ((ev: { data: unknown }) => void) | null = null;
+    const sandboxGlobal: Record<string, unknown> = {
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      queueMicrotask,
+      postMessage(msg: { reqId?: number; started?: boolean; ok?: boolean; error?: string; result?: unknown }) {
+        if (msg?.reqId === 2 && !msg.started) {
+          resolve({ ok: Boolean(msg.ok), error: msg.error, result: msg.result, context: sandboxGlobal });
+        }
+      },
+      addEventListener(name: string, fn: (ev: { data: unknown }) => void) {
+        if (name === "message") messageHandler = fn;
+      },
+    };
+    sandboxGlobal.self = sandboxGlobal;
+    sandboxGlobal.globalThis = sandboxGlobal;
+    const ctx = vm.createContext(sandboxGlobal);
+    try {
+      vm.runInContext(buildWorkerScript(makePlugin(source)), ctx, { timeout: 1000 });
+      const dispatch = messageHandler as ((ev: { data: unknown }) => void) | null;
+      dispatch?.({ data: { reqId: 1, type: "sync", plugin: { grantedPermissions: ["ui"], settings: {} } } });
+      dispatch?.({
+        data: {
+          reqId: 2,
+          type: "call",
+          method: "onSendMessage",
+          args: [{ text: "ok" }],
         },
       });
     } catch (err) {
@@ -87,6 +137,40 @@ describe("plugin sandbox runtime lockdown (P2 #8)", () => {
       expect(scan.risk).toBe("high");
       expect(scan.findings.length).toBeGreaterThan(0);
     }
+  });
+
+  it("blocks oversized hook results before posting them across the worker boundary", async () => {
+    const source =
+      `return { onSendMessage() { return { action: "default", text: "x".repeat(${PLUGIN_WIRE_MAX_BYTES}) }; } };`;
+    const response = await runWorkerHook(source);
+    expect(response.ok).toBe(false);
+    expect(response.error).toMatch(/safe payload limit/i);
+    expect(response.result).toBeUndefined();
+  });
+
+  it("cancels hook-created timers when the hook completes", async () => {
+    const response = await runWorkerHook(
+      `return { onSendMessage() {
+        setTimeout(() => { globalThis.__lateTimerRan = true; }, 0);
+        setInterval(() => { globalThis.__lateIntervalRan = true; }, 1);
+        return { action: "default" };
+      } };`,
+    );
+    expect(response.ok).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(response.context?.__lateTimerRan).toBeUndefined();
+    expect(response.context?.__lateIntervalRan).toBeUndefined();
+  });
+
+  it("limits active timers created by one hook", async () => {
+    const response = await runWorkerHook(
+      `return { onSendMessage() {
+        for (let i = 0; i < 65; i += 1) setTimeout(() => {}, 60_000);
+        return { action: "default" };
+      } };`,
+    );
+    expect(response.ok).toBe(false);
+    expect(response.error).toMatch(/active-timer limit/i);
   });
 
   it("fails closed in production mode when Worker is unavailable", async () => {

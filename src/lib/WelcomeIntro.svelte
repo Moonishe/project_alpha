@@ -1308,6 +1308,20 @@
       0 3px 10px rgb(16 34 62 / 7%);
   }
 
+  :global(:root[data-eco="true"]) .welcome-capsule-bg {
+    background: var(--bg-raised, #151c27);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .welcome-capsule-bg {
+      background: var(--bg-raised, #151c27);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
+
   .welcome-capsule-rim-bloom {
     position: absolute;
     inset: -1px;
@@ -1658,6 +1672,20 @@
   @media (prefers-reduced-motion: reduce) {
     .welcome-root {
       display: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .welcome-backdrop {
+      background: Canvas;
+    }
+
+    .welcome-capsule-bg {
+      background: Canvas;
+      border-color: CanvasText;
+      box-shadow: none;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
     }
   }
 </style>

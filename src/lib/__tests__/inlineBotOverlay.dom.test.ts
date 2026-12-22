@@ -76,6 +76,31 @@ describe("inline bot composer", () => {
     expect(config.onselect).toHaveBeenCalledWith("2", result("c"), "gif");
   });
 
+  it("stops pagination when an inline bot repeats a previously loaded cursor", async () => {
+    stubCommand("query_inline_bot", (args: unknown[]) => (args[0] as { offset: string }).offset
+      ? page([], { nextOffset: "loop" })
+      : page([], { nextOffset: "loop" }));
+    const view = render(InlineBotOverlay, { props: props() }); await debounce();
+    await fireEvent.click(view.getByRole("button", { name: "Показать ещё" })); await settle();
+    expect(callsOf("query_inline_bot")).toHaveLength(2);
+    expect(view.queryByRole("button", { name: "Показать ещё" })).toBeNull();
+  });
+
+  it("caps successful empty-page cursor chains", async () => {
+    stubCommand("query_inline_bot", (args: unknown[]) => {
+      const offset = (args[0] as { offset: string }).offset;
+      return page([], { nextOffset: `next-${offset || "start"}` });
+    });
+    const view = render(InlineBotOverlay, { props: props() }); await debounce();
+    for (let index = 0; index < 40; index++) {
+      const more = view.queryByRole("button", { name: "Показать ещё" });
+      if (!more) break;
+      await fireEvent.click(more); await settle();
+    }
+    expect(callsOf("query_inline_bot")).toHaveLength(32);
+    expect(view.queryByRole("button", { name: "Показать ещё" })).toBeNull();
+  });
+
   it("does not navigate after a StartBot response belongs to an older chat", async () => {
     stubCommand("query_inline_bot", page([], { switchPm: { text: "Открыть бота", value: "start" } }));
     const late = deferredInvoke<number>("start_inline_bot");

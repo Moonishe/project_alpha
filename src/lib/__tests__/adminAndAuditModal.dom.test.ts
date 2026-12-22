@@ -27,10 +27,10 @@ afterEach(() => {
 });
 
 describe("AdminAndAuditModal (E5)", () => {
-  it("skips restricted endpoints when user lacks permissions and gates poll creation", async () => {
+  it("keeps the admin list available while restricting the admin log and poll creation", async () => {
     const loadPermissions = vi.fn(async () =>
       perms({
-        canViewAdmins: false,
+        canViewAdmins: true,
         canViewAdminLog: false,
         canSendPolls: false,
         isAdmin: false,
@@ -58,22 +58,50 @@ describe("AdminAndAuditModal (E5)", () => {
     });
     await settle(6);
 
-    expect(screen.getByText(/Недостаточно прав/i)).toBeTruthy();
-    expect(loadAdmins).not.toHaveBeenCalled();
+    expect(screen.getByText(/Журнал действий доступен только администраторам/i)).toBeTruthy();
+    expect(loadAdmins).toHaveBeenCalledTimes(1);
 
-    // Switch to Log tab via ArrowRight.
     const adminsTab = screen.getByRole("tab", { name: "Администраторы" });
-    await fireEvent.keyDown(adminsTab, { key: "ArrowRight" });
+    const logTab = screen.getByRole("tab", { name: "Журнал" });
+    expect(adminsTab.hasAttribute("disabled")).toBe(false);
+    expect(logTab.hasAttribute("disabled")).toBe(true);
+    await fireEvent.click(logTab);
     await settle(4);
-    expect(screen.getByText(/Недостаточно прав/i)).toBeTruthy();
     expect(loadAdminLog).not.toHaveBeenCalled();
 
-    // Switch to Rights tab via ArrowRight; poll button is hidden.
-    const logTab = screen.getByRole("tab", { name: "Журнал" });
-    await fireEvent.keyDown(logTab, { key: "ArrowRight" });
-    await settle(4);
+    // Poll button is hidden when sending is not allowed.
+    await fireEvent.click(screen.getByRole("tab", { name: "Опросы и права" }));
     expect(screen.queryByRole("button", { name: "Создать опрос" })).toBeNull();
     expect(screen.getByText(/Недостаточно прав для отправки опросов/i)).toBeTruthy();
+  });
+
+  it("explains that admin sections are unavailable in basic groups", async () => {
+    const loadAdmins = vi.fn(async (): Promise<AdminMember[]> => []);
+    const loadAdminLog = vi.fn(async (): Promise<AdminLogPage> => ({
+      entries: [],
+      nextMaxId: null,
+      hasMore: false,
+    }));
+    render(AdminAndAuditModal, {
+      props: {
+        slot: "42",
+        peerId: 500,
+        chatTitle: "Обычная группа",
+        loadPermissions: async () => perms({ canViewAdmins: false, canViewAdminLog: false, isAdmin: false }),
+        loadAdmins,
+        loadAdminLog,
+        onclose: vi.fn(),
+      },
+    });
+    await settle(6);
+
+    expect(screen.getByText(/доступны только в каналах и супергруппах/i)).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Администраторы" }).getAttribute("title"))
+      .toMatch(/каналах и супергруппах/i);
+    expect(screen.getByRole("tab", { name: "Журнал" }).getAttribute("title"))
+      .toMatch(/каналах и супергруппах/i);
+    expect(loadAdmins).not.toHaveBeenCalled();
+    expect(loadAdminLog).not.toHaveBeenCalled();
   });
 
   it("handles mid-session FORBIDDEN revocation and supports admin log search + pagination", async () => {

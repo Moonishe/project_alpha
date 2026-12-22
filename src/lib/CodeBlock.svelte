@@ -36,7 +36,7 @@
       {#if unknown}<option value={unknown}>{unknown}</option>{/if}
       {#each CODE_LANGUAGES as lang, i (i)}<option value={lang}>{lang}</option>{/each}
     </select>
-    <button type="button" class="pre-copy-btn" data-spoiler-id={spoilerId} aria-label="Копировать код" title="Копировать код" onclick={copy}>
+    <button type="button" class="pre-copy-btn ui-hit-target" data-spoiler-id={spoilerId} aria-label="Копировать код" title="Копировать код" onclick={copy}>
       <Icon name={copied ? "check-circle" : "copy"} size={13} tone="solid" />
     </button>
     <span class="copy-status" role="status">{copied ? "Скопировано" : copyFailed ? "Не удалось скопировать" : ""}</span>

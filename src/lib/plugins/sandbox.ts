@@ -64,6 +64,107 @@ export type SandboxHooks = {
 };
 
 const HOOK_TIMEOUT_MS = 450;
+export const PLUGIN_WIRE_MAX_BYTES = 256 * 1024;
+const PLUGIN_WIRE_MAX_DEPTH = 32;
+const PLUGIN_WIRE_MAX_NODES = 20_000;
+
+/** Bounds JSON-like values before structured-clone transport. */
+function pluginWirePayloadWithinLimit(
+  value: unknown,
+  maxBytes: number,
+  maxDepth: number,
+  maxNodes: number,
+  isArray: typeof Array.isArray,
+  hasOwn: (item: object, key: string) => boolean,
+  getPrototypeOf: typeof Object.getPrototypeOf,
+  getOwnPropertyDescriptor: typeof Object.getOwnPropertyDescriptor,
+  toIndexString: typeof String,
+  plainObjectPrototype: object,
+  seen: WeakSet<object>,
+  seenHas: (seen: WeakSet<object>, value: object) => boolean,
+  seenAdd: (seen: WeakSet<object>, value: object) => void,
+): boolean {
+  const stack: unknown[] = [value];
+  const depths: number[] = [0];
+  let bytes = 0;
+  let nodes = 0;
+  try {
+    while (stack.length > 0) {
+      const at = stack.length - 1;
+      const item = stack[at];
+      const depth = depths[at];
+      stack.length = at;
+      depths.length = at;
+      nodes += 1;
+      if (nodes > maxNodes || depth > maxDepth) return false;
+
+      if (item === null || typeof item === "undefined") {
+        bytes += 4;
+      } else if (typeof item === "boolean") {
+        bytes += 4;
+      } else if (typeof item === "number") {
+        bytes += 8;
+      } else if (typeof item === "string") {
+        bytes += 8 + item.length * 3;
+      } else if (typeof item === "object") {
+        if (seenHas(seen, item)) return false;
+        seenAdd(seen, item);
+
+        if (isArray(item)) {
+          const length = item.length;
+          if (length > maxNodes - nodes) return false;
+          bytes += 8 + length * 8;
+          for (let i = length - 1; i >= 0; i -= 1) {
+            const descriptor = getOwnPropertyDescriptor(item, toIndexString(i));
+            if (!descriptor) continue;
+            if (!("value" in descriptor)) return false;
+            stack[stack.length] = descriptor.value;
+            depths[depths.length] = depth + 1;
+          }
+        } else {
+          const prototype = getPrototypeOf(item);
+          if (prototype !== null && prototype !== plainObjectPrototype) return false;
+          let enumeratedKeys = 0;
+          for (const key in item) {
+            enumeratedKeys += 1;
+            if (enumeratedKeys > maxNodes - nodes) return false;
+            if (!hasOwn(item, key)) continue;
+            bytes += 16 + key.length * 3;
+            const descriptor = getOwnPropertyDescriptor(item, key);
+            if (!descriptor || !("value" in descriptor)) return false;
+            stack[stack.length] = descriptor.value;
+            depths[depths.length] = depth + 1;
+          }
+        }
+      } else {
+        return false;
+      }
+
+      if (bytes > maxBytes) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isBoundedPluginWireValue(value: unknown): boolean {
+  return pluginWirePayloadWithinLimit(
+    value,
+    PLUGIN_WIRE_MAX_BYTES,
+    PLUGIN_WIRE_MAX_DEPTH,
+    PLUGIN_WIRE_MAX_NODES,
+    Array.isArray,
+    (item, key) => Object.prototype.hasOwnProperty.call(item, key),
+    Object.getPrototypeOf,
+    Object.getOwnPropertyDescriptor,
+    String,
+    Object.prototype,
+    new WeakSet<object>(),
+    (seen, item) => WeakSet.prototype.has.call(seen, item),
+    (seen, item) => { WeakSet.prototype.add.call(seen, item); },
+  );
+}
 
 export class SandboxDisposedError extends Error {
   readonly sandboxDisposed = true;
@@ -98,8 +199,92 @@ export function buildWorkerScript(plugin: ActiveSandboxPlugin): string {
   const pluginIdLit = JSON.stringify(plugin.id);
   return `"use strict";
 const __projectAlphaPlugin = (() => {
-  const post = self.postMessage.bind(self);
+  const nativePost = self.postMessage.bind(self);
   const addListener = self.addEventListener.bind(self);
+  const nativeSetTimeout = self.setTimeout.bind(self);
+  const nativeClearTimeout = self.clearTimeout.bind(self);
+  const nativeSetInterval = self.setInterval.bind(self);
+  const nativeClearInterval = self.clearInterval.bind(self);
+  const nativeQueueMicrotask = typeof self.queueMicrotask === "function"
+    ? self.queueMicrotask.bind(self)
+    : null;
+  const timerRegistry = new Map();
+  const _mapSet = Function.prototype.call.bind(Map.prototype.set);
+  const _mapGet = Function.prototype.call.bind(Map.prototype.get);
+  const _mapHas = Function.prototype.call.bind(Map.prototype.has);
+  const _mapDelete = Function.prototype.call.bind(Map.prototype.delete);
+  const _mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
+  const _mapClear = Function.prototype.call.bind(Map.prototype.clear);
+  const MAX_HOOK_TIMERS = 64;
+  const MAX_HOOK_SCHEDULED_TASKS = 256;
+  let activeHookToken = 0;
+  let nextHookToken = 0;
+  let hookScheduledTasks = 0;
+  let activeTimerCount = 0;
+  const consumeHookTask = () => {
+    if (!activeHookToken) {
+      throw new TypeError("Plugin timers are only available while a hook is running");
+    }
+    hookScheduledTasks += 1;
+    if (hookScheduledTasks > MAX_HOOK_SCHEDULED_TASKS) {
+      throw new TypeError("Plugin hook exceeded its scheduled-task limit");
+    }
+    return activeHookToken;
+  };
+  const scheduleHookTimer = (schedule, cancel, repeating, callback, delay, args) => {
+    const token = consumeHookTask();
+    if (typeof callback !== "function") {
+      throw new TypeError("Plugin timers require a callback function");
+    }
+    if (activeTimerCount >= MAX_HOOK_TIMERS) {
+      throw new TypeError("Plugin hook exceeded its active-timer limit");
+    }
+    let timerId;
+    const wrapped = () => {
+      if (token !== activeHookToken) return;
+      consumeHookTask();
+      if (!repeating) {
+        _mapDelete(timerRegistry, timerId);
+        activeTimerCount -= 1;
+      }
+      callback(...args);
+    };
+    timerId = schedule(wrapped, delay);
+    _mapSet(timerRegistry, timerId, () => cancel(timerId));
+    activeTimerCount += 1;
+    return timerId;
+  };
+  const clearHookTimer = (timerId) => {
+    if (!_mapHas(timerRegistry, timerId)) return;
+    const cancel = _mapGet(timerRegistry, timerId);
+    _mapDelete(timerRegistry, timerId);
+    activeTimerCount -= 1;
+    cancel();
+  };
+  const clearHookTimers = () => {
+    _mapForEach(timerRegistry, (cancel) => {
+      try { cancel(); } catch {}
+    });
+    _mapClear(timerRegistry);
+    activeTimerCount = 0;
+  };
+  const guardedSetTimeout = (callback, delay, ...args) =>
+    scheduleHookTimer(nativeSetTimeout, nativeClearTimeout, false, callback, delay, args);
+  const guardedSetInterval = (callback, delay, ...args) =>
+    scheduleHookTimer(nativeSetInterval, nativeClearInterval, true, callback, delay, args);
+  const guardedQueueMicrotask = nativeQueueMicrotask
+    ? (callback) => {
+        const token = consumeHookTask();
+        if (typeof callback !== "function") {
+          throw new TypeError("queueMicrotask requires a callback function");
+        }
+        nativeQueueMicrotask(() => {
+          if (token !== activeHookToken) return;
+          consumeHookTask();
+          callback();
+        });
+      }
+    : undefined;
   const pluginId = ${pluginIdLit};
   const blockedGlobals = [
     "fetch",
@@ -111,6 +296,7 @@ const __projectAlphaPlugin = (() => {
     "indexedDB",
     "caches",
     "BroadcastChannel",
+    "MessageChannel",
     "SharedWorker",
     "Worker",
     "navigator",
@@ -156,6 +342,25 @@ const __projectAlphaPlugin = (() => {
       } catch {}
     }
   }
+
+  const scopedGlobals = [
+    ["setTimeout", guardedSetTimeout],
+    ["clearTimeout", clearHookTimer],
+    ["setInterval", guardedSetInterval],
+    ["clearInterval", clearHookTimer],
+  ];
+  if (guardedQueueMicrotask) scopedGlobals.push(["queueMicrotask", guardedQueueMicrotask]);
+  for (const target of targets) {
+    for (const [key, value] of scopedGlobals) {
+      try {
+        Object.defineProperty(target, key, {
+          value,
+          writable: false,
+          configurable: false,
+        });
+      } catch {}
+    }
+  }
   for (const target of targets) {
     for (const k of [
       "postMessage",
@@ -182,6 +387,43 @@ const __projectAlphaPlugin = (() => {
   const _isArray = Array.isArray;
   const _String = String;
   const _Boolean = Boolean;
+  const _hasOwnCall = _fnCall.bind(_hasOwn);
+  const _getPrototypeOf = Object.getPrototypeOf;
+  const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const _plainObjectPrototype = Object.prototype;
+  const _WeakSet = WeakSet;
+  const _weakSetHas = _fnCall.bind(WeakSet.prototype.has);
+  const _weakSetAdd = _fnCall.bind(WeakSet.prototype.add);
+  const _markSeen = (seen, value) => { _weakSetAdd(seen, value); };
+  const _withinWireLimit = (value) => (${pluginWirePayloadWithinLimit.toString()})(
+    value,
+    ${PLUGIN_WIRE_MAX_BYTES},
+    ${PLUGIN_WIRE_MAX_DEPTH},
+    ${PLUGIN_WIRE_MAX_NODES},
+    _isArray,
+    _hasOwnCall,
+    _getPrototypeOf,
+    _getOwnPropertyDescriptor,
+    _String,
+    _plainObjectPrototype,
+    new _WeakSet(),
+    _weakSetHas,
+    _markSeen,
+  );
+  const post = (message) => {
+    if (_withinWireLimit(message)) {
+      nativePost(message);
+      return;
+    }
+    let reqId;
+    try {
+      const descriptor = message && typeof message === "object"
+        ? _getOwnPropertyDescriptor(message, "reqId")
+        : undefined;
+      reqId = descriptor && "value" in descriptor ? descriptor.value : undefined;
+    } catch {}
+    nativePost({ reqId, ok: false, error: "plugin worker message exceeds the safe payload limit" });
+  };
   const _strSlice = String.prototype.slice;
   const _arrPush = Array.prototype.push;
 
@@ -292,9 +534,14 @@ const __projectAlphaPlugin = (() => {
           const draftBox = { patch: null };
           activeDraftBox = msg.method === "onComposerChange" ? draftBox : null;
           let res;
+          const hookToken = ++nextHookToken;
+          activeHookToken = hookToken;
+          hookScheduledTasks = 0;
           try {
             res = await entry.hooks[msg.method](...args);
           } finally {
+            if (activeHookToken === hookToken) activeHookToken = 0;
+            clearHookTimers();
             if (activeDraftBox === draftBox) {
               activeDraftBox = null;
               currentDraft = "";
@@ -956,7 +1203,14 @@ export class PluginSandboxHost {
 
       slot.pending.set(reqId, pendingReq);
       try {
-        slot.worker.postMessage({ ...payload, reqId });
+        const message = { ...payload, reqId };
+        if (!isBoundedPluginWireValue(message)) {
+          slot.pending.delete(reqId);
+          clearTimeout(pendingReq.timer);
+          reject(new Error("Plugin worker message exceeds the safe payload limit"));
+          return;
+        }
+        slot.worker.postMessage(message);
       } catch (err) {
         slot.pending.delete(reqId);
         clearTimeout(pendingReq.timer);
@@ -982,6 +1236,11 @@ export class PluginSandboxHost {
   private postToSlot(slot: WorkerSlot, payload: Record<string, unknown>): Promise<unknown> {
     if (payload.type !== "call") {
       return this.dispatchToSlot(slot, payload);
+    }
+    // Validate before a queued call can retain an unbounded payload; dispatch checks again
+    // because callers may mutate a queued object before it reaches postMessage.
+    if (!isBoundedPluginWireValue(payload)) {
+      return Promise.reject(new Error("Plugin worker message exceeds the safe payload limit"));
     }
     return new Promise((resolve, reject) => {
       const start = () => {

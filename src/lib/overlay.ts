@@ -405,7 +405,12 @@ export function layerAboveBirthdaysOpen(): boolean {
 }
 
 const TABBABLE_SELECTOR =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], video[controls], [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], video[controls], details > summary:first-of-type, [contenteditable], [tabindex]:not([tabindex="-1"])';
+
+function isDefaultSequentialTabStop(el: HTMLElement): boolean {
+  const editable = el.getAttribute("contenteditable")?.toLowerCase();
+  return el.matches("details > summary:first-of-type") || editable === "" || editable === "true" || editable === "plaintext-only";
+}
 
 function isElementVisibleInContainer(el: HTMLElement, root: HTMLElement): boolean {
   let cur: HTMLElement | null = el;
@@ -430,7 +435,10 @@ function isElementVisibleInContainer(el: HTMLElement, root: HTMLElement): boolea
 export function visibleTabbables(root: HTMLElement): HTMLElement[] {
   const candidates = Array.from(root.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR));
   return candidates.filter((el) => {
-    if (el.tabIndex < 0) return false;
+    if (el.hasAttribute("tabindex") && el.tabIndex < 0) return false;
+    // Some DOM implementations do not reflect the native sequential focusability
+    // of summary/contenteditable elements in `tabIndex` when it is not explicit.
+    if (el.tabIndex < 0 && !isDefaultSequentialTabStop(el)) return false;
     if (el.matches(":disabled") || el.closest(INACTIVE_LAYER)) return false;
     return isElementVisibleInContainer(el, root);
   });

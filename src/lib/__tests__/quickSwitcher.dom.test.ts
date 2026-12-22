@@ -232,6 +232,24 @@ describe("QuickSwitcherModal instant filtering", () => {
     await typeQuery("Избранное");
     expect(optionTitles()).toEqual(["Избранное"]);
   });
+
+  it("explains a no-results query and offers a keyboard-accessible way to clear it", async () => {
+    mountQuickSwitcher();
+    await settle();
+
+    const input = await typeQuery("точно-нет-такого");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain(
+      "По запросу «точно-нет-такого» ничего не найдено.",
+    );
+
+    const clear = document.querySelector<HTMLButtonElement>(".qs-clear");
+    expect(clear).not.toBeNull();
+    clear!.focus();
+    await fireEvent.click(clear!);
+    await settle();
+    expect(input.value).toBe("");
+    expect(document.querySelector(".qs-clear")).toBeNull();
+  });
 });
 
 describe("QuickSwitcherModal keyboard navigation", () => {

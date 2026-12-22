@@ -122,40 +122,40 @@
     {
       id: "ghost",
       tab: "privacy",
-      label: "Ghost Мод и поаккаунтная приватность",
-      subtitle: "Приватность · AyuGhost, markReadAfterSend",
+      label: "Режим невидимки и приватность аккаунтов",
+      subtitle: "Приватность · просмотр, набор текста и статус в сети",
       keywords: ["ghost", "призрак", "невидимка", "прочтение", "anti-delete"],
       icon: "ghost",
     },
     {
       id: "hidden-pin",
       tab: "privacy",
-      label: "Скрытые аккаунты и Rust Panic PIN",
-      subtitle: "Приватность · PBKDF2 PIN, маскировка слотов",
+      label: "Скрытые аккаунты и PIN",
+      subtitle: "Приватность · быстрый доступ и маскировка аккаунтов",
       keywords: ["pin", "panic", "скрытые", "пароль", "безопасность"],
       icon: "shield",
     },
     {
       id: "network",
       tab: "memory",
-      label: "TG WS-Proxy, WebProxy, MTProto и DoH",
-      subtitle: "Память и сеть · Мульти-прокси, VPN bypass, Network Inspector",
+      label: "Подключение и прокси",
+      subtitle: "Сеть · прокси и диагностика подключения",
       keywords: ["proxy", "прокси", "ws", "doh", "dns", "mtproto", "webproxy", "inspector"],
       icon: "wrench",
     },
     {
       id: "translate",
       tab: "tools",
-      label: "Переводчик сообщений и LLM (OpenAI / Gemini)",
-      subtitle: "Инструменты · Google, DeepL, ротация ключей, сущности",
+      label: "Перевод сообщений",
+      subtitle: "Инструменты · переводчики и языковые модели",
       keywords: ["translate", "перевод", "llm", "openai", "gemini", "groq", "deepl"],
       icon: "sparkle",
     },
     {
       id: "voice-media",
       tab: "tools",
-      label: "Голосовые (шумоподавление, битрейт) и медиа",
-      subtitle: "Инструменты · Превью ссылок, подтверждение стикеров/GIF",
+      label: "Голосовые и медиа",
+      subtitle: "Инструменты · запись, шумоподавление и предпросмотр ссылок",
       keywords: ["voice", "голос", "opus", "шумоподавление", "ссылки", "стикер", "gif"],
       icon: "mic",
     },
@@ -671,71 +671,86 @@
       <kbd class="qs-hint">Esc</kbd>
     </div>
 
-    <div class="qs-list" id="{uid}-results" role="listbox" aria-label="Результаты" bind:this={listEl}>
-      <span
-        class="qs-active-pill"
-        class:visible={results.length > 0}
-        bind:this={pillEl}
-        aria-hidden="true"
-      ></span>
+    <div class="qs-list" bind:this={listEl}>
+      <div class="qs-options" id="{uid}-results" role="listbox" aria-label="Результаты">
+        <span
+          class="qs-active-pill"
+          class:visible={results.length > 0}
+          bind:this={pillEl}
+          aria-hidden="true"
+        ></span>
 
-      {#each results as item, i (item.key)}
-        {#if i === 0 || results[i - 1].section !== item.section}
-          <div class="qs-section">{SECTION_TITLES[item.section]}</div>
-        {/if}
-        <button
-          type="button"
-          id="{uid}-option-{i}"
-          class="qs-item"
-          class:active={i === activeIndex}
-          role="option"
-          aria-selected={i === activeIndex}
-          use:regItem={i}
-          use:squish={{ dragPull: true, scale: 0.94 }}
-          onpointerenter={() => {
-            if (!listEl?.contains(document.activeElement)) activeIndex = i;
-          }}
-          onfocus={() => (activeIndex = i)}
-          onclick={item.run}
-        >
-          {#if item.section === "dialogs"}
-            <Avatar
-              peerId={item.dialog.id}
-              photoId={item.dialog.photoId}
-              title={item.label}
-              saved={item.dialog.kind === "saved"}
-              size={32}
-              slot={activeSlot}
-            />
-          {:else}
-            <span class="qs-icon-wrap">
-              <Icon name={item.icon} size={16} />
-            </span>
+        {#each results as item, i (item.key)}
+          {#if i === 0 || results[i - 1].section !== item.section}
+            <div class="qs-section">{SECTION_TITLES[item.section]}</div>
           {/if}
-
-          <span class="qs-meta">
-            <span class="qs-title">{item.label}</span>
-            {#if item.subtitle}
-              <span class="qs-sub">{item.subtitle}</span>
+          <button
+            type="button"
+            id="{uid}-option-{i}"
+            class="qs-item"
+            class:active={i === activeIndex}
+            role="option"
+            aria-selected={i === activeIndex}
+            use:regItem={i}
+            use:squish={{ dragPull: true, scale: 0.94 }}
+            onpointerenter={() => {
+              if (!listEl?.contains(document.activeElement)) activeIndex = i;
+            }}
+            onfocus={() => (activeIndex = i)}
+            onclick={item.run}
+          >
+            {#if item.section === "dialogs"}
+              <Avatar
+                peerId={item.dialog.id}
+                photoId={item.dialog.photoId}
+                title={item.label}
+                saved={item.dialog.kind === "saved"}
+                size={32}
+                slot={activeSlot}
+              />
+            {:else}
+              <span class="qs-icon-wrap">
+                <Icon name={item.icon} size={16} />
+              </span>
             {/if}
-          </span>
 
-          {#if item.section === "dialogs" && item.dialog.unread > 0}
-            <span class="qs-unread" class:muted={item.dialog.muted}>
-              {item.dialog.unread > 999 ? "999+" : item.dialog.unread}
+            <span class="qs-meta">
+              <span class="qs-title">{item.label}</span>
+              {#if item.subtitle}
+                <span class="qs-sub">{item.subtitle}</span>
+              {/if}
             </span>
-          {:else if item.section === "accounts"}
-            {#if item.unread > 0}
-              <span class="qs-unread">{item.unread > 999 ? "999+" : item.unread}</span>
+
+            {#if item.section === "dialogs" && item.dialog.unread > 0}
+              <span class="qs-unread" class:muted={item.dialog.muted}>
+                {item.dialog.unread > 999 ? "999+" : item.dialog.unread}
+              </span>
+            {:else if item.section === "accounts"}
+              {#if item.unread > 0}
+                <span class="qs-unread">{item.unread > 999 ? "999+" : item.unread}</span>
+              {/if}
+              {#if item.active}
+                <span class="qs-slot-badge">Текущий</span>
+              {/if}
             {/if}
-            {#if item.active}
-              <span class="qs-slot-badge">Текущий</span>
-            {/if}
+          </button>
+        {/each}
+      </div>
+      {#if results.length === 0}
+        <div class="qs-empty">
+          <p role="status">{query.trim() ? `По запросу «${query.trim()}» ничего не найдено.` : "Ничего не найдено."}</p>
+          {#if query.trim()}
+            <button
+              type="button"
+              class="qs-clear"
+              onclick={() => {
+                query = "";
+                inputEl?.focus();
+              }}
+            >Очистить поиск</button>
           {/if}
-        </button>
-      {:else}
-        <p class="qs-empty">Ничего не найдено</p>
-      {/each}
+        </div>
+      {/if}
     </div>
   </div>
 </div>
@@ -844,6 +859,13 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .qs-options {
+    flex: 0 0 auto;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1037,10 +1059,37 @@
   }
 
   .qs-empty {
-    margin: 24px 0;
+    flex: 1;
+    min-height: 96px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
     text-align: center;
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+  }
+
+  .qs-empty p {
+    margin: 0;
+  }
+
+  .qs-clear {
+    margin-top: 10px;
+    min-height: var(--hit-touch, 44px);
+    padding: 6px 10px;
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-control, 10px);
+    color: var(--text);
+    background: var(--bg-raised);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .qs-clear:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
   }
 
   :global(:root[data-reduced-motion="true"]) .qs-card {

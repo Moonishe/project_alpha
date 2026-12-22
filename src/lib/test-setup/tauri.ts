@@ -5,6 +5,7 @@
 // it wants to. Everything else falls back to small happy-path defaults so a
 // mounted component can finish its initial load without a backend.
 import type { AppSettings, Message } from "../ipc";
+import { parsePluginManifest } from "../plugins/scanner";
 
 export type InvokeCall = {
   command: string;
@@ -268,6 +269,7 @@ export function resetTauriMock(): void {
       const input = ((args[0] as { input?: Record<string, unknown> })?.input ?? {}) as Record<string, unknown>;
       const id = String(input.id ?? "");
       const existing = mockPlugins.get(id);
+      const source = String(input.source ?? "");
       const rec = {
         id,
         name: String(input.name ?? id),
@@ -277,13 +279,15 @@ export function resetTauriMock(): void {
         enabled: Boolean(input.enabled),
         pinned: Boolean(existing?.pinned ?? false),
         builtin: Boolean(input.builtin),
-        permissions: Array.isArray(input.permissions) ? [...input.permissions] : [],
-        grantedPermissions: Array.isArray(input.grantedPermissions) ? [...input.grantedPermissions] : [],
+        permissions: parsePluginManifest(source).permissions,
+        // The production backend never trusts caller-supplied grants during
+        // installation; a separate plugins_set_grants call records consent.
+        grantedPermissions: [],
         settings: existing?.settings && typeof existing.settings === "object" ? { ...(existing.settings as Record<string, unknown>) } : {},
         crashStrikes: 0,
         lastError: null,
         installedAt: Number(existing?.installedAt ?? Math.floor(Date.now() / 1000)),
-        source: String(input.source ?? ""),
+        source,
       };
       mockPlugins.set(id, rec);
       return rec;
@@ -310,7 +314,16 @@ export function resetTauriMock(): void {
       const p = args[0] as { id: string; grantedPermissions: string[] };
       const rec = mockPlugins.get(p.id);
       if (!rec) throw new Error("plugin not found");
-      rec.grantedPermissions = [...(p.grantedPermissions ?? [])];
+      const allowed = new Set([...(Array.isArray(rec.permissions) ? rec.permissions : []), "ui"]);
+      const dangerous = new Set(["messages.read", "messages.send", "filters"]);
+      const grants = p.grantedPermissions ?? [];
+      if (grants.some((permission) => typeof permission !== "string" || !allowed.has(permission))) {
+        throw new Error("FORBIDDEN: permission was not declared by plugin");
+      }
+      if (mockSafeMode && grants.some((permission) => dangerous.has(permission))) {
+        throw new Error("FORBIDDEN: cannot grant dangerous permission in safe mode");
+      }
+      rec.grantedPermissions = [...new Set(grants)];
       return { ...rec };
     }],
     ["plugins_set_setting", (args: unknown[]) => {
@@ -350,10 +363,10 @@ export function resetTauriMock(): void {
     ["plugins_import_backup", (args: unknown[]) => {
       const p = args[0] as { rawJson: string };
       const parsed = JSON.parse(p.rawJson) as { safeMode?: boolean; plugins?: Record<string, unknown>[] };
-      mockSafeMode = Boolean(parsed.safeMode);
+      mockSafeMode = mockSafeMode || parsed.safeMode === true;
       mockPlugins.clear();
       for (const item of parsed.plugins ?? []) {
-        mockPlugins.set(String(item.id), item);
+        mockPlugins.set(String(item.id), { ...item, enabled: false, grantedPermissions: [], builtin: false });
       }
       return { safeMode: mockSafeMode, plugins: Array.from(mockPlugins.values()) };
     }],

@@ -3312,6 +3312,9 @@ pub(crate) fn validate_poll_input(
     quiz: bool,
     correct_option: Option<usize>,
 ) -> Result<(String, Vec<String>, Option<i32>), UiError> {
+    if options.len() > 32 {
+        return Err(UiError::new("POLL_INVALID", "too many poll options"));
+    }
     let clean_q = question.trim().to_owned();
     let q_len = clean_q.encode_utf16().count();
     if q_len == 0 || q_len > 300 {
@@ -4034,6 +4037,15 @@ pub fn staging_path_for_generation(
     token: &str,
     generation: u64,
 ) -> Result<std::path::PathBuf, UiError> {
+    staging_path_for_generation_in(&std::env::temp_dir(), slot, token, generation)
+}
+
+fn staging_path_for_generation_in(
+    directory: &std::path::Path,
+    slot: &str,
+    token: &str,
+    generation: u64,
+) -> Result<std::path::PathBuf, UiError> {
     let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !safe(slot) || !safe(token) {
         return Err(UiError::new("BAD_REQUEST", "invalid upload staging key"));
@@ -4048,10 +4060,37 @@ pub fn staging_path_for_generation(
         write!(token_hex, "{byte:02x}").unwrap();
     }
     let name = format!("project_alpha-upload-{slot_hex}-g{generation}.{token_hex}.part");
-    Ok(std::env::temp_dir().join(name))
+    Ok(directory.join(name))
 }
 
 type StageLock = std::sync::Arc<std::sync::Mutex<()>>;
+
+const MAX_STAGING_AGGREGATE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn staging_quota_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn staging_aggregate_bytes(directory: &std::path::Path) -> u64 {
+    std::fs::read_dir(directory)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if (name.starts_with("project_alpha-upload-") || name.starts_with("kyus-upload-"))
+                && name.ends_with(".part")
+            {
+                entry.metadata().ok().filter(|meta| meta.is_file()).map(|meta| meta.len())
+            } else {
+                None
+            }
+        })
+        .sum()
+}
 
 /// Slot-wide lock serializes chunk writes with lifecycle cleanup. Chunk writes
 /// are short and already run on the blocking pool.
@@ -4147,8 +4186,30 @@ pub fn stage_chunk_for_generation(
     offset: u64,
     generation: u64,
 ) -> Result<u64, UiError> {
+    stage_chunk_for_generation_with_quota(
+        slot,
+        token,
+        bytes,
+        offset,
+        generation,
+        MAX_STAGING_AGGREGATE_BYTES,
+        &std::env::temp_dir(),
+        || {},
+    )
+}
+
+fn stage_chunk_for_generation_with_quota(
+    slot: &str,
+    token: &str,
+    bytes: &[u8],
+    offset: u64,
+    generation: u64,
+    aggregate_limit: u64,
+    staging_dir: &std::path::Path,
+    after_quota_scan: impl FnOnce(),
+) -> Result<u64, UiError> {
     use std::io::Write;
-    let path = staging_path_for_generation(slot, token, generation)?;
+    let path = staging_path_for_generation_in(staging_dir, slot, token, generation)?;
     let lock = staging_slot_lock_for(slot);
     let _stage_guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     if !staging_generation_is_current(slot, generation) {
@@ -4159,6 +4220,23 @@ pub fn stage_chunk_for_generation(
         .checked_add(bytes.len() as u64)
         .filter(|end| *end <= MAX_SEND_BYTES)
         .ok_or_else(|| UiError::new("FILE_TOO_BIG", "the file is too big"))?;
+    // The aggregate applies across accounts, so the process-wide guard stays
+    // held from measurement through the write; per-slot locks cannot prevent
+    // two different accounts from both admitting the same remaining budget.
+    let _quota_guard = staging_quota_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let existing_len = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map_or(0, |meta| meta.len());
+    let aggregate = staging_aggregate_bytes(staging_dir);
+    after_quota_scan();
+    let projected_len = offset + bytes.len() as u64;
+    aggregate
+        .saturating_sub(existing_len)
+        .saturating_add(projected_len)
+        .le(&aggregate_limit)
+        .then_some(())
+        .ok_or_else(|| UiError::new("STAGING_QUOTA", "upload staging quota exceeded"))?;
     let previous = match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => Some(meta),
         Ok(_) => return Err(UiError::new("BAD_REQUEST", "not a regular staging file")),
@@ -5124,6 +5202,9 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
     use grammers_session::types::{PeerId, PeerInfo};
 
     let q = query.trim();
+    if q.len() > 256 {
+        return Err(UiError::new("BAD_REQUEST", "search query is too long"));
+    }
     if q.is_empty() {
         return Ok(Vec::new());
     }
@@ -5132,7 +5213,7 @@ pub async fn search_people(tg: &Telegram, slot: Option<&str>, query: &str, limit
         q: q.to_owned(),
         limit: limit.clamp(1, 100) as i32,
         bots: false,
-        broadcasts: false,
+        broadcasts: true,
     };
     let tl::enums::contacts::Found::Found(found) = handles.client.invoke(&request).await?;
     let mut peers: Vec<PeerInfo> = found.users.iter().cloned().map(PeerInfo::from).collect();
@@ -5326,6 +5407,9 @@ impl SearchSource for GlobalSearchSource<'_> {
 /// Paged chat search. Telegram state and uncommitted rows stay attached to an owner-bound cursor until a page is returned successfully.
 pub async fn search_chat_page(tg: &Telegram, slot: Option<&str>, peer_id: i64, query: &str, limit: usize, cursor: Option<&str>) -> Result<SearchChatPage, UiError> {
     let query = query.trim().to_owned();
+    if query.len() > 256 {
+        return Err(UiError::new("BAD_REQUEST", "search query is too long"));
+    }
     if query.is_empty() { return Ok(SearchChatPage { messages: Vec::new(), next_cursor: None, has_more: false }); }
     let page_limit = limit.clamp(1, 100);
     let handles = handles_for_action(tg, slot).await?;
@@ -5384,6 +5468,9 @@ fn classify_search_global_filter(
 
 pub async fn search_global_page(tg: &Telegram, slot: Option<&str>, query: &str, limit: usize, filter: Option<&str>, cursor: Option<&str>) -> Result<SearchGlobalPage, UiError> {
     let query = query.trim().to_owned();
+    if query.len() > 256 {
+        return Err(UiError::new("BAD_REQUEST", "search query is too long"));
+    }
     let filter_key = filter.unwrap_or("all").trim().to_ascii_lowercase();
     let (tl_filter, peer_kind_filter, allow_empty_query) = classify_search_global_filter(Some(&filter_key));
     if !allow_empty_query && query.chars().count() < 2 { return Ok(SearchGlobalPage { messages: Vec::new(), next_cursor: None, has_more: false }); }
@@ -7008,6 +7095,104 @@ mod tests {
         let path = staging_path("slot", &token).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
         discard_staged("slot", &token).await;
+    }
+
+    #[test]
+    fn staging_quota_is_serialized_across_slots_from_scan_through_write() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = std::env::temp_dir().join(format!(
+            "project-alpha-staging-quota-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let (scanned_tx, scanned_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_dir = directory.clone();
+        let first = std::thread::spawn(move || {
+            super::stage_chunk_for_generation_with_quota(
+                "quota-slot-a",
+                "token-a",
+                b"aa",
+                0,
+                0,
+                3,
+                &first_dir,
+                || {
+                    scanned_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+            )
+        });
+        scanned_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (second_scanned_tx, second_scanned_rx) = mpsc::channel();
+        let second_dir = directory.clone();
+        let second = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            super::stage_chunk_for_generation_with_quota(
+                "quota-slot-b",
+                "token-b",
+                b"bb",
+                0,
+                0,
+                3,
+                &second_dir,
+                || second_scanned_tx.send(()).unwrap(),
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // The first caller still owns the process-wide quota guard while it
+        // waits after the scan, so the other slot cannot admit its chunk.
+        let second_scanned_while_first_holds_guard =
+            second_scanned_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release_tx.send(()).unwrap();
+        let first_result = first.join().unwrap();
+        let second_result = second.join().unwrap();
+        let first_len = first_result.unwrap();
+        let second_error = second_result.unwrap_err();
+        assert!(super::staging_path_for_generation_in(&directory, "quota-slot-a", "token-a", 0)
+            .unwrap()
+            .exists());
+        assert!(!super::staging_path_for_generation_in(&directory, "quota-slot-b", "token-b", 0)
+            .unwrap()
+            .exists());
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!second_scanned_while_first_holds_guard);
+        assert_eq!(first_len, 2);
+        assert_eq!(second_error.code, "STAGING_QUOTA");
+    }
+
+    #[tokio::test]
+    async fn generation_scoped_discard_removes_only_the_requested_upload() {
+        let slot = format!("stage-discard-{}-{}", std::process::id(), rand::random::<u64>());
+        let token = "shared-token";
+        let old_path = super::staging_path_for_generation(&slot, token, 0).unwrap();
+        let current_path = super::staging_path_for_generation(&slot, token, 1).unwrap();
+
+        super::stage_chunk_for_generation(&slot, token, b"old", 0, 0).unwrap();
+        {
+            let mut generations = super::STAGING_GENERATIONS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            generations.insert(slot.clone(), 1);
+        }
+        super::stage_chunk_for_generation(&slot, token, b"current", 0, 1).unwrap();
+
+        super::discard_staged_for_generation(&slot, token, 0).await;
+        assert!(!old_path.exists());
+        assert_eq!(std::fs::read(&current_path).unwrap(), b"current");
+        super::discard_staged_for_generation(&slot, token, 1).await;
+        assert!(!current_path.exists());
+        super::STAGING_GENERATIONS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&slot);
     }
 
     #[test]

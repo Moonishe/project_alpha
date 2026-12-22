@@ -21,6 +21,7 @@ async function open(playing: boolean, volume = 1) {
   const view = render(FloatingRoundWindow);
   await vi.waitFor(() => expect(view.container.querySelector("video")).not.toBeNull());
   const video = view.container.querySelector("video")!;
+  expect(video.preload).toBe("metadata");
   const button = view.container.querySelector<HTMLButtonElement>(".ctrl-btn.primary")!;
   const commands = () => callsOf("round_window_command").map(
     (c) => (c.args[0] as { command: { command: string } }).command.command,

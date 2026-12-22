@@ -28,6 +28,15 @@ function chat(id = 51) {
   } });
 }
 
+it("stacks the link preview above the composer", async () => {
+  const view = chat();
+  const input = view.getByPlaceholderText("Сообщение") as HTMLTextAreaElement;
+  await fireEvent.input(input, { target: { value: "https://example.com" } });
+  const footer = await view.container.querySelector("footer.has-link-preview");
+  expect(footer).not.toBeNull();
+  expect(footer?.firstElementChild?.classList.contains("link-preview-bar")).toBe(true);
+  expect(footer?.querySelector(".composer-pill")).not.toBeNull();
+});
 async function wiki() {
   const view = chat();
   const pending = deferredInvoke("lookup_wiki_summary");
@@ -77,6 +86,39 @@ it("does not replace a draft typed while the article was loading", async () => {
   const insert = view.queryByText("Вставить");
   if (insert) await fireEvent.click(insert);
   expect(input.value).toBe("Мой новый текст");
+});
+
+it("exposes the lookup tabs as a keyboard-operable tablist with an associated panel", async () => {
+  const { view } = await wiki();
+  const tablist = view.getByRole("tablist", { name: "Источник поиска" });
+  const wikiTab = view.getByRole("tab", { name: "Wikipedia" });
+  const githubTab = view.getByRole("tab", { name: "GitHub" });
+  const panel = view.getByRole("tabpanel");
+
+  expect(tablist.contains(wikiTab)).toBe(true);
+  expect(wikiTab.getAttribute("aria-controls")).toBe(panel.id);
+  expect(panel.getAttribute("aria-labelledby")).toBe(wikiTab.id);
+  expect(wikiTab.getAttribute("tabindex")).toBe("0");
+  expect(githubTab.getAttribute("tabindex")).toBe("-1");
+
+  await fireEvent.keyDown(wikiTab, { key: "ArrowRight" });
+  expect(githubTab.getAttribute("aria-selected")).toBe("true");
+  expect(wikiTab.getAttribute("tabindex")).toBe("-1");
+  expect(githubTab.getAttribute("tabindex")).toBe("0");
+  expect(document.activeElement).toBe(githubTab);
+  expect(panel.getAttribute("aria-labelledby")).toBe(githubTab.id);
+
+  await fireEvent.keyDown(githubTab, { key: "Home" });
+  expect(wikiTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(wikiTab);
+
+  await fireEvent.keyDown(wikiTab, { key: "End" });
+  expect(githubTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(githubTab);
+
+  await fireEvent.keyDown(githubTab, { key: "ArrowLeft" });
+  expect(wikiTab.getAttribute("aria-selected")).toBe("true");
+  expect(document.activeElement).toBe(wikiTab);
 });
 
 it("keeps GitHub selected after a late Wikipedia response", async () => {

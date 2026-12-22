@@ -68,7 +68,26 @@ export function formatUiError(err: CatalogUiError, locale: ErrorLocale = "ru"): 
   if (entry?.[locale].includes("{{duration}}")) {{
     return entry[locale].replaceAll("{{duration}}", locale === "en" ? "a little while" : "некоторое время");
   }}
-  return entry?.[locale] ?? `${{err.message}} (${{err.code}})`;
+  if (err.code === "PARTIAL_DELETE" || err.code === "PARTIAL_DELETE_CACHE_FAILED") {{
+    const deleted = /^Удалено (\\d+) из (\\d+) сообщений(?:[:,.]|$)/.exec(err.message);
+    if (deleted) {{
+      if (err.code === "PARTIAL_DELETE_CACHE_FAILED") return locale === "en"
+        ? `Deleted ${{deleted[1]}} of ${{deleted[2]}} messages, but the local list did not update. Refresh it.`
+        : `Удалено ${{deleted[1]}} из ${{deleted[2]}} сообщений, но локальный список не обновился. Обновите его.`;
+      return locale === "en"
+        ? `Deleted ${{deleted[1]}} of ${{deleted[2]}} messages. Some messages could not be deleted.`
+        : `Удалено ${{deleted[1]}} из ${{deleted[2]}} сообщений. Некоторые сообщения не удалось удалить.`;
+    }}
+  }}
+  if (entry) return entry[locale];
+  // RPC and backend messages are not a stable user interface. They may be
+  // English, expose implementation detail, or change without a release. Keep
+  // the stable code visible so support can diagnose the failure without
+  // surfacing the raw internal message to everyone.
+  const code = /^[A-Z][A-Z0-9_]{{0,63}}$/.test(err.code) ? err.code : "UNKNOWN_ERROR";
+  return locale === "en"
+    ? `The action failed. Try again. Error code: ${{code}}`
+    : `Не удалось выполнить действие. Повторите. Код ошибки: ${{code}}`;
 }}
 
 export function errorCategory(code: string): ErrorCategory | null {{

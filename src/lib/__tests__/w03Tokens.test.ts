@@ -6,6 +6,7 @@ import { deriveCustomAccentTokens } from "../settings.svelte";
 import { ICON_PACKS, ICON_PACK_OPTIONS } from "../iconPacks";
 import {
   contrastRatio,
+  componentCss,
   declaration,
   mediaBlock,
   resolveColor,
@@ -15,6 +16,10 @@ import {
 } from "../test-setup/styleCheck";
 
 const appCss = readFileSync(fileURLToPath(new URL("../../app.css", import.meta.url)), "utf8");
+const chatCss = componentCss(readFileSync(fileURLToPath(new URL("../../views/Chat.svelte", import.meta.url)), "utf8"));
+const dialogListCss = componentCss(readFileSync(fileURLToPath(new URL("../../views/DialogList.svelte", import.meta.url)), "utf8"));
+const infoPanelCss = componentCss(readFileSync(fileURLToPath(new URL("../../views/InfoPanel.svelte", import.meta.url)), "utf8"));
+const birthdaysCss = componentCss(readFileSync(fileURLToPath(new URL("../BirthdaysPill.svelte", import.meta.url)), "utf8"));
 const ACCENTS = ["glacier", "emerald", "violet", "amber", "rose", "graphite"] as const;
 const CUSTOM_ACCENTS = ["#0000ff", "#ffff00", "#00ff00", "#ffffff", "#ff2d55", "#111111"] as const;
 const DARK_ATMOSPHERES = [
@@ -209,6 +214,9 @@ describe("W03 scale-bound typography, spacing, and hit-target tokens", () => {
     }
     expect(root.get("fs-heading")).toBe("var(--fs-lg)");
     expect(declaration(ruleBody(appCss, ".ghost-subhead"), "font-size")).toBe("var(--fs-xs)");
+    for (const selector of [".bday-error-bar", ".bday-date", ".bday-age"]) {
+      expect(declaration(ruleBody(birthdaysCss, selector), "font-size")).toBe("var(--fs-xs)");
+    }
   });
 
   it("defines icon, spacing, and scale-bound target floors matching W03", () => {
@@ -288,6 +296,40 @@ describe("W03 keyboard focus-visible and shared semantic classes", () => {
     const coarse = mediaBlock(appCss, "(pointer: coarse)");
     expect(coarse).toContain("min-height: var(--hit-touch)");
     expect(coarse).toContain("min-width: var(--hit-touch)");
+    expect(coarse).toContain(".sheet-close-btn");
+    expect(coarse).toContain(".os-select");
+    const optIn = ruleBody(coarse, ".ui-hit-target");
+    expect(declaration(optIn, "min-width")).toBe("var(--hit-touch) !important");
+    expect(declaration(optIn, "min-height")).toBe("var(--hit-touch) !important");
+
+    for (const [css, selector] of [
+      [chatCss, ".header-icon-btn"],
+      [dialogListCss, ".icon"],
+      [infoPanelCss, ".sheet-layout-btn"],
+    ] as const) {
+      const target = ruleBody(mediaBlock(css, "(pointer: coarse)"), selector);
+      expect(declaration(target, "min-width")).toBe("var(--hit-touch)");
+      expect(declaration(target, "min-height")).toBe("var(--hit-touch)");
+    }
+
+    const touchMarkup = [
+      ["CodeBlock.svelte", "pre-copy-btn"],
+      ["CurrencyPopover.svelte", "cl-icon-btn"],
+      ["InlineBotOverlay.svelte", "inline-close"],
+      ["FloatingRoundWindow.svelte", "ctrl-btn"],
+      ["DownloadCenterModal.svelte", "dl-tab"],
+      ["CustomNotificationPopup.svelte", "reply-send"],
+      ["ChannelFeedModal.svelte", "feed-action"],
+      ["../views/Chat.svelte", "cs-x"],
+    ] as const;
+    for (const [name, expectedClass] of touchMarkup) {
+      const source = readFileSync(fileURLToPath(new URL(`../${name}`, import.meta.url)), "utf8");
+      const buttons = [...source.matchAll(/<button\b[\s\S]*?<\/button>/g)].map(([markup]) => markup);
+      expect(buttons.some((markup) => {
+        const classes = markup.match(/\bclass="([^"]*)"/)?.[1]?.split(/\s+/) ?? [];
+        return classes.includes(expectedClass) && classes.includes("ui-hit-target");
+      })).toBe(true);
+    }
 
     const forcedMatches = [...appCss.matchAll(/@media\s*\(forced-colors:\s*active\)\s*\{/g)];
     expect(forcedMatches.length).toBeGreaterThanOrEqual(2);

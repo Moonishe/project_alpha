@@ -37,10 +37,16 @@
       <span class="sent-stamp">{formatTime(message.date)}{#if message.outgoing && receiptAvailable}<span class="ticks" class:read role="img" aria-label={read ? "Прочитано" : "Отправлено"}><Icon name={read ? "read" : "sent"} size={16} strokeWidth={2.3} tone="solid" animate={false} /></span>{/if}</span>
   </span>{#if rAt !== null}
     {@const fullReadLabel = `Прочитано ${formatDay(rAt)} ${formatTime(rAt)}`}
-    <span class="read-sub" title={fullReadLabel} aria-label={fullReadLabel}
-      ><Icon name="eye" size={11} class="read-eye" animate={false} />{dayKey(rAt) === dayKey(message.date)
-        ? formatTime(rAt)
-        : formatCompactDayTime(rAt)}</span
+    {@const hasReadDate = dayKey(rAt) !== dayKey(message.date)}
+    {@const compactReadAt = hasReadDate ? formatCompactDayTime(rAt) : null}
+    {@const readTimeSeparator = compactReadAt?.lastIndexOf(" ") ?? -1}
+    <span class="read-sub" class:dated={hasReadDate} title={fullReadLabel} aria-label={fullReadLabel}
+      ><Icon name="eye" size={11} class="read-eye" animate={false} />{#if compactReadAt && readTimeSeparator > 0}
+        <span class="read-sub-date">{compactReadAt.slice(0, readTimeSeparator)}</span>
+        <span class="read-sub-time">{compactReadAt.slice(readTimeSeparator + 1)}</span>
+      {:else}
+        <span class="read-sub-time">{formatTime(rAt)}</span>
+      {/if}</span
     >
   {/if}
 
@@ -89,9 +95,45 @@
     color: inherit;
   }
 
+  .read-sub.dated {
+    display: grid;
+    grid-template-columns: auto auto;
+    grid-template-rows: auto auto;
+    column-gap: 3px;
+    row-gap: 1px;
+    line-height: 1.05;
+  }
+
   .read-sub :global(.read-eye) {
     flex: none;
     opacity: 0.9;
+  }
+
+  .read-sub.dated :global(.read-eye) {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    align-self: center;
+  }
+
+  .read-sub-date {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .read-sub-time {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .read-sub.dated .read-sub-time {
+    color: var(--text-dim);
+    font-size: calc(10px * var(--text-scale, var(--scale, 1)));
+    opacity: 0.82;
+  }
+
+  .read-sub:not(.dated) .read-sub-time {
+    grid-column: 2;
+    grid-row: 1;
   }
 
   .fwd-count,

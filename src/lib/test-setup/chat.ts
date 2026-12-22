@@ -14,6 +14,7 @@ import {
 } from "../ipc";
 import { closeMenu, contextMenu, type MenuItem } from "../menu.svelte";
 import type { ForumTopic } from "../forum";
+import type { Overrides } from "../commandsCatalog";
 import { flushLazyComponents } from "../lazy.svelte";
 import { clearFailedOutgoing } from "../failedOutgoing.svelte";
 import { onTestCleanup } from "./cleanup";
@@ -60,6 +61,7 @@ export type MountChatOptions = {
   typing?: { userId: number; action: TypingAction } | null;
   now?: number;
   forumTopic?: ForumTopic;
+  commandOverrides?: Overrides;
 };
 
 /** Lets pending microtasks, lazy modal chunks, Svelte reactions and effects run. */
@@ -103,6 +105,7 @@ export function mountChat(options: MountChatOptions = {}): MountedChat {
       jumpTo: messageJump(slot, dialog.id, options.jumpTo, options.forumTopic?.id),
       typing: options.typing ?? null,
       forumTopic: options.forumTopic,
+      commandOverrides: options.commandOverrides ?? {},
       ...handlers,
     },
   }) as unknown as ChatExports;

@@ -46,6 +46,7 @@ mod tests {
             fixture.file("media/111/messages/-1000000000007_5.webp"),
             fixture.file("media/111/messages/-1000000000007_6.123.2.jpg.part"),
             fixture.file("media/111/files/-1000000000007_5.mp4"),
+            fixture.file("media/111/files/-1000000000007_5.pdf"),
             fixture.file("media/111/files/-1000000000007_5.mp4.part"),
             fixture.file("media/111/files/-1000000000007_5.preview.ts"),
             fixture.file("media/111/files/-1000000000007_5.preview.v123-1.txt"),
@@ -87,6 +88,26 @@ mod tests {
         assert!(registry.access("111", 8, 1).is_ok());
         drop(eviction);
         assert!(registry.access("111", 7, 1).is_ok());
+    }
+
+    #[test]
+    fn pdf_cache_path_can_be_published_and_evicted() {
+        let fixture = CacheFixture::new();
+        let registry = Registry::with_marker_root(fixture.0.join("accounts"));
+        fs::create_dir_all(fixture.0.join("accounts/111")).unwrap();
+        let lease = registry.access("111", 7, 5).unwrap();
+        let pdf = PathBuf::from("files/7_5.pdf");
+        registry.start_edit("111", 7, 5).unwrap();
+        registry.reload_stale("111", 7, 5).unwrap();
+        assert!(lease.cache_path_is_stale(&pdf));
+        lease.mark_cache_path_fresh(&pdf).unwrap();
+        assert!(!lease.cache_path_is_stale(&pdf));
+
+        let cache = fixture.0.join("media");
+        let target = fixture.file("media/111/files/7_5.pdf");
+        let removed = remove(&cache, "111", 7, vec![5]).unwrap();
+        assert_eq!(removed.removed_files, 1);
+        assert!(!target.exists());
     }
 
     #[tokio::test]
@@ -267,7 +288,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const FILE_EXTENSIONS: &[&str] =
-    &["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg"];
+    &["mp4", "mov", "mkv", "webm", "ogg", "mp3", "m4a", "jpg", "pdf"];
 
 type Key = (String, i64, i32);
 

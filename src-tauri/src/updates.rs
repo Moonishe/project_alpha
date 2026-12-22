@@ -386,10 +386,7 @@ where
     T: Send + 'static,
     F: FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
 {
-    let db = db.clone();
-    tokio::task::spawn_blocking(move || chats::with_db(&db, f))
-        .await
-        .map_err(crate::error::UiError::internal)?
+    chats::with_db_async(db, f).await
 }
 
 /// The queue is durable, but its runner belongs to the account's update task.

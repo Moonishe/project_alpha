@@ -888,6 +888,13 @@ function loadNeuralTyping(raw: unknown): NeuralTypingSettings {
 }
 
 const TEXT_SIZE_PCT: Record<TextSize, number> = { small: 90, normal: 100, large: 112 };
+export const MIN_TEXT_SCALE_PCT = 80;
+export const MAX_TEXT_SCALE_PCT = 200;
+
+export function normalizeTextScalePct(pct: number): number {
+  if (!Number.isFinite(pct)) return DEFAULTS.textScalePct;
+  return Math.max(MIN_TEXT_SCALE_PCT, Math.min(MAX_TEXT_SCALE_PCT, Math.round(pct)));
+}
 
 export function textSizeToPct(size: TextSize): number {
   return TEXT_SIZE_PCT[size] ?? 100;
@@ -1034,7 +1041,7 @@ function parseFromRaw(raw: Record<string, unknown>): Stored {
   };
   out.textSize = pickEnum(raw.textSize, SIZES, DEFAULTS.textSize);
   if (typeof raw.textScalePct === "number" && Number.isFinite(raw.textScalePct)) {
-    out.textScalePct = Math.round(pickNum(raw.textScalePct, 0, 200, DEFAULTS.textScalePct));
+    out.textScalePct = normalizeTextScalePct(raw.textScalePct);
     out.textSize = pctToTextSize(out.textScalePct);
   } else {
     out.textScalePct = textSizeToPct(out.textSize);
@@ -1378,8 +1385,8 @@ export function applyTextSize() {
     typeof settings.textScalePct === "number" && Number.isFinite(settings.textScalePct)
       ? settings.textScalePct
       : textSizeToPct(pickEnum(settings.textSize, SIZES, DEFAULTS.textSize));
-  const pct = Math.max(0, Math.min(200, Math.round(rawPct)));
-  const textScale = pct >= 50 ? pct / 100 : 0.35 + (pct / 50) * 0.15;
+  const pct = normalizeTextScalePct(rawPct);
+  const textScale = pct / 100;
   const textScaleStr = String(Number(textScale.toFixed(4)));
   const uiScaleStr = String(Number(Math.max(0.85, Math.min(1.35, pct / 100)).toFixed(4)));
   setVar("--scale", textScaleStr);

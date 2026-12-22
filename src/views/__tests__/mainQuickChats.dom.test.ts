@@ -183,7 +183,12 @@ describe("composer selection in the active pane", () => {
     expect(box.value).toBe("До встречи!");
     await fireEvent.keyDown(box, { key: "Escape" });
     await settle();
-    expect(box.isConnected).toBe(false);
+    if (pane === 0) {
+      expect(box.isConnected).toBe(true);
+      expect(box.closest<HTMLElement>(".primary-chat-host")?.inert).toBe(true);
+    } else {
+      expect(box.isConnected).toBe(false);
+    }
   });
 });
 

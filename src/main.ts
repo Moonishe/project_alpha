@@ -41,17 +41,6 @@ function mountApp() {
   return app;
 }
 
-// Preload Main.svelte in parallel with system icon theme resolution so the
-// heavy chat shell chunk is already warming while App resolves initial state.
-perfMark("app:main-import:start");
-const mainImport = Promise.resolve()
-  .then(() => import("./views/Main.svelte"))
-  .catch(() => undefined)
-  .finally(() => {
-    perfMark("app:main-import:end");
-    perfMeasure("app:main-import", "app:main-import:start", "app:main-import:end");
-  });
-
 // Wait up to 80 ms for the system icon theme to avoid flashing the wrong artwork.
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 if (inTauri) {
@@ -65,12 +54,12 @@ if (inTauri) {
     perfMeasure("app:theme", "app:theme:start", "app:theme:end");
     mountApp();
   });
-  void Promise.all([themeReady, mainImport]);
+  void themeReady;
 } else {
   const themeReady = Promise.resolve(initSystemIconTheme()).finally(() => {
     perfMark("app:theme:end");
     perfMeasure("app:theme", "app:theme:start", "app:theme:end");
   });
-  void Promise.all([themeReady, mainImport]);
+  void themeReady;
   mountApp();
 }

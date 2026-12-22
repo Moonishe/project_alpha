@@ -334,6 +334,7 @@ fn compose_instruction(mode: &AiComposeMode) -> Result<String, UiError> {
 pub async fn compose_text_with_ai(
     window: tauri::Window,
     tg: tauri::State<'_, Telegram>,
+    vault: tauri::State<'_, crate::vault::SecretVault>,
     slot: String,
     text: String,
     entities: Vec<Entity>,
@@ -341,7 +342,7 @@ pub async fn compose_text_with_ai(
 ) -> Result<AiTextResult, UiError> {
     crate::commands::ensure_main_window(&window)?;
     check_network(&tg)?;
-    let settings = tg.settings.snapshot();
+    let settings = tg.settings.get();
     // Enforced before reading credentials, resolving DNS or making a request.
     if !settings.ai_compose_enabled {
         return Err(UiError::new(
@@ -368,10 +369,7 @@ pub async fn compose_text_with_ai(
     };
     let html = crate::translate::entities_to_html(&plain, &formatting);
     compose_allowed(&tg, &handles)?;
-    let settings = tg.settings.snapshot();
-    if !settings.ai_compose_enabled {
-        return Err(UiError::new("AI_DISABLED", "AI-редактура отключена"));
-    }
+    let settings = compose_request_settings(&tg, &vault)?;
     let output =
         crate::translate::llm_text_request(&tg.settings, &settings, &instruction, &html, || {
             compose_allowed(&tg, &handles)
@@ -394,6 +392,20 @@ pub async fn compose_text_with_ai(
     Ok(AiTextResult { text, entities })
 }
 
+fn compose_settings_snapshot(
+    tg: &Telegram,
+    vault: &crate::vault::SecretVault,
+) -> Result<crate::settings::AppSettings, UiError> {
+    tg.settings.translation_settings_with_vault(vault)
+}
+
+fn compose_request_settings(
+    tg: &Telegram,
+    vault: &crate::vault::SecretVault,
+) -> Result<crate::settings::AppSettings, UiError> {
+    tg.settings.ai_compose_settings_with_vault(vault)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +418,83 @@ mod tests {
         };
         assert!(spoiler_chat(&profile, 1002));
         assert!(!spoiler_chat(&profile, 1003));
+    }
+
+    #[test]
+    fn compose_settings_loads_llm_key_from_vault_without_persisting_it() {
+        let dir = test_dir("compose-vault");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let vault = crate::vault::SecretVault::new(dir.join("config"));
+        vault
+            .set(crate::settings::VAULT_LLM_KEYS, "synthetic-test-key")
+            .unwrap();
+
+        let hydrated = compose_settings_snapshot(&tg, &vault).unwrap();
+
+        assert!(hydrated.has_llm_api_keys);
+        assert_eq!(hydrated.llm_api_keys, "synthetic-test-key");
+        assert!(tg.settings.snapshot().llm_api_keys.is_empty());
+    }
+
+    #[test]
+    fn compose_request_uses_fresh_vault_hydrated_settings_and_rechecks_opt_in() {
+        let dir = test_dir("compose-request-vault");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        let vault = crate::vault::SecretVault::new(dir.join("config"));
+        vault
+            .set(crate::settings::VAULT_LLM_KEYS, "synthetic-test-key")
+            .unwrap();
+        tg.settings.set("aiComposeEnabled", true).unwrap();
+
+        let request_settings = compose_request_settings(&tg, &vault).unwrap();
+
+        assert!(request_settings.ai_compose_enabled);
+        assert_eq!(request_settings.llm_api_keys, "synthetic-test-key");
+        assert!(tg.settings.snapshot().llm_api_keys.is_empty());
+
+        tg.settings.set("aiComposeEnabled", false).unwrap();
+        assert_eq!(
+            compose_request_settings(&tg, &vault).unwrap_err().code,
+            "AI_DISABLED"
+        );
+    }
+
+    #[test]
+    fn compose_request_surfaces_a_corrupt_vault() {
+        let dir = test_dir("compose-corrupt-vault");
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("secrets.vault.json"), "not json").unwrap();
+        let tg = Telegram::new(config_dir.clone(), dir.join("data"), dir.join("cache"));
+        let vault = crate::vault::SecretVault::new(config_dir);
+        tg.settings.set("aiComposeEnabled", true).unwrap();
+
+        assert_eq!(
+            compose_request_settings(&tg, &vault).unwrap_err().code,
+            "VAULT_CORRUPT"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_request_checks_opt_in_before_reading_vault() {
+        let dir = test_dir("compose-disabled-corrupt-vault");
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("secrets.vault.json"), "not json").unwrap();
+        let tg = Telegram::new(config_dir.clone(), dir.join("data"), dir.join("cache"));
+        let vault = crate::vault::SecretVault::new(config_dir);
+
+        assert_eq!(
+            compose_request_settings(&tg, &vault).unwrap_err().code,
+            "AI_DISABLED"
+        );
+        tg.settings.set("aiComposeEnabled", true).unwrap();
+        assert_eq!(
+            compose_request_settings(&tg, &vault).unwrap_err().code,
+            "VAULT_CORRUPT"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_dir(name: &str) -> std::path::PathBuf {
@@ -490,10 +579,15 @@ mod tests {
     async fn summary_cache_cleanup_is_slot_scoped_and_rejects_late_inserts() {
         let dir = test_dir("slot-cleanup");
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let slot_a_name = format!("ai-cleanup-a-{}", std::process::id());
-        let slot_b_name = format!("ai-cleanup-b-{}", std::process::id());
-        let slot_a = tg.test_seed_connected_slot(&slot_a_name, 1).await;
-        let slot_b = tg.test_seed_connected_slot(&slot_b_name, 2).await;
+        // `handles_for` enforces that an authorized identity matches its slot.
+        // Use per-process numeric IDs to keep the global summary cache isolated
+        // while exercising that production invariant in this fixture.
+        let slot_a_id = i64::from(std::process::id()) * 1_000 + 101;
+        let slot_b_id = slot_a_id + 1;
+        let slot_a_name = slot_a_id.to_string();
+        let slot_b_name = slot_b_id.to_string();
+        let slot_a = tg.test_seed_connected_slot(&slot_a_name, slot_a_id).await;
+        let slot_b = tg.test_seed_connected_slot(&slot_b_name, slot_b_id).await;
         let insert = |slot: &str,
                       generation: u64,
                       db: &std::sync::Arc<crate::store::Database>,

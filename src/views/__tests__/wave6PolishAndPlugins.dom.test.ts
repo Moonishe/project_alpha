@@ -157,13 +157,14 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
     expect(confirmBox?.textContent).toContain("Раскрыть 26 стикеров?");
     expect(document.querySelectorAll(".row")).toHaveLength(1);
 
-    // Confirming expands all 26 rows.
+    // Confirming expands the run while the chat keeps only the virtual window mounted.
     const confirmBtn = document.querySelector<HTMLButtonElement>(".spam-confirm-pop .spam-pop-confirm");
     expect(confirmBtn).not.toBeNull();
     confirmBtn?.click();
     flushSync();
     await settle();
-    expect(document.querySelectorAll(".row")).toHaveLength(26);
+    expect(document.querySelectorAll(".spam-badge")).toHaveLength(0);
+    expect(document.querySelectorAll(".spam-collapse")).toHaveLength(1);
   });
 
   it("renders .read-sub timestamp beneath sent time from chat_receipts", async () => {
@@ -182,6 +183,26 @@ describe("Wave 6 Chat polish, virtualization, and plugin helpers", () => {
     expect(readSub).not.toBeNull();
     expect(readSub?.querySelector(".read-eye")).not.toBeNull();
     expect(readSub?.textContent?.trim()).toMatch(/\d{1,2}:\d{2}/);
+  });
+
+  it("puts a different-day read time below its muted date", async () => {
+    const sentAt = new Date(2024, 0, 2, 10, 0).getTime() / 1000;
+    const readAt = sentAt + 24 * 60 * 60 + 120;
+    const readDate = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit" }).format(readAt * 1000);
+    stubCommand("chat_receipts", () => [{ maxId: 50, at: readAt }]);
+
+    mountChat({
+      slot: "111",
+      dialog: { kind: "user", readOutbox: 50 },
+      cached: [makeMessage(50, { outgoing: true, date: sentAt, text: "Длинная доставка" })],
+    });
+    await settle();
+
+    const readSub = document.querySelector('.message[data-key="50"] .meta .read-sub');
+    expect(readSub?.classList.contains("dated")).toBe(true);
+    expect(readSub?.querySelector(".read-sub-date")?.textContent).toBe(readDate);
+    expect(readSub?.querySelector(".read-sub-time")?.textContent).toMatch(/^\d{1,2}:\d{2}/);
+    expect(readSub?.getAttribute("aria-label")).toContain("Прочитано");
   });
 
   it("scrolls virtualized list to real bottom when clicking .to-bottom orb", async () => {

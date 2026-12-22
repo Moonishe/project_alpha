@@ -129,6 +129,12 @@ tauri-plugin-single-instance = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux Secret Service stores the random vault master key; AES-GCM encrypts
+# each vault value locally so plaintext never reaches the JSON file.
+aes-gcm = "0.10.3"
+keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
 # WKWebView hands macOS voice recordings over as mp4/aac; features are
 # additive to the base diet above.
 [target.'cfg(target_os = "macos")'.dependencies]

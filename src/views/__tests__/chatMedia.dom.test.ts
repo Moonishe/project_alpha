@@ -387,11 +387,15 @@ it("keeps protected attachments readable while hiding export actions", async () 
   await settle();
   const menu = openContextMenu(query('.message[data-key="191"]')!);
   expect(menu.some((entry) => entry.label.startsWith("Сохранить"))).toBe(false);
+  expect(menu.some((entry) => entry.label.startsWith("Переслать"))).toBe(false);
   expect(menu.some((entry) => entry.label === "Ответить")).toBe(true);
   click('.message[data-key="191"] button.image');
   await settle();
   expect(query(".viewer")).not.toBeNull();
   expect(query(".viewer-save")).toBeNull();
+  const viewerMenu = openContextMenu(query(".viewer")!);
+  expect(viewerMenu.some((entry) => entry.label.startsWith("Переслать"))).toBe(false);
+  expect(viewerMenu.some((entry) => entry.label === "Копировать подпись")).toBe(false);
   expect(callsOf("save_file")).toHaveLength(0);
 });
 

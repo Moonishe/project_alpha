@@ -152,10 +152,10 @@ export function initPerfEco(): () => void {
         return { snapshotRevision, state };
       })
       .then(({ snapshotRevision, state }) => {
-        if (disposed || snapshotRevision !== motionRevision || !state || state.minimized || !state.visible) return;
-        rustMinimized = false;
+        if (disposed || snapshotRevision !== motionRevision || !state) return;
+        rustMinimized = Boolean(state.minimized);
         rustBgIdle = Boolean(state.bgIdle && !state.focused);
-        markPageVisible();
+        if (state.visible) markPageVisible();
         applyEcoState();
       })
       .catch(() => {

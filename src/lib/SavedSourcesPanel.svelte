@@ -54,6 +54,7 @@
   let requestSeq = 0;
   let lastSlot = "";
   let destroyed = false;
+  const loadedCursors = new Set<string>();
 
   function portalToBody(node: HTMLElement): { destroy: () => void } {
     if (typeof document === "undefined") return { destroy() {} };
@@ -145,6 +146,7 @@
     items = [];
     nextCursor = null;
     hasMore = false;
+    loadedCursors.clear();
 
     try {
       const page = await loadPage(null, tag);
@@ -153,6 +155,7 @@
       availableTags = page.availableTags;
       nextCursor = page.nextCursor;
       hasMore = page.hasMore && Boolean(page.nextCursor);
+      if (page.nextCursor) loadedCursors.add(page.nextCursor);
     } catch (err) {
       if (destroyed || reqId !== requestSeq || reqSlot !== slot) return;
       loadError = formatError(err);
@@ -178,8 +181,10 @@
       if (destroyed || reqId !== requestSeq || reqSlot !== slot) return;
       items = mergeItems(items, page.items);
       if (page.availableTags.length) availableTags = page.availableTags;
-      nextCursor = page.nextCursor;
-      hasMore = page.hasMore && Boolean(page.nextCursor);
+      const repeatedCursor = page.nextCursor !== null && loadedCursors.has(page.nextCursor);
+      if (page.nextCursor && !repeatedCursor) loadedCursors.add(page.nextCursor);
+      nextCursor = repeatedCursor ? null : page.nextCursor;
+      hasMore = !repeatedCursor && page.hasMore && Boolean(page.nextCursor);
     } catch (err) {
       if (destroyed || reqId !== requestSeq || reqSlot !== slot) return;
       loadMoreError = formatError(err);

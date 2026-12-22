@@ -240,7 +240,7 @@
         </select>
         <button
           type="button"
-          class="cl-icon-btn"
+          class="cl-icon-btn ui-hit-target"
           aria-label="Обновить курсы"
           title="Обновить курсы"
           disabled={refreshing}
@@ -251,7 +251,7 @@
         </button>
         <button
           type="button"
-          class="cl-icon-btn"
+          class="cl-icon-btn ui-hit-target"
           aria-label="Закрыть"
           title="Закрыть"
           use:squish={{ scale: 0.92 }}
@@ -302,7 +302,7 @@
       <span class="cl-source">{sourceLabel}</span>
       <button
         type="button"
-        class="cl-copy-btn"
+        class="cl-copy-btn ui-hit-target"
         disabled={summaryMode ? !summaryTotal && !summaryPartial : !convertedPrimary}
         onclick={() => void copyResult()}
         use:squish={{ scale: 0.95 }}

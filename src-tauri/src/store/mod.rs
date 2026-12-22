@@ -19,11 +19,16 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 pub type Db = Arc<Database>;
 
 const READER_COUNT: usize = 2;
+const DB_BLOCKING_SLOTS: usize = READER_COUNT + 1;
 const OPTIMIZE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 pub struct Database {
     writer: Mutex<Connection>,
     readers: Option<[Mutex<Connection>; READER_COUNT]>,
+    /// Bound blocking-pool work waiting for the account's writer/readers.
+    /// The permit is moved into the blocking closure so cancellation of its
+    /// async caller cannot release capacity while SQLite work still runs.
+    blocking_slots: Arc<tokio::sync::Semaphore>,
     next_reader: AtomicUsize,
     last_optimize: AtomicU64,
 }
@@ -155,6 +160,7 @@ fn wrap_db(writer: Connection, readers: Option<[Connection; READER_COUNT]>) -> D
     Arc::new(Database {
         writer: Mutex::new(writer),
         readers: readers.map(|[first, second]| [Mutex::new(first), Mutex::new(second)]),
+        blocking_slots: Arc::new(tokio::sync::Semaphore::new(DB_BLOCKING_SLOTS)),
         next_reader: AtomicUsize::new(0),
         last_optimize: AtomicU64::new(
             std::time::SystemTime::now()
@@ -173,9 +179,30 @@ where
     F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
 {
     let db = Arc::clone(db);
-    tokio::task::spawn_blocking(move || db.with_read(run))
+    let work_db = Arc::clone(&db);
+    run_db_blocking(db.as_ref(), move || work_db.with_read(run)).await
+}
+
+/// Run synchronous account-database work without letting lock waiters consume
+/// an unbounded number of Tokio blocking-pool threads.
+pub(crate) async fn run_db_blocking<T, F>(
+    db: &Database,
+    run: F,
+) -> Result<T, crate::error::UiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, crate::error::UiError> + Send + 'static,
+{
+    let permit = Arc::clone(&db.blocking_slots)
+        .acquire_owned()
         .await
-        .map_err(crate::error::UiError::internal)?
+        .map_err(crate::error::UiError::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run()
+    })
+    .await
+    .map_err(crate::error::UiError::internal)?
 }
 
 const SCHEMA_VERSION: i64 = 50;
@@ -1371,6 +1398,27 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_blocking_work_is_bounded_by_account_slots() {
+        let db = open(":memory:").unwrap();
+        let held = Arc::clone(&db.blocking_slots)
+            .acquire_many_owned(DB_BLOCKING_SLOTS as u32)
+            .await
+            .unwrap();
+        let queued = tokio::spawn({
+            let db = Arc::clone(&db);
+            async move { run_db_blocking(db.as_ref(), || Ok::<_, crate::error::UiError>(42)).await }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !queued.is_finished(),
+            "database work must wait for an available blocking slot"
+        );
+        drop(held);
+        assert_eq!(queued.await.unwrap().unwrap(), 42);
+    }
 
     #[test]
     fn read_pool_uses_read_only_wal_snapshots_without_blocking_writer() {

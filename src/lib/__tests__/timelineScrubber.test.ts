@@ -23,4 +23,33 @@ describe("timelineScrubber", () => {
     expect(markers.length).toBeLessThanOrEqual(16);
     expect(formatScrubberDate(1_700_000_000).length).toBeGreaterThan(0);
   });
+
+  it("marks edited and deleted messages inside grouped timeline items", () => {
+    const items = [
+      { first: { id: 1, date: 1_700_000_000 }, parts: [{ id: 1, date: 1_700_000_000 }, { id: 2, date: 1_700_000_000, edited: true }] },
+      { first: { id: 3, date: 1_700_000_100, deleted: true } },
+    ];
+    const markers = buildTimelineMarkers(items, null, new Set(), 10);
+    expect(markers.map(({ kind, messageId }) => [kind, messageId])).toEqual([
+      ["edited", 2],
+      ["deleted", 3],
+    ]);
+  });
+
+  it("retains delete and edit annotations alongside a pin in one album row", () => {
+    const items = [{
+      first: { id: 10, date: 1_700_000_000 },
+      parts: [
+        { id: 10, date: 1_700_000_000 },
+        { id: 11, date: 1_700_000_000, deleted: true },
+        { id: 12, date: 1_700_000_000, edited: true },
+      ],
+    }];
+    const markers = buildTimelineMarkers(items, 10, new Set(), 10);
+    expect(markers.map(({ kind, messageId }) => [kind, messageId])).toEqual([
+      ["edited", 12],
+      ["deleted", 11],
+      ["pin", 10],
+    ]);
+  });
 });

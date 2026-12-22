@@ -79,6 +79,59 @@ describe("EmojiPicker recent emoji validation", () => {
 });
 
 describe("EmojiPicker keyboard, search, and focus management", () => {
+  it("associates mode tabs with one panel and keeps keyboard focus roving", async () => {
+    const ipc = await import("./ipc");
+    const stickerSets = vi.spyOn(ipc.api, "stickerSetsList").mockResolvedValue([]);
+    const gifs = vi.spyOn(ipc.api, "savedGifsList").mockResolvedValue([]);
+    const target = document.createElement("div");
+    document.body.append(target);
+    const component = mount(EmojiPicker, {
+      target,
+      props: {
+        slot: "1",
+        onpick: vi.fn(),
+        onpicksticker: vi.fn(),
+        onpickgif: vi.fn(),
+        onclose: vi.fn(),
+      },
+    });
+    onTestCleanup(() => {
+      unmount(component);
+      target.remove();
+      stickerSets.mockRestore();
+      gifs.mockRestore();
+    });
+    flushSync();
+    await settle();
+
+    const tabs = [...target.querySelectorAll<HTMLButtonElement>('.picker-mode-bar button[role="tab"]')];
+    const panel = target.querySelector<HTMLElement>("#emoji-picker-mode-panel")!;
+    expect(tabs.map((tab) => tab.id)).toEqual([
+      "emoji-picker-tab-emoji",
+      "emoji-picker-tab-stickers",
+      "emoji-picker-tab-gifs",
+    ]);
+    expect(tabs.every((tab) => tab.getAttribute("aria-controls") === panel.id)).toBe(true);
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([0, -1, -1]);
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+
+    tabs[0].focus();
+    press(tabs[0], "ArrowRight");
+    await settle();
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([-1, 0, -1]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[1].id);
+
+    press(tabs[1], "End");
+    await settle();
+    expect(document.activeElement).toBe(tabs[2]);
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([-1, -1, 0]);
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[2].id);
+    expect(stickerSets).toHaveBeenCalledOnce();
+    expect(gifs).toHaveBeenCalledOnce();
+  });
+
   it("focuses search on open, filters emojis, and keeps category pills outside .grid", async () => {
     const view = mountPicker();
     await settle();

@@ -177,6 +177,70 @@ describe("createDownloadRegistry", () => {
     }
   });
 
+  it("bounds terminal history per slot while keeping active downloads", () => {
+    const registry = createDownloadRegistry();
+    const oldest = registry.startDownload({
+      slot: "42",
+      fileKey: "finished-0",
+      fileName: "finished-0.bin",
+      consumerId: "chat",
+    });
+    registry.markCompleted("42", oldest.id);
+    const active = registry.startDownload({
+      slot: "42",
+      fileKey: "active",
+      fileName: "active.bin",
+      consumerId: "chat",
+    });
+
+    for (let index = 1; index <= 205; index += 1) {
+      const item = registry.startDownload({
+        slot: "42",
+        fileKey: `finished-${index}`,
+        fileName: `finished-${index}.bin`,
+        consumerId: "chat",
+      });
+      registry.markCompleted("42", item.id);
+    }
+
+    expect(registry.completedItems("42")).toHaveLength(200);
+    expect(registry.activeItems("42").map((item) => item.id)).toEqual([active.id]);
+    expect(registry.itemsForSlot("42")).toHaveLength(201);
+    expect(registry.itemsForSlot("42").some((item) => item.id === oldest.id)).toBe(false);
+    expect(registry.removeRecord("42", oldest.id)).toBe(false);
+  });
+
+  it("caps concurrent transfers and sends backend cancellation when clearing a slot", () => {
+    const registry = createDownloadRegistry();
+    for (let index = 0; index < 64; index += 1) {
+      registry.startDownload({
+        slot: "42",
+        fileKey: `active-${index}`,
+        fileName: `active-${index}.bin`,
+        consumerId: "chat",
+      });
+    }
+    expect(() => registry.startDownload({
+      slot: "42",
+      fileKey: "over-capacity",
+      fileName: "too-many.bin",
+      consumerId: "chat",
+    })).toThrow(/Слишком много активных загрузок/);
+
+    const onCancel = vi.fn();
+    const cancelable = registry.startDownload({
+      slot: "777",
+      fileKey: "cancel-on-clear",
+      fileName: "cancel.bin",
+      consumerId: "chat",
+      onCancel,
+    });
+    registry.clearSlot("777");
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(registry.itemsForSlot("777")).toEqual([]);
+    expect(registry.cancelDownload("777", cancelable.id)).toBe(false);
+  });
+
   it("re-runs runner on explicit re-download of a completed file unless reuseCompleted is true", async () => {
     const registry = createDownloadRegistry();
     const runner = vi.fn(async () => "C:/downloads/doc.pdf");

@@ -908,7 +908,7 @@
             roundPlayback.clearSession("close");
             registeredInController = false;
           }
-          invalidateMessageMedia(message.peerId, message.id, slot);
+          invalidateMessageMedia(message.peerId, message.id, cacheSlot);
           wantPlay = false;
           error = "Не удалось воспроизвести";
           src = null;

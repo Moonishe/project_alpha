@@ -546,6 +546,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   let loading = $state(false);
   let error = $state("");
   let activeId = $state<number | null>(null);
+  type ParkedMainChat = { slot: string; dialog: Dialog; topic: ForumTopic | null };
+  // Keep only the most recently closed main pane alive so its timeline and
+  // media consumers can resume without rebuilding the view.
+  let parkedMainChat = $state<ParkedMainChat | null>(null);
   let splitPeerId = $state<number | null>(null);
   let splitWidth = $state(420);
   let splitDragging = $state(false);
@@ -1105,6 +1109,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   let cleanerOpen = $state(false);
   let cleanerPeerId = $state<number | null>(null);
+  let cleanerOnlyPeerId = $state<number | null>(null);
   let localChannelsOpen = $state(false);
   let localChannelRows = $state.raw<LocalChannelRow[]>([]);
   let localPreviews = $state.raw<Dialog[]>([]);
@@ -1762,9 +1767,15 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     jumpTo = null;
   }
 
-  function leavePrimaryChat() {
+  function leavePrimaryChat(preserveCurrent = false) {
     navGen++;
     cancelPrimaryJump();
+    if (preserveCurrent && active) {
+      chat?.flushDraft();
+      parkedMainChat = { slot: activeSlot, dialog: active, topic: forumTopic };
+    } else {
+      parkedMainChat = null;
+    }
     activeId = null;
   }
 
@@ -1940,7 +1951,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         },
         () => {},
       ).finally(() => {
-        if (live && !destroyed) autostartLoading = false;
+        if (live && !destroyed && accountJobIsCurrent(job)) autostartLoading = false;
       });
     }
     api.scamRegistryStatus().then(
@@ -2506,9 +2517,46 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   const forumRefreshIds = new Set<number>();
   const activeForum = $derived(forum?.peerId === possibleForum && forum.slot === activeSlot ? forum : null);
   const forumTopic = $derived(activeForum?.topics.find((topic) => topic.id === forumTopicId) ?? null);
-  const mainChatKey = $derived(
-    active ? `${activeSlot}:${active.id}:${forumTopic?.id ?? "all"}:${chatEpoch}` : null,
+  const mainChatVisible = $derived(
+    Boolean(active) &&
+      !(possibleForum !== null && (!activeForum || activeForum.mode === "loading" || activeForum.mode === "error")) &&
+      !(activeForum?.mode === "ready" && forumTopicId !== null && !forumTopic),
   );
+  const mainChatDialog = $derived(
+    mainChatVisible
+      ? active
+      : parkedMainChat?.slot === activeSlot && (!active || parkedMainChat.dialog.id === active.id)
+        ? parkedMainChat.dialog
+        : undefined,
+  );
+  const mainChatTopic = $derived.by(() => {
+    const parked = parkedMainChat;
+    if (!active) return parked?.slot === activeSlot ? parked.topic : null;
+    if (parked?.slot === activeSlot && parked.dialog.id === active.id && parked.topic) {
+      const pendingSameTopic = pendingTopicTarget?.slot === activeSlot &&
+        pendingTopicTarget.peerId === active.id && pendingTopicTarget.topicId === parked.topic.id;
+      const resolvingSameTopic = pendingForumJump !== null && forumTopicId === GENERAL_TOPIC_ID;
+      if (pendingSameTopic || resolvingSameTopic) return parked.topic;
+    }
+    return forumTopic;
+  });
+  const mainChatKey = $derived(
+    mainChatDialog ? `${activeSlot}:${mainChatDialog.id}:${mainChatTopic?.id ?? "all"}:${chatEpoch}` : null,
+  );
+
+  $effect(() => {
+    const parked = parkedMainChat;
+    if (!parked || !active || parked.slot !== activeSlot || parked.dialog.id !== active.id) return;
+    const waitingForParkedTopic = parked.topic && (
+      (pendingTopicTarget?.slot === parked.slot && pendingTopicTarget.peerId === parked.dialog.id &&
+        pendingTopicTarget.topicId === parked.topic.id) ||
+      (pendingForumJump !== null && forumTopicId === GENERAL_TOPIC_ID)
+    );
+    if (waitingForParkedTopic) return;
+    if (possibleForum === null || activeForum?.mode === "ready" || activeForum?.mode === "ordinary") {
+      parkedMainChat = null;
+    }
+  });
   const splitChatKey = $derived(
     splitDialog ? `split:${activeSlot}:${splitDialog.id}:${chatEpoch}` : null,
   );
@@ -4168,6 +4216,14 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         dialogs = insertUnpinnedByDate(dialogs, dialog);
       }
     }
+    if (parkedMainChat && (
+      parkedMainChat.slot !== activeSlot ||
+      parkedMainChat.dialog.id !== dialog.id ||
+      (parkedMainChat.topic !== null && topicId == null) ||
+      (topicId != null && parkedMainChat.topic?.id !== topicId)
+    )) {
+      parkedMainChat = null;
+    }
     navGen++;
     cancelPrimaryJump();
     if (topicId != null) {
@@ -4220,7 +4276,14 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
    * the currently mounted window.
    */
   let pendingDelete = $state<{ kind: "clear" | "delete"; dialog: Dialog } | null>(null);
-  let forwarding = $state<{ from: number; ids: number[]; dropAuthor?: boolean; requireConfirmation?: boolean } | null>(null);
+  let forwarding = $state<{
+    from: number;
+    ids: number[];
+    sourceChat?: ReturnType<typeof ChatComponent>;
+    dropAuthor?: boolean;
+    requireConfirmation?: boolean;
+  } | null>(null);
+  let forwardRequestInFlight = false;
 
   /** Bounded dedup set so replayed older incoming events never double-bump unread. */
   const recentDeliveries = new Map<string, "partial" | "complete">();
@@ -4798,9 +4861,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     dropCaption = false,
   ) {
     const pending = forwarding;
-    forwarding = null;
-    if (!pending) return;
-    chat?.clearChatSelection();
+    if (!pending || forwardRequestInFlight) return false;
+    forwardRequestInFlight = true;
     const isCross = Boolean(targetSlot && targetSlot !== activeSlot);
     const job = startAccountJob(activeSlot);
     try {
@@ -4817,10 +4879,16 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         : dropCaption
           ? await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot, topicId, true)
           : await api.forwardMessages(pending.from, pending.ids, target.id, dropAuthor, activeSlot, topicId);
-      if (destroyed || !accountJobIsCurrent(job)) return;
+      if (destroyed || !accountJobIsCurrent(job)) return false;
       const sent = result.rows;
       const last = sent[sent.length - 1];
       if (!isCross && last) showLatest(last);
+      const forwardedIds = new Set(result.forwardedSourceIds ?? []);
+      const remainingIds = pending.ids.filter((id) => !forwardedIds.has(id));
+      if (forwardedIds.size > 0) {
+        pending.sourceChat?.retainChatSelectionForIds(remainingIds);
+        if (remainingIds.length > 0) forwarding = { ...pending, ids: remainingIds };
+      }
       if (result.partialError) {
         showToast(
           `Переслано ${sent.length} из ${sent.length + result.skipped}: ${result.partialError}`,
@@ -4835,8 +4903,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       } else {
         showToast(isStreamerActive() ? "Сообщение переслано" : `Переслано в «${dialogTitle(target)}»`);
       }
+      return remainingIds.length === 0 && result.skipped === 0 && !result.partialError;
     } catch (err) {
       if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      return false;
+    } finally {
+      forwardRequestInFlight = false;
     }
   }
 
@@ -5525,6 +5597,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     groupMentionsOpen = false;
     cleanerOpen = false;
     cleanerPeerId = null;
+    cleanerOnlyPeerId = null;
     localChannelsOpen = false;
     mirrorOpen = false;
     pluginsOpen = false;
@@ -5852,7 +5925,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     }
     const hadActive = activeId !== null;
     splitPeerId = null;
-    leavePrimaryChat();
+    leavePrimaryChat(true);
     // Otherwise the chat's row keeps its keyboard-focus outline.
     if (hadActive && document.activeElement instanceof HTMLElement) document.activeElement.blur();
   }
@@ -6178,6 +6251,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       ondelete={(dialog) => (pendingDelete = { kind: "delete", dialog })}
       onclean={(dialog) => {
         cleanerPeerId = dialog.id;
+        cleanerOnlyPeerId = dialog.id;
         cleanerOpen = true;
       }}
       onmanagefolders={() => (folderManagerOpen = true)}
@@ -6244,8 +6318,78 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     {/if}
     <div class="stage-panes">
     <div class="primary-pane">
-    {#if active}
-      {#if possibleForum !== null && (!activeForum || activeForum.mode === "loading" || activeForum.mode === "error")}
+    {#if mainChatDialog}
+      <div class="primary-chat-host" class:hidden={!mainChatVisible} inert={!mainChatVisible} aria-hidden={!mainChatVisible ? "true" : undefined}>
+      {#key mainChatKey}
+        {@const mountedSlot = activeSlot}
+        {@const mountedPeer = mainChatDialog.id}
+        {@const mountedTopic = mainChatTopic?.id ?? null}
+        {@const renderedDialog = mainChatTopic ? { ...mainChatDialog, readOutbox: mainChatTopic.readOutboxMaxId } : mainChatDialog}
+        {#if ChatLazy.current}
+        {@const Chat = ChatLazy.current}
+        <Chat
+          bind:this={chat}
+          readBlocked={chatObscured || localChannelsOpen || channelFeedOpen || pendingForumJump !== null || !mainChatVisible}
+          suspended={!mainChatVisible}
+          localChannel={!findDialog(dialogs, mainChatDialog.id)}
+          savedLocalChannel={savedLocally(mainChatDialog)}
+          onlocalchannelchange={localChannelChanged}
+          paneKey={mainChatKey}
+          dialog={renderedDialog}
+          forumTopic={mainChatTopic}
+          onforum={mainChatVisible && activeForum?.mode === "ready" ? () => (forumSidebarOpen = !forumSidebarOpen) : undefined}
+          onforumresult={mainChatVisible && activeForum?.mode === "ready" ? openForumSearchHit : undefined}
+          onforumread={forumRead}
+          slot={mountedSlot}
+          appSettings={privacy}
+          commandOverrides={prefs.commandOverrides}
+          {chatPreferences}
+          selfName={me.name}
+          selfUsername={me.username}
+          {mentionLookup}
+          {now}
+          typing={mainChatTopic
+            ? topicTyping[`${mainChatDialog.id}:${mainChatTopic.id}`] ?? (mainChatTopic.id === GENERAL_TOPIC_ID ? typing[mainChatDialog.id] : null) ?? null
+            : typing[mainChatDialog.id] ?? null}
+          {otherUnreadCount}
+          onnextunread={openNextUnread}
+          {onread}
+          onlocalview={markLocallyViewed}
+          {onsent}
+          oninfo={toggleInfo}
+          onclean={() => {
+            cleanerPeerId = mainChatDialog.id;
+            cleanerOnlyPeerId = mainChatDialog.id;
+            cleanerOpen = true;
+          }}
+          onforward={(ids, dropAuthor, requireConfirmation) => {
+            if (accounts.length === 0) void loadAccounts();
+            forwarding = { from: mainChatDialog.id, ids, sourceChat: chat, dropAuthor, requireConfirmation };
+          }}
+          onopensettings={(tab) => {
+            closeOverlays();
+            settingsInitialTab = tab;
+            settings = true;
+          }}
+          onopenchat={openChat}
+          onopenprofile={openMessageProfile}
+          initialDraft={drafts[forumDraftKey(mountedSlot, mountedPeer, mountedTopic)] ?? ""}
+          jumpTo={jumpForPane(jumpTo, mountedSlot, mountedPeer, mountedTopic)}
+          onjumped={(finished) => { if (jumpTo === finished) jumpTo = null; }}
+          ondraft={(text, update) =>
+            // The immutable payload names the chat that produced the text.
+            // During unmount the selection may already point at another chat.
+            saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? mountedTopic, update)}
+          onacceptdraft={acceptClosedDraft}
+        />
+        {:else}
+        {@render chatLoading()}
+        {/if}
+      {/key}
+      </div>
+    {/if}
+    {#if !mainChatVisible}
+      {#if active && possibleForum !== null && (!activeForum || activeForum.mode === "loading" || activeForum.mode === "error")}
         <div class="forum-discovery">
           {#if activeForum?.mode === "error"}
             <p role="alert">{isStreamerActive() ? "Не удалось загрузить темы" : activeForum.error}</p>
@@ -6261,115 +6405,54 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           <button type="button" onclick={() => (forumSidebarOpen = true)}>Темы форума</button>
         </div>
       {:else}
-      {#key mainChatKey}
-        {@const mountedSlot = activeSlot}
-        {@const mountedPeer = active.id}
-        {@const mountedTopic = forumTopic?.id ?? null}
-        {#if ChatLazy.current}
-        {@const Chat = ChatLazy.current}
-        <Chat
-          bind:this={chat}
-          readBlocked={chatObscured || localChannelsOpen || channelFeedOpen || pendingForumJump !== null}
-          localChannel={!activeDialog}
-          savedLocalChannel={savedLocally(active)}
-          onlocalchannelchange={localChannelChanged}
-          paneKey={mainChatKey}
-          dialog={forumTopic ? { ...active, readOutbox: forumTopic.readOutboxMaxId } : active}
-          {forumTopic}
-          onforum={activeForum?.mode === "ready" ? () => (forumSidebarOpen = !forumSidebarOpen) : undefined}
-          onforumresult={activeForum?.mode === "ready" ? openForumSearchHit : undefined}
-          onforumread={forumRead}
-          slot={activeSlot}
-          appSettings={privacy}
-          {chatPreferences}
-          selfName={me.name}
-          selfUsername={me.username}
-          {mentionLookup}
-          {now}
-          typing={forumTopic
-            ? topicTyping[`${active.id}:${forumTopic.id}`] ?? (forumTopic.id === GENERAL_TOPIC_ID ? typing[active.id] : null) ?? null
-            : typing[active.id] ?? null}
-          {otherUnreadCount}
-          onnextunread={openNextUnread}
-          {onread}
-          onlocalview={markLocallyViewed}
-          {onsent}
-          oninfo={toggleInfo}
-          onclean={() => {
-            cleanerPeerId = active.id;
-            cleanerOpen = true;
-          }}
-          onforward={(ids, dropAuthor, requireConfirmation) => {
-            if (accounts.length === 0) void loadAccounts();
-            forwarding = { from: active.id, ids, dropAuthor, requireConfirmation };
-          }}
-          onopensettings={(tab) => {
-            closeOverlays();
-            settingsInitialTab = tab;
-            settings = true;
-          }}
-          onopenchat={openChat}
-          onopenprofile={openMessageProfile}
-          initialDraft={drafts[forumDraftKey(activeSlot, active.id, forumTopic?.id ?? null)] ?? ""}
-          jumpTo={jumpForPane(jumpTo, mountedSlot, mountedPeer, mountedTopic)}
-          onjumped={(finished) => { if (jumpTo === finished) jumpTo = null; }}
-          ondraft={(text, update) =>
-            // The immutable payload names the chat that produced the text.
-            // During unmount the selection may already point at another chat.
-            saveDraft(update?.slot ?? mountedSlot, update?.peerId ?? mountedPeer, update?.text ?? text, update?.topicId ?? mountedTopic, update)}
-          onacceptdraft={acceptClosedDraft}
-        />
-        {:else}
-        {@render chatLoading()}
-        {/if}
-      {/key}
-      {/if}
-    {:else}
-      {#if visualTransition.prevChatBg}
-        {#key visualTransition.seq}
-          <div class="atm-crossfade" style:background={visualTransition.prevChatBg} aria-hidden="true"></div>
-        {/key}
-      {/if}
-      <div class="empty-stage">
-        <div class="empty-card glass-panel-static">
-          <div class="empty-mark" aria-hidden="true"><Logo size={58} /></div>
-          <h2 class="empty-title">{startGreeting(me, isStreamerActive())}</h2>
-          <div class="empty-actions">
-            <button
-              type="button"
-              class="empty-action primary"
-              aria-keyshortcuts="Control+/ Control+Shift+K"
-              use:squish={{ dragPull: true, scale: 0.95 }}
-              onclick={openQuickSwitcher}
-            >
-              <Icon name="command" size={20} tone="solid" />
-              <span>Быстрый переход</span>
-              <kbd aria-hidden="true">Ctrl+/</kbd>
-            </button>
-            <button
-              type="button"
-              class="empty-action"
-              use:squish={{ dragPull: true, scale: 0.95 }}
-              onclick={openSaved}
-            >
-              <Icon name="bookmark" size={20} tone="solid" />
-              <span>Избранное</span>
-              <Icon name="chevron-right" size={15} tone="solid" animate={false} />
-            </button>
-            <button
-              type="button"
-              class="empty-action"
-              aria-label="Открыть настройки"
-              use:squish={{ dragPull: true, scale: 0.95 }}
-              onclick={() => openOverlay("settings")}
-            >
-              <Icon name="settings" size={20} tone="solid" />
-              <span>Настройки</span>
-              <Icon name="chevron-right" size={15} tone="solid" animate={false} />
-            </button>
+        {#if !active}
+          {#if visualTransition.prevChatBg}
+            {#key visualTransition.seq}
+              <div class="atm-crossfade" style:background={visualTransition.prevChatBg} aria-hidden="true"></div>
+            {/key}
+          {/if}
+          <div class="empty-stage">
+            <div class="empty-card glass-panel-static">
+              <div class="empty-mark" aria-hidden="true"><Logo size={58} /></div>
+              <h2 class="empty-title">{startGreeting(me, isStreamerActive())}</h2>
+              <div class="empty-actions">
+                <button
+                  type="button"
+                  class="empty-action primary"
+                  aria-keyshortcuts="Control+/ Control+Shift+K"
+                  use:squish={{ dragPull: true, scale: 0.95 }}
+                  onclick={openQuickSwitcher}
+                >
+                  <Icon name="command" size={20} tone="solid" />
+                  <span>Быстрый переход</span>
+                  <kbd aria-hidden="true">Ctrl+/</kbd>
+                </button>
+                <button
+                  type="button"
+                  class="empty-action"
+                  use:squish={{ dragPull: true, scale: 0.95 }}
+                  onclick={openSaved}
+                >
+                  <Icon name="bookmark" size={20} tone="solid" />
+                  <span>Избранное</span>
+                  <Icon name="chevron-right" size={15} tone="solid" animate={false} />
+                </button>
+                <button
+                  type="button"
+                  class="empty-action"
+                  aria-label="Открыть настройки"
+                  use:squish={{ dragPull: true, scale: 0.95 }}
+                  onclick={() => openOverlay("settings")}
+                >
+                  <Icon name="settings" size={20} tone="solid" />
+                  <span>Настройки</span>
+                  <Icon name="chevron-right" size={15} tone="solid" animate={false} />
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
+        {/if}
+      {/if}
     {/if}
     </div>
     {#if splitVisible && splitDialog}
@@ -6461,11 +6544,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
               oninfo={() => ((infoId = splitDialog.id), (infoProfile = false))}
               onclean={() => {
                 cleanerPeerId = splitDialog.id;
+                cleanerOnlyPeerId = splitDialog.id;
                 cleanerOpen = true;
               }}
               onforward={(ids, dropAuthor, requireConfirmation) => {
                 if (accounts.length === 0) void loadAccounts();
-                forwarding = { from: splitDialog.id, ids, dropAuthor, requireConfirmation };
+                forwarding = { from: splitDialog.id, ids, sourceChat: splitChat, dropAuthor, requireConfirmation };
               }}
               onopensettings={(tab) => {
                 closeOverlays();
@@ -7237,6 +7321,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     onopenCleaner={() => {
       closeOverlays();
       cleanerPeerId = null;
+      cleanerOnlyPeerId = null;
       cleanerOpen = true;
     }}
     onopenmirror={() => {
@@ -7285,10 +7370,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   <MessageCleanerModal
     {dialogs}
     initialPeerId={cleanerPeerId}
+    onlyPeerId={cleanerOnlyPeerId}
     slot={activeSlot}
     onclose={() => {
       cleanerOpen = false;
       cleanerPeerId = null;
+      cleanerOnlyPeerId = null;
     }}
     ondeleted={removeDeletedDialog}
   />
@@ -7390,6 +7477,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     onopencleaner={() => {
       quickSwitcherOpen = false;
       cleanerPeerId = null;
+      cleanerOnlyPeerId = null;
       cleanerOpen = true;
     }}
     ontoggletheme={() => {
@@ -7797,6 +7885,15 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     min-height: 0;
     position: relative;
     overflow: hidden;
+  }
+
+  .primary-chat-host {
+    position: absolute;
+    inset: 0;
+  }
+
+  .primary-chat-host.hidden {
+    display: none;
   }
 
   .split-grip {

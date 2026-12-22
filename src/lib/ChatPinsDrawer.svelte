@@ -37,6 +37,9 @@
 </script>
 
 <div class="pins-drawer glass-panel-static" role="region" aria-label="Закреплённые сообщения">
+  <span class="pins-loading-a11y-status" role="status" aria-live="polite" aria-atomic="true">
+    {loading && mergedPins.length === 0 ? "Загрузка…" : ""}
+  </span>
   <div class="pins-drawer-head">
     <span class="pins-drawer-title">Закреплённые сообщения ({mergedPins.length})</span>
     {#if localPinsCount > 0}
@@ -50,7 +53,7 @@
     {/if}
   </div>
   {#if loading && mergedPins.length === 0}
-    <p class="pins-drawer-empty">Загрузка…</p>
+    <p class="pins-drawer-empty" aria-hidden="true">Загрузка…</p>
   {:else if mergedPins.length === 0}
     <p class="pins-drawer-empty">Нет закреплённых сообщений</p>
   {:else}
@@ -114,6 +117,18 @@
 </div>
 
 <style>
+  .pins-loading-a11y-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .pins-drawer {
     position: relative;
     z-index: 1;

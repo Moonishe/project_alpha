@@ -204,7 +204,7 @@ describe("QR rendering, default dark theme, and cancel-add isolation", () => {
     firstCancel.reject({ code: "ERASE_FAILED", message: "файл занят" });
     await settle();
 
-    expect(screen.getByRole("alert").textContent).toContain("файл занят");
+    expect(screen.getByRole("alert").textContent).toContain("Не удалось завершить очистку аккаунта");
     const retryBtn = screen.getByRole("button", { name: "Отменить" });
     expect(retryBtn.hasAttribute("disabled")).toBe(false);
 

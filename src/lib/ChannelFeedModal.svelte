@@ -29,6 +29,10 @@
 
   const PAGE_SIZE = 40;
   const MAX_FILTER_SCAN_PAGES = 5;
+  // Keep the feed bounded even when a user repeatedly asks for older pages.
+  // The server cursor remains valid for a refresh, while this view avoids
+  // retaining an unbounded number of rich message objects in the WebView.
+  const MAX_RETAINED_POSTS = 800;
 
   const mask = screenMask();
   const masked = $derived(mask.enabled());
@@ -100,6 +104,7 @@
   let discovered = $state.raw<Source[]>([]);
   let localChannels = $state.raw<LocalChannelRow[]>([]);
   let hasMore = $state(false);
+  let historyLimitReached = $state(false);
   let generation = 0;
 
   let wrapEl = $state<HTMLDivElement | null>(null);
@@ -369,6 +374,7 @@
     loading = true;
     loadingMore = false;
     hasMore = false;
+    historyLimitReached = false;
     errorText = "";
     retry = null;
     // A different filter needs its own page and cursor, even if this request fails.
@@ -381,7 +387,8 @@
       if (!alive || reqGen !== generation || accountSlot !== slot) return;
       posts = uniquePosts(page ?? []);
       mergeKnownChannels(posts);
-      hasMore = page?.length === PAGE_SIZE;
+      hasMore = page?.length === PAGE_SIZE && posts.length < MAX_RETAINED_POSTS;
+      historyLimitReached = posts.length >= MAX_RETAINED_POSTS;
     } catch (err) {
       if (!alive || reqGen !== generation || accountSlot !== slot) return;
       errorText = describe(err);
@@ -411,9 +418,11 @@
       });
       if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
       const fresh = uniquePosts(page ?? [], posts);
-      posts = [...posts, ...fresh];
+      const retained = [...posts, ...fresh].slice(0, MAX_RETAINED_POSTS);
+      posts = retained;
       mergeKnownChannels(fresh);
-      hasMore = fresh.length > 0 && page.length === PAGE_SIZE;
+      historyLimitReached = posts.length >= MAX_RETAINED_POSTS;
+      hasMore = !historyLimitReached && fresh.length > 0 && page.length === PAGE_SIZE;
     } catch (err) {
       if (!alive || reqGen !== generation || accountSlot !== slotSnap) return;
       errorText = describe(err);
@@ -515,6 +524,7 @@
       loadingMore = false;
       posts = [];
       hasMore = false;
+    historyLimitReached = false;
       discovered = [];
       localChannels = [];
       selectedPeerId = null;
@@ -584,7 +594,7 @@
         {#if !masked && totalUnread > 0}
           <button
             type="button"
-            class="ghost small feed-action"
+            class="ghost small feed-action ui-hit-target"
             use:squish={{ dragPull: true, scale: 0.95 }}
             title="Прочитать все"
             aria-label={markingAllRead ? "Отметка…" : "Прочитать все"}
@@ -599,7 +609,7 @@
         {#if !masked}
           <button
             type="button"
-            class="ghost small feed-action"
+            class="ghost small feed-action ui-hit-target"
             title="Обновить локальные"
             aria-label={refreshing ? "Обновление…" : "Обновить локальные"}
             use:squish={{ dragPull: true, scale: 0.95 }}

@@ -26,6 +26,9 @@ export interface DownloadRunContext {
 
 export type DownloadRunner = (ctx: DownloadRunContext) => Promise<string | null | void>;
 
+const MAX_TERMINAL_HISTORY_PER_SLOT = 200;
+const MAX_ACTIVE_DOWNLOADS_PER_SLOT = 64;
+
 export interface StartDownloadInput {
   slot: string;
   fileKey: string;
@@ -85,6 +88,28 @@ export function createDownloadRegistry() {
 
   function writeSlot(slot: string, items: readonly DownloadItem[]): void {
     recordsBySlot = { ...recordsBySlot, [slot]: items };
+  }
+
+  function trimTerminalHistory(slot: string): void {
+    const items = list(slot);
+    const terminal = items.filter((item) => item.status !== "active");
+    if (terminal.length <= MAX_TERMINAL_HISTORY_PER_SLOT) return;
+
+    const retainedIds = new Set(
+      [...terminal]
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+        .slice(0, MAX_TERMINAL_HISTORY_PER_SLOT)
+        .map((item) => item.id),
+    );
+    const next = items.filter((item) => item.status === "active" || retainedIds.has(item.id));
+    for (const item of terminal) {
+      if (!retainedIds.has(item.id)) controls.delete(entryKey(slot, item.id));
+    }
+    writeSlot(slot, next);
+  }
+
+  function hasActiveCapacity(slot: string): boolean {
+    return list(slot).filter((item) => item.status === "active").length < MAX_ACTIVE_DOWNLOADS_PER_SLOT;
   }
 
   function replaceItem(slot: string, id: string, update: (current: DownloadItem) => DownloadItem): DownloadItem | null {
@@ -181,6 +206,9 @@ export function createDownloadRegistry() {
           })) ?? existing
         );
       }
+      if (!hasActiveCapacity(slot)) {
+        throw new Error("Слишком много активных загрузок. Дождитесь завершения или отмените часть из них.");
+      }
       // Failed, cancelled, or explicitly re-downloaded completed entry: restart cleanly under the same record id.
       const key = entryKey(slot, existing.id);
       const prevControl = controls.get(key);
@@ -206,6 +234,10 @@ export function createDownloadRegistry() {
         })) ?? existing;
       launchRunner(slot, existing.id, control);
       return restarted;
+    }
+
+    if (!hasActiveCapacity(slot)) {
+      throw new Error("Слишком много активных загрузок. Дождитесь завершения или отмените часть из них.");
     }
 
     const id = `dl-${++nextId}`;
@@ -245,6 +277,9 @@ export function createDownloadRegistry() {
       control.generation += 1;
       try {
         control.onCancel?.();
+      } catch {
+        // The local AbortSignal must still transition even if a best-effort
+        // backend cancellation request cannot be queued.
       } finally {
         control.controller.abort();
       }
@@ -263,6 +298,7 @@ export function createDownloadRegistry() {
       updatedAt: Date.now(),
       consumers: new Set(),
     }));
+    trimTerminalHistory(slot);
   }
 
   function cancelConsumer(slot: string, fileKey: string, consumerId: string): boolean {
@@ -309,7 +345,7 @@ export function createDownloadRegistry() {
 
   function markCompleted(slot: string, id: string, localPath?: string | null): DownloadItem | null {
     if (!isValidPrivacySlot(slot)) return null;
-    return replaceItem(slot, id, (item) => {
+    const updated = replaceItem(slot, id, (item) => {
       if (item.status !== "active") return item;
       const finalLoaded = item.totalBytes ?? item.loadedBytes;
       return {
@@ -322,11 +358,13 @@ export function createDownloadRegistry() {
         updatedAt: Date.now(),
       };
     });
+    if (updated?.status === "completed") trimTerminalHistory(slot);
+    return updated;
   }
 
   function markFailed(slot: string, id: string, error: string): DownloadItem | null {
     if (!isValidPrivacySlot(slot)) return null;
-    return replaceItem(slot, id, (item) => {
+    const updated = replaceItem(slot, id, (item) => {
       if (item.status !== "active") return item;
       return {
         ...item,
@@ -335,12 +373,15 @@ export function createDownloadRegistry() {
         updatedAt: Date.now(),
       };
     });
+    if (updated?.status === "failed") trimTerminalHistory(slot);
+    return updated;
   }
 
   function retryDownload(slot: string, id: string, consumerId = "download-center"): DownloadItem | null {
     const validSlot = assertValidSlot(slot);
     const existing = list(validSlot).find((item) => item.id === id);
     if (!existing || (existing.status !== "failed" && existing.status !== "cancelled")) return null;
+    if (!hasActiveCapacity(validSlot)) return null;
     const key = entryKey(validSlot, id);
     const prev = controls.get(key);
     const control: ActiveControl = {
@@ -384,6 +425,11 @@ export function createDownloadRegistry() {
       const control = controls.get(key);
       if (item.status === "active" && control) {
         control.generation += 1;
+        try {
+          control.onCancel?.();
+        } catch {
+          // Clearing local history must not be blocked by a best-effort IPC.
+        }
         control.controller.abort();
       }
       controls.delete(key);
@@ -394,6 +440,17 @@ export function createDownloadRegistry() {
   }
 
   function clearAll(): void {
+    for (const [slot, items] of Object.entries(recordsBySlot)) {
+      for (const item of items) {
+        if (item.status === "active") {
+          try {
+            controls.get(entryKey(slot, item.id))?.onCancel?.();
+          } catch {
+            // Clearing local history must not be blocked by a best-effort IPC.
+          }
+        }
+      }
+    }
     for (const control of controls.values()) {
       control.generation += 1;
       control.controller.abort();

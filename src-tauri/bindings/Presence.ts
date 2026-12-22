@@ -3,11 +3,11 @@
 /**
  * What Telegram reveals about when a user was last online.
  */
-export type Presence = {
+export type Presence = { 
 /**
  * "online", "offline", "recently", "week", "month" or "hidden".
  */
-kind: "online" | "offline" | "recently" | "week" | "month" | "hidden",
+kind: "online" | "offline" | "recently" | "week" | "month" | "hidden", 
 /**
  * Unix time: until when "online" holds, or when "offline" began.
  */

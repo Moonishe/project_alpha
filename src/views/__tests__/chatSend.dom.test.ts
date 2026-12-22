@@ -55,7 +55,7 @@ describe("Chat outgoing payload preservation", () => {
       else retry.resolve({ queued: false, messages: [makeMessage(101, { outgoing: true, text: "one receipt only", peerId: 7 })] });
       await settle();
       if (mode === "rejected") {
-        expect(failedJob().textContent).toContain("still busy");
+        expect(failedJob().textContent).toContain("STORAGE_BUSY");
         expect((query(".failed-job button.ghost") as HTMLButtonElement).disabled).toBe(false);
       } else {
         expect(failedJobs()).toHaveLength(0);
@@ -83,12 +83,12 @@ describe("Chat outgoing payload preservation", () => {
     retry.reject({ code: "STORAGE_BUSY", message: "second error" });
     await settle();
     expect(failedJobs()).toHaveLength(0);
-    expect(other.target.textContent).not.toContain("second error");
+    expect(other.target.textContent).not.toContain("STORAGE_BUSY");
     other.unmount();
     mountChat({ slot: "111" });
     await settle();
     if (wipe) expect(failedJobs()).toHaveLength(0);
-    else expect(failedJob().textContent).toContain("second error");
+    else expect(failedJob().textContent).toContain("STORAGE_BUSY");
   });
 
   it("keeps a failed text payload and retries it unchanged", async () => {
@@ -114,7 +114,8 @@ describe("Chat outgoing payload preservation", () => {
     await settle();
 
     expect(failedJob().textContent).toContain("Не отправлено: hello retry");
-    expect(failedJob().textContent).toContain("boom");
+    expect(failedJob().textContent).toContain("TEST_FAIL");
+    expect(failedJob().textContent).not.toContain("boom");
 
     click(".failed-job button.ghost");
     await settle();
@@ -250,7 +251,8 @@ describe("Chat outgoing payload preservation", () => {
     await settle();
 
     expect(failedJob().textContent).toContain("note.txt");
-    expect(failedJob().textContent).toContain("upload failed");
+    expect(failedJob().textContent).toContain("TEST_FAIL");
+    expect(failedJob().textContent).not.toContain("upload failed");
 
     click(".failed-job button.ghost");
     await settle();
@@ -332,7 +334,7 @@ describe("Chat outgoing payload preservation", () => {
     await settle();
     expect(failedJobs()).toHaveLength(1);
     expect(failedJob().textContent).toContain("brief.pdf");
-    expect(failedJob().textContent).toContain("disk busy");
+    expect(failedJob().textContent).toContain("STORAGE_BUSY");
 
     click(".failed-job button.ghost");
     await settle();

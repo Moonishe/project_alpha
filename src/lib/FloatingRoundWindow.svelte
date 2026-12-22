@@ -396,7 +396,7 @@
         data-generation={mediaGeneration}
         src={safeSrc}
         playsinline
-        preload="auto"
+        preload="metadata"
         data-tauri-drag-region
         onloadedmetadata={(e) => {
           if (!isCurrentVideo(e.currentTarget)) return;
@@ -495,7 +495,7 @@
       <div class="controls-row">
         <button
           type="button"
-          class="ctrl-btn"
+          class="ctrl-btn ui-hit-target"
           aria-label="Вернуться в чат"
           title="Вернуться в чат"
           onclick={returnToChat}
@@ -506,7 +506,7 @@
         {#if error}
           <button
             type="button"
-            class="ctrl-btn primary"
+            class="ctrl-btn primary ui-hit-target"
             aria-label="Повторить воспроизведение"
             title="Повторить"
             disabled={!session}
@@ -517,7 +517,7 @@
         {:else}
           <button
             type="button"
-            class="ctrl-btn primary"
+            class="ctrl-btn primary ui-hit-target"
             aria-label={needsUnmute ? "Включить звук" : playing ? "Пауза" : "Воспроизвести"}
             title={needsUnmute ? "Включить звук" : playing ? "Пауза" : "Воспроизвести"}
             disabled={!safeSrc}
@@ -535,7 +535,7 @@
 
         <button
           type="button"
-          class="ctrl-btn"
+          class="ctrl-btn ui-hit-target"
           aria-label="Закрыть"
           title="Закрыть"
           onclick={closeFloating}
@@ -548,7 +548,7 @@
         <div class="volume-bar">
           <button
             type="button"
-            class="ctrl-btn vol-btn"
+            class="ctrl-btn vol-btn ui-hit-target"
             aria-label={isMuted ? "Включить звук" : "Выключить звук"}
             aria-pressed={isMuted}
             title={isMuted ? "Включить звук (M)" : `Выключить звук (${Math.round(effectiveVolume * 100)}%, M)`}

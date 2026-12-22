@@ -81,6 +81,50 @@ afterEach(() => {
 });
 
 describe("FolderManagerModal", () => {
+  it("searches cached chats with the main chat search result limit", async () => {
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+
+    await fireEvent.input(view.getByRole("searchbox"), { target: { value: "незагруженный чат" } });
+    await settle();
+
+    expect(lastCallOf("search_cached_dialogs")?.args[0]).toMatchObject({
+      query: "незагруженный чат",
+      slot: "acc1",
+      limit: 150,
+    });
+  });
+
+  it("offers matching Telegram chats that are absent from the local dialog cache", async () => {
+    stubCommand("search_people", [{ id: 104, kind: "channel", title: "Редкий канал", photoId: null }]);
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    await fireEvent.input(view.getByRole("searchbox"), { target: { value: "Редкий канал" } });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await settle();
+
+    const include = view.getByRole("button", { name: "Включить чат «Редкий канал»" });
+    expect(lastCallOf("search_people")?.args[0]).toMatchObject({ query: "Редкий канал", slot: "acc1" });
+    expect(include.getAttribute("aria-pressed")).toBe("false");
+    await fireEvent.click(include);
+    expect(include.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("keeps Telegram username matches visible when the display title differs", async () => {
+    stubCommand("search_people", [{ id: 105, kind: "channel", title: "Rare Channel", photoId: null }]);
+    const view = mountModal();
+    await fireEvent.click(view.getByRole("button", { name: "Изменить папку «Работа»" }));
+    await fireEvent.input(view.getByRole("searchbox"), { target: { value: "@rarehandle" } });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await settle();
+
+    const include = view.getByRole("button", { name: "Включить чат «Rare Channel»" });
+    expect(lastCallOf("search_people")?.args[0]).toMatchObject({ query: "@rarehandle", slot: "acc1" });
+    expect(include.getAttribute("aria-pressed")).toBe("false");
+    await fireEvent.click(include);
+    expect(include.getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("opens the folder from its row, shows permanent drag handles, and keeps deletion inside the editor", async () => {
     const view = mountModal();
     expect(view.queryByRole("button", { name: "Удалить папку «Работа»" })).toBeNull();

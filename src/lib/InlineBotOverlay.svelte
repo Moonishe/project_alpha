@@ -13,6 +13,8 @@
     onopenchat: (id: number) => void; onopenwebview: (url: string) => void;
   } = $props();
   type Entry = { queryId: string; result: InlineBotResult };
+  // Bounds empty-page cursor chains from inline bots even when every offset is unique.
+  const MAX_RESULT_PAGES = 32;
   const requestKey = `inline-${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`;
   let sequence = 0, live = true, requested = false;
   let root = $state<HTMLElement>(), scroller = $state<HTMLDivElement>();
@@ -41,7 +43,11 @@
       const existing = offset ? entries : [];
       const seen = new Set(existing.map(e => e.result.id));
       entries = [...existing, ...next.results.filter(result => !seen.has(result.id)).map(result => ({ queryId: next.queryId, result }))].slice(0, 300);
-      page = next; rememberInlineBot(account, parsedNow.username);
+      const nextOffset = next.nextOffset;
+      const cursorLoop = nextOffset !== null && loadedOffsets.has(nextOffset);
+      const pageLimitReached = loadedOffsets.size >= MAX_RESULT_PAGES;
+      page = cursorLoop || pageLimitReached ? { ...next, nextOffset: null } : next;
+      rememberInlineBot(account, parsedNow.username);
     } catch (cause) {
       if (live && serial === sequence && expected === text) error = describeError(cause);
     } finally { if (live && serial === sequence) { loading = false; requested = false; } }
@@ -101,9 +107,9 @@
 
 {#if open}
   <div bind:this={root} role="dialog" aria-modal="false" tabindex="-1" class="inline-bot-overlay" aria-label="Результаты inline-бота" onkeydown={handleKey}>
-    <header><strong>{parsed?.username ? `@${parsed.username}` : "Inline-боты"}</strong><span>{parsed?.query === null ? "Выберите бота" : "↑ ↓ — выбрать · Enter — отправить"}</span><button type="button" class="inline-close" aria-label="Закрыть inline-поиск" onclick={dismiss}>×</button></header>
-    {#if page?.switchPm}<button class="inline-switch" type="button" disabled={choosing} onclick={() => void switchPm()}>{page.switchPm.text}</button>{/if}
-    {#if page?.switchWebview}<button class="inline-switch" type="button" onclick={() => { const url = page?.switchWebview?.value; if (url && /^https:\/\//i.test(url)) { dismiss(); onopenwebview(url); } }}>{page.switchWebview.text}</button>{/if}
+    <header><strong>{parsed?.username ? `@${parsed.username}` : "Inline-боты"}</strong><span>{parsed?.query === null ? "Выберите бота" : "↑ ↓ — выбрать · Enter — отправить"}</span><button type="button" class="inline-close ui-hit-target" aria-label="Закрыть inline-поиск" onclick={dismiss}>×</button></header>
+    {#if page?.switchPm}<button class="inline-switch ui-hit-target" type="button" disabled={choosing} onclick={() => void switchPm()}>{page.switchPm.text}</button>{/if}
+    {#if page?.switchWebview}<button class="inline-switch ui-hit-target" type="button" onclick={() => { const url = page?.switchWebview?.value; if (url && /^https:\/\//i.test(url)) { dismiss(); onopenwebview(url); } }}>{page.switchWebview.text}</button>{/if}
     <div bind:this={scroller} class="inline-results" class:gallery={page?.gallery} onscroll={scroll} aria-busy={busy}>
       {#if parsed?.query === null}
         {#each suggestions as name, index (name)}<button data-inline-item type="button" class:selected={selected === index} onfocus={() => selected = index} onclick={() => void choose(index)}>@{name}<span>Поиск и отправка в этом чате</span></button>{/each}
@@ -112,10 +118,10 @@
         {#each entries as entry, index (`${entry.queryId}:${entry.result.id}`)}<div data-inline-item><InlineBotTile {slot} {peerId} queryId={entry.queryId} result={entry.result} {pool} selected={selected === index} gallery={page?.gallery} disabled={choosing} onfocus={() => selected = index} onclick={() => void choose(index)} /></div>{/each}
       {/if}
     </div>
-    {#if error}<p class="inline-status" role="alert">{error}</p><button type="button" class="inline-switch" onclick={() => void load(page?.nextOffset ?? "")}>Повторить</button>
+    {#if error}<p class="inline-status" role="alert">{error}</p><button type="button" class="inline-switch ui-hit-target" onclick={() => void load(page?.nextOffset ?? "")}>Повторить</button>
     {:else if loading}<p class="inline-status" role="status">Поиск…</p>
     {:else if parsed?.query !== null && page && !entries.length}<p class="inline-status" role="status">Ничего не найдено</p>{/if}
-    {#if page?.nextOffset && entries.length < 300}<button class="inline-switch" type="button" disabled={busy} onclick={() => void load(page!.nextOffset!)}>Показать ещё</button>{/if}
+    {#if page?.nextOffset && entries.length < 300}<button class="inline-switch ui-hit-target" type="button" disabled={busy} onclick={() => void load(page!.nextOffset!)}>Показать ещё</button>{/if}
   </div>
 {/if}
 

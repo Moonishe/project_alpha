@@ -31,10 +31,41 @@ describe("Telegram error catalog", () => {
     expect(formatUiError({ ...error, code: "SLOWMODE_WAIT" })).not.toContain("{duration}");
   });
 
-  it("uses the selected translation and preserves an informative unknown-code fallback", () => {
+  it("uses the selected translation and hides raw messages for unknown codes", () => {
     const error = { code: "PHONE_NUMBER_INVALID", message: "invalid phone", waitSeconds: null };
     expect(formatUiError(error)).toBe(TELEGRAM_ERRORS.PHONE_NUMBER_INVALID.ru);
     expect(formatUiError(error, "en")).toBe(TELEGRAM_ERRORS.PHONE_NUMBER_INVALID.en);
-    expect(formatUiError({ ...error, code: "NEW_RPC_ERROR" })).toBe("invalid phone (NEW_RPC_ERROR)");
+    expect(formatUiError({ ...error, code: "NEW_RPC_ERROR" })).toBe(
+      "Не удалось выполнить действие. Повторите. Код ошибки: NEW_RPC_ERROR",
+    );
+    expect(formatUiError({ ...error, code: "NEW_RPC_ERROR" })).not.toContain("invalid phone");
+    expect(formatUiError({ ...error, code: "NEW_RPC_ERROR" }, "en")).toBe(
+      "The action failed. Try again. Error code: NEW_RPC_ERROR",
+    );
+    expect(formatUiError({ ...error, code: "bad code" })).toContain("UNKNOWN_ERROR");
+  });
+
+  it("preserves the confirmed count when only part of a delete request succeeds", () => {
+    const error = {
+      code: "PARTIAL_DELETE",
+      message: "Удалено 100 из 101 сообщений: server failure",
+      waitSeconds: null,
+    };
+    expect(formatUiError(error)).toBe(
+      "Удалено 100 из 101 сообщений. Некоторые сообщения не удалось удалить.",
+    );
+    expect(formatUiError(error, "en")).toBe(
+      "Deleted 100 of 101 messages. Some messages could not be deleted.",
+    );
+    expect(formatUiError(error)).not.toContain("server failure");
+    const cacheError = {
+      code: "PARTIAL_DELETE_CACHE_FAILED",
+      message: "Удалено 100 из 101 сообщений, но не удалось обновить локальный кэш: db failure",
+      waitSeconds: null,
+    };
+    expect(formatUiError(cacheError)).toBe(
+      "Удалено 100 из 101 сообщений, но локальный список не обновился. Обновите его.",
+    );
+    expect(formatUiError(cacheError)).not.toContain("db failure");
   });
 });

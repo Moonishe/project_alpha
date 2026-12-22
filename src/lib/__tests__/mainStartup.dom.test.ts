@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-describe("main.ts startup parallelization and performance marks", () => {
+describe("main.ts startup theme and performance marks", () => {
   beforeEach(() => {
     vi.resetModules();
     document.body.innerHTML = '<div id="app"></div>';
@@ -20,7 +20,7 @@ describe("main.ts startup parallelization and performance marks", () => {
     vi.doUnmock("../../app.css");
   });
 
-  it("preloads Main.svelte in parallel with system icon theme and records startup marks/measures", async () => {
+  it("mounts after system icon theme without eagerly loading the chat shell", async () => {
     let resolveTheme!: () => void;
     const themePromise = new Promise<void>((resolve) => {
       resolveTheme = resolve;
@@ -59,14 +59,13 @@ describe("main.ts startup parallelization and performance marks", () => {
     (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
 
     await import("../../main");
-    // Flush microtasks so the dynamic Main import starts and resolves BEFORE theme finishes.
+    // Flush startup microtasks while the theme promise remains pending.
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
     expect(events).toContain("initSystemIconTheme-start");
-    expect(events).toContain("main-import-resolved");
-    // Mount has not waited on Main, and is still waiting on theme (or 80ms race).
+    expect(events).not.toContain("main-import-resolved");
     expect(events).not.toContain("mount");
 
     resolveTheme();
@@ -77,15 +76,15 @@ describe("main.ts startup parallelization and performance marks", () => {
     const markNames = markSpy.mock.calls.map((c) => c[0]);
     expect(markNames).toContain("app:theme:start");
     expect(markNames).toContain("app:theme:end");
-    expect(markNames).toContain("app:main-import:start");
-    expect(markNames).toContain("app:main-import:end");
+    expect(markNames).not.toContain("app:main-import:start");
+    expect(markNames).not.toContain("app:main-import:end");
     expect(markNames).toContain("app:mount:start");
     expect(markNames).toContain("app:mount:end");
     expect(markNames).toContain("app:state");
 
     const measureNames = measureSpy.mock.calls.map((c) => c[0]);
     expect(measureNames).toContain("app:theme");
-    expect(measureNames).toContain("app:main-import");
+    expect(measureNames).not.toContain("app:main-import");
     expect(measureNames).toContain("app:mount");
   });
 });

@@ -1,6 +1,120 @@
 //! Account-local journal. A cache miss is not proof that a chat is new:
 //! initialize from a complete server generation before scheduling any mute.
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PeerPolicySnapshot {
+    peer_id: i64,
+    pending: bool,
+    attempts: i32,
+    retry_at: i64,
+}
+
+/// Exact account-local state needed to undo a policy sync if the global
+/// setting cannot be persisted. `sync_policy` also resets peer retries and
+/// the baseline marker, so applying the old boolean alone is not a rollback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PolicySnapshot {
+    ready: bool,
+    enabled: bool,
+    retry_at: i64,
+    peers: Vec<PeerPolicySnapshot>,
+    known_peers: std::collections::HashSet<i64>,
+}
+
+/// Applies a policy and returns the prior state only when the database changed.
+pub(crate) fn sync_policy_with_snapshot(
+    conn: &Connection,
+    enabled: bool,
+) -> rusqlite::Result<Option<PolicySnapshot>> {
+    let current_enabled: bool = conn.query_row(
+        "SELECT enabled FROM auto_mute_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    if current_enabled == enabled {
+        return Ok(None);
+    }
+    let snapshot = policy_snapshot(conn)?;
+    sync_policy(conn, enabled)?;
+    Ok(Some(snapshot))
+}
+
+fn policy_snapshot(conn: &Connection) -> rusqlite::Result<PolicySnapshot> {
+    let (ready, enabled, retry_at) = conn.query_row(
+        "SELECT ready, enabled, retry_at FROM auto_mute_state WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let peers = conn
+        .prepare(
+            "SELECT peer_id, pending, attempts, retry_at FROM auto_mute_peers ORDER BY peer_id",
+        )?
+        .query_map([], |row| {
+            Ok(PeerPolicySnapshot {
+                peer_id: row.get(0)?,
+                pending: row.get(1)?,
+                attempts: row.get(2)?,
+                retry_at: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let known_peers = conn
+        .prepare("SELECT peer_id FROM dialogs UNION SELECT peer_id FROM auto_mute_peers")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    Ok(PolicySnapshot {
+        ready,
+        enabled,
+        retry_at,
+        peers,
+        known_peers,
+    })
+}
+
+/// Restores a policy snapshot in one SQLite transaction.
+pub(crate) fn restore_policy(conn: &Connection, snapshot: PolicySnapshot) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO auto_mute_peers(peer_id, pending, attempts, retry_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                 pending = excluded.pending,
+                 attempts = excluded.attempts,
+                 retry_at = excluded.retry_at",
+        )?;
+        for peer in &snapshot.peers {
+            insert.execute(params![
+                peer.peer_id,
+                peer.pending,
+                peer.attempts,
+                peer.retry_at
+            ])?;
+        }
+    }
+    let current_peers = {
+        let mut statement = tx.prepare("SELECT peer_id FROM auto_mute_peers")?;
+        statement
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let new_peers = current_peers
+        .into_iter()
+        .filter(|peer_id| !snapshot.known_peers.contains(peer_id));
+    let newly_pending = snapshot.enabled && snapshot.ready;
+    for peer_id in new_peers {
+        tx.execute(
+            "UPDATE auto_mute_peers SET pending = ?2, attempts = 0, retry_at = 0 WHERE peer_id = ?1",
+            params![peer_id, newly_pending],
+        )?;
+    }
+    tx.execute(
+        "UPDATE auto_mute_state SET ready = ?1, enabled = ?2, retry_at = ?3 WHERE id = 1",
+        params![snapshot.ready, snapshot.enabled, snapshot.retry_at],
+    )?;
+    tx.commit()
+}
 
 pub fn sync_policy(conn: &Connection, enabled: bool) -> rusqlite::Result<()> {
     let previous: bool = conn.query_row(
@@ -134,6 +248,46 @@ pub fn failed(
 mod tests {
     use super::*;
     use crate::store;
+
+    #[test]
+    fn failed_policy_change_restores_ready_and_peer_retry_state() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        sync_policy(&conn, true).unwrap();
+        finish_baseline(&conn).unwrap();
+        observe(&conn, 7, "channel").unwrap();
+        failed(&conn, 7, 100, 30).unwrap();
+        let before = policy_snapshot(&conn).unwrap();
+
+        let snapshot = sync_policy_with_snapshot(&conn, false)
+            .unwrap()
+            .expect("disabling must capture the previous account state");
+        assert!(baseline_ready(&conn).unwrap());
+        assert!(!pending(&conn, 7).unwrap());
+
+        // This is the command's rollback path after the settings-file save
+        // fails. Restoring only the old enabled boolean would lose these fields.
+        observe(&conn, 8, "user").unwrap();
+        sync_policy(&conn, true).unwrap();
+        assert!(
+            !baseline_ready(&conn).unwrap(),
+            "reapplying only the old boolean resets the completed baseline"
+        );
+        restore_policy(&conn, snapshot).unwrap();
+        let restored = policy_snapshot(&conn).unwrap();
+        assert_eq!(restored.ready, before.ready);
+        assert_eq!(restored.enabled, before.enabled);
+        assert_eq!(restored.retry_at, before.retry_at);
+        assert_eq!(
+            restored.peers.iter().find(|peer| peer.peer_id == 7),
+            before.peers.iter().find(|peer| peer.peer_id == 7)
+        );
+        assert!(
+            pending(&conn, 8).unwrap(),
+            "newly observed peers follow the restored enabled policy"
+        );
+        assert_eq!(due(&conn, 135).unwrap(), [8, 7]);
+    }
 
     #[test]
     fn first_sync_and_chats_seen_while_off_are_never_muted() {

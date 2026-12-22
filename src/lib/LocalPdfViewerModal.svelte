@@ -76,6 +76,7 @@
   });
 
   const titleId = "local-pdf-viewer-title";
+  const modePanelId = "local-pdf-viewer-mode-panel";
   const safeTitle = $derived(sanitizeDisplayLabel(fileName || "document.pdf") || "document.pdf");
   const pageCount = $derived(inspection?.pageCount ?? 1);
   // Validate caller-provided blobUrl synchronously so an external URL can never
@@ -155,6 +156,24 @@
     zoom = clampPdfZoom(next);
   }
 
+  function handleModeTabKeydown(event: KeyboardEvent) {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const tablist = event.currentTarget as HTMLElement;
+    const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)')];
+    const index = tabs.indexOf(event.target as HTMLButtonElement);
+    if (index < 0 || tabs.length === 0) return;
+
+    let next = index;
+    if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else next = tabs.length - 1;
+
+    event.preventDefault();
+    tabs[next].focus();
+    tabs[next].click();
+  }
+
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (overlayAboveDrawerOpen(box)) return;
@@ -212,26 +231,36 @@
       </div>
 
       <div class="pdf-header-actions">
-        <div class="pdf-mode-group" role="tablist" aria-label="Режим просмотра PDF">
-          <button
-            type="button"
-            role="tab"
-            class="pdf-btn"
-            class:active={viewMode === "preview"}
-            aria-selected={viewMode === "preview"}
-            disabled={Boolean(effectiveError)}
-            onclick={() => (viewMode = "preview")}
-          >Предпросмотр</button>
-          <button
-            type="button"
-            role="tab"
-            class="pdf-btn"
-            class:active={viewMode === "text"}
-            aria-selected={viewMode === "text"}
-            disabled={!inspection}
-            onclick={() => (viewMode = "text")}
-          >Текст</button>
-        </div>
+        {#if !effectiveError && (canEmbedPdf || inspection)}
+          <div class="pdf-mode-group" role="tablist" aria-label="Режим просмотра PDF" tabindex="-1" onkeydown={handleModeTabKeydown}>
+            {#if canEmbedPdf}
+              <button
+                type="button"
+                role="tab"
+                id="local-pdf-preview-tab"
+                aria-controls={modePanelId}
+                class="pdf-btn"
+                class:active={viewMode === "preview"}
+                aria-selected={viewMode === "preview"}
+                tabindex={viewMode === "preview" ? 0 : -1}
+                onclick={() => (viewMode = "preview")}
+              >Предпросмотр</button>
+            {/if}
+            {#if inspection}
+              <button
+                type="button"
+                role="tab"
+                id="local-pdf-text-tab"
+                aria-controls={modePanelId}
+                class="pdf-btn"
+                class:active={viewMode === "text"}
+                aria-selected={viewMode === "text"}
+                tabindex={viewMode === "text" ? 0 : -1}
+                onclick={() => (viewMode = "text")}
+              >Текст</button>
+            {/if}
+          </div>
+        {/if}
 
         {#if onsavecopy}
           <button
@@ -316,7 +345,16 @@
       <div class="pdf-error-inline" role="alert">{saveError}</div>
     {/if}
 
-    <div class="pdf-body">
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div
+      id={modePanelId}
+      class="pdf-body"
+      role={!effectiveError && (canEmbedPdf || inspection) ? "tabpanel" : undefined}
+      aria-labelledby={!effectiveError && (viewMode === "text" ? inspection : canEmbedPdf)
+        ? viewMode === "text" ? "local-pdf-text-tab" : "local-pdf-preview-tab"
+        : undefined}
+      tabindex={!effectiveError && (canEmbedPdf || inspection) ? 0 : undefined}
+    >
       {#if effectiveError}
         <div class="pdf-error" role="alert">
           <p class="pdf-error-title">Не удалось открыть PDF</p>
@@ -338,7 +376,7 @@
           class="pdf-frame"
           title={`Локальный PDF: ${safeTitle}`}
           src={iframeSrc}
-          onerror={() => { iframeFailed = true; viewMode = "text"; }}
+          onerror={() => { iframeFailed = true; viewMode = inspection ? "text" : "preview"; }}
         ></iframe>
       {:else}
         <div class="pdf-text-pane">

@@ -143,6 +143,32 @@ describe("Main draft identity on a fast chat switch", () => {
     expect(storedDrafts()["42:9"]).toBe("other conversation");
   });
 
+  it("reuses the parked primary chat after Escape without reloading its history", async () => {
+    mountMain();
+    await settle();
+    await openChat("Alice");
+
+    const original = document.querySelector<HTMLElement>(".primary-pane .chat");
+    expect(original).not.toBeNull();
+    const historyCalls = callsOf("history").length;
+    expect(historyCalls).toBeGreaterThan(0);
+
+    await fireEvent.keyDown(window, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(original?.isConnected).toBe(true);
+    expect(original?.closest(".primary-chat-host")?.classList.contains("hidden")).toBe(true);
+
+    await openChat("Alice");
+    expect(document.querySelector(".primary-pane .chat")).toBe(original);
+    expect(callsOf("history")).toHaveLength(historyCalls);
+
+    await fireEvent.keyDown(window, { key: "Escape", code: "Escape" });
+    await settle();
+    await openChat("Bob");
+    expect(document.querySelector(".primary-pane .chat")).not.toBe(original);
+    expect(callsOf("history").length).toBeGreaterThan(historyCalls);
+  });
+
   it.each(["stored", "revisited", "closed twice", "failed"])("handles a late reply for a %s restored draft", async (mode) => {
     if (mode === "stored") localStorage.setItem(DRAFTS_KEY, JSON.stringify({ "42:7": "pending" }));
     const outgoing = deferredInvoke("submit_outgoing");

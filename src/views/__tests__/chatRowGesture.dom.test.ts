@@ -114,6 +114,35 @@ describe("Chat row double-click", () => {
     });
   });
 
+  it("does not use the save shortcut to forward protected content", async () => {
+    settings.doubleTapIncoming = "save";
+    stubCommand("forward_messages", () => ({}));
+    mountChat({ slot: "111", cached: [makeMessage(1, { outgoing: false, exportProtected: true })] });
+    await settle();
+    await doubleClick(1);
+    expect(callsOf("forward_messages")).toHaveLength(0);
+  });
+
+  it("does not forward protected content through configured double-right-click", async () => {
+    const { handlers } = mountChat({
+      cached: [makeMessage(1, { outgoing: false, exportProtected: true })],
+      commandOverrides: {
+        "message.reply": null,
+        "message.copy": null,
+        "message.forward": [{ kind: "mouse", button: 2, clicks: 2 }],
+      },
+    });
+    await settle();
+    // The owning callback is available through the shared test helper mount.
+    // Exercise the gesture with two native contextmenu events on one row.
+    const target = document.querySelector<HTMLElement>('.row[data-row-key="1"]')!;
+    target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+    target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
+    await settle();
+    expect(callsOf("forward_messages")).toHaveLength(0);
+    expect(handlers.onforward).not.toHaveBeenCalled();
+  });
+
   it("respects a selected range and lets the user double-click a row after collapsing it", async () => {
     settings.doubleTapIncoming = "reply";
     mountChat({ cached: [

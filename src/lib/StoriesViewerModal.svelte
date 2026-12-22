@@ -9,6 +9,7 @@
   import { squish } from "./liquidGlass/spring";
   import Icon from "./Icon.svelte";
   import Avatar from "./Avatar.svelte";
+  import { sanitizeDisplayLabel, stripZalgo } from "./textSanitize";
 
   let {
     groups,
@@ -167,6 +168,8 @@
 
   const currentGroup = $derived<PeerStoryGroup | null>(groups[groupIndex] ?? null);
   const currentStory = $derived<StoryRow | null>(currentGroup?.items[storyIndex] ?? null);
+  const safeGroupTitle = $derived(currentGroup ? sanitizeDisplayLabel(currentGroup.title) || "История" : "Истории");
+  const safeCaption = $derived(currentStory?.caption ? stripZalgo(currentStory.caption).trim() : "");
   const needsConfirm = $derived(
     Boolean(
       currentGroup &&
@@ -180,9 +183,9 @@
     if (masked || needsConfirm || !currentGroup || !currentStory) return "";
     const total = currentGroup.items.length;
     const pos = storyIndex + 1;
-    const caption = currentStory.caption?.trim();
+    const caption = safeCaption;
     const kindLabel = currentStory.kind === "video" ? "Видео" : "Фото";
-    const base = `${currentGroup.title}: Story ${pos} из ${total}`;
+    const base = `${safeGroupTitle}: Story ${pos} из ${total}`;
     return caption ? `${base}. ${caption}` : `${base}, ${kindLabel}`;
   });
 
@@ -437,7 +440,7 @@
     bind:this={box}
     role="dialog"
     aria-modal="true"
-    aria-label={currentGroup ? `Stories: ${currentGroup.title}` : "Stories"}
+    aria-label={currentGroup ? `Stories: ${safeGroupTitle}` : "Stories"}
     tabindex="-1"
   >
     <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{storyAnnouncement}</div>
@@ -446,7 +449,7 @@
         <div class="stories-confirm-icon"><Icon name="eye" size={26} /></div>
         <h2>Открыть Story публично?</h2>
         <p>
-          Режим скрытого просмотра Stories выключен. Автор «{currentGroup.title}» сможет увидеть,
+          Режим скрытого просмотра Stories выключен. Автор «{safeGroupTitle}» сможет увидеть,
           что вы посмотрели публикацию.
         </p>
         <div class="stories-confirm-actions">
@@ -471,12 +474,12 @@
           <Avatar
             peerId={currentGroup.peerId}
             photoId={currentGroup.photoId ?? null}
-            title={currentGroup.title}
+            title={safeGroupTitle}
             size={28}
             {slot}
           />
           <div class="stories-details">
-            <span class="stories-title" title={currentGroup.title}>{currentGroup.title}</span>
+            <span class="stories-title" title={safeGroupTitle}>{safeGroupTitle}</span>
             <div class="stories-meta">
               <span class="stories-time">{formatTime(currentStory.date)}</span>
               {#if ghostStories}
@@ -558,7 +561,7 @@
           <img
             class="stories-media"
             src={mediaSrc}
-            alt={currentStory.caption || currentGroup.title}
+            alt={safeCaption || safeGroupTitle}
             draggable="false"
             onload={(event) => {
               // A detached image can finish after navigation or after the viewer closes.
@@ -585,10 +588,10 @@
         </button>
       </div>
 
-      {#if currentStory.caption || currentStory.viewsCount !== null}
+      {#if safeCaption || currentStory.viewsCount !== null}
         <footer class="stories-foot">
-          {#if currentStory.caption}
-            <p class="stories-caption">{currentStory.caption}</p>
+          {#if safeCaption}
+            <p class="stories-caption">{safeCaption}</p>
           {/if}
           {#if currentStory.viewsCount !== null}
             <span class="stories-views">

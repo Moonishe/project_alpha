@@ -24,6 +24,7 @@
     type Dialog,
     type Folder,
     type FolderEditInput,
+    type FoundChat,
   } from "./ipc";
   import { overscroll, squish } from "./liquidGlass";
   import { subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
@@ -142,10 +143,21 @@
   let pickerList = $state<HTMLDivElement>();
   let extraDialogs = $state<Dialog[]>([]);
   let cachedSearchActive = $state(false);
+  let remoteSearchState = $state<"idle" | "loading" | "ready" | "error">("idle");
   let searchGen = 0;
   let resolveGen = 0;
+  let currentSearch = $state<{ query: string; slot: string; generation: number } | null>(null);
+  let remoteSearchMatches = $state<{ query: string; slot: string; generation: number; ids: number[] } | null>(null);
   const pickerRowHeight = $derived(Math.max(48, Math.ceil(24 * settings.textScalePct / 100) + 20));
   const normalizedDialogQuery = $derived(normalizeListQuery(dialogQuery));
+  const remoteSearchMatchedIds = $derived.by(() => {
+    const current = currentSearch;
+    const result = remoteSearchMatches;
+    if (!current || !result || current.query !== result.query || current.slot !== result.slot || current.generation !== result.generation) {
+      return new Set<number>();
+    }
+    return new Set(result.ids);
+  });
   const allKnownDialogs = $derived.by(() => {
     if (extraDialogs.length === 0) return dialogs;
     const seen = new Set(dialogs.map((d) => d.id));
@@ -155,7 +167,9 @@
   const knownDialogIds = $derived(new Set(allKnownDialogs.map((d) => d.id)));
   const filteredDialogs = $derived(
     normalizedDialogQuery
-      ? allKnownDialogs.filter((d) => normalizedDialogTitle(d).includes(normalizedDialogQuery))
+      ? allKnownDialogs.filter((d) =>
+          normalizedDialogTitle(d).includes(normalizedDialogQuery) || remoteSearchMatchedIds.has(d.id),
+        )
       : allKnownDialogs,
   );
   const includedSet = $derived(new Set([...draftInclude, ...draftPinnedPeers]));
@@ -196,16 +210,42 @@
     if (changed) extraDialogs = [...map.values()];
   }
 
+  function foundChatDialog(chat: FoundChat): Dialog {
+    return {
+      id: chat.id,
+      kind: chat.kind,
+      title: chat.title,
+      lastText: "",
+      lastDate: 0,
+      lastOutgoing: false,
+      lastId: 0,
+      unread: 0,
+      pinned: false,
+      localPinOrder: 0,
+      archived: false,
+      photoId: chat.photoId,
+      readOutbox: 0,
+      unreadReactions: 0,
+      muted: false,
+      contact: false,
+      bot: false,
+      presence: null,
+    };
+  }
+
   $effect(() => {
     const q = dialogQuery.trim();
     const curSlot = slot;
     const curSlotGen = slotGen;
+    const gen = ++searchGen;
+    currentSearch = q ? { query: q, slot: curSlot, generation: gen } : null;
+    remoteSearchMatches = null;
     if (view !== "edit" || !q) {
       cachedSearchActive = false;
+      remoteSearchState = "idle";
       return;
     }
-    const gen = ++searchGen;
-    void api.searchCachedDialogs(q, curSlot, 100)
+    void api.searchCachedDialogs(q, curSlot, 150)
       .then((found) => {
         if (modalDestroyed || gen !== searchGen || curSlot !== slot || curSlotGen !== slotGen) return;
         if (!Array.isArray(found)) return;
@@ -215,6 +255,27 @@
       .catch(() => {
         if (!modalDestroyed && gen === searchGen) cachedSearchActive = false;
       });
+
+    const timer = setTimeout(() => {
+      if (modalDestroyed || gen !== searchGen || curSlot !== slot || curSlotGen !== slotGen) return;
+      remoteSearchState = "loading";
+      void api.searchPeople(q, curSlot).then(
+        (found) => {
+          if (modalDestroyed || gen !== searchGen || curSlot !== slot || curSlotGen !== slotGen) return;
+          if (Array.isArray(found)) {
+            remoteSearchMatches = { query: q, slot: curSlot, generation: gen, ids: found.map((chat) => chat.id) };
+            mergeExtraDialogs(found.map(foundChatDialog));
+          }
+          remoteSearchState = "ready";
+        },
+        () => {
+          if (!modalDestroyed && gen === searchGen && curSlot === slot && curSlotGen === slotGen) {
+            remoteSearchState = "error";
+          }
+        },
+      );
+    }, 350);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -1361,7 +1422,13 @@
             </div>
 
             <p class="dim picker-scope">
-              {#if cachedSearchActive}
+              {#if remoteSearchState === "loading"}
+                Ищем также в Telegram…
+              {:else if remoteSearchState === "error"}
+                Telegram сейчас недоступен; доступны загруженные чаты и локальный кэш
+              {:else if remoteSearchState === "ready"}
+                Поиск среди загруженных чатов, локального кэша и Telegram
+              {:else if cachedSearchActive}
                 Поиск среди загруженных чатов ({dialogs.length}) и локального кэша
               {:else}
                 Поиск по загруженным чатам ({dialogs.length})

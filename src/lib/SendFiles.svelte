@@ -714,8 +714,9 @@
           try {
             bitmap = await createImageBitmap(file, { resizeWidth: 128 });
           } catch {
-            if (isStale()) return;
-            bitmap = await createImageBitmap(file);
+            // Browsers that reject resizeWidth must not decode the original
+            // image as a fallback: a single large photo can consume tens of MB.
+            return;
           }
           if (isStale()) return;
           const scale = Math.min(1, 128 / Math.max(1, bitmap.width));

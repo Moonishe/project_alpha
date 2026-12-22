@@ -12,7 +12,7 @@ vi.mock("../ayuFilterBrowser", async () => {
 import { pluginEngine } from "../engine.svelte";
 import { registerPluginDlpHandler } from "../dlp";
 import { makeMessage } from "../../test-setup/fixtures";
-import { deferredInvoke, resetTauriMock } from "../../test-setup/tauri";
+import { deferredInvoke, resetTauriMock, stubCommand, tauriCalls } from "../../test-setup/tauri";
 import { settings } from "../../settings.svelte";
 
 describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
@@ -43,6 +43,55 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
       slot: "1",
     });
     expect(res.action).toBe("default");
+  });
+
+  it("defaults new plugin installs without an explicit grant list to ui only", async () => {
+    await pluginEngine.init();
+    const installed = await pluginEngine.installFromSource(
+      `// @id least-privilege\n// @name Least Privilege\n// @permissions ui, messages.read, messages.send\nreturn {};`,
+      undefined,
+      false,
+    );
+    expect(installed.grantedPermissions).toEqual(["ui"]);
+  });
+
+  it("persists explicit install consent through the backend grant command", async () => {
+    await pluginEngine.init();
+    const installed = await pluginEngine.installFromSource(
+      `// @id explicit-consent\n// @permissions ui, messages.send\nreturn { onSendMessage() { return { action: "default" }; } };`,
+      ["ui", "messages.send"],
+      false,
+    );
+    expect(installed.grantedPermissions).toEqual(["ui", "messages.send"]);
+    const commands = tauriCalls().filter((call) => ["plugins_install", "plugins_set_grants"].includes(call.command));
+    expect(commands.map((call) => call.command)).toEqual(["plugins_install", "plugins_set_grants"]);
+    expect((commands[0]?.args[0] as { input: { grantedPermissions: string[] } }).input.grantedPermissions).toEqual([]);
+    expect((commands[1]?.args[0] as { grantedPermissions: string[] }).grantedPermissions).toEqual(["ui", "messages.send"]);
+  });
+
+  it("fails closed in the live sandbox when updated plugin grants cannot be saved", async () => {
+    await pluginEngine.init();
+    const originalSource =
+      `// @id grant-failure-update\n// @permissions ui, messages.send\nreturn { onSendMessage() { return { action: "modify", text: "old" }; } };`;
+    const updatedSource =
+      `// @id grant-failure-update\n// @permissions ui, messages.send\nreturn { onSendMessage() { return { action: "modify", text: "new" }; } };`;
+    await pluginEngine.installFromSource(originalSource, ["ui", "messages.send"], true);
+    expect(pluginEngine.hasSendHooks).toBe(true);
+
+    stubCommand("plugins_set_grants", () => {
+      throw new Error("grant persistence failed");
+    });
+    stubCommand("plugins_toggle", () => {
+      throw new Error("backend disable failed");
+    });
+
+    await expect(pluginEngine.installFromSource(updatedSource, ["ui", "messages.send"], true)).rejects.toThrow(
+      "grant persistence failed",
+    );
+    expect(pluginEngine.plugins.find((plugin) => plugin.id === "grant-failure-update")?.enabled).toBe(false);
+    expect(pluginEngine.hasSendHooks).toBe(false);
+    const result = await pluginEngine.runSendMessage({ peerId: 1, chatKind: "user", text: "hello", slot: "1" });
+    expect(result.action).toBe("default");
   });
 
   it("runs built-in inline-calc and text-tools send hooks", async () => {
@@ -424,7 +473,7 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     );
   });
 
-  it("clamps imported backup grantedPermissions to manifest-declared permissions + ui", async () => {
+  it("restores untrusted backup plugins disabled and without permissions", async () => {
     await pluginEngine.init();
     const backup = JSON.stringify({
       safeMode: false,
@@ -433,7 +482,7 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
           id: "clamped-plugin",
           name: "Clamped",
           source: `// @id clamped-plugin\n// @permissions messages.read\nreturn {};`,
-          enabled: false,
+          enabled: true,
           grantedPermissions: ["ui", "messages.read", "messages.send", "contacts.write"],
         },
       ],
@@ -441,10 +490,8 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     await pluginEngine.importBackup(backup);
     const rec = pluginEngine.plugins.find((p) => p.id === "clamped-plugin");
     expect(rec).toBeTruthy();
-    expect(rec?.grantedPermissions).toContain("ui");
-    expect(rec?.grantedPermissions).toContain("messages.read");
-    expect(rec?.grantedPermissions).not.toContain("messages.send");
-    expect(rec?.grantedPermissions).not.toContain("contacts.write");
+    expect(rec?.enabled).toBe(false);
+    expect(rec?.grantedPermissions).toEqual([]);
   });
 
   it("ignores stale init() completion after reset() so old snapshot never clobbers fresh state", async () => {

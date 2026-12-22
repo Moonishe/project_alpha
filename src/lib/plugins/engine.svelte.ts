@@ -432,6 +432,7 @@ function createPluginEngine() {
 
   function upsertRecord(record: PluginRecord) {
     mutationRev += 1;
+    pluginMutationGenerations.set(record.id, (pluginMutationGenerations.get(record.id) ?? 0) + 1);
     const others = plugins.filter((p) => p.id !== record.id);
     plugins = mergeWithBuiltins([...others, record]);
   }
@@ -492,11 +493,12 @@ function createPluginEngine() {
       enabled: existing.enabled,
       builtin: existing.builtin,
     });
+    const persisted = await api.pluginsSetGrants(installed.id, existing.grantedPermissions);
     if (myResetGen !== resetGen) {
       throw new Error("Состояние плагинов было сброшено");
     }
-    upsertRecord(installed);
-    return installed;
+    upsertRecord(persisted);
+    return persisted;
   }
 
   // Keep the registry's execution order. A source or grant edit rebuilds the
@@ -549,6 +551,7 @@ function createPluginEngine() {
   let resetGen = 0;
   let mutationRev = 0;
   const pluginMutationQueues = new Map<string, Promise<void>>();
+  const pluginMutationGenerations = new Map<string, number>();
   let snapshotQueue: Promise<void> = Promise.resolve();
 
   /** Serializes snapshot-producing operations (`init`, `setSafeMode`, `importBackup`) in FIFO order
@@ -653,6 +656,7 @@ function createPluginEngine() {
     registeredMenus = [];
     strikingPlugins.clear();
     pluginMutationQueues.clear();
+    pluginMutationGenerations.clear();
     invalidateRenderCache();
   }
 
@@ -737,27 +741,87 @@ function createPluginEngine() {
       );
       if (myResetGen !== resetGen) throw new Error("Состояние плагинов было сброшено");
     }
-    const grants = (grantedPermissions ?? scan.manifest.permissions).filter((g) =>
+    // New installs start with the least-privilege baseline. Callers that need
+    // additional capabilities must pass an explicit grant list.
+    const grants = (grantedPermissions ?? ["ui"]).filter((g) =>
       g === "ui" || scan.manifest.permissions.includes(g),
     );
-    const saved = await runSerializedPluginMutation(scan.manifest.id, myResetGen, async () => {
-      const rec = await api.pluginsInstall({
-        id: scan.manifest.id,
-        name: scan.manifest.name,
-        version: scan.manifest.version,
-        author: scan.manifest.author,
-        description: scan.manifest.description,
-        permissions: scan.manifest.permissions,
-        grantedPermissions: grants,
-        source,
-        enabled: enable,
-        builtin: false,
+    let saved: PluginRecord | undefined;
+    let installedMutationGen = 0;
+    let installCommitted = false;
+    try {
+      saved = await runSerializedPluginMutation(scan.manifest.id, myResetGen, async () => {
+        let rec = await api.pluginsInstall({
+          id: scan.manifest.id,
+          name: scan.manifest.name,
+          version: scan.manifest.version,
+          author: scan.manifest.author,
+          description: scan.manifest.description,
+          permissions: scan.manifest.permissions,
+          // The Rust backend deliberately creates new records without grants.
+          // Persist explicit user consent in a separate validated command.
+          grantedPermissions: [],
+          source,
+          enabled: enable,
+          builtin: false,
+        });
+        installCommitted = true;
+        // This is the backend mutation's linearization point. A later attempt
+        // that fails before plugins_install commits must not cancel our cleanup.
+        pluginMutationGenerations.set(rec.id, (pluginMutationGenerations.get(rec.id) ?? 0) + 1);
+        installedMutationGen = pluginMutationGenerations.get(rec.id) ?? 0;
+        try {
+          rec = await api.pluginsSetGrants(rec.id, grants);
+        } catch (err) {
+          // A rejected grant must never leave a newly installed plugin running
+          // with a broader state than the user could review.
+          if (enable) {
+            try {
+              await api.pluginsToggle(rec.id, false);
+            } catch {
+              // The frontend below also fails closed if persistence is unavailable.
+            }
+          }
+          throw err;
+        }
+        if (myResetGen !== resetGen) return undefined;
+        upsertRecord(rec);
+        pushLog("info", rec.id, `Установлен плагин ${rec.name} v${rec.version}`);
+        return rec;
       });
-      if (myResetGen !== resetGen) return undefined;
-      upsertRecord(rec);
-      pushLog("info", rec.id, `Установлен плагин ${rec.name} v${rec.version}`);
-      return rec;
-    });
+    } catch (err) {
+      const isCurrentFailedInstall = () =>
+        installCommitted &&
+        installedMutationGen > 0 &&
+        pluginMutationGenerations.get(scan.manifest.id) === installedMutationGen;
+      if (myResetGen === resetGen && isCurrentFailedInstall()) {
+        // The install may have committed before grant persistence failed. Reconcile
+        // that record and unload the prior worker, even if the backend disable also
+        // failed, so an update error cannot leave an old or new plugin running.
+        let failedRecord: PluginRecord | undefined;
+        try {
+          const snapshot = await api.pluginsList();
+          if (myResetGen === resetGen) {
+            failedRecord = snapshot.plugins.find((plugin) => plugin.id === scan.manifest.id);
+          }
+        } catch {
+          // Retire the currently loaded record below when the registry is unavailable.
+        }
+        // A newer same-ID mutation may have completed while the registry read was
+        // pending. Never let this failed install retire that newer record.
+        if (myResetGen === resetGen && isCurrentFailedInstall()) {
+          const current = plugins.find((plugin) => plugin.id === scan.manifest.id);
+          const record = failedRecord ?? current;
+          if (record) upsertRecord({ ...record, enabled: false });
+          try {
+            await syncSandbox(myResetGen);
+          } catch {
+            // Preserve the original grant error; the next sync will retry worker cleanup.
+          }
+        }
+      }
+      throw err;
+    }
     return syncRecord(saved, myResetGen);
   }
 
@@ -894,6 +958,7 @@ function createPluginEngine() {
       if (myResetGen !== resetGen) return false;
       if (ok) {
         mutationRev += 1;
+        pluginMutationGenerations.set(id, (pluginMutationGenerations.get(id) ?? 0) + 1);
         plugins = mergeWithBuiltins(plugins.filter((p) => p.id !== id));
         if (activityByPlugin[id]) {
           const next = { ...activityByPlugin };
@@ -973,25 +1038,15 @@ function createPluginEngine() {
         const id = typeof raw.id === "string" ? raw.id : "";
         const source = typeof raw.source === "string" ? raw.source : "";
         const canonical = isCanonicalBuiltin({ id, source });
-        let enabled = raw.enabled === true;
-        if (!canonical && enabled) {
-          const violation = await checkPluginPolicy({ id, source, builtin: false });
-          if (myResetGen !== resetGen) return;
-          if (violation) {
-            enabled = false;
-            pushLog("warn", id || "backup", `Импортирован отключённым: ${violation}`);
-          }
-        }
-        const manifest = parsePluginManifest(source);
-        const allowedPerms = new Set<string>([...manifest.permissions, "ui"]);
-        const grantedPermissions = Array.isArray(raw.grantedPermissions)
-          ? [...new Set(raw.grantedPermissions.filter((p): p is string => typeof p === "string" && allowedPerms.has(p)))]
-          : undefined;
+        // Backups are untrusted import material. The backend restores scripts
+        // disabled and with no grants; mirror that contract before sending the
+        // payload so the local mock and production IPC cannot diverge.
+        const grantedPermissions: string[] = [];
         sanitized.push({
           ...raw,
-          ...(grantedPermissions ? { grantedPermissions } : {}),
+          grantedPermissions,
           builtin: canonical,
-          enabled,
+          enabled: false,
         });
       }
       payload = JSON.stringify({ ...parsed, plugins: sanitized });

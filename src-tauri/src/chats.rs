@@ -2469,6 +2469,30 @@ pub(crate) fn check_pdf_metadata_size(size: Option<u64>, max_bytes: u64) -> Resu
     Ok(())
 }
 
+fn check_pdf_cache_hit(
+    size: Option<u64>,
+    max_bytes: u64,
+    cancel: Option<&SaveCancelHandle>,
+) -> Result<(), UiError> {
+    check_pdf_metadata_size(size, max_bytes)?;
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
+    Ok(())
+}
+
+fn cached_pdf_has_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut probe = [0u8; 1024];
+    let Ok(read) = file.take(probe.len() as u64).read(&mut probe) else {
+        return false;
+    };
+    probe[..read].windows(5).any(|window| window == b"%PDF-")
+}
+
 pub(crate) fn check_pdf_stream_size(
     written: u64,
     chunk_len: u64,
@@ -3099,7 +3123,11 @@ pub(crate) async fn download_pdf_bounded(
     peer_id: i64,
     message_id: i32,
     max_bytes: u64,
+    cancel: Option<&SaveCancelHandle>,
 ) -> Result<String, UiError> {
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     let (slot, lease) = tg
         .begin_message_cache_access(slot, peer_id, message_id)
         .await?;
@@ -3122,8 +3150,22 @@ pub(crate) async fn download_pdf_bounded(
 
     if let Some(path) = cached_message_file(&dir, peer_id, message_id, &lease).await {
         let len = tokio::fs::metadata(&path).await.ok().map(|m| m.len());
-        check_pdf_metadata_size(len, max_bytes)?;
-        return Ok(path);
+        let oversized = len.is_some_and(|len| len > max_bytes);
+        if !oversized {
+            check_pdf_cache_hit(len, max_bytes, cancel)?;
+            let probe_path = PathBuf::from(&path);
+            let valid_pdf = tokio::task::spawn_blocking(move || cached_pdf_has_header(&probe_path))
+                .await
+                .map_err(UiError::internal)?;
+            if valid_pdf {
+                return Ok(path);
+            }
+        }
+        // A stale/corrupt cache entry must not poison every future open. Remove
+        // only this generated cache path, including an oversized entry, then
+        // fall through to a fresh bounded download.
+        let corrupt_path = PathBuf::from(path);
+        let _ = tokio::fs::remove_file(corrupt_path).await;
     }
 
     let (peer, message) = file_message(&handles, peer_id, message_id).await?;
@@ -3140,11 +3182,18 @@ pub(crate) async fn download_pdf_bounded(
     check_pdf_metadata_size(media_size, max_bytes)?;
 
     let ext = info.file_ext.unwrap_or("pdf");
-    let _permit = tg
-        .file_downloads
-        .acquire()
-        .await
-        .map_err(UiError::internal)?;
+    let _permit = if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Err(crate::download::cancelled_error()),
+            permit = tg.file_downloads.acquire() => permit.map_err(UiError::internal)?,
+        }
+    } else {
+        tg.file_downloads.acquire().await.map_err(UiError::internal)?
+    };
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
@@ -3154,19 +3203,30 @@ pub(crate) async fn download_pdf_bounded(
     let refresh_client = handles.client.clone();
     let boost = tg.settings.snapshot().download_boost;
     let download_lease = lease.clone();
+    let download_cancel = cancel.map(|_| std::sync::Arc::new(crate::download::CancelToken::new()));
+    let cancel_bridge = cancel.cloned().zip(download_cancel.clone()).map(|(handle, token)| {
+        tokio::spawn(async move {
+            handle.wait_cancelled().await;
+            token.cancel();
+        })
+    });
+    let _cancel_bridge = CancelBridgeGuard(cancel_bridge);
+    let download_cancel_for_attempt = download_cancel.clone();
+    let download_cancel_for_refresh = download_cancel.clone();
     let partial = download_with_recovery(
         media,
         &path,
         move |media, partial| {
             let client = download_client.clone();
             let lease = download_lease.clone();
+            let cancel = download_cancel_for_attempt.clone();
             async move {
                 download_to_boosted_guarded_capped(
                     &client,
                     &media,
                     &partial,
                     |_| {},
-                    None,
+                    cancel,
                     boost,
                     Some(lease),
                     Some(max_bytes),
@@ -3176,10 +3236,17 @@ pub(crate) async fn download_pdf_bounded(
         },
         move |_| {
             let client = refresh_client.clone();
+            let cancel = download_cancel_for_refresh.clone();
             async move {
+                if let Some(token) = &cancel {
+                    token.check()?;
+                }
                 let Some(fresh) = refetched_media(&client, peer, message_id, false).await? else {
                     return Ok(None);
                 };
+                if let Some(token) = &cancel {
+                    token.check()?;
+                }
                 if fresh.ephemeral && !allow_ttl {
                     return Ok(None);
                 }
@@ -3190,32 +3257,70 @@ pub(crate) async fn download_pdf_bounded(
     )
     .await?;
 
+    if let Some(cancel) = cancel {
+        if let Err(err) = cancel.check() {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(err);
+        }
+    }
+
     let _slot_db = tg.lock_slot_db(&handles.slot).await;
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         let _ = tokio::fs::remove_file(&partial).await;
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
     }
-    tokio::fs::rename(&partial, &path).await?;
+    if let Some(cancel) = cancel {
+        let cancel = cancel.clone();
+        let publish_path = path.clone();
+        tokio::task::spawn_blocking(move || cancel.publish_for_read(&partial, &publish_path))
+            .await
+            .map_err(UiError::internal)??;
+    } else {
+        tokio::fs::rename(&partial, &path).await?;
+    }
     lease.mark_cache_path_fresh(&path)?;
     Ok(path_string(path))
 }
 
 #[derive(Clone)]
 pub(crate) struct SaveCancelHandle {
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    notify: std::sync::Arc<tokio::sync::Notify>,
+    inner: std::sync::Arc<SaveCancelInner>,
+}
+
+struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for CancelBridgeGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct SaveCancelInner {
+    state: std::sync::Mutex<SaveCancelState>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveCancelState {
+    Active,
+    Cancelled,
+    Completed,
 }
 
 impl SaveCancelHandle {
     fn new() -> Self {
         Self {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            inner: std::sync::Arc::new(SaveCancelInner {
+                state: std::sync::Mutex::new(SaveCancelState::Active),
+                notify: tokio::sync::Notify::new(),
+            }),
         }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        *self.inner.state.lock().unwrap_or_else(|e| e.into_inner()) == SaveCancelState::Cancelled
     }
 
     pub(crate) fn check(&self) -> Result<(), UiError> {
@@ -3225,62 +3330,178 @@ impl SaveCancelHandle {
         Ok(())
     }
 
-    pub(crate) fn cancel(&self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.notify.notify_waiters();
+    pub(crate) fn cancel(&self) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            SaveCancelState::Active => {
+                *state = SaveCancelState::Cancelled;
+                drop(state);
+                // Keep a permit for a waiter constructed immediately before
+                // cancellation but not yet polled.
+                self.inner.notify.notify_one();
+                true
+            }
+            SaveCancelState::Cancelled => true,
+            SaveCancelState::Completed => false,
+        }
     }
 
     pub(crate) async fn wait_cancelled(&self) {
         loop {
-            let notified = self.notify.notified();
+            let notified = self.inner.notify.notified();
             if self.is_cancelled() {
                 return;
             }
             notified.await;
         }
     }
+
+    fn publish(&self, partial: &std::path::Path, path: &std::path::Path) -> Result<(), UiError> {
+        self.publish_with_completion(partial, path, true)
+    }
+
+    /// Atomically gates the cache rename against cancellation, but leaves the
+    /// operation active while the command reads the bounded cached PDF bytes.
+    fn publish_for_read(&self, partial: &std::path::Path, path: &std::path::Path) -> Result<(), UiError> {
+        self.publish_with_completion(partial, path, false)
+    }
+
+    fn publish_with_completion(
+        &self,
+        partial: &std::path::Path,
+        path: &std::path::Path,
+        complete: bool,
+    ) -> Result<(), UiError> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == SaveCancelState::Cancelled {
+            let _ = std::fs::remove_file(partial);
+            return Err(UiError::new("CANCELLED", "download cancelled"));
+        }
+        if *state == SaveCancelState::Completed {
+            let _ = std::fs::remove_file(partial);
+            return Err(UiError::new("CANCELLED", "download already completed"));
+        }
+        if let Err(err) = std::fs::rename(partial, path) {
+            let _ = std::fs::remove_file(partial);
+            return Err(UiError::from(err));
+        }
+        if complete {
+            *state = SaveCancelState::Completed;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != SaveCancelState::Active {
+            return false;
+        }
+        *state = SaveCancelState::Completed;
+        true
+    }
 }
 
 fn save_cancel_registry()
--> &'static std::sync::Mutex<std::collections::HashMap<String, SaveCancelHandle>> {
+-> &'static std::sync::Mutex<std::collections::HashMap<String, SaveCancelEntry>> {
     static REGISTRY: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, SaveCancelHandle>>,
+        std::sync::Mutex<std::collections::HashMap<String, SaveCancelEntry>>,
     > = std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct SaveCancelEntry {
+    handle: SaveCancelHandle,
+    /// `Some((cancelled, expires_at))` is a short-lived terminal marker. It
+    /// makes a cancel that races ahead of registration visible to the work,
+    /// while preventing a late cancel from reporting success after completion.
+    terminal: Option<(bool, std::time::Instant)>,
+}
+
+const SAVE_CANCEL_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_SAVE_CANCEL_TOMBSTONES: usize = 512;
+
+fn prune_save_cancel_registry(map: &mut std::collections::HashMap<String, SaveCancelEntry>) {
+    let now = std::time::Instant::now();
+    map.retain(|_, entry| entry.terminal.is_none_or(|(_, expires)| expires > now));
+    let mut terminal = map
+        .iter()
+        .filter_map(|(token, entry)| entry.terminal.map(|(_, expires)| (token.clone(), expires)))
+        .collect::<Vec<_>>();
+    if terminal.len() > MAX_SAVE_CANCEL_TOMBSTONES {
+        let excess = terminal.len().saturating_sub(MAX_SAVE_CANCEL_TOMBSTONES);
+        terminal.sort_by_key(|(_, expires)| *expires);
+        for (token, _) in terminal.into_iter().take(excess) {
+            map.remove(&token);
+        }
+    }
 }
 
 pub(crate) fn register_save_cancel(token: &str) -> SaveCancelHandle {
     let mut map = save_cancel_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(token) {
-        return existing.clone();
+    prune_save_cancel_registry(&mut map);
+    if let Some(existing) = map.get_mut(token) {
+        if existing.terminal.is_none() || existing.terminal.is_some_and(|(cancelled, _)| cancelled) {
+            // A cancelled tombstone may be the cancellation that arrived
+            // before this operation registered. Keep its already-cancelled
+            // handle and make it active until the operation's guard finishes.
+            existing.terminal = None;
+            return existing.handle.clone();
+        }
     }
     let handle = SaveCancelHandle::new();
-    map.insert(token.to_owned(), handle.clone());
+    map.insert(
+        token.to_owned(),
+        SaveCancelEntry { handle: handle.clone(), terminal: None },
+    );
     handle
 }
 
 pub(crate) fn cancel_save_token(token: &str) -> bool {
-    let handle = save_cancel_registry()
+    let mut map = save_cancel_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(token)
-        .cloned();
-    if let Some(h) = handle {
-        h.cancel();
-        true
+        .unwrap_or_else(|e| e.into_inner());
+    prune_save_cancel_registry(&mut map);
+    if let Some(entry) = map.get_mut(token) {
+        match entry.terminal {
+            None => {
+                let cancelled = entry.handle.cancel();
+                if !cancelled {
+                    entry.terminal = Some((false, std::time::Instant::now() + SAVE_CANCEL_TOMBSTONE_TTL));
+                }
+                cancelled
+            }
+            Some((cancelled, _)) => cancelled,
+        }
     } else {
-        false
+        // IPC cancellation can overtake the save command's registration.
+        // Remember it briefly so the eventual operation fails closed.
+        let handle = SaveCancelHandle::new();
+        handle.cancel();
+        map.insert(
+            token.to_owned(),
+            SaveCancelEntry {
+                handle,
+                terminal: Some((true, std::time::Instant::now() + SAVE_CANCEL_TOMBSTONE_TTL)),
+            },
+        );
+        prune_save_cancel_registry(&mut map);
+        true
     }
 }
 
 pub(crate) fn finish_save_cancel(token: &str) {
-    save_cancel_registry()
+    let mut map = save_cancel_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(token);
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(token) {
+        entry.terminal = Some((
+            entry.handle.is_cancelled(),
+            std::time::Instant::now() + SAVE_CANCEL_TOMBSTONE_TTL,
+        ));
+    }
+    prune_save_cancel_registry(&mut map);
 }
 
 #[allow(dead_code)]
@@ -3289,11 +3510,19 @@ pub(crate) fn is_save_cancelled(token: &str) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(token)
-        .is_some_and(SaveCancelHandle::is_cancelled)
+        .is_some_and(|entry| entry.handle.is_cancelled())
 }
 
-struct SaveCancelGuard {
+pub(crate) struct SaveCancelGuard {
     token: Option<String>,
+}
+
+impl SaveCancelGuard {
+    pub(crate) fn new(token: Option<&str>) -> Self {
+        Self {
+            token: token.map(str::trim).filter(|token| !token.is_empty()).map(str::to_owned),
+        }
+    }
 }
 
 impl Drop for SaveCancelGuard {
@@ -3345,10 +3574,7 @@ pub(crate) fn publish_export_cancellable(
     cancel: Option<&SaveCancelHandle>,
 ) -> Result<(), UiError> {
     if let Some(h) = cancel {
-        if let Err(err) = h.check() {
-            let _ = std::fs::remove_file(partial);
-            return Err(err);
-        }
+        return h.publish(partial, path);
     }
     if let Err(err) = std::fs::rename(partial, path) {
         let _ = std::fs::remove_file(partial);
@@ -4640,9 +4866,8 @@ where
     F: FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
 {
     let db = db.clone();
-    tokio::task::spawn_blocking(move || with_db(&db, run))
-        .await
-        .map_err(UiError::internal)?
+    let work_db = db.clone();
+    crate::store::run_db_blocking(db.as_ref(), move || with_db(&work_db, run)).await
 }
 
 /// A user's first and last name (as saved in contacts, when they are one),
@@ -11272,6 +11497,34 @@ mod dialog_cursor_tests {
     }
 
     #[test]
+    fn pdf_cached_hit_checks_cancel_before_returning_cached_path() {
+        let handle = super::register_save_cancel("save-test-cached-pdf-hit");
+        assert!(super::check_pdf_cache_hit(Some(100), 100, Some(&handle)).is_ok());
+        assert!(super::cancel_save_token("save-test-cached-pdf-hit"));
+        assert_eq!(
+            super::check_pdf_cache_hit(Some(100), 100, Some(&handle))
+                .unwrap_err()
+                .code,
+            "CANCELLED"
+        );
+        super::finish_save_cancel("save-test-cached-pdf-hit");
+    }
+
+    #[test]
+    fn cached_pdf_header_probe_accepts_header_in_prefix_and_rejects_corruption() {
+        let dir = std::env::temp_dir().join(format!("project-alpha-pdf-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("valid.pdf");
+        let invalid = dir.join("invalid.pdf");
+        std::fs::write(&valid, b"\x00\x00 %PDF-1.7\nrest").unwrap();
+        std::fs::write(&invalid, b"not a PDF, but small enough").unwrap();
+        assert!(super::cached_pdf_has_header(&valid));
+        assert!(!super::cached_pdf_has_header(&invalid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cancellable_save_cleans_partial_and_ignores_post_completion_cancel() {
         let dir = std::env::temp_dir().join(format!("oxigram-save-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -11311,6 +11564,36 @@ mod dialog_cursor_tests {
         super::finish_save_cancel(tok3);
         assert!(!super::cancel_save_token(tok3));
         assert!(target.exists());
+
+        // 4) Cancellation IPC can beat the save IPC to the backend. The
+        // tombstone must make the later registration start cancelled.
+        let tok4 = "save-test-cancel-before-register";
+        assert!(super::cancel_save_token(tok4));
+        let h4 = super::register_save_cancel(tok4);
+        assert!(h4.is_cancelled());
+        let err = super::copy_file_cancellable(&source, &partial, Some(&h4)).unwrap_err();
+        assert_eq!(err.code, "CANCELLED");
+        assert!(!partial.exists());
+        super::finish_save_cancel(tok4);
+        assert!(super::cancel_save_token(tok4));
+
+        // 5) A PDF cache promotion is not terminal until the command has
+        // materialized its bounded bytes for IPC. Uncancelled reads complete;
+        // cancellation during the following read still wins.
+        let pdf_partial = dir.join("pdf.bin.part");
+        let pdf_cache = dir.join("pdf.bin");
+        let h5 = super::register_save_cancel("save-test-pdf-read");
+        std::fs::write(&pdf_partial, b"%PDF-1.4\n").unwrap();
+        h5.publish_for_read(&pdf_partial, &pdf_cache).unwrap();
+        assert!(!h5.is_cancelled());
+        assert!(h5.complete());
+        assert!(!super::cancel_save_token("save-test-pdf-read"));
+        super::finish_save_cancel("save-test-pdf-read");
+
+        let h6 = super::register_save_cancel("save-test-pdf-cancel-during-read");
+        assert!(super::cancel_save_token("save-test-pdf-cancel-during-read"));
+        assert!(!h6.complete());
+        super::finish_save_cancel("save-test-pdf-cancel-during-read");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

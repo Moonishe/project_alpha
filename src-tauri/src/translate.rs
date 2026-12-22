@@ -684,10 +684,9 @@ pub async fn translate_message_with_vault(
     force: bool,
 ) -> Result<TranslatedMessage, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let raw_settings = tg.settings.get();
     let settings = match vault {
-        Some(v) => tg.settings.hydrate_translation_secrets(raw_settings, v),
-        None => raw_settings,
+        Some(v) => tg.settings.translation_settings_with_vault(v)?,
+        None => tg.settings.get(),
     };
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings)?;
@@ -778,10 +777,9 @@ pub async fn translate_poll_with_vault(
     target_lang: Option<&str>,
 ) -> Result<TranslatedPoll, UiError> {
     let handles = crate::actions::handles_for_action(tg, slot).await?;
-    let raw_settings = tg.settings.get();
     let settings = match vault {
-        Some(v) => tg.settings.hydrate_translation_secrets(raw_settings, v),
-        None => raw_settings,
+        Some(v) => tg.settings.translation_settings_with_vault(v)?,
+        None => tg.settings.get(),
     };
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(None, &settings)?;
@@ -847,10 +845,9 @@ pub async fn translate_text_with_vault(
     target_lang: Option<&str>,
     provider_override: Option<&str>,
 ) -> Result<TranslatedMessage, UiError> {
-    let raw_settings = tg.settings.get();
     let settings = match vault {
-        Some(v) => tg.settings.hydrate_translation_secrets(raw_settings, v),
-        None => raw_settings,
+        Some(v) => tg.settings.translation_settings_with_vault(v)?,
+        None => tg.settings.get(),
     };
     let lang = normalize_lang(target_lang, &settings);
     let provider = normalize_provider(provider_override, &settings)?;

@@ -200,6 +200,33 @@
     return `${slot}:${peerId}`;
   }
 
+  function unavailableTabHint(tab: TabId): string | undefined {
+    if (!perms) return undefined;
+    if (tab === "admins" && !perms.canViewAdmins) {
+      return "Список администраторов доступен только в каналах и супергруппах";
+    }
+    if (tab === "log" && !perms.canViewAdminLog) {
+      return perms.canViewAdmins
+        ? "Журнал действий доступен только администраторам"
+        : "Журнал действий доступен только в каналах и супергруппах";
+    }
+    return undefined;
+  }
+
+  function reconcileTab(snapshot: ChatPermissionsSnapshot) {
+    const activeAllowed = activeTab === "rights"
+      || (activeTab === "admins" && snapshot.canViewAdmins)
+      || (activeTab === "log" && snapshot.canViewAdminLog);
+    if (!activeAllowed) {
+      activeTab = snapshot.canViewAdmins ? "admins" : snapshot.canViewAdminLog ? "log" : "rights";
+    }
+    if (activeTab === "admins" && snapshot.canViewAdmins && !adminsLoaded && !adminsLoading && !adminsForbidden) {
+      void fetchAdmins();
+    } else if (activeTab === "log" && snapshot.canViewAdminLog && !logLoaded && !logLoading && !logForbidden) {
+      void fetchLogFirstPage(logAppliedQuery);
+    }
+  }
+
   async function initScope() {
     const reqId = ++permsSeq;
     const reqScope = scopeKey();
@@ -228,11 +255,7 @@
       const snapshot = await loadPermissions();
       if (destroyed || reqId !== permsSeq || reqScope !== scopeKey()) return;
       perms = snapshot;
-      if (activeTab === "admins" && snapshot.canViewAdmins) {
-        void fetchAdmins();
-      } else if (activeTab === "log" && snapshot.canViewAdminLog) {
-        void fetchLogFirstPage(logAppliedQuery);
-      }
+      reconcileTab(snapshot);
     } catch (err) {
       if (destroyed || reqId !== permsSeq || reqScope !== scopeKey()) return;
       permsError = formatError(err, "Не удалось проверить права в этом чате.");
@@ -286,7 +309,10 @@
       if (isForbiddenError(err)) {
         adminsForbidden = true;
         admins = [];
-        if (perms) perms = { ...perms, canViewAdmins: false };
+        if (perms) {
+          perms = { ...perms, canViewAdmins: false };
+          reconcileTab(perms);
+        }
         adminsError = "Права на просмотр администраторов отозваны или отсутствуют.";
       } else {
         adminsError = formatError(err, "Не удалось загрузить список администраторов.");
@@ -321,7 +347,10 @@
         adminsForbidden = true;
         adminsHasMore = false;
         adminsNextOffset = null;
-        if (perms) perms = { ...perms, canViewAdmins: false };
+        if (perms) {
+          perms = { ...perms, canViewAdmins: false };
+          reconcileTab(perms);
+        }
         adminsError = "Права на просмотр администраторов отозваны или отсутствуют.";
       } else {
         adminsMoreError = formatError(err, "Не удалось загрузить остальных администраторов.");
@@ -359,7 +388,10 @@
       if (isForbiddenError(err)) {
         logForbidden = true;
         logEntries = [];
-        if (perms) perms = { ...perms, canViewAdminLog: false };
+        if (perms) {
+          perms = { ...perms, canViewAdminLog: false };
+          reconcileTab(perms);
+        }
         logError = "Права на просмотр журнала действий отозваны или отсутствуют.";
       } else {
         logError = formatError(err, "Не удалось загрузить журнал действий.");
@@ -394,7 +426,10 @@
         logForbidden = true;
         logHasMore = false;
         logNextMaxId = null;
-        if (perms) perms = { ...perms, canViewAdminLog: false };
+        if (perms) {
+          perms = { ...perms, canViewAdminLog: false };
+          reconcileTab(perms);
+        }
         logError = "Права на просмотр журнала действий отозваны или отсутствуют.";
       } else {
         logMoreError = formatError(err, "Не удалось загрузить более ранние записи.");
@@ -408,6 +443,8 @@
   }
 
   function switchTab(tab: TabId) {
+    if (tab === "admins" && perms && !perms.canViewAdmins) return;
+    if (tab === "log" && perms && !perms.canViewAdminLog) return;
     activeTab = tab;
     if (tab === "admins" && perms?.canViewAdmins && !adminsLoaded && !adminsLoading && !adminsForbidden) {
       void fetchAdmins();
@@ -418,20 +455,23 @@
   }
 
   function handleTabKeydown(event: KeyboardEvent, index: number) {
-    let nextIndex = index;
+    const enabledTabs = TAB_ORDER.filter((tab) => !perms || tab === "rights"
+      || (tab === "admins" ? perms.canViewAdmins : perms.canViewAdminLog));
+    const currentIndex = Math.max(0, enabledTabs.indexOf(TAB_ORDER[index]));
+    let nextIndex = currentIndex;
     if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % TAB_ORDER.length;
+      nextIndex = (currentIndex + 1) % enabledTabs.length;
     } else if (event.key === "ArrowLeft") {
-      nextIndex = (index - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+      nextIndex = (currentIndex - 1 + enabledTabs.length) % enabledTabs.length;
     } else if (event.key === "Home") {
       nextIndex = 0;
     } else if (event.key === "End") {
-      nextIndex = TAB_ORDER.length - 1;
+      nextIndex = enabledTabs.length - 1;
     } else {
       return;
     }
     event.preventDefault();
-    const nextTab = TAB_ORDER[nextIndex];
+    const nextTab = enabledTabs[nextIndex];
     switchTab(nextTab);
     document.getElementById(`aa-tab-${nextTab}`)?.focus({ preventScroll: true });
   }
@@ -516,6 +556,9 @@
           tabindex={activeTab === tab ? 0 : -1}
           class="aa-tab"
           class:is-active={activeTab === tab}
+          class:is-unavailable={perms !== null && ((tab === "admins" && !perms.canViewAdmins) || (tab === "log" && !perms.canViewAdminLog))}
+          disabled={perms !== null && ((tab === "admins" && !perms.canViewAdmins) || (tab === "log" && !perms.canViewAdminLog))}
+          title={unavailableTabHint(tab)}
           onclick={() => switchTab(tab)}
           onkeydown={(event) => handleTabKeydown(event, index)}
         >
@@ -534,6 +577,22 @@
       aria-labelledby={`aa-tab-${activeTab}`}
       onscroll={syncScroll}
     >
+      {#if perms && !perms.canViewAdmins}
+        <p class="aa-access-note" role="status">Список администраторов и журнал действий доступны только в каналах и супергруппах.</p>
+      {:else if perms && !perms.canViewAdminLog}
+        <p class="aa-access-note" role="status">Журнал действий доступен только администраторам. Список администраторов и ваши права в этом чате доступны в соседних разделах.</p>
+      {/if}
+      {#if !permsLoading && !permsError && adminsForbidden && activeTab !== "admins"}
+        <div class="aa-banner-forbidden" role="alert">
+          <strong>Недостаточно прав.</strong>
+          <span>{adminsError ?? "Права на просмотр списка администраторов отозваны или отсутствуют."}</span>
+        </div>
+      {:else if !permsLoading && !permsError && logForbidden && activeTab !== "log"}
+        <div class="aa-banner-forbidden" role="alert">
+          <strong>Недостаточно прав.</strong>
+          <span>{logError ?? "Права на просмотр журнала действий отозваны или отсутствуют."}</span>
+        </div>
+      {/if}
       {#if permsLoading}
         <div class="aa-state" role="status">Проверяем права доступа…</div>
       {:else if permsError}
@@ -801,6 +860,16 @@
     background: var(--bg-hover);
   }
 
+  .aa-tab:disabled {
+    color: var(--text-dim);
+    cursor: not-allowed;
+    opacity: .68;
+  }
+
+  .aa-tab:disabled:hover {
+    background: var(--bg-input);
+  }
+
   .aa-tab.is-active {
     background: var(--accent);
     color: var(--accent-text);
@@ -878,6 +947,16 @@
     margin: 0;
     font-size: 12px;
     color: var(--text-dim);
+  }
+
+  .aa-access-note {
+    margin: 0 0 12px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm, 10px);
+    color: var(--text-dim);
+    font-size: 12px;
+    line-height: 1.4;
   }
 
   .aa-summary {

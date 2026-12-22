@@ -7,15 +7,15 @@ import type { ProxyHealthStatus } from "./ProxyHealthStatus";
 import type { Reaction } from "./Reaction";
 import type { ReadOutboxSource } from "./ReadOutboxSource";
 
-export type UiEvent = { "type": "message", message: MessageRow,
+export type UiEvent = { "type": "message", message: MessageRow, 
 /**
  * Enough to show a chat that is not in the list yet.
  */
-peer: PeerSummary, topicId?: number,
+peer: PeerSummary, topicId?: number, 
 /**
  * Local visibility projection. The full message still goes to history.
  */
-hiddenByBlockList?: boolean,
+hiddenByBlockList?: boolean, 
 /**
  * True when Telegram marked the incoming message as silent (#042).
  */

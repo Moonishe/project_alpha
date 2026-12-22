@@ -51,6 +51,15 @@ it("keeps the inspected header across toggles only for the same message", async 
   expect(next.oncopy).toHaveBeenCalledWith("74", "ID сообщения скопирован", expect.any(MouseEvent));
 });
 
+it("announces loading of additional message details", async () => {
+  const props = modalProps(false);
+  props.info.loadingExtra = true;
+  const view = render(MessageInfoModal, { props });
+  expect(view.getByRole("status").textContent).toContain("Загрузка сведений");
+  await view.rerender({ ...props, info: { ...props.info, loadingExtra: false } });
+  expect(view.getByRole("status").textContent?.trim()).toBe("");
+});
+
 it("cancels header reads on message changes and unmount, even if a response arrives late", async () => {
   let reply!: (response: Response) => void;
   const fetchMock = vi.fn((_url: string, _options: RequestInit) => new Promise<Response>((resolve) => { reply = resolve; }));

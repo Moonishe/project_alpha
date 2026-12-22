@@ -659,7 +659,7 @@
                   />
                   <button
                     type="submit"
-                    class="reply-send"
+                    class="reply-send ui-hit-target"
                     aria-label="Отправить ответ"
                     title="Отправить"
                     disabled={sendingReplyId === item.id || !replyText.trim()}
@@ -702,7 +702,7 @@
                   <span class="action-error-text">{markReadError}</span>
                   <button
                     type="button"
-                    class="action-retry"
+                    class="action-retry ui-hit-target"
                     disabled={markReadPending}
                     onclick={(event) => void markReadCard(event, item.id)}
                   >

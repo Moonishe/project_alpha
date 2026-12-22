@@ -457,7 +457,7 @@
   .gift-summary { display: grid; grid-template-columns: clamp(88px, 32cqi, 132px) minmax(0, 1fr); gap: 14px; align-items: center; margin: 12px 0; }
   .metadata { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
   .metadata h3 { display: block; font-size: var(--fs-lg); line-height: 1.2; }
-  .stars { gap: 4px; }
+  .metadata .stars { gap: 4px; color: var(--warning-fg, #fbbf24); }
   .notice, .metadata span, dl { color: var(--text-dim); font-size: var(--fs-sm); }
   .notice { flex-wrap: wrap; justify-content: center; gap: 6px; padding: 6px 0; }
   dl { margin: 0; padding: 0; }

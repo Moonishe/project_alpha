@@ -283,7 +283,7 @@ describe("settings storage sanitization", () => {
     expect(JSON.parse(localStorage.getItem(KEY)!)).not.toHaveProperty("touchGlow");
   });
 
-  it("supports textScalePct 0..200%, legacy textSize migration, and scale helper conversions", async () => {
+  it("supports textScalePct 80..200%, legacy textSize migration, and scale helper conversions", async () => {
     localStorage.setItem(KEY, JSON.stringify({ textSize: "large" }));
     vi.resetModules();
 
@@ -296,11 +296,15 @@ describe("settings storage sanitization", () => {
     expect(mod.pctToTextSize(100)).toBe("normal");
     expect(mod.pctToTextSize(112)).toBe("large");
 
-    mod.settings.textScalePct = 0;
+    mod.settings.textScalePct = 49;
     mod.applyTextSize();
-    expect(document.documentElement.style.getPropertyValue("--scale")).toBe("0.35");
-    expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("0.35");
+    expect(document.documentElement.style.getPropertyValue("--scale")).toBe("0.8");
+    expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("0.8");
     expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("0.85");
+
+    mod.settings.textScalePct = 80;
+    mod.applyTextSize();
+    expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("0.8");
 
     mod.settings.textScalePct = 100;
     mod.applyTextSize();
@@ -318,6 +322,11 @@ describe("settings storage sanitization", () => {
     vi.resetModules();
     mod = await import("./settings.svelte");
     expect(mod.settings.textScalePct).toBe(200);
+
+    localStorage.setItem(KEY, JSON.stringify({ textScalePct: 49 }));
+    vi.resetModules();
+    mod = await import("./settings.svelte");
+    expect(mod.settings.textScalePct).toBe(80);
   });
 
   it("loads defaults and sanitizes Wave 1.1 parity settings and neuralTyping animateIncoming", async () => {

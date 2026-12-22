@@ -218,6 +218,39 @@
     animation-duration: 0s !important;
   }
 
+  :global(:root[data-eco="true"]) .quick-chats-dock {
+    background: var(--bg-raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .quick-chats-dock {
+      background: var(--bg-raised);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .quick-chats-dock {
+      background: Canvas;
+      border-color: CanvasText;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+
+    .dock-chip {
+      color: ButtonText;
+      background: ButtonFace;
+      border-color: ButtonText;
+    }
+
+    .dock-chip:focus-visible {
+      outline-color: Highlight;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .quick-chats-dock { animation-duration: 0s !important; }
   }

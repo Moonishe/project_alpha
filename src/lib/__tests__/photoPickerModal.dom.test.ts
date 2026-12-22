@@ -158,6 +158,39 @@ it("hands Escape and focus off to the newer dialog", async () => {
 });
 
 describe("PhotoPickerModal", () => {
+  it("uses roving focus and arrow-key activation for folder tabs and media filters", async () => {
+    mountPicker();
+    await settle();
+
+    const folderTablist = document.querySelector<HTMLElement>('[role="tablist"][aria-label="Папки медиа"]')!;
+    const folderTabs = [...folderTablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const folderPanel = document.querySelector<HTMLElement>('[role="tabpanel"]')!;
+    expect(folderTabs.map((tab) => tab.tabIndex)).toEqual([0, -1, -1]);
+    expect([...folderTablist.querySelectorAll<HTMLElement>("button, [tabindex]")].every((node) => node.getAttribute("role") === "tab")).toBe(true);
+    expect(folderTabs.every((tab) => tab.getAttribute("aria-controls") === folderPanel.id)).toBe(true);
+    expect(folderPanel.getAttribute("aria-labelledby")).toBe(folderTabs[0].id);
+
+    await fireEvent.keyDown(folderTabs[0], { key: "ArrowRight" });
+    await settle();
+    expect(document.activeElement).toBe(folderTabs[1]);
+    expect(folderTabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(folderTabs.map((tab) => tab.tabIndex)).toEqual([-1, 0, -1]);
+    expect(folderPanel.getAttribute("aria-labelledby")).toBe(folderTabs[1].id);
+
+    const radios = [...document.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
+    expect(radios.map((radio) => radio.tabIndex)).toEqual([0, -1, -1]);
+    await fireEvent.keyDown(radios[0], { key: "ArrowRight" });
+    await settle();
+    expect(document.activeElement).toBe(radios[1]);
+    expect(radios[1].getAttribute("aria-checked")).toBe("true");
+    expect(radios.map((radio) => radio.tabIndex)).toEqual([-1, 0, -1]);
+
+    await fireEvent.keyDown(radios[1], { key: "End" });
+    await settle();
+    expect(document.activeElement).toBe(radios[2]);
+    expect(radios[2].getAttribute("aria-checked")).toBe("true");
+  });
+
   it("renders folder chips from listLocalMediaFolders and switches active folder calling listLocalMedia", async () => {
     mountPicker();
     await settle();
@@ -234,14 +267,14 @@ describe("PhotoPickerModal", () => {
       await settle();
     };
     await add("c:/photos/");
-    expect(document.querySelector(".pp-folder-chip-inner")?.getAttribute("aria-selected")).toBe("true");
+    expect([...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent?.includes("Photos"))?.getAttribute("aria-selected")).toBe("true");
     expect(callsOf("list_local_media").at(-1)?.args[0]).toMatchObject({ folderPaths: ["C:\\Photos"] });
     await add("C:\\Photos");
     expect(settings.photoPickerCustomFolders).toHaveLength(1);
     await fireEvent.click(document.querySelector(".pp-folder-remove")!);
     await settle();
     expect(settings.photoPickerCustomFolders).toEqual([]);
-    expect(document.querySelector(".pp-folder-chip-inner")).toBeNull();
+    expect([...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')].some((tab) => tab.textContent?.includes("Photos"))).toBe(false);
   });
 
   it("removes selected files from a forgotten folder and cancels pending confirmation", async () => {

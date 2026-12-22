@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildWorkerScript, isSandboxDisposedError, PluginSandboxHost } from "../sandbox";
+import {
+  buildWorkerScript,
+  isSandboxDisposedError,
+  PLUGIN_WIRE_MAX_BYTES,
+  PluginSandboxHost,
+} from "../sandbox";
 
 class FakeWorker {
   static instances: FakeWorker[] = [];
@@ -183,6 +188,48 @@ describe("PluginSandboxHost & isolated worker script", () => {
       } finally {
         capHost.dispose();
       }
+    } finally {
+      host.dispose();
+      env.restore();
+    }
+  });
+
+  it("rejects oversized and excessively nested host-to-worker payloads before cloning", async () => {
+    const env = installFakeWorkerEnv();
+    const host = new PluginSandboxHost();
+    try {
+      const syncPromise = host.syncPlugins([
+        { id: "wire-cap", source: "return {};", grantedPermissions: ["ui"], settings: {} },
+      ]);
+      await Promise.resolve();
+      const worker = FakeWorker.instances[0];
+      worker.emitMessage({
+        reqId: worker.posted[0].reqId as number,
+        ok: true,
+        result: { menus: [], error: null },
+      });
+      await syncPromise;
+
+      const activeCall = host.callHook("wire-cap", "onSendMessage", { text: "small" });
+      const activeReqId = worker.posted[1].reqId as number;
+      const oversizedCall = host.callHook("wire-cap", "onSendMessage", {
+        text: "x".repeat(PLUGIN_WIRE_MAX_BYTES),
+      });
+      await expect(oversizedCall).rejects.toThrow(/safe payload limit/i);
+      expect(worker.posted).toHaveLength(2);
+      worker.emitMessage({ reqId: activeReqId, ok: true, result: { action: "default" } });
+      await expect(activeCall).resolves.toEqual({ action: "default" });
+
+      const tooDeep: Record<string, unknown> = {};
+      let current = tooDeep;
+      for (let i = 0; i < 40; i += 1) {
+        const next: Record<string, unknown> = {};
+        current.next = next;
+        current = next;
+      }
+      const deeplyNestedCall = host.callHook("wire-cap", "onSendMessage", tooDeep);
+      await expect(deeplyNestedCall).rejects.toThrow(/safe payload limit/i);
+      expect(worker.posted).toHaveLength(2);
     } finally {
       host.dispose();
       env.restore();

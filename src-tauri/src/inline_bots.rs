@@ -1027,10 +1027,14 @@ mod tests {
         let _guard = TEST_CACHE_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("alpha-inline-cleanup-{}", std::process::id()));
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let slot_a_name = format!("inline-cleanup-a-{}", std::process::id());
-        let slot_b_name = format!("inline-cleanup-b-{}", std::process::id());
-        let slot_a = tg.test_seed_connected_slot(&slot_a_name, 1).await;
-        let slot_b = tg.test_seed_connected_slot(&slot_b_name, 2).await;
+        // Keep cache keys unique across parallel test modules while matching
+        // the authorized Telegram IDs required by handles_for.
+        let slot_a_id = i64::from(std::process::id()) * 1_000 + 201;
+        let slot_b_id = slot_a_id + 1;
+        let slot_a_name = slot_a_id.to_string();
+        let slot_b_name = slot_b_id.to_string();
+        let slot_a = tg.test_seed_connected_slot(&slot_a_name, slot_a_id).await;
+        let slot_b = tg.test_seed_connected_slot(&slot_b_name, slot_b_id).await;
         let token_a = lane_token(&tg, &slot_a_name, slot_a.generation, "composer", 1).unwrap();
         let token_b = lane_token(&tg, &slot_b_name, slot_b.generation, "composer", 1).unwrap();
         let page = |handles: &Handles| Page {
@@ -1133,8 +1137,9 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("alpha-inline-clear-cache-{}", std::process::id()));
         let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
-        let slot_name = format!("inline-clear-cache-{}", std::process::id());
-        let handles = tg.test_seed_connected_slot(&slot_name, 11).await;
+        let slot_id = i64::from(std::process::id()) * 1_000 + 301;
+        let slot_name = slot_id.to_string();
+        let handles = tg.test_seed_connected_slot(&slot_name, slot_id).await;
         let active_token = lane_token(&tg, &slot_name, handles.generation, "composer", 5).unwrap();
         let expired_token = Arc::new(CancelToken::new());
         {

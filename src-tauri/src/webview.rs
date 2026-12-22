@@ -108,8 +108,8 @@ fn schedule_blur_trim<R: Runtime>(app: tauri::AppHandle<R>, label: String, gener
             if webview.is_focused().unwrap_or(true) || webview.is_minimized().unwrap_or(true) {
                 return;
             }
-            if !LOW.swap(true, Ordering::SeqCst) {
-                set_low_memory(&webview, true);
+            if !LOW.load(Ordering::SeqCst) && set_low_memory(&webview, true) {
+                LOW.store(true, Ordering::SeqCst);
             }
             shrink_sqlite_caches(&deep_app);
         });
@@ -141,7 +141,18 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
     let Ok(minimized) = window.is_minimized() else {
         return;
     };
-    if MINIMIZED.swap(minimized, Ordering::SeqCst) == minimized {
+    let minimized_changed = MINIMIZED.swap(minimized, Ordering::SeqCst) != minimized;
+    if !minimized_changed {
+        // A previous WebView2 COM call may have failed. Keep retrying the
+        // desired target on duplicate resize notifications without repeating
+        // the UI eco transition or cache work.
+        if LOW.load(Ordering::SeqCst) != minimized {
+            if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                if set_low_memory(&webview, minimized) {
+                    LOW.store(minimized, Ordering::SeqCst);
+                }
+            }
+        }
         return;
     }
     let generation = advance_focus_generation();
@@ -149,9 +160,11 @@ pub fn on_resized<R: Runtime>(window: &Window<R>) {
         let _ = window.emit("project_alpha:bg-idle", false);
     }
     let _ = window.emit("project_alpha:eco", minimized);
-    if LOW.swap(minimized, Ordering::SeqCst) != minimized {
+    if LOW.load(Ordering::SeqCst) != minimized {
         if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-            set_low_memory(&webview, minimized);
+            if set_low_memory(&webview, minimized) {
+                LOW.store(minimized, Ordering::SeqCst);
+            }
         }
     }
     if minimized {
@@ -178,9 +191,11 @@ pub fn on_focused<R: Runtime>(window: &Window<R>, focused: bool) {
         let _ = window.emit("project_alpha:bg-idle", false);
         if should_clear_low_on_focus(focused, window.is_minimized().unwrap_or(false)) {
             MINIMIZED.store(false, Ordering::SeqCst);
-            if LOW.swap(false, Ordering::SeqCst) {
+            if LOW.load(Ordering::SeqCst) {
                 if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                    set_low_memory(&webview, false);
+                    if set_low_memory(&webview, false) {
+                        LOW.store(false, Ordering::SeqCst);
+                    }
                 }
             }
             let _ = window.emit("project_alpha:eco", false);
@@ -210,6 +225,12 @@ fn shrink_sqlite_caches<R: Runtime>(app: &tauri::AppHandle<R>) {
         if let Some(tg) = live_app.try_state::<crate::tg::Telegram>() {
             tg.shrink_live_caches().await;
         }
+        // Account DB locks can keep this await pending while the user restores
+        // the window. Recheck before starting the remaining cache/working-set
+        // pass so a stale trim doesn't run after focus has returned.
+        if FOCUS_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let still_idle = || {
                 let idle = live_app.get_webview_window("main").is_none_or(|window| {
@@ -234,14 +255,16 @@ fn shrink_sqlite_caches<R: Runtime>(app: &tauri::AppHandle<R>) {
 }
 
 #[cfg(windows)]
-fn set_low_memory<R: Runtime>(webview: &tauri::WebviewWindow<R>, low: bool) {
+fn set_low_memory<R: Runtime>(webview: &tauri::WebviewWindow<R>, low: bool) -> bool {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         ICoreWebView2_19,
     };
     use windows_core::Interface;
 
-    let _ = webview.with_webview(move |platform| {
+    let applied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let applied_on_ui = applied.clone();
+    let result = webview.with_webview(move |platform| {
         // SAFETY: COM calls on the WebView2 controller, made on the UI thread
         // that `with_webview` runs this closure on.
         unsafe {
@@ -258,13 +281,18 @@ fn set_low_memory<R: Runtime>(webview: &tauri::WebviewWindow<R>, low: bool) {
             } else {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
             };
-            let _ = core.SetMemoryUsageTargetLevel(level);
+            if core.SetMemoryUsageTargetLevel(level).is_ok() {
+                applied_on_ui.store(true, Ordering::SeqCst);
+            }
         }
     });
+    result.is_ok() && applied.load(Ordering::SeqCst)
 }
 
 #[cfg(not(windows))]
-fn set_low_memory<R: Runtime>(_webview: &tauri::WebviewWindow<R>, _low: bool) {}
+fn set_low_memory<R: Runtime>(_webview: &tauri::WebviewWindow<R>, _low: bool) -> bool {
+    true
+}
 
 /// Origin allowlist for WebView2 microphone permission requests (voice notes /
 /// dictation). Replaces `--use-fake-ui-for-media-stream` with least-privilege
@@ -372,6 +400,8 @@ fn trim_host_working_set() -> bool {
 mod blur_tests {
     use super::should_apply_blur_trim;
 
+    static GLOBAL_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn blur_trim_only_applies_for_matching_unminimized_generation() {
         assert!(should_apply_blur_trim(7, 7, false));
@@ -397,6 +427,7 @@ mod blur_tests {
 
     #[test]
     fn focus_on_visible_window_clears_low_and_blur_idle_flags() {
+        let _guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{should_clear_low_on_focus, BLUR_LOW, LOW};
         assert!(should_clear_low_on_focus(true, false));
         assert!(!should_clear_low_on_focus(true, true));
@@ -414,6 +445,7 @@ mod blur_tests {
 
     #[test]
     fn deep_idle_low_memory_does_not_suppress_minimize_transition() {
+        let _guard = GLOBAL_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{LOW, MINIMIZED};
         use std::sync::atomic::Ordering;
 

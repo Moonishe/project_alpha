@@ -4,19 +4,19 @@ import type { PollAnswer } from "./PollAnswer";
 /**
  * A poll or quiz and its current results, as the window renders it.
  */
-export type PollData = { pollId: number, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean,
+export type PollData = { pollId: number, question: string, answers: Array<PollAnswer>, totalVoters: number, closed: boolean, publicVoters: boolean, multipleChoice: boolean, quiz: boolean, 
 /**
  * Results stay hidden until the poll closes (creators excepted).
  */
-hideResultsUntilClose: boolean,
+hideResultsUntilClose: boolean, 
 /**
  * The signed-in user created this poll.
  */
-creator: boolean,
+creator: boolean, 
 /**
  * The server sent a non-empty results list.
  */
-hasResults: boolean,
+hasResults: boolean, 
 /**
  * Quiz explanation, shown once the results are visible.
  */

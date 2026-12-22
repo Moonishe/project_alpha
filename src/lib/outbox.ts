@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { api, captureStagingGeneration, hasOwnMessageIds, stageFile, type ChatUiEvent, type Message, type LinkPreviewOptions } from "./ipc";
+import { api, captureStagingGeneration, discardStagedFile, hasOwnMessageIds, stageFile, type ChatUiEvent, type Message, type LinkPreviewOptions } from "./ipc";
 
 const MAX_MUTATIONS = 500;
 type Mutation = { peerId: number | null; id: number; value: Message | null; verified: boolean };
@@ -117,13 +117,21 @@ export const outboxApi = {
     const lifecycleGeneration = await captureStagingGeneration(scope.slot);
     const generation = await invoke<string>("outgoing_staging_generation", { slot: scope.slot, peerId: scope.peerId });
     const groups: FileGroup[] = [];
-    for (const group of entries) {
-      const files: Attachment[] = [];
-      for (const { file, token, asPhoto, video, spoiler } of group) {
-        await stageFile(file, token, scope.slot, lifecycleGeneration);
-        files.push({ token, name: file.name || "Файл", size: file.size, asPhoto, video, ...(spoiler !== undefined ? { spoiler } : {}) });
+    const stagedTokens: string[] = [];
+    try {
+      for (const group of entries) {
+        const files: Attachment[] = [];
+        for (const { file, token, asPhoto, video, spoiler } of group) {
+          await stageFile(file, token, scope.slot, lifecycleGeneration);
+          stagedTokens.push(token);
+          files.push({ token, name: file.name || "Файл", size: file.size, asPhoto, video, ...(spoiler !== undefined ? { spoiler } : {}) });
+        }
+        groups.push({ caption: groups.length === 0 ? caption : "", files });
       }
-      groups.push({ caption: groups.length === 0 ? caption : "", files });
+    } catch (error) {
+      // No queue entry exists yet; clear earlier members of this failed batch.
+      await Promise.all(stagedTokens.map((token) => discardStagedFile(scope.slot, token, lifecycleGeneration).catch(() => {})));
+      throw error;
     }
     return submit(scope, replyTo, groups.length === 1 ? { kind: "files", ...groups[0] } : { kind: "fileGroups", groups }, generation);
   },

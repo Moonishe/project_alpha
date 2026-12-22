@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::write_private_json;
@@ -212,6 +213,67 @@ fn sanitize_permissions(list: &[String]) -> Vec<String> {
     out
 }
 
+/// Derive the permission ceiling from the persisted source instead of trusting
+/// the `permissions` field supplied over IPC or inside an imported backup.
+/// Keep this in sync with `parsePluginManifest` in the frontend: the source
+/// manifest is a declaration, while grants are still committed separately by
+/// `set_grants` after the user approves them.
+fn permissions_from_source(source: &str) -> Vec<String> {
+    let declared_text = Regex::new(r"(?i)@permissions\s+([^\r\n*]+)")
+        .expect("constant permissions regex")
+        .captures(source)
+        .and_then(|captures| captures.get(1).map(|m| m.as_str()))
+        .or_else(|| {
+            Regex::new(r"(?i)(?:const|let|var)\s+__permissions__\s*=\s*\[([^\]]*)\]")
+                .expect("constant permissions array regex")
+                .captures(source)
+                .and_then(|captures| captures.get(1).map(|m| m.as_str()))
+        });
+
+    let declared: Vec<String> = declared_text
+        .map(|raw| {
+            raw.split(|c: char| c.is_whitespace() || ",;|".contains(c))
+                .map(|token| token.trim_matches(['\'', '"']).trim().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut permissions: HashSet<String> = sanitize_permissions(&declared).into_iter().collect();
+
+    let has = |pattern: &str| {
+        Regex::new(pattern)
+            .expect("constant plugin capability regex")
+            .is_match(source)
+    };
+    if has(r"\bonSendMessage\b|\bonComposerChange\b") {
+        permissions.insert("messages.send".to_owned());
+    }
+    if has(r"\bonIncomingMessage\b|\bonNotification\b") {
+        permissions.insert("messages.read".to_owned());
+        permissions.insert("filters".to_owned());
+    }
+    if has(r"\bonRenderMessage\b|\bonProfileRender\b") {
+        permissions.insert("messages.read".to_owned());
+        permissions.insert("render".to_owned());
+    }
+    if has(r"\bregisterMenu\b|\bonMenuAction\b") {
+        permissions.insert("menus".to_owned());
+    }
+    if has(r"\bgetSetting\b|\bsetSetting\b|\bcreateSettings\b") {
+        permissions.insert("storage".to_owned());
+    }
+    if has(r"\bshowToast\b|\bcopyText\b|\bonLinkClick\b|\bonCopyText\b")
+        || permissions.is_empty()
+    {
+        permissions.insert("ui".to_owned());
+    }
+
+    ALLOWED_PERMISSIONS
+        .iter()
+        .filter(|permission| permissions.contains(**permission))
+        .map(|permission| (*permission).to_owned())
+        .collect()
+}
+
 fn sanitize_grants(requested: &[String], declared: &[String]) -> Vec<String> {
     let declared_set: HashSet<&str> = declared.iter().map(String::as_str).collect();
     let mut seen = HashSet::new();
@@ -225,6 +287,33 @@ fn sanitize_grants(requested: &[String], declared: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn validate_source_id(id: &str, source: &str) -> Result<(), UiError> {
+    let declared_id = Regex::new(r"(?i)@id\s+([^\r\n*]+)")
+        .expect("constant plugin id regex")
+        .captures(source)
+        .and_then(|captures| captures.get(1).map(|m| m.as_str().trim().to_ascii_lowercase()))
+        .or_else(|| {
+            Regex::new(r#"(?i)(?:const|let|var)\s+__id__\s*=\s*["'`]([^"'`\r\n]+)["'`]"#)
+                .expect("constant plugin id variable regex")
+                .captures(source)
+                .and_then(|captures| captures.get(1).map(|m| m.as_str().trim().to_ascii_lowercase()))
+        });
+    let declared_id = declared_id.ok_or_else(|| {
+        UiError::new(
+            "PLUGIN_ID_MISSING",
+            "plugin source must declare an ID matching its registry entry",
+        )
+    })?;
+    let declared_id = validate_plugin_id(&declared_id)?;
+    if declared_id != id {
+        return Err(UiError::new(
+            "PLUGIN_ID_MISMATCH",
+            "plugin source ID does not match the registry ID",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_source(source: &str) -> Result<(), UiError> {
@@ -448,7 +537,11 @@ impl PluginStore {
     pub fn install(&self, input: PluginInstallInput) -> Result<PluginRecord, UiError> {
         let id = validate_plugin_id(&input.id)?;
         validate_source(&input.source)?;
-        let permissions = sanitize_permissions(&input.permissions);
+        validate_source_id(&id, &input.source)?;
+        // `permissions` in PluginInstallInput is retained for IPC compatibility
+        // but is untrusted. Only source-derived capabilities can become the
+        // ceiling checked by set_grants.
+        let permissions = permissions_from_source(&input.source);
         // Never trust installer-supplied builtin flag for arbitrary IDs.
         let is_builtin = input.builtin && is_allowed_builtin(&id);
         let name = clip_str(&input.name, 64, &id);
@@ -762,6 +855,7 @@ impl PluginStore {
                 ));
             }
             validate_source(&p.source)?;
+            validate_source_id(&id, &p.source)?;
             let mut clean_settings = serde_json::Map::new();
             for (key, value) in &p.settings {
                 let clean_key = key.trim();
@@ -785,7 +879,9 @@ impl PluginStore {
                     "plugin setting limit exceeded in backup",
                 ));
             }
-            let permissions = sanitize_permissions(&p.permissions);
+            // Backup metadata is untrusted. Re-derive permission declarations
+            // from the script and require a fresh grant after restore.
+            let permissions = permissions_from_source(&p.source);
             // Untrusted backups must never auto-grant dangerous permissions.
             let granted_permissions = Vec::new();
             let meta = RegistryMeta {
@@ -794,7 +890,9 @@ impl PluginStore {
                 version: clip_str(&p.version, 24, "1.0.0"),
                 author: clip_str(&p.author, 64, "Unknown"),
                 description: clip_str(&p.description, 280, ""),
-                enabled: p.enabled,
+                // Restored scripts are not executed until the user reviews and
+                // enables them from the plugin manager.
+                enabled: false,
                 pinned: p.pinned,
                 builtin: false,
                 permissions,
@@ -816,7 +914,10 @@ impl PluginStore {
         let old_reg = self.read_registry_locked()?;
         let max_old_rev = old_reg.plugins.iter().map(|p| p.script_rev).max().unwrap_or(0);
         let mut new_reg = RegistryFile {
-            safe_mode: backup.safe_mode,
+            // A backup may turn safety on, but it must not silently turn off a
+            // locally enabled Safe Mode. The user can explicitly disable it in
+            // the plugin manager after the restore.
+            safe_mode: old_reg.safe_mode || backup.safe_mode,
             plugins: Vec::with_capacity(validated.len()),
         };
         let commit_res = (|| -> Result<(), UiError> {
@@ -870,7 +971,9 @@ mod tests {
             description: "Test plugin".to_owned(),
             permissions: vec!["ui".into(), "messages.send".into(), "unknown".into()],
             granted_permissions: vec!["ui".into(), "messages.send".into(), "filters".into()],
-            source: "return { onSendMessage(ctx) { return { action: 'default' }; } };".to_owned(),
+            source: format!(
+                "// @id {id}\n// @permissions ui, messages.send\nreturn {{ onSendMessage(ctx) {{ return {{ action: 'default' }}; }} }};"
+            ),
             enabled: true,
             builtin: false,
         }
@@ -918,7 +1021,30 @@ mod tests {
         let err = store.install(big).unwrap_err();
         assert_eq!(err.code, "PLUGIN_TOO_LARGE");
 
+        let mut mismatched_source_id = sample_input("registry-plugin");
+        mismatched_source_id.source = "// @id source-plugin\nreturn {};".to_owned();
+        let err = store.install(mismatched_source_id).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_ID_MISMATCH");
+
+        let mut missing_source_id = sample_input("registry-plugin");
+        missing_source_id.source = "return {};".to_owned();
+        let err = store.install(missing_source_id).unwrap_err();
+        assert_eq!(err.code, "PLUGIN_ID_MISSING");
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_ceiling_is_derived_from_source_manifest_and_hooks() {
+        assert_eq!(
+            permissions_from_source("// @permissions ui\nreturn { onSendMessage() {} };"),
+            vec!["ui", "messages.send"]
+        );
+        assert_eq!(
+            permissions_from_source("const __permissions__ = ['menus']; return {};"),
+            vec!["menus"]
+        );
+        assert_eq!(permissions_from_source("return {};"), vec!["ui"]);
     }
 
     #[test]
@@ -1017,10 +1143,10 @@ mod tests {
         store.set_grants(id, vec!["ui".into()]).unwrap();
 
         let mut update = sample_input(id);
-        update.source = "return { version: 2 };".into();
+        update.source = "// @id sample\nreturn { version: 2 };".into();
         update.granted_permissions = vec!["ui".into(), "messages.send".into()];
         let committed = store.install(update).unwrap();
-        assert_eq!(committed.source, "return { version: 2 };");
+        assert_eq!(committed.source, "// @id sample\nreturn { version: 2 };");
         assert_eq!(committed.granted_permissions, vec!["ui"]);
         assert!(!store.script_path_for(id, 1).exists());
 
@@ -1038,7 +1164,7 @@ mod tests {
         let before = fs::read(store.registry_path()).unwrap();
 
         let mut rejected = sample_input(id);
-        rejected.source = "return { version: 3 };".into();
+        rejected.source = "// @id sample\nreturn { version: 3 };".into();
         rejected.description = "A slightly longer description to exceed MAX_REGISTRY_BYTES".into();
         rejected.granted_permissions = vec!["ui".into(), "messages.send".into()];
         assert!(store.install(rejected).is_err());
@@ -1095,6 +1221,23 @@ mod tests {
         let updated = store.install(expanded).unwrap();
         assert_eq!(updated.granted_permissions, vec!["ui"]);
 
+        // Caller-supplied permission metadata cannot widen the source-derived
+        // ceiling. A source with no sensitive hooks stays UI-only even if IPC
+        // asks to declare and grant messages.send.
+        let mut forged_ceiling = sample_input("forged-ceiling");
+        forged_ceiling.source = "// @id forged-ceiling\nreturn {};".into();
+        forged_ceiling.permissions = vec!["ui".into(), "messages.send".into()];
+        forged_ceiling.granted_permissions = vec!["messages.send".into()];
+        let ceiling = store.install(forged_ceiling).unwrap();
+        assert_eq!(ceiling.permissions, vec!["ui"]);
+        assert_eq!(
+            store
+                .set_grants("forged-ceiling", vec!["messages.send".into()])
+                .unwrap_err()
+                .code,
+            "FORBIDDEN"
+        );
+
         // Importing a backup resets granted_permissions to empty.
         let backup = serde_json::json!({
             "schemaVersion": 1,
@@ -1113,13 +1256,20 @@ mod tests {
                 "settings": {},
                 "crashStrikes": 0,
                 "lastError": null,
-                "source": "return {};",
+                "source": "// @id backed-up\nreturn {};",
                 "installedAt": 1
             }]
         });
         let imported = store.import_backup(&backup.to_string()).unwrap();
         let bp = imported.plugins.iter().find(|p| p.id == "backed-up").unwrap();
+        assert!(!bp.enabled, "restored plugins require explicit re-enable");
+        assert_eq!(bp.permissions, vec!["ui"]);
         assert!(bp.granted_permissions.is_empty());
+
+        // Import cannot silently disable a locally active Safe Mode.
+        store.set_safe_mode(true).unwrap();
+        let restored_safe = store.import_backup(&backup.to_string()).unwrap();
+        assert!(restored_safe.safe_mode);
 
         fs::remove_dir_all(dir).unwrap();
     }

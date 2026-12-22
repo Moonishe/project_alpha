@@ -2,6 +2,7 @@
   import type { Message as CachedPinnedMessage } from "../lib/ipc";
   import { mergeChatSearchHits } from "./chat/chatSearch";
 
+  let nextComposerLookupTabsId = 0;
   const MAX_PINNED_CACHE = 64;
   const pinnedCache = new Map<string, CachedPinnedMessage | null>();
 
@@ -313,6 +314,7 @@
   import { roundPlayback } from "../lib/roundPlayback.svelte";
   import { claimChatPlayback, releaseChatPlayback } from "../lib/chatPlayback";
   import { saveSettings as savePrefs } from "../lib/settings.svelte";
+  import { resolveKey, type Overrides } from "../lib/commandsCatalog";
   const mask = screenMask();
   const masked = $derived(mask.enabled());
 
@@ -323,6 +325,7 @@
     slot,
     onread,
     readBlocked = false,
+    suspended = false,
     localChannel = false,
     savedLocalChannel = undefined,
     onlocalchannelchange = undefined,
@@ -343,6 +346,7 @@
     jumpTo = null,
     onjumped,
     appSettings = null,
+    commandOverrides = {},
     chatPreferences = createChatPreferences(
       () => !destroyed,
       (saved) => { localTranslationEnabled = Boolean(saved.autoTranslateChatsBySlot?.[accountSlot]?.includes(peerId)); },
@@ -360,6 +364,7 @@
   }: {
     /** Live app settings from Main; null keeps the open() snapshot. */
     appSettings?: AppSettings | null;
+    commandOverrides?: Overrides;
     chatPreferences?: ReturnType<typeof createChatPreferences>;
     onopensettings?: (tab: SettingsTab) => void;
     mentionLookup?: ReadonlyMap<string, MentionAvatarInfo> | null;
@@ -392,6 +397,8 @@
     onread: (peerId: number) => void;
     /** Main can cover the chat before the overlay exists in the DOM. */
     readBlocked?: boolean;
+    /** A parked primary pane stays mounted but must not read or load media. */
+    suspended?: boolean;
     /** A device-local preview must never send a Telegram read receipt. */
     localChannel?: boolean;
     /** The local list can change while its channel is still open in this pane. */
@@ -1185,6 +1192,7 @@
     github: GithubLookupResult | null;
   };
   let lookupCard = $state<LookupCardState | null>(null);
+  let lookupTabsId = $state(++nextComposerLookupTabsId);
   let lookupInputEl = $state<HTMLInputElement | null>(null);
   let lookupSeq = 0;
   let lookupDraft = "";
@@ -1209,7 +1217,7 @@
     return res.rewrites.length > 0 ? res : null;
   });
 
-  function openLookupPrompt(kind: "wiki" | "github", prefill = "", autoRun = false) {
+  function openLookupPrompt(kind: "wiki" | "github", prefill = "", autoRun = false, focusInput = true) {
     lookupDraft = draft;
     const query = prefill.trim();
     const lang = lookupCard?.lang || "ru";
@@ -1230,10 +1238,21 @@
       );
       return;
     }
+    if (!focusInput) return;
     void tick().then(() => {
       lookupInputEl?.focus();
       lookupInputEl?.select();
     });
+  }
+
+  function handleLookupTabKeydown(event: KeyboardEvent, current: "wiki" | "github") {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = event.key === "Home" ? "wiki" : event.key === "End" ? "github" : current === "wiki" ? "github" : "wiki";
+    if (lookupCard && next !== lookupCard.kind) openLookupPrompt(next, lookupCard.query, false, false);
+    void tick().then(() => document.getElementById(`lookup-tab-${lookupTabsId}-${next}`)?.focus());
   }
 
   function submitLookupPrompt(event?: Event) {
@@ -2139,7 +2158,7 @@
   });
   $effect(() => {
     const privacy = effectivePrivacy(appSettings, accountSlot);
-    const enabled = appSettings !== null && prefs.autoloadImages && pageVisible() && preloadOnline && Boolean(accountSlot)
+    const enabled = !suspended && appSettings !== null && prefs.autoloadImages && pageVisible() && preloadOnline && Boolean(accountSlot)
       && !privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline;
     const before = items.slice(Math.max(0, winStart - 6), winStart).flatMap(row => row.parts).slice(-6).reverse();
     const after = items.slice(winEnd, winEnd + 12).flatMap(row => row.parts).slice(0, 12);
@@ -3118,7 +3137,7 @@
   });
 
   async function view(message: Message, thumbnail: string, resumeAt?: number) {
-    if (masked) return;
+    if (suspended || masked) return;
     const preserved = message.deleted && !!message.mediaPath;
     if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
     // One sound at a time: opening the fullscreen viewer silences the inline
@@ -3216,7 +3235,21 @@
     }
   }
 
+  const AUDIO_FILE_LOAD_TIMEOUT_MS = 60_000;
   let audioFlight: { promise: Promise<string>; release: () => void } | null = null;
+  function withAudioLoadTimeout<T>(promise: Promise<T>, onTimeout?: () => void): Promise<T> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<T>((_, reject) => {
+      timeout = setTimeout(() => {
+        onTimeout?.();
+        reject(new Error("Превышено время ожидания загрузки"));
+      }, AUDIO_FILE_LOAD_TIMEOUT_MS);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      if (timeout !== undefined) clearTimeout(timeout);
+    });
+  }
+
   function releaseAudioFlight() {
     audioFlight?.release();
     audioFlight = null;
@@ -3243,7 +3276,7 @@
   }
 
   async function play(message: Message, startAt?: number) {
-    if (masked || !pageVisible() || !jobLive(mountJob) || message.peerId !== peerId) return;
+    if (suspended || masked || !pageVisible() || !jobLive(mountJob) || message.peerId !== peerId) return;
     const preserved = message.deleted && !!message.mediaPath;
     if (!preserved && !allowMessageCacheLoad(accountSlot, message.peerId, message.id)) return;
     const current = audio[message.id];
@@ -3281,11 +3314,14 @@
     try {
       let src: string;
       if (preserved) {
-        src = await deletedMediaUrl(message.peerId, message.id, accountSlot);
+        src = await withAudioLoadTimeout(deletedMediaUrl(message.peerId, message.id, accountSlot));
       } else {
         const flight = acquireMessageFileUrl(message.peerId, message.id, undefined, accountSlot);
         audioFlight = flight;
-        src = await flight.promise;
+        src = await withAudioLoadTimeout(flight.promise, () => {
+          flight.release();
+          if (audioFlight === flight) audioFlight = null;
+        });
       }
       if (!jobLive(job) || audio[message.id] !== pending) return;
       audio[message.id] = {
@@ -3404,8 +3440,10 @@
       const skipNote = result.skipped > 0 ? ` (пропущено: ${result.skipped})` : "";
       showToast(
         result.rows.length > 1
-          ? `Повторено сообщений: ${result.rows.length}${skipNote}`
-          : `Повторено как копия${skipNote}`,
+          ? `Копий отправлено: ${result.rows.length}${skipNote}`
+          : result.rows.length === 1
+            ? `Копия отправлена${skipNote}`
+            : `Ничего не отправлено${skipNote}`,
       );
     } catch (err) {
       if (!destroyed && jobLive(job)) showToast(describeError(err), "error");
@@ -3480,6 +3518,23 @@
     roundActive = null;
   }
 
+  $effect(() => {
+    if (!suspended) return;
+    untrack(() => {
+      stopPanePlayback();
+      cancelLocalPdfOpen();
+      if (viewer) {
+        releaseViewerFlight();
+        viewer = null;
+        viewerBytes = 0;
+      }
+      pdfViewer = null;
+      pdfLoadingId = null;
+      savedSourcesOpen = false;
+      scheduledQueueOpen = false;
+    });
+  });
+
   /** Silence the voice player when a round video starts (one sound at a time). */
   function stopAudio() {
     releaseChatPlayback(stopPanePlayback);
@@ -3513,10 +3568,11 @@
             onCancel: () => {
               void api.cancelSaveFile(cancelToken).catch(() => {});
             },
-            runner: async ({ reportProgress }) => {
+            runner: async ({ reportProgress, signal }) => {
               runnerCalled = true;
               try {
                 const savedPath = await runSave();
+                if (signal.aborted) throw new Error("Загрузка отменена.");
                 if (message.fileSize > 0) reportProgress(message.fileSize, message.fileSize);
                 resolve(savedPath);
                 return savedPath;
@@ -3549,11 +3605,25 @@
   let pdfViewer = $state<{ bytes: Uint8Array; fileName: string; message: Message } | null>(null);
   let pdfLoadingId = $state<number | null>(null);
   let pdfSeq = 0;
+  let pdfCancelToken: string | null = null;
   let saveCancelSeq = 0;
   let savedSourcesOpen = $state(false);
   let scheduledQueueOpen = $state(false);
   let activeMessageSwipe = $state.raw<MessageSwipeSession | null>(null);
   const blockEReadBlocked = $derived(pdfViewer !== null || savedSourcesOpen || scheduledQueueOpen);
+
+  function cancelPdfRead() {
+    const token = pdfCancelToken;
+    pdfCancelToken = null;
+    if (token) void api.cancelSaveFile(token).catch(() => {});
+  }
+
+  function cancelLocalPdfOpen() {
+    if (pdfLoadingId === null) return;
+    cancelPdfRead();
+    pdfSeq += 1;
+    pdfLoadingId = null;
+  }
 
   function cancelActiveMessageSwipe(reason: Parameters<typeof cancelMessageSwipe>[1] = "context-change") {
     if (!activeMessageSwipe) return;
@@ -3641,14 +3711,17 @@
 
   async function openLocalPdf(message: Message) {
     if (message.exportProtected) return;
+    cancelPdfRead();
     const seq = ++pdfSeq;
     const slot = accountSlot;
     const capturedPeer = peerId;
     const job = startAccountJob(slot);
+    const cancelToken = `pdf:${slot}:${message.peerId}:${message.id}:${Date.now()}:${++saveCancelSeq}`;
+    pdfCancelToken = cancelToken;
     pdfLoadingId = message.id;
     void LocalPdfViewerModalLazy.load();
     try {
-      const raw = await api.readLocalPdfBytes(message.peerId, message.id, slot);
+      const raw = await api.readLocalPdfBytes(message.peerId, message.id, slot, cancelToken);
       if (seq !== pdfSeq || destroyed || !jobLive(job) || dialog.id !== capturedPeer) return;
       const bytes = Array.isArray(raw) ? Uint8Array.from(raw) : null;
       if (!bytes || bytes.byteLength === 0) {
@@ -3662,7 +3735,10 @@
       if (seq !== pdfSeq || destroyed || !jobLive(job) || dialog.id !== capturedPeer) return;
       showToast(describeError(err), "error");
     } finally {
-      if (seq === pdfSeq) pdfLoadingId = null;
+      if (seq === pdfSeq) {
+        pdfLoadingId = null;
+        if (pdfCancelToken === cancelToken) pdfCancelToken = null;
+      }
     }
   }
 
@@ -3762,7 +3838,7 @@
     if (!opened || opened.loading) return event.preventDefault();
     const { message, src } = opened;
     const items: MenuItem[] = [];
-    if (src && !opened.video && !message?.exportProtected) {
+    if (src && !opened.video && message && canCopyPart(message)) {
       items.push({ label: "Копировать картинку", icon: "copy", action: () => copyImage(src) });
     }
     if (message && SAVABLE.has(message.kind) && !message.exportProtected) {
@@ -3772,7 +3848,7 @@
         action: () => save(message),
       });
     }
-    if (message) {
+    if (message && canForwardPart(message)) {
       items.push({
         label: "Переслать",
         icon: "forward",
@@ -3781,7 +3857,7 @@
           onforward([message.id]);
         },
       });
-      if (message.text && !message.exportProtected) {
+      if (message.text && canCopyPart(message)) {
         items.push({
           label: "Копировать подпись",
           icon: "copy",
@@ -4140,32 +4216,47 @@
 
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let flashEl: HTMLElement | null = null;
+  let flashEnterFrame = 0;
 
   function clearMessageFlash() {
     if (flashTimer !== null) {
       clearTimeout(flashTimer);
       flashTimer = null;
     }
-    flashEl?.classList.remove("flash");
+    if (flashEnterFrame) {
+      cancelAnimationFrame(flashEnterFrame);
+      flashEnterFrame = 0;
+    }
+    flashEl?.classList.remove("flash", "jump-reveal", "jump-reveal-entering");
     flashEl = null;
   }
 
-  function scrollLoadedMessage(id: number): boolean {
+  function scrollLoadedMessage(id: number, smooth = false, animateReveal = false): boolean {
     const target = items[rowIndexOf(id)];
     const element = target && content?.querySelector<HTMLElement>(`[data-key="${target.key}"]`);
     if (!element) return false;
     // Instant (not smooth): revealMessage re-windows around the post-scroll
     // scrollTop synchronously; a smooth animation would land against the
     // model-height layout and then be re-windowed around the pre-scroll position.
-    element.scrollIntoView({ block: "center", behavior: "auto" });
+    const reduceMotion = document.documentElement.dataset.reducedMotion === "true" ||
+      document.documentElement.dataset.eco === "true" ||
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     clearMessageFlash();
     flashEl = element;
     element.classList.add("flash");
+    if (animateReveal && !reduceMotion) {
+      element.classList.add("jump-reveal", "jump-reveal-entering");
+      flashEnterFrame = requestAnimationFrame(() => {
+        flashEnterFrame = 0;
+        if (flashEl === element) element.classList.remove("jump-reveal-entering");
+      });
+    }
+    element.scrollIntoView({ block: "center", behavior: smooth && !reduceMotion ? "smooth" : "auto" });
     flashTimer = setTimeout(() => {
       flashTimer = null;
       flashEl = null;
-      element.classList.remove("flash");
-    }, 1300);
+      element.classList.remove("flash", "jump-reveal", "jump-reveal-entering");
+    }, 320);
     return true;
   }
 
@@ -4257,7 +4348,7 @@
   }
 
   /** Reveals a loaded message or jumps/pages back to it, with an honest Retry state. */
-  async function revealMessage(target: number | Date, fromPin = false) {
+  async function revealMessage(target: number | Date, fromPin = false, smooth = false, animateReveal = false) {
     const offsetDate = typeof target === "number" ? undefined : Math.floor(target.getTime() / 1000);
     let id = typeof target === "number" ? target : 0;
     const job = startAccountJob(accountSlot);
@@ -4283,6 +4374,10 @@
         revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
         return;
       }
+      // A smooth browser scroll is safe only for an element that is already
+      // mounted in this bounded window. For virtual jumps, mount at the target
+      // and scroll immediately so we never keep an unbounded row range alive.
+      const smoothInWindow = smooth && targetIndex >= winStart && targetIndex < winEnd;
       // Re-window around the target's model offset so its row mounts without
       // rendering the whole history; scrollLoadedMessage centres the real
       // element and onscroll() re-windows around the live scrollTop.
@@ -4296,8 +4391,11 @@
         winTop = scroller?.scrollTop ?? winTop;
         return;
       }
-      const found = scrollLoadedMessage(id);
-      onscroll();
+      const found = scrollLoadedMessage(id, smoothInWindow, animateReveal);
+      // Smooth scroll dispatches its own scroll events; an immediate window
+      // sync here would re-window around the old scrollTop and remove the
+      // destination before the browser animation has begun.
+      if (!smoothInWindow) onscroll();
       if (found) {
         revealState = null;
         if (fromPin) {
@@ -4969,20 +5067,26 @@
 
   // Selecting several messages: "Выделить" in the menu, then clicks toggle.
   let selected = $state<Set<number>>(new Set());
+  let selectionRevision = 0;
   const selecting = $derived(selected.size > 0);
   const selectedItems = $derived(
     selected.size === 0 ? [] : items.filter((item) => selected.has(item.key)),
   );
 
+  function setSelected(next: Set<number>) {
+    selectionRevision += 1;
+    selected = next;
+  }
+
   function toggleSelect(item: Item) {
     const next = new Set(selected);
     if (next.has(item.key)) next.delete(item.key);
     else next.add(item.key);
-    selected = next;
+    setSelected(next);
   }
 
   function clearSelection() {
-    selected = new Set();
+    setSelected(new Set());
     dragAnchor = -1;
     dragMoved = false;
     dragPointer = null;
@@ -5040,12 +5144,12 @@
     dragRange = [lo, hi];
     // Service rows have no message id the server would forward or delete, so
     // they never join the range.
-    selected = new Set(
+    setSelected(new Set(
       items
         .slice(lo, hi + 1)
         .filter((it) => it.first.kind !== "service")
         .map((it) => it.key),
-    );
+    ));
   }
 
   function dragStop(event: PointerEvent) {
@@ -5196,20 +5300,24 @@
     }
   }
 
-  function copySelected(event?: MouseEvent) {
+  async function copySelected(event?: MouseEvent) {
+    const copySelectionRevision = selectionRevision;
     const anchor =
       event && (event.clientX > 0 || event.clientY > 0) ? { x: event.clientX, y: event.clientY } : null;
     const text = selectedItems
       .flatMap((item) => item.parts)
-      .filter((part) => !part.exportProtected && Boolean(part.text))
+      .filter((part) => canCopyPart(part) && Boolean(part.text))
       .map((part) => maskMessageSpoilers(part))
       .join("\n\n");
     if (text) {
-      void copyToClipboard(text, "Текст скопирован", anchor);
+      // Keep the selected rows available when the clipboard or a plugin hook
+      // rejects the copy, so the user can retry without rebuilding the range.
+      if (await copyToClipboard(text, "Текст скопирован", anchor) && selectionRevision === copySelectionRevision) {
+        clearSelection();
+      }
     } else {
       showToast("В выделенных сообщениях нет текста", "info", anchor ? 1450 : 2400, anchor);
     }
-    clearSelection();
   }
 
   function maskMessageSpoilers(part: { text: string; entities: readonly { kind: string; offset: number; length: number }[] }): string {
@@ -5232,8 +5340,21 @@
     clearSelection();
   }
 
+  /** Keep only selected rows that still contain messages awaiting a forward. */
+  export function retainChatSelectionForIds(messageIds: readonly number[]) {
+    const remaining = new Set(messageIds);
+    setSelected(new Set([...selected].filter((key) => {
+      const item = items.find((candidate) => candidate.key === key);
+      return item?.parts.some((part) => remaining.has(part.id)) ?? false;
+    })));
+  }
+
   function forwardSelected() {
-    onforward(selectedIds());
+    const ids = selectedItems
+      .flatMap((item) => item.parts.filter(canForwardPart).map((part) => part.id))
+      .sort((a, b) => a - b);
+    if (ids.length > 0) onforward(ids);
+    else showToast("В выделенных сообщениях нет доступных для пересылки", "info");
   }
 
   function selectBetween() {
@@ -5251,7 +5372,7 @@
     for (let i = minIdx; i <= maxIdx; i++) {
       if (items[i].first.kind !== "service") next.add(items[i].key);
     }
-    selected = next;
+    setSelected(next);
   }
 
   // One pending action per message. A second request could carry a different
@@ -5279,7 +5400,6 @@
     const ids = selectedIds();
     if (!canStartDelete(ids)) return;
     confirmDelete(ids, selectedItems.every(item => item.parts.every(part => part.outgoing)));
-    clearSelection();
   }
 
   function askDelete(item: Item) {
@@ -5806,8 +5926,24 @@
     }
   }
 
+  function canCopyPart(part: Message) {
+    return !part.exportProtected && !part.deleted && !part.ephemeral;
+  }
+
+  function canForwardPart(part: Message) {
+    return canCopyPart(part) && part.id > 0;
+  }
+
+  function forwardableIds(item: Item): number[] {
+    return item.parts.filter(canForwardPart).map((part) => part.id);
+  }
+
+  function canForwardItem(item: Item) {
+    return forwardableIds(item).length > 0;
+  }
+
   function canCopyItem(item: Item) {
-    return !item.parts.some((p) => p.exportProtected || p.deleted || p.ephemeral);
+    return item.parts.every(canCopyPart);
   }
 
   function canRepeatHere() {
@@ -5839,23 +5975,26 @@
 
     // Group 1: Core message actions
     const coreGroup: MenuItem[] = [{ quickId: "reply", label: "Ответить", icon: "reply", action: () => startReply(first) }];
-    coreGroup.push({
-      quickId: "forward",
-      label: "Переслать",
-      icon: "forward",
-      action: () => onforward(item.parts.map((part) => part.id), false),
-      holdVariant: {
-        label: "Переслать без автора",
+    const forwardIds = forwardableIds(item);
+    if (forwardIds.length > 0) {
+      coreGroup.push({
+        quickId: "forward",
+        label: "Переслать",
         icon: "forward",
-        action: () => onforward(item.parts.map((part) => part.id), true),
-        delayMs: 450,
-      },
-    });
+        action: () => onforward(forwardIds, false),
+        holdVariant: {
+          label: "Переслать без автора",
+          icon: "forward",
+          action: () => onforward(forwardIds, true),
+          delayMs: 450,
+        },
+      });
+    }
     const canExportItem = canCopyItem(item);
     if (canExportItem && canRepeatHere()) {
       coreGroup.push({
-        label: "Повторить как копию",
-        icon: "refresh",
+        label: "Отправить копию",
+        icon: "copy",
         action: () => void repeatItemAsCopy(item.parts.map((part) => part.id)),
       });
     }
@@ -6280,13 +6419,24 @@
   let lastRmbMsgId = 0;
   let lastRmbAt = 0;
 
+  function activeDoubleRmbAction(): string {
+    for (const action of ["reply", "copy", "forward", "pin", "delete", "select"] as const) {
+      const configured = commandOverrides[`message.${action}`];
+      if (configured !== null && configured !== undefined && configured.length > 0) return action;
+    }
+    return "none";
+  }
+
   function executeDoubleRmbAction(item: Item) {
-    const rmbAction = prefs.doubleRmbAction;
+    const rmbAction = activeDoubleRmbAction();
     if (rmbAction === "reply") startReply(item.first);
     else if (rmbAction === "copy" && item.text && canCopyItem(item)) {
       void copyToClipboard(maskItemSpoilers(item), "Текст скопирован");
     }
-    else if (rmbAction === "forward") onforward(item.parts.map((p) => p.id), false);
+    else if (rmbAction === "forward") {
+      const ids = forwardableIds(item);
+      if (ids.length > 0) onforward(ids, false);
+    }
     else if (rmbAction === "pin") {
       const isPinned = pinned?.id === item.first.id || serverPinById.has(item.first.id);
       pinMessage(item.first, !isPinned);
@@ -6310,7 +6460,7 @@
         return;
       }
     }
-    const rmbAction = prefs.doubleRmbAction;
+    const rmbAction = activeDoubleRmbAction();
     if (rmbAction !== "none" && item.first.kind !== "service") {
       const nowMs = performance.now();
       if (item.first.id === lastRmbMsgId && nowMs - lastRmbAt <= 350) {
@@ -6690,6 +6840,7 @@
     // invalidates mountJob first, so an unmount cannot resurrect a purged draft.
     flushDraft();
     destroyed = true;
+    cancelPdfRead();
     pdfSeq += 1;
     pdfViewer = null;
     pdfLoadingId = null;
@@ -6782,6 +6933,7 @@
     searchLoadError = "";
     saves = {};
     richDocumentSaves.clear();
+    cancelPdfRead();
     pdfSeq += 1;
     pdfViewer = null;
     pdfLoadingId = null;
@@ -8196,6 +8348,8 @@
   export function receiveBatch(events: ChatUiEvent[]) {
     if (!jobLive(mountJob)) return;
     let next: Message[] | null = null;
+    let selectionBeforeDelete: number[] | null = null;
+    const deletedSelectionIds = new Set<number>();
     const ensureNext = () => (next ??= [...messages]);
     let nextReceipts: typeof receiptsAsc | null = null;
     // The published history is sorted. Ordinary appends never need a full
@@ -8476,8 +8630,11 @@
           replyTo = (next ?? messages).find((m) => m.id === replyTo!.id) ?? null;
         }
         if (selected.size) {
-          const remaining = [...selected].filter((id) => !gone.has(id));
-          if (remaining.length !== selected.size) selected = new Set(remaining);
+          // Selection stores each row's first message ID. When that message is
+          // deleted from a partially retained album, the row key changes; keep
+          // the selected surviving messages and bind them to their new row.
+          selectionBeforeDelete ??= selectedItems.flatMap((item) => item.parts.map((part) => part.id));
+          for (const id of gone) deletedSelectionIds.add(id);
         }
       }
     }
@@ -8510,6 +8667,14 @@
       } else {
         messages = updated;
       }
+    }
+    if (selectionBeforeDelete !== null) {
+      const remainingSelectedIds = new Set(selectionBeforeDelete.filter((id) => !deletedSelectionIds.has(id)));
+      setSelected(new Set(
+        items
+          .filter((item) => item.parts.some((part) => remainingSelectedIds.has(part.id)))
+          .map((item) => item.key),
+      ));
     }
     if (refreshQueue) void refreshOutgoingQueue();
     if (scroll) void scrollToBottom(mountJob, true);
@@ -9099,25 +9264,41 @@
       return;
     }
     const atEnd = input?.selectionStart === draft.length && input.selectionEnd === draft.length;
-    if (mod && !event.shiftKey && event.code === "KeyB") {
+    const formatCommand = resolveKey(
+      event,
+      {
+        context: "composer",
+        capabilities: {
+          "format.bold": true,
+          "format.italic": true,
+          "format.underline": true,
+          "format.link": true,
+          "format.strike": true,
+          "format.code": true,
+          "format.spoiler": true,
+        },
+      },
+      commandOverrides,
+    )?.id;
+    if (formatCommand === "format.bold") {
       event.preventDefault();
       void wrapSelection("**");
-    } else if (mod && !event.shiftKey && event.code === "KeyI") {
+    } else if (formatCommand === "format.italic") {
       event.preventDefault();
       void wrapSelection("__");
-    } else if (mod && !event.shiftKey && event.code === "KeyU") {
+    } else if (formatCommand === "format.underline") {
       event.preventDefault();
       void wrapSelection("++");
-    } else if (mod && event.shiftKey && event.code === "KeyX") {
+    } else if (formatCommand === "format.strike") {
       event.preventDefault();
       void wrapSelection("~~");
-    } else if (mod && event.shiftKey && event.code === "KeyM") {
+    } else if (formatCommand === "format.code") {
       event.preventDefault();
       void wrapSelection("`");
-    } else if (mod && event.shiftKey && event.code === "KeyH") {
+    } else if (formatCommand === "format.spoiler") {
       event.preventDefault();
       void wrapSelection("||");
-    } else if (mod && !event.shiftKey && event.code === "KeyK") {
+    } else if (formatCommand === "format.link") {
       event.preventDefault();
       openLinkModal();
     } else if (showAllMentionSuggest && atEnd && event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -9205,10 +9386,10 @@
     } else if (action === "save") {
       // Forwarding policy for protected chats belongs to Rust. Retained or
       // ephemeral items cannot be saved through this shortcut.
-      if (item.parts.some((p) => p.deleted || p.ephemeral)) return;
+      if (!canForwardItem(item)) return;
       const targetPeer = peerId;
       const targetSlot = accountSlot;
-      const targetIds = item.parts.map((p) => p.id);
+      const targetIds = forwardableIds(item);
       const job = startAccountJob(targetSlot);
       void (async () => {
         const selfId = await resolveSelfPeerId();
@@ -9923,7 +10104,7 @@
             >
               <Icon name="chevron-down" size={14} />
             </button>
-            <button class="cs-x" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
+            <button class="cs-x ui-hit-target" onclick={() => closeSearch(true)} aria-label="Закрыть поиск"><Icon name="close" size={14} /></button>
           </div>
           {#if topicId !== null && onforumresult}
             <button type="button" class="cs-scope glass-surface" aria-pressed={searchEveryTopic} onclick={() => (searchEveryTopic = !searchEveryTopic)}>
@@ -10206,7 +10387,7 @@
           {/if}
         </button>
         <button
-          class="pin-x"
+          class="pin-x ui-hit-target"
           use:squish={{ dragPull: true, scale: 0.93 }}
           onclick={() => {
             pinnedHidden = true;
@@ -10222,7 +10403,7 @@
               <span class="pins-drawer-error-text">Не удалось загрузить закреплённые сообщения: {pinsDrawerError}</span>
               <button
                 type="button"
-                class="pins-retry-btn"
+                class="pins-retry-btn ui-hit-target"
                 onclick={() => void loadPinsDrawer(true)}
               >Повторить</button>
             </div>
@@ -10253,7 +10434,7 @@
               <span class="pins-drawer-error-text">Не удалось обновить закреплённые сообщения: {pinsDrawerError}</span>
               <button
                 type="button"
-                class="pins-retry-btn"
+                class="pins-retry-btn ui-hit-target"
                 onclick={() => void loadPinsDrawer(pinsDrawerFailedReset)}
               >Повторить</button>
             </div>
@@ -10268,7 +10449,7 @@
         {#if !revealState.loading}
           <button class="link" onclick={() => revealState && revealMessage(revealState.target, revealState.fromPin)}>Повторить</button>
         {/if}
-        <button class="pin-x" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
+        <button class="pin-x ui-hit-target" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
       </div>
     {/if}
 
@@ -10907,13 +11088,13 @@
                     <button
                       type="button"
                       class="link small pdf-open-btn"
-                      disabled={pdfLoadingId === file.id}
                       onclick={(event) => {
                         event.stopPropagation();
-                        void openLocalPdf(file);
+                        if (pdfLoadingId === file.id) cancelLocalPdfOpen();
+                        else void openLocalPdf(file);
                       }}
                     >
-                      {pdfLoadingId === file.id ? "Открытие…" : "Открыть PDF"}
+                      {pdfLoadingId === file.id ? "Отменить открытие PDF" : "Открыть PDF"}
                     </button>
                   {/if}
                   {#if saveState === "saving" || saveState === "saved"}
@@ -11093,7 +11274,7 @@
       cumHeights={layout.cum}
       totalHeight={layout.total}
       onscrub={scrubToItemIndex}
-      onjump={(messageId) => void revealMessage(messageId)}
+      onjump={(messageId, animated) => void revealMessage(messageId, false, animated, animated)}
     />
   {/if}
 
@@ -11199,117 +11380,132 @@
     {/if}
     {#if lookupCard}
       <div class="lookup-card glass-surface" role="region" aria-label="Быстрый поиск Wikipedia и GitHub">
-        <form class="lookup-prompt" onsubmit={submitLookupPrompt}>
-          <div class="lookup-tabs" role="tablist" aria-label="Источник поиска">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={lookupCard.kind === "wiki"}
-              class="lookup-tab"
-              class:active={lookupCard.kind === "wiki"}
-              onclick={() => {
-                if (!lookupCard || lookupCard.kind === "wiki") return;
-                openLookupPrompt("wiki", lookupCard.query);
-              }}
-            >Wikipedia</button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={lookupCard.kind === "github"}
-              class="lookup-tab"
-              class:active={lookupCard.kind === "github"}
-              onclick={() => {
-                if (!lookupCard || lookupCard.kind === "github") return;
-                openLookupPrompt("github", lookupCard.query);
-              }}
-            >GitHub</button>
-          </div>
-          {#if lookupCard.kind === "wiki"}
-            <select
-              class="lookup-lang"
-              aria-label="Язык Wikipedia"
-              value={lookupCard.lang}
-              onchange={(e) => {
-                if (!lookupCard) return;
-                changeLookupFields({ lang: e.currentTarget.value });
-              }}
-            >
-              <option value="ru">RU</option>
-              <option value="en">EN</option>
-              <option value="el">EL</option>
-              <option value="uk">UK</option>
-              <option value="de">DE</option>
-            </select>
-          {/if}
-          <input
-            bind:this={lookupInputEl}
-            type="text"
-            class="lookup-input"
-            value={lookupCard.query}
-            disabled={lookupCard.loading}
-            placeholder={lookupCard.kind === "wiki" ? "Запрос в Wikipedia…" : "Логин или owner/repo…"}
-            oninput={(e) => {
-              if (!lookupCard) return;
-              changeLookupFields({ query: e.currentTarget.value });
+        <div class="lookup-tabs" role="tablist" aria-label="Источник поиска">
+          <button
+            type="button"
+            role="tab"
+            id={`lookup-tab-${lookupTabsId}-wiki`}
+            aria-controls={`lookup-panel-${lookupTabsId}`}
+            aria-selected={lookupCard.kind === "wiki"}
+            tabindex={lookupCard.kind === "wiki" ? 0 : -1}
+            class="lookup-tab"
+            class:active={lookupCard.kind === "wiki"}
+            onclick={() => {
+              if (!lookupCard || lookupCard.kind === "wiki") return;
+              openLookupPrompt("wiki", lookupCard.query);
             }}
-            onkeydown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
+            onkeydown={(event) => handleLookupTabKeydown(event, "wiki")}
+          >Wikipedia</button>
+          <button
+            type="button"
+            role="tab"
+            id={`lookup-tab-${lookupTabsId}-github`}
+            aria-controls={`lookup-panel-${lookupTabsId}`}
+            aria-selected={lookupCard.kind === "github"}
+            tabindex={lookupCard.kind === "github" ? 0 : -1}
+            class="lookup-tab"
+            class:active={lookupCard.kind === "github"}
+            onclick={() => {
+              if (!lookupCard || lookupCard.kind === "github") return;
+              openLookupPrompt("github", lookupCard.query);
+            }}
+            onkeydown={(event) => handleLookupTabKeydown(event, "github")}
+          >GitHub</button>
+        </div>
+        <div
+          class="lookup-panel"
+          role="tabpanel"
+          id={`lookup-panel-${lookupTabsId}`}
+          aria-labelledby={`lookup-tab-${lookupTabsId}-${lookupCard.kind}`}
+        >
+          <form class="lookup-prompt" onsubmit={submitLookupPrompt}>
+            {#if lookupCard.kind === "wiki"}
+              <select
+                class="lookup-lang"
+                aria-label="Язык Wikipedia"
+                value={lookupCard.lang}
+                onchange={(e) => {
+                  if (!lookupCard) return;
+                  changeLookupFields({ lang: e.currentTarget.value });
+                }}
+              >
+                <option value="ru">RU</option>
+                <option value="en">EN</option>
+                <option value="el">EL</option>
+                <option value="uk">UK</option>
+                <option value="de">DE</option>
+              </select>
+            {/if}
+            <input
+              bind:this={lookupInputEl}
+              type="text"
+              class="lookup-input"
+              value={lookupCard.query}
+              disabled={lookupCard.loading}
+              placeholder={lookupCard.kind === "wiki" ? "Запрос в Wikipedia…" : "Логин или owner/repo…"}
+              oninput={(e) => {
+                if (!lookupCard) return;
+                changeLookupFields({ query: e.currentTarget.value });
+              }}
+              onkeydown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  lookupSeq += 1;
+                  lookupCard = null;
+                  void tick().then(() => input?.focus());
+                }
+              }}
+            />
+            <button type="submit" class="lookup-btn primary" disabled={lookupCard.loading}>
+              {lookupCard.loading ? "…" : "Найти"}
+            </button>
+            <button
+              type="button"
+              class="lookup-close"
+              aria-label="Закрыть карточку поиска"
+              onclick={() => {
                 lookupSeq += 1;
                 lookupCard = null;
                 void tick().then(() => input?.focus());
-              }
-            }}
-          />
-          <button type="submit" class="lookup-btn primary" disabled={lookupCard.loading}>
-            {lookupCard.loading ? "…" : "Найти"}
-          </button>
-          <button
-            type="button"
-            class="lookup-close"
-            aria-label="Закрыть карточку поиска"
-            onclick={() => {
-              lookupSeq += 1;
-              lookupCard = null;
-              void tick().then(() => input?.focus());
-            }}
-          ><Icon name="close" size={14} /></button>
-        </form>
-        {#if lookupCard.loading}
-          <div class="lookup-sub">Поиск через {lookupCard.source}…</div>
-        {:else if lookupCard.error}
-          <div class="lookup-err" role="alert">{lookupCard.error}</div>
-        {:else if lookupCard.wiki || lookupCard.github}
-          <div class="lookup-head">
-            <span class="lookup-badge">{lookupCard.source}</span>
-            <span class="lookup-title">{lookupCard.wiki ? lookupCard.wiki.title : lookupCard.github!.title}</span>
-          </div>
-          {#if lookupCard.wiki}
-            {#if lookupCard.wiki.description}
-              <div class="lookup-sub">{lookupCard.wiki.description}</div>
+              }}
+            ><Icon name="close" size={14} /></button>
+          </form>
+          {#if lookupCard.loading}
+            <div class="lookup-sub">Поиск через {lookupCard.source}…</div>
+          {:else if lookupCard.error}
+            <div class="lookup-err" role="alert">{lookupCard.error}</div>
+          {:else if lookupCard.wiki || lookupCard.github}
+            <div class="lookup-head">
+              <span class="lookup-badge">{lookupCard.source}</span>
+              <span class="lookup-title">{lookupCard.wiki ? lookupCard.wiki.title : lookupCard.github!.title}</span>
+            </div>
+            {#if lookupCard.wiki}
+              {#if lookupCard.wiki.description}
+                <div class="lookup-sub">{lookupCard.wiki.description}</div>
+              {/if}
+              {#if lookupCard.wiki.extract}
+                <p class="lookup-body">{lookupCard.wiki.extract}</p>
+              {/if}
+            {:else if lookupCard.github}
+              {#if lookupCard.github.subtitle}
+                <div class="lookup-sub">{lookupCard.github.subtitle}</div>
+              {/if}
+              {#if lookupCard.github.bio}
+                <p class="lookup-body">{lookupCard.github.bio}</p>
+              {/if}
+              <div class="lookup-metrics">
+                <span>{lookupCard.github.primaryMetricLabel}: <b>{formatCount(lookupCard.github.primaryMetricValue)}</b></span>
+                <span>{lookupCard.github.secondaryMetricLabel}: <b>{formatCount(lookupCard.github.secondaryMetricValue)}</b></span>
+                <span>{lookupCard.github.tertiaryMetricLabel}: <b>{formatCount(lookupCard.github.tertiaryMetricValue)}</b></span>
+              </div>
             {/if}
-            {#if lookupCard.wiki.extract}
-              <p class="lookup-body">{lookupCard.wiki.extract}</p>
-            {/if}
-          {:else if lookupCard.github}
-            {#if lookupCard.github.subtitle}
-              <div class="lookup-sub">{lookupCard.github.subtitle}</div>
-            {/if}
-            {#if lookupCard.github.bio}
-              <p class="lookup-body">{lookupCard.github.bio}</p>
-            {/if}
-            <div class="lookup-metrics">
-              <span>{lookupCard.github.primaryMetricLabel}: <b>{formatCount(lookupCard.github.primaryMetricValue)}</b></span>
-              <span>{lookupCard.github.secondaryMetricLabel}: <b>{formatCount(lookupCard.github.secondaryMetricValue)}</b></span>
-              <span>{lookupCard.github.tertiaryMetricLabel}: <b>{formatCount(lookupCard.github.tertiaryMetricValue)}</b></span>
+            <div class="lookup-actions">
+              <button type="button" class="lookup-btn" onclick={() => applyLookupCard(false)}>Вставить</button>
+              <button type="button" class="lookup-btn primary" onclick={() => applyLookupCard(true)}>Отправить</button>
             </div>
           {/if}
-          <div class="lookup-actions">
-            <button type="button" class="lookup-btn" onclick={() => applyLookupCard(false)}>Вставить</button>
-            <button type="button" class="lookup-btn primary" onclick={() => applyLookupCard(true)}>Отправить</button>
-          </div>
-        {/if}
+        </div>
       </div>
     {/if}
     {#if betterPreviewMatch}
@@ -14877,6 +15073,19 @@
 
 
 
+  :global(.message.jump-reveal) {
+    filter: blur(0);
+    opacity: 1;
+    transition:
+      filter 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+      opacity 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+
+  :global(.message.jump-reveal-entering) {
+    filter: blur(2px);
+    opacity: 0.78;
+  }
+
   :global(.message.flash) {
     overflow: visible;
   }
@@ -14888,7 +15097,9 @@
     border-radius: inherit;
     border: 2.5px solid var(--accent);
     pointer-events: none;
-    animation: flash-ring 1.3s ease-out forwards;
+    filter: blur(1px);
+    box-shadow: 0 0 9px color-mix(in srgb, var(--accent) 55%, transparent);
+    animation: flash-ring 300ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
   }
 
   :global(.message.round-bubble.flash)::after {
@@ -14896,13 +15107,9 @@
   }
 
   @keyframes flash-ring {
-    0%,
-    35% {
-      opacity: 1;
-    }
-    100% {
-      opacity: 0;
-    }
+    0% { opacity: 0.72; transform: scale(0.985); }
+    45% { opacity: 1; transform: scale(1); }
+    100% { opacity: 0; transform: scale(1.025); }
   }
 
   .chat-bottom-chrome {
@@ -15024,6 +15231,13 @@
     color: var(--text);
     max-width: min(820px, 100%);
     animation: chat-surface-in var(--dur-reveal, 160ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .lookup-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
   }
 
   .lookup-prompt {
@@ -15228,9 +15442,26 @@
     border-top: none;
   }
 
-  footer.has-link-preview {
+  footer.has-link-preview,
+  footer:has(> :global(.link-preview-bar)) {
+    display: flex;
     flex-direction: column;
     align-items: stretch;
+    gap: 6px;
+  }
+
+  footer.has-link-preview > :global(.link-preview-bar),
+  footer:has(> :global(.link-preview-bar)) > :global(.link-preview-bar) {
+    width: 100%;
+    box-sizing: border-box;
+    margin: 0;
+  }
+
+  footer.has-link-preview > .composer-pill,
+  footer:has(> :global(.link-preview-bar)) > .composer-pill {
+    flex: 0 0 auto;
+    width: 100%;
+    box-sizing: border-box;
   }
 
   .unread-divider {
@@ -15275,6 +15506,16 @@
       border-color 150ms ease,
       color 150ms ease,
       box-shadow 150ms ease;
+  }
+
+  @media (pointer: coarse) {
+    .header-icon-btn,
+    .cleaner-icon-btn,
+    .search-btn,
+    .header-more-btn {
+      min-width: var(--hit-touch);
+      min-height: var(--hit-touch);
+    }
   }
 
   .header-icon-btn:hover,

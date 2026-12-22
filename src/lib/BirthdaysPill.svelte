@@ -587,7 +587,7 @@
     justify-content: space-between;
     gap: 8px;
     padding: 6px 12px;
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     color: var(--text-dim-glass, var(--text-dim));
     border-bottom: 1px solid var(--contour-edge);
   }
@@ -625,7 +625,7 @@
 
   .bday-date {
     padding: 4px 8px;
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     font-weight: 600;
     color: var(--text-dim-glass, var(--text-dim));
   }
@@ -668,7 +668,7 @@
   }
 
   .bday-age {
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
+    font-size: var(--fs-xs);
     color: var(--text-dim-glass, var(--text-dim));
   }
 

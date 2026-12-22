@@ -233,4 +233,19 @@ describe("SavedSourcesPanel (E4)", () => {
     expect(screen.getByText("Матч на 4-й странице")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Искать дальше" })).toBeNull();
   });
+
+  it("stops when the backend repeats a saved-sources cursor", async () => {
+    const loadPage = vi.fn(async (cursor: string | null): Promise<SavedSourcesPage> => ({
+      items: [makeSource({ peerId: cursor ? 200 : 100 })],
+      nextCursor: cursor ?? "loop",
+      hasMore: true,
+      availableTags: [],
+    }));
+    render(SavedSourcesPanel, { props: { slot: "42", loadPage, onselectsource: vi.fn(), onclose: vi.fn() } });
+    await settle(6);
+    await fireEvent.click(screen.getByRole("button", { name: "Загрузить ещё" }));
+    await settle(6);
+    expect(loadPage).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "Загрузить ещё" })).toBeNull();
+  });
 });

@@ -5,12 +5,13 @@ vi.mock("@tauri-apps/api/core", async () => {
   return mock.tauriCoreMock();
 });
 
-import { api, type PluginRegistrySnapshot } from "../../ipc";
+import { api, type PluginRecord, type PluginRegistrySnapshot } from "../../ipc";
 import badgeExample from "../../../../docs/plugins/length-badge.js?raw";
 import { makeMessage } from "../../test-setup/fixtures";
-import { resetTauriMock } from "../../test-setup/tauri";
+import { deferredInvoke, resetTauriMock, stubCommand, tauriCalls } from "../../test-setup/tauri";
 import { pluginEngine } from "../engine.svelte";
 import { PluginSandboxHost } from "../sandbox";
+import type { PluginPermission } from "../types";
 
 const source = (id: string) => `// @id ${id}
 // @name ${id}
@@ -23,6 +24,8 @@ return {
   onMenuAction() { return { toast: "Old toast" }; },
   onRenderMessage(ctx) { return { badges: [{ label: [ctx.kind, ctx.senderName, ctx.outgoing].join("/") }] }; },
 };`;
+const fullGrants: PluginPermission[] = ["ui", "messages.read", "messages.send", "menus", "render"];
+const installSource = (id: string) => pluginEngine.installFromSource(source(id), fullGrants);
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -60,7 +63,7 @@ describe("plugin lifecycle across account and permission changes", () => {
 
   it("drops earlier edits in a multi-hook chain and never forwards the old text to a new worker", async () => {
     await pluginEngine.init();
-    for (const id of ["a-first", "b-slow", "c-last"]) await pluginEngine.installFromSource(source(id));
+    for (const id of ["a-first", "b-slow", "c-last"]) await installSource(id);
     const slow = deferred<null>();
     const call = vi.spyOn(PluginSandboxHost.prototype, "callHook")
       .mockResolvedValueOnce({ action: "modify", text: "Old text" })
@@ -77,7 +80,7 @@ describe("plugin lifecycle across account and permission changes", () => {
 
   it("ignores errors from retired hooks after a slot change", async () => {
     await pluginEngine.init();
-    await pluginEngine.installFromSource(source("old-hook"));
+    await installSource("old-hook");
     const delayed = deferred<null>();
     vi.spyOn(PluginSandboxHost.prototype, "callHook").mockReturnValueOnce(delayed.promise);
     const strike = vi.spyOn(api, "pluginsRecordStrike");
@@ -91,9 +94,103 @@ describe("plugin lifecycle across account and permission changes", () => {
     expect(pluginEngine.logs).toEqual([]);
   });
 
+  it("does not let stale grant-failure reconciliation unload a later same-ID install", async () => {
+    await pluginEngine.init();
+    const sourceFor = (text: string) => `// @id same-id-grant-race
+// @name Same ID grant race
+// @permissions ui, messages.send
+return { onSendMessage() { return { action: "modify", text: ${JSON.stringify(text)} }; } };`;
+    const original = sourceFor("original");
+    const failedUpdate = sourceFor("failed update");
+    const laterUpdate = sourceFor("later successful update");
+    await pluginEngine.installFromSource(original, ["ui", "messages.send"], true);
+
+    // Hold A's grant command and then its cleanup registry read, so B can
+    // successfully replace the same ID while A's outer catch is still pending.
+    const failedGrant = deferredInvoke<PluginRecord>("plugins_set_grants", { callIndex: 1 });
+    const staleRegistryRead = deferredInvoke<PluginRegistrySnapshot>("plugins_list", { callIndex: 1 });
+    stubCommand("plugins_toggle", () => {
+      throw new Error("backend disable failed");
+    });
+    const installA = pluginEngine.installFromSource(failedUpdate, ["ui", "messages.send"], true);
+    await vi.waitFor(() => {
+      expect(tauriCalls().filter((call) => call.command === "plugins_set_grants")).toHaveLength(2);
+    });
+
+    failedGrant.reject(new Error("grant persistence failed"));
+    await vi.waitFor(() => {
+      expect(tauriCalls().filter((call) => call.command === "plugins_list")).toHaveLength(2);
+    });
+
+    const installedB = await pluginEngine.installFromSource(laterUpdate, ["ui", "messages.send"], true);
+    expect(installedB.source).toBe(laterUpdate);
+    expect(installedB.enabled).toBe(true);
+    expect(pluginEngine.hasSendHooks).toBe(true);
+
+    // A stale empty registry snapshot would otherwise fall back to the current
+    // in-memory record and disable B. The generation guard must discard it.
+    staleRegistryRead.resolve({ safeMode: false, plugins: [] });
+    await expect(installA).rejects.toThrow("grant persistence failed");
+    expect(pluginEngine.plugins.find((plugin) => plugin.id === "same-id-grant-race")).toMatchObject({
+      source: laterUpdate,
+      enabled: true,
+      grantedPermissions: ["ui", "messages.send"],
+    });
+    expect(pluginEngine.hasSendHooks).toBe(true);
+  });
+
+  it("keeps a failed grant cleanup when a later same-ID install fails before committing", async () => {
+    await pluginEngine.init();
+    const sourceFor = (text: string) => `// @id same-id-failed-queue-race
+// @name Same ID failed queue race
+// @permissions ui, messages.send
+return { onSendMessage() { return { action: "modify", text: ${JSON.stringify(text)} }; } };`;
+    await pluginEngine.installFromSource(sourceFor("original"), ["ui", "messages.send"], true);
+
+    const failedGrant = deferredInvoke<PluginRecord>("plugins_set_grants", { callIndex: 1 });
+    const staleRegistryRead = deferredInvoke<PluginRegistrySnapshot>("plugins_list", { callIndex: 1 });
+    const laterInstall = deferredInvoke<PluginRecord>("plugins_install", { callIndex: 2 });
+    stubCommand("plugins_toggle", () => {
+      throw new Error("backend disable failed");
+    });
+
+    const installA = pluginEngine.installFromSource(sourceFor("failed grant"), ["ui", "messages.send"], true);
+    await vi.waitFor(() => {
+      expect(tauriCalls().filter((call) => call.command === "plugins_set_grants")).toHaveLength(2);
+    });
+    failedGrant.reject(new Error("grant persistence failed"));
+    await vi.waitFor(() => {
+      expect(tauriCalls().filter((call) => call.command === "plugins_list")).toHaveLength(2);
+    });
+
+    const installB = pluginEngine.installFromSource(sourceFor("never committed"), ["ui", "messages.send"], true);
+    await vi.waitFor(() => {
+      expect(tauriCalls().filter((call) => call.command === "plugins_install")).toHaveLength(3);
+    });
+    laterInstall.reject(new Error("install failed before commit"));
+    await expect(installB).rejects.toThrow("install failed before commit");
+
+    // Read the backend record written by A after the deferred route has been
+    // consumed. It is still enabled because the attempted backend disable failed.
+    const staleSnapshot = await api.pluginsList();
+    expect(staleSnapshot.plugins.find((plugin) => plugin.id === "same-id-failed-queue-race")).toMatchObject({
+      source: sourceFor("failed grant"),
+      enabled: true,
+      grantedPermissions: [],
+    });
+    staleRegistryRead.resolve(staleSnapshot);
+
+    await expect(installA).rejects.toThrow("grant persistence failed");
+    expect(pluginEngine.plugins.find((plugin) => plugin.id === "same-id-failed-queue-race")).toMatchObject({
+      enabled: false,
+      grantedPermissions: [],
+    });
+    expect(pluginEngine.hasSendHooks).toBe(false);
+  });
+
   it("drops a late menu response before recording any activity in the next slot", async () => {
     await pluginEngine.init();
-    await pluginEngine.installFromSource(source("menu-hook"));
+    await installSource("menu-hook");
     const delayed = deferred<{ toast: string }>();
     vi.spyOn(PluginSandboxHost.prototype, "callHook").mockReturnValueOnce(delayed.promise);
     const action = pluginEngine.invokeMenuItem("menu-hook", "item", { ...ctx, messageId: 1 });
@@ -106,7 +203,7 @@ describe("plugin lifecycle across account and permission changes", () => {
 
   it("keeps a committed backup in sync when another plugin changes during import", async () => {
     await pluginEngine.init();
-    await pluginEngine.installFromSource(source("pre-import"));
+    await installSource("pre-import");
     const delayed = deferred<null>();
     const original = api.pluginsImportBackup;
     const apply = vi.spyOn(api, "pluginsImportBackup").mockImplementationOnce(async (raw) => {
@@ -143,9 +240,11 @@ throw new Error("bad startup");`;
 
   it("retries a batch once, preserves healthy menus and handles a temporary startup failure", async () => {
     await pluginEngine.init();
-    await pluginEngine.setSafeMode(true);
     for (const id of ["bad-one", "bad-two"]) await pluginEngine.installFromSource(broken(id));
-    await pluginEngine.installFromSource(source("startup-ok"));
+    await installSource("startup-ok");
+    // Safe Mode is a grant gate; these already-consented plugins are being
+    // disabled/re-enabled to exercise batch startup recovery.
+    await pluginEngine.setSafeMode(true);
     const sync = vi.spyOn(PluginSandboxHost.prototype, "syncPlugins");
     sync.mockResolvedValueOnce({
       menus: [],
@@ -167,7 +266,7 @@ throw new Error("bad startup");`;
     const sync = vi.spyOn(PluginSandboxHost.prototype, "syncPlugins").mockReturnValueOnce(first.promise);
     const installing = pluginEngine.installFromSource(broken("bad-install"));
     await vi.waitFor(() => expect(sync).toHaveBeenCalledOnce());
-    const sibling = pluginEngine.installFromSource(source("healthy-sibling"));
+    const sibling = installSource("healthy-sibling");
     await vi.waitFor(() => expect(pluginEngine.plugins.some((p) => p.id === "healthy-sibling")).toBe(true));
     first.resolve({ menus: [], errors: [] });
     await expect(installing).resolves.toMatchObject({ enabled: false, crashStrikes: 2 });
@@ -185,7 +284,7 @@ throw new Error("bad startup");`;
     pluginEngine.reset();
     resetTauriMock();
     await pluginEngine.init();
-    await pluginEngine.installFromSource(source("same-id"));
+    await installSource("same-id");
     late.resolve({ menus: [], errors: [{ id: "same-id", error: "old account" }] });
     await expect(installing).rejects.toThrow(/сброшено/);
     expect(strikes).not.toHaveBeenCalled();
@@ -203,7 +302,7 @@ throw new Error("bad startup");`;
 
 it("runs the documented badge example and refreshes its threshold and permissions", async () => {
   await pluginEngine.init();
-  const { id } = await pluginEngine.installFromSource(badgeExample);
+  const { id } = await pluginEngine.installFromSource(badgeExample, ["ui", "messages.read", "render"]);
   const msg = makeMessage(12, { text: "a".repeat(500), outgoing: false, kind: "text" });
   const decoration = () => pluginEngine.getRenderDecoration(msg, "user");
   await vi.waitFor(() => expect(decoration()?.badges).toEqual([{ label: "Длинный текст", tone: "muted" }]));
@@ -218,7 +317,7 @@ it("runs the documented badge example and refreshes its threshold and permission
 describe("plugin history rendering", () => {
   beforeEach(async () => {
     await pluginEngine.init();
-    await pluginEngine.installFromSource(source("render-history"));
+    await installSource("render-history");
   });
 
   it("recomputes decorations for new senders, content kinds and message directions", async () => {

@@ -313,8 +313,11 @@
       {/if}
 
       <div class="list">
+        <span class="loading-a11y-status" role="status" aria-live="polite" aria-atomic="true">
+          {loading && channels.length === 0 ? "Загрузка…" : ""}
+        </span>
         {#if loading && channels.length === 0}
-          <div class="empty">Загрузка…</div>
+          <div class="empty" aria-hidden="true">Загрузка…</div>
         {:else if channels.length === 0 && !listError}
           <div class="empty">
             {masked ? "Нет локальных каналов" : "Добавьте публичный канал по @username. Его посты будут обновляться локально без подписки."}
@@ -359,6 +362,18 @@
 {/if}
 
 <style>
+  .loading-a11y-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .local-modal {
     position: fixed;
     inset: 0;

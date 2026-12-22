@@ -45,6 +45,41 @@ afterEach(() => {
 });
 
 describe("SendFiles image compression controls", () => {
+  it("leaves the preview absent when resizeWidth decoding fails", async () => {
+    const file = makePngFile();
+    const originalCreateImageBitmap = globalThis.createImageBitmap;
+    const decode = vi.fn((_source: unknown, options?: { resizeWidth?: number }) => {
+      if (options?.resizeWidth === 128) return Promise.reject(new Error("resizeWidth unsupported"));
+      return Promise.resolve({ width: 4000, height: 3000, close: vi.fn() });
+    });
+    vi.stubGlobal("createImageBitmap", decode);
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:unexpected");
+    const reencodeSpy = vi.spyOn(jpegQuality, "reencodeImageFile").mockImplementation(async (image) => ({
+      file: image,
+      fallback: false,
+      width: 10,
+      height: 10,
+      originalBytes: image.size,
+      compressedBytes: image.size,
+    }));
+
+    try {
+      const { view } = mountSendFiles([file]);
+      await settle();
+      await settle();
+
+      expect(decode).toHaveBeenCalledTimes(1);
+      expect(decode).toHaveBeenCalledWith(file, { resizeWidth: 128 });
+      expect(createObjectUrlSpy).not.toHaveBeenCalled();
+      expect(view.container.querySelector(".item img")).toBeNull();
+      expect(view.container.textContent).toContain("photo.png");
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      reencodeSpy.mockRestore();
+      vi.stubGlobal("createImageBitmap", originalCreateImageBitmap);
+    }
+  });
+
   it("does not send or offer the old files if the selection changes mid-encode", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -210,6 +245,11 @@ describe("SendFiles image compression controls", () => {
 
   it("rotates and flips preview live and cycles 90° -> 180° -> 270° -> 0°", async () => {
     const file = makePngFile();
+    const previewCloseSpy = vi.fn();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 200, height: 100, close: previewCloseSpy })),
+    );
     const { onsend } = mountSendFiles([file]);
     await settle();
 
@@ -390,7 +430,7 @@ describe("SendFiles image compression controls", () => {
     expect(onsend).toHaveBeenCalledWith([f2, f3, f1], "", false);
   });
 
-  it("caps concurrent heavy jobs at <= 2 across a 6-photo batch and falls back if resizeWidth options fail", async () => {
+  it("caps concurrent heavy jobs at <= 2 and skips a preview when resizeWidth fails", async () => {
     vi.useFakeTimers();
     const closeSpy = vi.fn();
     let inFlight = 0;
@@ -452,14 +492,14 @@ describe("SendFiles image compression controls", () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      // Only 2 preview jobs should be active; remaining 4 wait in queue.
-      expect(pending.length).toBe(2);
-      expect(peakInFlight).toBe(2);
+      // The failed resize job exits without opening a full-resolution fallback.
+      expect(pending.length).toBeLessThanOrEqual(2);
+      expect(peakInFlight).toBeLessThanOrEqual(2);
 
       // Trigger the 120ms estimator debounce while previews are still queued.
       await vi.advanceTimersByTimeAsync(130);
-      expect(pending.length).toBe(2);
-      expect(peakInFlight).toBe(2);
+      expect(pending.length).toBeLessThanOrEqual(2);
+      expect(peakInFlight).toBeLessThanOrEqual(2);
 
       // Drain all queued preview + estimator jobs.
       const flushMicrotasks = async (steps = 20) => {
@@ -475,7 +515,7 @@ describe("SendFiles image compression controls", () => {
 
       expect(peakInFlight).toBe(2);
       expect(firstPreviewRejected).toBe(true);
-      expect(closeSpy).toHaveBeenCalledTimes(12);
+      expect(closeSpy).toHaveBeenCalledTimes(11);
       expect(document.querySelector(".compression-badge")?.textContent).not.toContain("…");
     } finally {
       vi.useRealTimers();

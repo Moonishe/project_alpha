@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", async () => (await import("../test-setup/tauri")).tauriCoreMock());
 
 import { activateAccount, api, captureStagingGeneration } from "../ipc";
+import { outboxApi } from "../outbox";
 import { callsOf, deferredInvoke, resetTauriMock, stubCommand } from "../test-setup/tauri";
 
 it("keeps staged files, voice recordings and albums in their captured topic and account", async () => {
@@ -71,6 +72,52 @@ it("rejects a staging-generation response after the frontend slot is invalidated
 
   await expect(send).rejects.toMatchObject({ code: "ACCOUNT_GONE" });
   expect(callsOf("stage_file")).toHaveLength(0);
+});
+
+it("cleans a failed partial stage using its captured account generation", async () => {
+  resetTauriMock();
+  activateAccount("");
+  activateAccount("slot-a");
+  let stageCalls = 0;
+  stubCommand("stage_file", (args: unknown[]) => {
+    if (++stageCalls === 2) throw new Error("second chunk failed");
+    const options = args[1] as { headers: Record<string, string> };
+    return Number(options.headers["x-generation"]);
+  });
+  stubCommand("discard_staged_file", () => { throw new Error("discard failed"); });
+
+  const file = new File([new Uint8Array(1024 * 1024 + 1)], "large.bin");
+  await expect(api.sendFile(42, file, {
+    caption: "", asPhoto: false, video: "", replyTo: null, token: "partial-token",
+  }, "slot-a")).rejects.toThrow("second chunk failed");
+
+  expect(callsOf("stage_file")).toHaveLength(2);
+  expect(callsOf("discard_staged_file").map((call) => call.args[0])).toEqual([{
+    slot: "slot-a", token: "partial-token", generation: 0,
+  }]);
+  expect(callsOf("send_file")).toHaveLength(0);
+});
+
+it("cleans earlier staged outbox files when a later file fails before queue submission", async () => {
+  resetTauriMock();
+  activateAccount("");
+  activateAccount("slot-a");
+  let stageCalls = 0;
+  stubCommand("stage_file", (args: unknown[]) => {
+    if (++stageCalls === 2) throw new Error("second file failed");
+    const options = args[1] as { headers: Record<string, string> };
+    return Number(options.headers["x-generation"]);
+  });
+  stubCommand("discard_staged_file", undefined);
+
+  await expect(outboxApi.files({ slot: "slot-a", peerId: 42, topicId: null }, null, [[
+    { file: new File(["first"], "first.txt"), token: "first-token", asPhoto: false, video: "" },
+    { file: new File(["second"], "second.txt"), token: "second-token", asPhoto: false, video: "" },
+  ]], "")).rejects.toThrow("second file failed");
+
+  expect(callsOf("discard_staged_file").map((call) => (call.args[0] as { token: string }).token).sort())
+    .toEqual(["first-token", "second-token"]);
+  expect(callsOf("submit_outgoing")).toHaveLength(0);
 });
 
 it("carries one generation through staged album uploads and the album send", async () => {

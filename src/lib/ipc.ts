@@ -1634,6 +1634,11 @@ export async function captureStagingGeneration(slot: string): Promise<number> {
   return generation;
 }
 
+/** Removes only the staged bytes for this exact slot lifecycle and token. */
+export async function discardStagedFile(slot: string, token: string, generation: number): Promise<void> {
+  await invoke<void>("discard_staged_file", { slot, token, generation });
+}
+
 export async function stageFile(file: Blob, token: string, slot: string, generation: number): Promise<void> {
   const job = currentAccountSlot === "" ? null : startAccountJob(slot);
   const ensureCurrent = () => {
@@ -1645,27 +1650,34 @@ export async function stageFile(file: Blob, token: string, slot: string, generat
     throw { code: "FILE_TOO_BIG", message: "the file is too big", waitSeconds: null } satisfies UiError;
   }
   let offset = 0;
-  // do/while so an empty file still stages one (empty) chunk: the backend then
-  // rejects it as FILE_EMPTY, exactly as the old whole-body path did.
-  do {
-    ensureCurrent();
-    const chunk = file.slice(offset, offset + UPLOAD_CHUNK_BYTES);
-    const bytes = new Uint8Array(await chunk.arrayBuffer());
-    ensureCurrent();
-    const response = await invoke<number>("stage_file", bytes, {
-      headers: {
-        "x-slot": slot,
-        "x-token": token,
-        "x-offset": String(offset),
-        "x-generation": String(generation),
-      },
-    });
-    if (offset === 0 && response !== generation) {
-      throw { code: "ACCOUNT_GONE", message: "account lifecycle changed while staging media", waitSeconds: null } satisfies UiError;
-    }
-    ensureCurrent();
-    offset += UPLOAD_CHUNK_BYTES;
-  } while (offset < file.size);
+  try {
+    // do/while so an empty file still stages one (empty) chunk: the backend then
+    // rejects it as FILE_EMPTY, exactly as the old whole-body path did.
+    do {
+      ensureCurrent();
+      const chunk = file.slice(offset, offset + UPLOAD_CHUNK_BYTES);
+      const bytes = new Uint8Array(await chunk.arrayBuffer());
+      ensureCurrent();
+      const response = await invoke<number>("stage_file", bytes, {
+        headers: {
+          "x-slot": slot,
+          "x-token": token,
+          "x-offset": String(offset),
+          "x-generation": String(generation),
+        },
+      });
+      if (offset === 0 && response !== generation) {
+        throw { code: "ACCOUNT_GONE", message: "account lifecycle changed while staging media", waitSeconds: null } satisfies UiError;
+      }
+      ensureCurrent();
+      offset += UPLOAD_CHUNK_BYTES;
+    } while (offset < file.size);
+  } catch (error) {
+    // This operation never completed, so no caller can retry by handing off
+    // these bytes. Preserve the original error if cleanup is unavailable.
+    await discardStagedFile(slot, token, generation).catch(() => {});
+    throw error;
+  }
 }
 
 /** Result of `forward_messages`: the rows that landed plus how many selected
@@ -2393,8 +2405,13 @@ export const api = {
     }),
   cancelSaveFile: (cancelToken: string) =>
     invoke<boolean>("cancel_save_file", { cancelToken }),
-  readLocalPdfBytes: (peerId: number, messageId: number, slot: string) =>
-    invoke<number[]>("read_local_pdf_bytes", { slot, peerId, messageId }),
+  readLocalPdfBytes: (peerId: number, messageId: number, slot: string, cancelToken?: string) =>
+    invoke<number[]>("read_local_pdf_bytes", {
+      slot,
+      peerId,
+      messageId,
+      ...(cancelToken === undefined ? {} : { cancelToken }),
+    }),
   openDownloadedFile: (path: string) =>
     invoke<void>("open_downloaded_file", { path }),
   windowMotionState: () =>

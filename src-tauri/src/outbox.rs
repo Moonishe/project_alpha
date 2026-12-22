@@ -1630,7 +1630,6 @@ fn retry_delay(error: &UiError, attempt: u32) -> Option<i64> {
             | "MSG_WAIT_FAILED"
             | "RPC_CALL_FAIL"
             | "INTERNAL_SERVER_ERROR"
-            | "NOT_AUTHORIZED"
     )
     .then(|| i64::from((3u32 << attempt.min(5)).min(60)))
 }
@@ -1819,6 +1818,48 @@ pub(crate) async fn outgoing_staging_generation(
     Ok(format!("{}:{pid}:{epoch}", handles.generation))
 }
 
+fn staged_submission_tokens(submission: &Submission) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut push_files = |files: &[Attachment]| {
+        for file in files {
+            if !tokens.contains(&file.token) {
+                tokens.push(file.token.clone());
+            }
+        }
+    };
+    match submission {
+        Submission::Files { files, .. } => push_files(files),
+        Submission::FileGroups { groups } => {
+            for group in groups {
+                push_files(&group.files);
+            }
+        }
+        Submission::Voice { token, .. } => tokens.push(token.clone()),
+        Submission::Text { .. } | Submission::Rich { .. } => (),
+    }
+    tokens
+}
+
+fn staging_lifecycle_generation(raw: Option<&str>) -> Option<u64> {
+    raw?.split_once(':')?.0.parse().ok()
+}
+
+async fn cleanup_staged_after_failed_submit<T>(
+    result: Result<T, UiError>,
+    slot: &str,
+    generation: Option<u64>,
+    tokens: &[String],
+) -> Result<T, UiError> {
+    if result.is_err() {
+        if let Some(generation) = generation {
+            for token in tokens {
+                actions::discard_staged_for_generation(slot, token, generation).await;
+            }
+        }
+    }
+    result
+}
+
 #[tauri::command]
 pub(crate) async fn submit_outgoing(
     window: Window,
@@ -1831,7 +1872,43 @@ pub(crate) async fn submit_outgoing(
     submission: Submission,
     staging_generation: Option<String>,
 ) -> Result<Receipt, UiError> {
-    ensure_main_window(&window)?;
+    let staged_tokens = staged_submission_tokens(&submission);
+    let lifecycle_generation = staging_lifecycle_generation(staging_generation.as_deref());
+    if let Err(error) = ensure_main_window(&window) {
+        return cleanup_staged_after_failed_submit(
+            Err(error),
+            &slot,
+            lifecycle_generation,
+            &staged_tokens,
+        )
+        .await;
+    }
+    let result = submit_outgoing_inner(
+        window,
+        tg,
+        queue,
+        slot.clone(),
+        peer_id,
+        topic_id,
+        reply_to,
+        submission,
+        staging_generation,
+    )
+    .await;
+    cleanup_staged_after_failed_submit(result, &slot, lifecycle_generation, &staged_tokens).await
+}
+
+async fn submit_outgoing_inner(
+    window: Window,
+    tg: State<'_, Telegram>,
+    queue: State<'_, Queue>,
+    slot: String,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    reply_to: Option<i32>,
+    submission: Submission,
+    staging_generation: Option<String>,
+) -> Result<Receipt, UiError> {
     crate::forum::validate_optional_topic(peer_id, topic_id)?;
     let handles = tg.handles_for(&slot).await?;
     tg.ensure_send_current(&handles)?;
@@ -1934,7 +2011,7 @@ pub(crate) async fn submit_outgoing(
     let ids = ids?;
     let mut ids = ids.into_iter();
     for (token, _) in &staged {
-        actions::discard_staged(&slot, token).await;
+        actions::discard_staged_for_generation(&slot, token, handles.generation).await;
     }
     if ids.len() > 1 {
         // All groups are durable now. The worker can send them even if the
@@ -2250,6 +2327,60 @@ mod tests {
             body: body.into(),
             silent: false,
             link_preview: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_submit_cleanup_is_generation_scoped_and_preserves_result() {
+        let suffix = format!("{}-{}", std::process::id(), actions::generate_random_id());
+        let slot = format!("outbox-cleanup-{suffix}");
+        let token = "shared-token";
+        let failed_path = actions::staging_path_for_generation(&slot, token, 7).unwrap();
+        let older_generation_path = actions::staging_path_for_generation(&slot, token, 6).unwrap();
+        let other_token_path =
+            actions::staging_path_for_generation(&slot, "other-token", 7).unwrap();
+        let other_slot = format!("{slot}-other");
+        let other_slot_path = actions::staging_path_for_generation(&other_slot, token, 7).unwrap();
+
+        for path in [&failed_path, &older_generation_path, &other_token_path, &other_slot_path] {
+            std::fs::write(path, b"staged upload").unwrap();
+        }
+
+        let original_error = UiError::new("QUEUE_DATABASE", "queue database unavailable");
+        let result = cleanup_staged_after_failed_submit(
+            Err::<(), _>(original_error),
+            &slot,
+            Some(7),
+            &[token.to_owned()],
+        )
+        .await;
+
+        let error = result.expect_err("failed submission should preserve its error");
+        assert_eq!(error.code, "QUEUE_DATABASE");
+        assert_eq!(error.message, "queue database unavailable");
+        assert!(!failed_path.exists());
+        assert!(older_generation_path.exists());
+        assert!(other_token_path.exists());
+        assert!(other_slot_path.exists());
+
+        let successful_path =
+            actions::staging_path_for_generation(&slot, "queued-token", 7).unwrap();
+        std::fs::write(&successful_path, b"queued upload").unwrap();
+        let result = cleanup_staged_after_failed_submit(
+            Ok(()),
+            &slot,
+            Some(7),
+            &["queued-token".into()],
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(
+            successful_path.exists(),
+            "successful submit keeps its queued source cleanup path intact"
+        );
+
+        for path in [older_generation_path, other_token_path, other_slot_path, successful_path] {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -2656,6 +2787,7 @@ mod tests {
             retry_delay(&UiError::new("CHAT_WRITE_FORBIDDEN", "denied"), 0),
             None
         );
+        assert_eq!(retry_delay(&UiError::new("NOT_AUTHORIZED", "re-auth required"), 0), None);
     }
 
     #[test]

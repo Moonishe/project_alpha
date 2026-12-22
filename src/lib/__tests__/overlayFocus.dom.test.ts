@@ -11,6 +11,7 @@ import ForwardPicker from "../ForwardPicker.svelte";
 import Contacts from "../../views/Contacts.svelte";
 import { makeDialog } from "../test-setup/fixtures";
 import { stubCommand } from "../test-setup/tauri";
+import { trapFocusInContainer, visibleTabbables } from "../overlay";
 
 /**
  * F9: the forward picker and the contacts modal own the keyboard while open,
@@ -52,6 +53,27 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+});
+
+describe("native focusable elements", () => {
+  it("includes summary and contenteditable controls in the Tab trap", () => {
+    const root = document.createElement("section");
+    root.innerHTML = '<details open><summary>Details</summary><p contenteditable="">Editable text</p><p contenteditable="false">Read-only text</p><p contenteditable="true" tabindex="-1">Programmatic only</p></details>';
+    document.body.append(root);
+
+    const items = visibleTabbables(root);
+    const [summary, editor] = items;
+    expect(items).toHaveLength(2);
+    expect(summary?.tagName).toBe("SUMMARY");
+    expect(editor?.getAttribute("contenteditable")).toBe("");
+
+    editor.focus();
+    const event = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    expect(trapFocusInContainer(event, root)).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(summary);
+    root.remove();
+  });
 });
 
 describe.each([

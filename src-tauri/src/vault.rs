@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -40,9 +41,134 @@ const PEPPER_BYTES: usize = 32;
 const MIN_PASSCODE_LEN: usize = 4;
 const MAX_PASSCODE_LEN: usize = 32;
 const ALLOWED_AUTOLOCK: &[u16] = &[0, 1, 5, 15, 30, 60];
+#[cfg(not(windows))]
+const FILE0600_ENC: &str = "file0600";
+#[cfg(target_os = "linux")]
+const LINUX_ENC: &str = "aes256gcm-v1";
+#[cfg(target_os = "linux")]
+const LINUX_AAD: &[u8] = b"project_alpha.secret_vault.linux.v1";
 
 #[cfg(windows)]
 const DPAPI_ENTROPY: &[u8] = b"project_alpha.secret_vault.v1";
+
+trait MasterKeyProvider: Send + Sync {
+    #[allow(dead_code)]
+    fn load_or_create_key(&self) -> Result<[u8; 32], UiError>;
+}
+
+struct UnusedMasterKeyProvider;
+
+impl MasterKeyProvider for UnusedMasterKeyProvider {
+    fn load_or_create_key(&self) -> Result<[u8; 32], UiError> {
+        Err(UiError::new(
+            "VAULT_KEYSTORE_UNAVAILABLE",
+            "platform secret storage is unavailable",
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SecretServiceMasterKeyProvider;
+
+#[cfg(target_os = "linux")]
+impl MasterKeyProvider for SecretServiceMasterKeyProvider {
+    fn load_or_create_key(&self) -> Result<[u8; 32], UiError> {
+        use std::sync::OnceLock;
+
+        static INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = INIT_LOCK.get_or_init(|| Mutex::new(())).lock();
+        let entry = keyring::Entry::new("project_alpha", "secret-vault-master-key-v1")
+            .map_err(|_| key_store_unavailable())?;
+        match entry.get_secret() {
+            Ok(secret) => {
+                if secret.len() != 32 {
+                    let mut secret = secret;
+                    zeroize_bytes(&mut secret);
+                    return Err(UiError::new(
+                        "VAULT_KEYSTORE_CORRUPT",
+                        "stored vault master key has an invalid length",
+                    ));
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&secret);
+                let mut secret = secret;
+                zeroize_bytes(&mut secret);
+                Ok(key)
+            }
+            Err(keyring::Error::NoEntry) => {
+                let mut key = [0u8; 32];
+                rand::fill(&mut key);
+                if entry.set_secret(&key).is_err() {
+                    zeroize_bytes(&mut key);
+                    return Err(key_store_unavailable());
+                }
+                Ok(key)
+            }
+            Err(_) => Err(key_store_unavailable()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn key_store_unavailable() -> UiError {
+    UiError::new(
+        "VAULT_KEYSTORE_UNAVAILABLE",
+        "Linux Secret Service is unavailable or locked",
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+struct TestMasterKeyProvider {
+    key: [u8; 32],
+    available: bool,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestMasterKeyProvider {
+    fn available() -> Self {
+        Self {
+            key: [0x5a; 32],
+            available: true,
+        }
+    }
+
+    fn unavailable() -> Self {
+        Self {
+            key: [0; 32],
+            available: false,
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl MasterKeyProvider for TestMasterKeyProvider {
+    fn load_or_create_key(&self) -> Result<[u8; 32], UiError> {
+        if self.available {
+            Ok(self.key)
+        } else {
+            Err(key_store_unavailable())
+        }
+    }
+}
+
+fn default_master_key_provider() -> Arc<dyn MasterKeyProvider> {
+    #[cfg(all(test, target_os = "linux"))]
+    {
+        use std::sync::OnceLock;
+        static PROVIDER: OnceLock<Arc<TestMasterKeyProvider>> = OnceLock::new();
+        return PROVIDER
+            .get_or_init(|| Arc::new(TestMasterKeyProvider::available()))
+            .clone();
+    }
+    #[cfg(all(not(test), target_os = "linux"))]
+    {
+        return Arc::new(SecretServiceMasterKeyProvider);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(UnusedMasterKeyProvider)
+    }
+}
 
 fn now_unix_sec() -> u64 {
     SystemTime::now()
@@ -99,10 +225,12 @@ pub(crate) struct SealedPepper {
     pub data: String,
 }
 
-pub(crate) fn create_sealed_pepper() -> Result<(Vec<u8>, SealedPepper), UiError> {
+fn create_sealed_pepper_with_provider(
+    provider: &dyn MasterKeyProvider,
+) -> Result<(Vec<u8>, SealedPepper), UiError> {
     let mut pepper = vec![0u8; PEPPER_BYTES];
     rand::fill(pepper.as_mut_slice());
-    let (enc, data) = match seal_bytes(&pepper) {
+    let (enc, data) = match seal_bytes_with_provider(&pepper, provider) {
         Ok(pair) => pair,
         Err(err) => {
             zeroize_bytes(&mut pepper);
@@ -138,22 +266,74 @@ pub(crate) fn verify_optional_peppered_hash(
     expected: &[u8],
     pepper: Option<&SealedPepper>,
     iterations: u32,
-) -> bool {
+) -> Result<bool, UiError> {
+    try_verify_optional_peppered_hash_with_provider(
+        candidate,
+        salt,
+        expected,
+        pepper,
+        iterations,
+        default_master_key_provider().as_ref(),
+    )
+}
+
+fn try_verify_optional_peppered_hash_with_provider(
+    candidate: &[u8],
+    salt: &[u8],
+    expected: &[u8],
+    pepper: Option<&SealedPepper>,
+    iterations: u32,
+    provider: &dyn MasterKeyProvider,
+) -> Result<bool, UiError> {
     if expected.len() != 32 {
-        return false;
+        return Ok(false);
     }
     let derived = match pepper {
         Some(sp) => {
-            let Ok(mut raw_pepper) = unseal_bytes(&sp.enc, &sp.data) else {
-                return false;
-            };
+            let mut raw_pepper = unseal_bytes_with_provider(&sp.enc, &sp.data, provider)?;
+            if raw_pepper.len() != PEPPER_BYTES {
+                zeroize_bytes(&mut raw_pepper);
+                return Err(UiError::new(
+                    "PASSCODE_CORRUPT",
+                    "stored passcode pepper has an invalid length",
+                ));
+            }
             let dk = derive_peppered_pin_hash(candidate, salt, &raw_pepper, iterations);
             zeroize_bytes(&mut raw_pepper);
             dk
         }
         None => pbkdf2_sha256(candidate, salt, iterations),
     };
-    constant_time_eq(&derived, expected)
+    Ok(constant_time_eq(&derived, expected))
+}
+
+fn migrate_legacy_pepper_with_provider(
+    pepper: &mut Option<SealedPepper>,
+    provider: &dyn MasterKeyProvider,
+) -> Result<(), UiError> {
+    #[cfg(target_os = "linux")]
+    if let Some(sealed) = pepper.as_mut()
+        && sealed.enc == FILE0600_ENC
+    {
+        let mut raw = unseal_bytes_with_provider(&sealed.enc, &sealed.data, provider)?;
+        if raw.len() != PEPPER_BYTES {
+            zeroize_bytes(&mut raw);
+            return Err(UiError::new(
+                "PASSCODE_CORRUPT",
+                "stored passcode pepper has an invalid length",
+            ));
+        }
+        let encrypted = seal_bytes_with_provider(&raw, provider);
+        zeroize_bytes(&mut raw);
+        let (enc, data) = encrypted?;
+        sealed.enc = enc.to_owned();
+        sealed.data = data;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pepper, provider);
+    }
+    Ok(())
 }
 
 pub(crate) fn hash_pin_with_sealed_pepper(
@@ -161,7 +341,21 @@ pub(crate) fn hash_pin_with_sealed_pepper(
     salt: &[u8],
     iterations: u32,
 ) -> Result<([u8; 32], SealedPepper), UiError> {
-    let (mut pepper, sealed) = create_sealed_pepper()?;
+    hash_pin_with_sealed_pepper_using_provider(
+        candidate,
+        salt,
+        iterations,
+        default_master_key_provider().as_ref(),
+    )
+}
+
+fn hash_pin_with_sealed_pepper_using_provider(
+    candidate: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    provider: &dyn MasterKeyProvider,
+) -> Result<([u8; 32], SealedPepper), UiError> {
+    let (mut pepper, sealed) = create_sealed_pepper_with_provider(provider)?;
     let dk = derive_peppered_pin_hash(candidate, salt, &pepper, iterations);
     zeroize_bytes(&mut pepper);
     Ok((dk, sealed))
@@ -317,20 +511,105 @@ fn unseal_bytes(enc: &str, data_b64: &str) -> Result<Vec<u8>, UiError> {
 
 #[cfg(not(windows))]
 fn seal_bytes(plain: &[u8]) -> Result<(&'static str, String), UiError> {
-    // shortcut: non-Windows platforms rely on owner-only 0o600 atomic files; upgrade to Keychain/SecretService if targeting macOS/Linux releases.
-    Ok(("file0600", B64.encode(plain)))
+    seal_bytes_with_provider(plain, default_master_key_provider().as_ref())
 }
 
 #[cfg(not(windows))]
 fn unseal_bytes(enc: &str, data_b64: &str) -> Result<Vec<u8>, UiError> {
-    if enc != "file0600" {
-        return Err(UiError::new(
-            "VAULT_UNSUPPORTED_ENC",
-            "unsupported vault encoding",
-        ));
+    unseal_bytes_with_provider(enc, data_b64, default_master_key_provider().as_ref())
+}
+
+fn seal_bytes_with_provider(
+    plain: &[u8],
+    provider: &dyn MasterKeyProvider,
+) -> Result<(&'static str, String), UiError> {
+    #[cfg(windows)]
+    {
+        let _ = provider;
+        seal_bytes(plain)
     }
-    B64.decode(data_b64)
-        .map_err(|_| UiError::new("VAULT_CORRUPT", "invalid base64 vault entry"))
+    #[cfg(target_os = "linux")]
+    {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Key, Nonce};
+        if plain.len() > MAX_SECRET_BYTES {
+            return Err(UiError::new("VAULT_TOO_LARGE", "secret exceeds size limit"));
+        }
+        let key_bytes = provider.load_or_create_key()?;
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        let mut nonce = [0u8; 12];
+        rand::fill(&mut nonce);
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plain,
+                    aad: LINUX_AAD,
+                },
+            )
+            .map_err(|_| UiError::new("VAULT_CRYPTO_ERROR", "AES-GCM encryption failed"))?;
+        let mut blob = Vec::with_capacity(nonce.len() + ciphertext.len());
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        Ok((LINUX_ENC, B64.encode(blob)))
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = provider;
+        Ok((FILE0600_ENC, B64.encode(plain)))
+    }
+}
+
+fn unseal_bytes_with_provider(
+    enc: &str,
+    data_b64: &str,
+    provider: &dyn MasterKeyProvider,
+) -> Result<Vec<u8>, UiError> {
+    #[cfg(windows)]
+    {
+        let _ = provider;
+        unseal_bytes(enc, data_b64)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Key, Nonce};
+        let blob = B64
+            .decode(data_b64)
+            .map_err(|_| UiError::new("VAULT_CORRUPT", "invalid base64 vault entry"))?;
+        if enc == FILE0600_ENC {
+            return Ok(blob);
+        }
+        if enc != LINUX_ENC || blob.len() < 12 + 16 {
+            return Err(UiError::new(
+                "VAULT_UNSUPPORTED_ENC",
+                "unsupported vault encoding",
+            ));
+        }
+        let key_bytes = provider.load_or_create_key()?;
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        cipher
+            .decrypt(
+                Nonce::from_slice(&blob[..12]),
+                Payload {
+                    msg: &blob[12..],
+                    aad: LINUX_AAD,
+                },
+            )
+            .map_err(|_| UiError::new("VAULT_CRYPTO_ERROR", "AES-GCM authentication failed"))
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = provider;
+        if enc != FILE0600_ENC {
+            return Err(UiError::new(
+                "VAULT_UNSUPPORTED_ENC",
+                "unsupported vault encoding",
+            ));
+        }
+        B64.decode(data_b64)
+            .map_err(|_| UiError::new("VAULT_CORRUPT", "invalid base64 vault entry"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +627,7 @@ struct VaultFile {
 pub struct SecretVault {
     path: PathBuf,
     lock: Mutex<()>,
+    provider: Arc<dyn MasterKeyProvider>,
 }
 
 fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
@@ -406,9 +686,14 @@ fn read_regular_file_bounded(
 
 impl SecretVault {
     pub fn new(config_dir: PathBuf) -> Self {
+        Self::with_provider(config_dir, default_master_key_provider())
+    }
+
+    fn with_provider(config_dir: PathBuf, provider: Arc<dyn MasterKeyProvider>) -> Self {
         Self {
             path: config_dir.join(VAULT_FILE),
             lock: Mutex::new(()),
+            provider,
         }
     }
 
@@ -455,14 +740,57 @@ impl SecretVault {
             .map_err(|e| UiError::new("VAULT_IO_ERROR", e.to_string()))
     }
 
+    fn read_and_migrate_locked(&self) -> Result<VaultFile, UiError> {
+        let file = self.read_locked()?;
+        #[cfg(target_os = "linux")]
+        {
+            let mut file = file;
+            let legacy_keys: Vec<String> = file
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.enc == FILE0600_ENC)
+                .map(|(key, _)| key.clone())
+                .collect();
+            if !legacy_keys.is_empty() {
+                let mut migrated = file.clone();
+                for key in legacy_keys {
+                    let entry = migrated
+                        .entries
+                        .get(&key)
+                        .expect("legacy key was collected from this file");
+                    let mut plain = unseal_bytes_with_provider(
+                        &entry.enc,
+                        &entry.data,
+                        self.provider.as_ref(),
+                    )?;
+                    let sealed = seal_bytes_with_provider(&plain, self.provider.as_ref());
+                    zeroize_bytes(&mut plain);
+                    let (enc, data) = sealed?;
+                    migrated.entries.insert(
+                        key,
+                        VaultEntry {
+                            enc: enc.to_owned(),
+                            data,
+                        },
+                    );
+                }
+                self.write_locked(&migrated)?;
+                file = migrated;
+            }
+            return Ok(file);
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(file)
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<String>, UiError> {
         validate_key(key)?;
         let _guard = self.lock.lock();
-        let file = self.read_locked()?;
+        let file = self.read_and_migrate_locked()?;
         let Some(entry) = file.entries.get(key) else {
             return Ok(None);
         };
-        let plain = unseal_bytes(&entry.enc, &entry.data)?;
+        let plain = unseal_bytes_with_provider(&entry.enc, &entry.data, self.provider.as_ref())?;
         match String::from_utf8(plain) {
             Ok(s) => Ok(Some(s)),
             Err(err) => {
@@ -482,14 +810,14 @@ impl SecretVault {
             ));
         }
         let _guard = self.lock.lock();
-        let mut file = self.read_locked()?;
+        let mut file = self.read_and_migrate_locked()?;
         if !file.entries.contains_key(key) && file.entries.len() >= MAX_VAULT_ENTRIES {
             return Err(UiError::new(
                 "VAULT_FULL",
                 "secret vault entry limit reached",
             ));
         }
-        let (enc, data) = seal_bytes(value.as_bytes())?;
+        let (enc, data) = seal_bytes_with_provider(value.as_bytes(), self.provider.as_ref())?;
         file.version = 1;
         file.entries.insert(
             key.to_owned(),
@@ -504,7 +832,7 @@ impl SecretVault {
     pub fn delete(&self, key: &str) -> Result<bool, UiError> {
         validate_key(key)?;
         let _guard = self.lock.lock();
-        let mut file = self.read_locked()?;
+        let mut file = self.read_and_migrate_locked()?;
         let removed = file.entries.remove(key).is_some();
         if removed {
             self.write_locked(&file)?;
@@ -516,7 +844,7 @@ impl SecretVault {
         crate::tg::validate_slot(slot)?;
         let prefix = format!("slot:{slot}:");
         let _guard = self.lock.lock();
-        let mut file = self.read_locked()?;
+        let mut file = self.read_and_migrate_locked()?;
         let before = file.entries.len();
         file.entries.retain(|k, _| !k.starts_with(&prefix));
         let removed = before - file.entries.len();
@@ -651,6 +979,7 @@ pub struct AppPasscodeStore {
     path: PathBuf,
     marker: PathBuf,
     state: Mutex<PasscodeRuntimeState>,
+    provider: Arc<dyn MasterKeyProvider>,
 }
 
 enum LoadedPasscode {
@@ -661,10 +990,15 @@ enum LoadedPasscode {
 
 impl AppPasscodeStore {
     pub fn new(config_dir: PathBuf) -> Self {
+        Self::with_provider(config_dir, default_master_key_provider())
+    }
+
+    fn with_provider(config_dir: PathBuf, provider: Arc<dyn MasterKeyProvider>) -> Self {
         Self {
             path: config_dir.join(PASSCODE_FILE),
             marker: config_dir.join(PASSCODE_MARKER),
             state: Mutex::new(PasscodeRuntimeState::default()),
+            provider,
         }
     }
 
@@ -822,39 +1156,58 @@ impl AppPasscodeStore {
         };
         let salt_hex = random_salt_hex();
         let salt_bytes = hex::decode(&salt_hex).expect("valid hex salt");
-        let (pin_hash, pin_pepper) =
-            hash_pin_with_sealed_pepper(clean_pin.as_bytes(), &salt_bytes, PBKDF2_ITERS)?;
+        let (pin_hash, pin_pepper) = hash_pin_with_sealed_pepper_using_provider(
+            clean_pin.as_bytes(),
+            &salt_bytes,
+            PBKDF2_ITERS,
+            self.provider.as_ref(),
+        )?;
         let pin_hash_hex = hex::encode(pin_hash);
 
         let (panic_salt_hex, panic_hash_hex, panic_pepper) = if let Some(ref p) = clean_panic {
             let ps_hex = random_salt_hex();
             let ps_bytes = hex::decode(&ps_hex).expect("valid hex salt");
-            let (ph, pp) = hash_pin_with_sealed_pepper(p.as_bytes(), &ps_bytes, PBKDF2_ITERS)?;
+            let (ph, pp) = hash_pin_with_sealed_pepper_using_provider(
+                p.as_bytes(),
+                &ps_bytes,
+                PBKDF2_ITERS,
+                self.provider.as_ref(),
+            )?;
             (Some(ps_hex), Some(hex::encode(ph)), Some(pp))
         } else {
             (None, None, None)
         };
 
         let mut rt = self.state.lock();
-        let existing = self.load_locked();
+        let mut existing = self.load_locked();
         if !matches!(existing, LoadedPasscode::Missing) && !rt.unlocked {
             return Err(UiError::new(
                 "PASSCODE_LOCKED",
                 "Сначала разблокируйте приложение код-паролем",
             ));
         }
+        if let LoadedPasscode::Ok(ref mut prev) = existing {
+            migrate_legacy_pepper_with_provider(&mut prev.pin_pepper, self.provider.as_ref())
+                .and_then(|_| {
+                    migrate_legacy_pepper_with_provider(
+                        &mut prev.panic_pepper,
+                        self.provider.as_ref(),
+                    )
+                })?;
+        }
         let (final_ps, final_ph, final_pp) = if panic_pin.is_none() {
             if let LoadedPasscode::Ok(ref prev) = existing {
                 if let (Some(ps_hex), Some(ph_hex)) = (&prev.panic_salt_hex, &prev.panic_hash_hex) {
                     if let (Ok(ps_bytes), Ok(ph_bytes)) = (hex::decode(ps_hex), hex::decode(ph_hex))
                     {
-                        if verify_optional_peppered_hash(
+                        if try_verify_optional_peppered_hash_with_provider(
                             clean_pin.as_bytes(),
                             &ps_bytes,
                             &ph_bytes,
                             prev.panic_pepper.as_ref(),
                             PBKDF2_ITERS,
-                        ) {
+                            self.provider.as_ref(),
+                        )? {
                             return Err(UiError::new(
                                 "PASSCODE_CONFLICT",
                                 "Основной код не может совпадать с сохранённым Panic-кодом",
@@ -1104,6 +1457,19 @@ impl AppPasscodeStore {
             };
         }
 
+        if migrate_legacy_pepper_with_provider(&mut file.pin_pepper, self.provider.as_ref())
+            .and_then(|_| {
+                migrate_legacy_pepper_with_provider(&mut file.panic_pepper, self.provider.as_ref())
+            })
+            .is_err()
+        {
+            return AppPasscodeVerifyResult {
+                outcome: "io_error".to_owned(),
+                failed_attempts: cur_attempts,
+                cooldown_remaining_sec: 0,
+            };
+        }
+
         let (Some(salt_hex), Some(pin_hash_hex)) = (&file.salt_hex, &file.pin_hash_hex) else {
             return AppPasscodeVerifyResult {
                 outcome: "wrong".to_owned(),
@@ -1119,25 +1485,45 @@ impl AppPasscodeStore {
                 cooldown_remaining_sec: 0,
             };
         };
-        let pin_ok = verify_optional_peppered_hash(
+        let pin_ok = match try_verify_optional_peppered_hash_with_provider(
             candidate.as_bytes(),
             &salt,
             &expected_pin,
             file.pin_pepper.as_ref(),
             PBKDF2_ITERS,
-        );
+            self.provider.as_ref(),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                return AppPasscodeVerifyResult {
+                    outcome: "io_error".to_owned(),
+                    failed_attempts: cur_attempts,
+                    cooldown_remaining_sec: 0,
+                };
+            }
+        };
 
         // Always derive panic hash when configured so PIN vs panic timing stays symmetric.
         let mut panic_ok = false;
         if let (Some(ps_hex), Some(ph_hex)) = (&file.panic_salt_hex, &file.panic_hash_hex) {
             if let (Ok(ps), Ok(expected_panic)) = (hex::decode(ps_hex), hex::decode(ph_hex)) {
-                panic_ok = verify_optional_peppered_hash(
+                panic_ok = match try_verify_optional_peppered_hash_with_provider(
                     candidate.as_bytes(),
                     &ps,
                     &expected_panic,
                     file.panic_pepper.as_ref(),
                     PBKDF2_ITERS,
-                );
+                    self.provider.as_ref(),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return AppPasscodeVerifyResult {
+                            outcome: "io_error".to_owned(),
+                            failed_attempts: cur_attempts,
+                            cooldown_remaining_sec: 0,
+                        };
+                    }
+                };
             }
         }
 
@@ -1155,25 +1541,41 @@ impl AppPasscodeStore {
             if effective_ok && file.pin_pepper.is_none() {
                 let new_salt_hex = random_salt_hex();
                 if let Ok(new_salt) = hex::decode(&new_salt_hex) {
-                    if let Ok((new_hash, new_pepper)) =
-                        hash_pin_with_sealed_pepper(candidate.as_bytes(), &new_salt, PBKDF2_ITERS)
-                    {
-                        file.version = 2;
-                        file.salt_hex = Some(new_salt_hex);
-                        file.pin_hash_hex = Some(hex::encode(new_hash));
-                        file.pin_pepper = Some(new_pepper);
-                    }
+                    let Ok((new_hash, new_pepper)) = hash_pin_with_sealed_pepper_using_provider(
+                        candidate.as_bytes(),
+                        &new_salt,
+                        PBKDF2_ITERS,
+                        self.provider.as_ref(),
+                    ) else {
+                        return AppPasscodeVerifyResult {
+                            outcome: "io_error".to_owned(),
+                            failed_attempts: cur_attempts,
+                            cooldown_remaining_sec: 0,
+                        };
+                    };
+                    file.version = 2;
+                    file.salt_hex = Some(new_salt_hex);
+                    file.pin_hash_hex = Some(hex::encode(new_hash));
+                    file.pin_pepper = Some(new_pepper);
                 }
             } else if panic_ok && file.panic_pepper.is_none() {
                 let new_ps_hex = random_salt_hex();
                 if let Ok(new_ps) = hex::decode(&new_ps_hex) {
-                    if let Ok((new_ph, new_pp)) =
-                        hash_pin_with_sealed_pepper(candidate.as_bytes(), &new_ps, PBKDF2_ITERS)
-                    {
-                        file.panic_salt_hex = Some(new_ps_hex);
-                        file.panic_hash_hex = Some(hex::encode(new_ph));
-                        file.panic_pepper = Some(new_pp);
-                    }
+                    let Ok((new_ph, new_pp)) = hash_pin_with_sealed_pepper_using_provider(
+                        candidate.as_bytes(),
+                        &new_ps,
+                        PBKDF2_ITERS,
+                        self.provider.as_ref(),
+                    ) else {
+                        return AppPasscodeVerifyResult {
+                            outcome: "io_error".to_owned(),
+                            failed_attempts: cur_attempts,
+                            cooldown_remaining_sec: 0,
+                        };
+                    };
+                    file.panic_salt_hex = Some(new_ps_hex);
+                    file.panic_hash_hex = Some(hex::encode(new_ph));
+                    file.panic_pepper = Some(new_pp);
                 }
             }
             let save_res = self.save_locked(&file);
@@ -1508,5 +1910,106 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_v1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_vault_encrypts_authenticates_and_migrates_legacy_atomically() {
+        let dir = tmp_dir("linux_encrypted");
+        let provider: Arc<dyn MasterKeyProvider> = Arc::new(TestMasterKeyProvider::available());
+        let vault = SecretVault::with_provider(dir.clone(), provider.clone());
+        vault.set("groq_api_key", "private-token-123").unwrap();
+        assert_eq!(
+            vault.get("groq_api_key").unwrap().as_deref(),
+            Some("private-token-123")
+        );
+        let raw = fs::read_to_string(dir.join(VAULT_FILE)).unwrap();
+        assert!(!raw.contains("private-token-123"));
+        let mut file: VaultFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(file.entries["groq_api_key"].enc, LINUX_ENC);
+        let mut blob = B64.decode(&file.entries["groq_api_key"].data).unwrap();
+        *blob.last_mut().unwrap() ^= 0x80;
+        file.entries.get_mut("groq_api_key").unwrap().data = B64.encode(blob);
+        fs::write(dir.join(VAULT_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(
+            vault.get("groq_api_key").unwrap_err().code,
+            "VAULT_CRYPTO_ERROR"
+        );
+
+        let dir_legacy = tmp_dir("linux_legacy_migration");
+        let legacy = VaultFile {
+            version: 1,
+            entries: BTreeMap::from([(
+                "old_secret".to_owned(),
+                VaultEntry {
+                    enc: FILE0600_ENC.to_owned(),
+                    data: B64.encode("legacy-private-value"),
+                },
+            )]),
+        };
+        let original = serde_json::to_vec(&legacy).unwrap();
+        fs::write(dir_legacy.join(VAULT_FILE), &original).unwrap();
+        let unavailable: Arc<dyn MasterKeyProvider> =
+            Arc::new(TestMasterKeyProvider::unavailable());
+        let blocked = SecretVault::with_provider(dir_legacy.clone(), unavailable);
+        assert_eq!(
+            blocked.get("old_secret").unwrap_err().code,
+            "VAULT_KEYSTORE_UNAVAILABLE"
+        );
+        assert_eq!(fs::read(dir_legacy.join(VAULT_FILE)).unwrap(), original);
+
+        let migrated = SecretVault::with_provider(dir_legacy.clone(), provider);
+        assert_eq!(
+            migrated.get("old_secret").unwrap().as_deref(),
+            Some("legacy-private-value")
+        );
+        let migrated_file: VaultFile =
+            serde_json::from_slice(&fs::read(dir_legacy.join(VAULT_FILE)).unwrap()).unwrap();
+        assert_eq!(migrated_file.entries["old_secret"].enc, LINUX_ENC);
+        assert!(
+            !fs::read_to_string(dir_legacy.join(VAULT_FILE))
+                .unwrap()
+                .contains("legacy-private-value")
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_legacy);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_passcode_keyring_failure_is_not_counted_and_peppers_migrate() {
+        let dir = tmp_dir("linux_passcode_pepper");
+        let provider: Arc<dyn MasterKeyProvider> = Arc::new(TestMasterKeyProvider::available());
+        let store = AppPasscodeStore::with_provider(dir.clone(), provider.clone());
+        store.set("2468", 0, None).unwrap();
+
+        let path = dir.join(PASSCODE_FILE);
+        let mut file: AppPasscodeFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut pepper = file.pin_pepper.take().unwrap();
+        let mut raw_pepper =
+            unseal_bytes_with_provider(&pepper.enc, &pepper.data, provider.as_ref()).unwrap();
+        pepper.enc = FILE0600_ENC.to_owned();
+        pepper.data = B64.encode(&raw_pepper);
+        zeroize_bytes(&mut raw_pepper);
+        file.pin_pepper = Some(pepper);
+        let legacy_bytes = serde_json::to_vec(&file).unwrap();
+        fs::write(&path, &legacy_bytes).unwrap();
+
+        let unavailable: Arc<dyn MasterKeyProvider> =
+            Arc::new(TestMasterKeyProvider::unavailable());
+        let blocked = AppPasscodeStore::with_provider(dir.clone(), unavailable);
+        let unavailable_result = blocked.verify("0000");
+        assert_eq!(unavailable_result.outcome, "io_error");
+        assert_eq!(unavailable_result.failed_attempts, 0);
+        assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+
+        let migrating = AppPasscodeStore::with_provider(dir.clone(), provider);
+        let wrong = migrating.verify("0000");
+        assert_eq!(wrong.outcome, "wrong");
+        assert_eq!(wrong.failed_attempts, 1);
+        let upgraded: AppPasscodeFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(upgraded.pin_pepper.unwrap().enc, LINUX_ENC);
+        assert_eq!(migrating.verify("2468").outcome, "ok");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import { formatCount, type PeerInfo, type SharedKind } from "./ipc";
 
@@ -14,20 +13,12 @@
     onactivity: (event: MouseEvent) => void;
   } = $props();
 
-  let chooser = $state<HTMLButtonElement>();
   let library = $state<HTMLElement>();
   let list = $state<HTMLElement>();
-  let expanded = $state(false);
-  let highlighted = $state<SharedKind | null>(null);
   let compactLayout = $state(false);
   const home = $derived(!active && !activityOpen);
-  const current = $derived(tabs.find(tab => tab.kind === active));
-  const tabStop = $derived((expanded && highlighted) || (active && (!compactLayout || expanded || !isRare(active)) ? active : undefined) || tabs.find(tab => !isRare(tab.kind))?.kind || tabs[0]?.kind);
+  const tabStop = $derived(active || tabs[0]?.kind);
   const homeIcon = $derived(kind === "channel" ? "broadcast" : kind === "group" ? "users" : kind === "saved" ? "bookmark" : "user");
-
-  function isRare(tabKind: SharedKind) {
-    return tabKind === "voice" || tabKind === "audio";
-  }
 
   function compactCount(count: number) {
     if (count < 10_000) return formatCount(count);
@@ -36,68 +27,17 @@
     return Math.floor(count / 1e9) + " млрд";
   }
 
-  // The same buttons become an inline disclosure in a very narrow panel.
-  // Keep arrow navigation inside it until the user confirms with Enter or Space.
   export function closeChooser() {
-    if (!expanded) return false;
-    expanded = false;
-    if (!chooser?.offsetWidth) return false;
-    chooser.focus();
-    return true;
+    return false;
   }
 
   export function focusSelection() {
     const selected = list?.querySelector<HTMLButtonElement>('[tabindex="0"]');
-    if (compactLayout && !expanded && ((active && isRare(active)) || !selected?.offsetWidth)) chooser?.focus();
-    else if (selected?.offsetWidth || !compactLayout) selected?.focus();
-    else chooser?.focus();
+    selected?.focus();
   }
 
   function keepFocusOnResize() {
-    compactLayout = !!chooser?.offsetWidth;
-    // In an inactive WebView2 window a hidden button can lose focus without
-    // firing focusout. During resize the old activeElement is still available.
-    const focused = document.activeElement;
-    if (!(focused instanceof HTMLElement) || !chooser?.parentElement?.contains(focused)) return;
-    if (expanded && !chooser.offsetWidth) expanded = false;
-    if (!focused.offsetWidth) focusSelection();
-  }
-
-  function leaveAttachments(event: FocusEvent & { currentTarget: HTMLElement }) {
-    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-    // Container queries replace the focused control on resize. Recover only
-    // when focus was lost to the document, never from another control.
-    if (!event.relatedTarget && event.target instanceof HTMLElement && !event.target.offsetWidth) {
-      void tick().then(() => {
-        if (document.activeElement === document.body) focusSelection();
-      });
-    } else if (expanded && !document.documentElement.matches(":active")) {
-      expanded = false;
-    }
-  }
-
-  // Collapsing on pointer-down would move the avatar or media under the
-  // pointer before click. Keyboard focus can leave the disclosure immediately.
-  $effect(() => {
-    if (!expanded || !chooser) return;
-    const group = chooser.parentElement;
-    function outside(event: MouseEvent) {
-      if (event.target instanceof Node && !group?.contains(event.target)) expanded = false;
-    }
-    document.addEventListener("click", outside, true);
-    return () => document.removeEventListener("click", outside, true);
-  });
-
-  function toggleChooser(event: MouseEvent) {
-    compactLayout = !!chooser?.offsetWidth;
-    highlighted = null;
-    expanded = !expanded;
-    if (expanded && event.detail === 0) void tick().then(() => {
-      if (!expanded || document.activeElement !== chooser) return;
-      const firstRare = list?.querySelector<HTMLButtonElement>(".rare");
-      (compactLayout ? firstRare ?? list?.querySelector<HTMLButtonElement>('[role="tab"]') : null)?.focus();
-      if (!compactLayout) focusSelection();
-    });
+    compactLayout = (library?.parentElement?.getBoundingClientRect().width ?? 480) < 480;
   }
 
   function tabKey(event: KeyboardEvent, index: number) {
@@ -107,18 +47,13 @@
     event.preventDefault();
     event.stopPropagation();
     const allButtons = [...(list?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])];
-    const visibleButtons = compactLayout && !expanded ? allButtons.filter(button => !button.classList.contains("rare")) : allButtons;
-    const currentIndex = visibleButtons.findIndex(button => button.dataset.kind === tabs[index]?.kind);
+    const currentIndex = allButtons.findIndex(button => button.dataset.kind === tabs[index]?.kind);
     const direction = key === "ArrowDown" || key === "ArrowRight" ? 1 : -1;
-    const next = key === "Home" ? 0 : key === "End" ? visibleButtons.length - 1 : (currentIndex + direction + visibleButtons.length) % visibleButtons.length;
-    const nextButton = visibleButtons[next];
+    const next = key === "Home" ? 0 : key === "End" ? allButtons.length - 1 : (currentIndex + direction + allButtons.length) % allButtons.length;
+    const nextButton = allButtons[next];
     if (!nextButton) return;
     const nextKind = nextButton.dataset.kind as SharedKind;
-    if (expanded && compactLayout) highlighted = nextKind;
-    else {
-      expanded = false;
-      if (active !== nextKind) onselect(nextKind);
-    }
+    if (active !== nextKind) onselect(nextKind);
     nextButton.focus();
   }
 
@@ -136,41 +71,35 @@
 <nav bind:this={library} class="library" class:standalone={!tabs.length && !loading} aria-label="Разделы профиля">
   <div class="sections">
     <button type="button" class="profile-home" class:on={home} aria-label="Профиль" aria-current={home ? "page" : undefined}
-      title={home ? "К началу профиля" : undefined} onclick={() => { expanded = false; onselect(null); }}>
+      title={home ? "К началу профиля" : undefined} onclick={() => onselect(null)}>
       <Icon name={homeIcon} size={22} />
       <span class="section-name">Профиль</span>
     </button>
     <button type="button" class="profile-activity" class:on={activityOpen} aria-label="Активность" aria-current={activityOpen ? "page" : undefined}
-      title={activityOpen ? "К началу активности" : undefined} onclick={(event) => { expanded = false; onactivity(event); }}>
+      title={activityOpen ? "К началу активности" : undefined} onclick={onactivity}>
       <Icon name="activity" size={22} />
       <span class="section-name">Активность</span>
     </button>
   </div>
   {#if tabs.length}
-    <div class="attachments" class:expanded onfocusout={leaveAttachments}>
+    <div class="attachments">
       <div class="section-title" aria-hidden="true">Вложения</div>
       <div class="tab-strip">
       <div class="tabs" id={prefix + "-tabs"} role="tablist" aria-label="Вложения чата" aria-orientation={compactLayout ? "horizontal" : "vertical"} bind:this={list}>
         {#each tabs as tab, idx (tab.kind)}
           {@const label = tab.label + " · " + formatCount(tab.count)}
-          <button type="button" role="tab" data-kind={tab.kind} class:rare={isRare(tab.kind)}
+          <button type="button" role="tab" data-kind={tab.kind}
             id={prefix + "-" + tab.kind} aria-controls={activityOpen ? undefined : prefix + "-content"}
             aria-selected={active === tab.kind} aria-label={label}
             title={active === tab.kind ? label + " · К началу" : tab.count >= 10_000 ? label : undefined}
             tabindex={tabStop === tab.kind ? 0 : -1}
-            class:on={active === tab.kind} onclick={() => { closeChooser(); onselect(tab.kind); }} onkeydown={(event) => tabKey(event, idx)}>
+            class:on={active === tab.kind} onclick={() => onselect(tab.kind)} onkeydown={(event) => tabKey(event, idx)}>
             <Icon name={tab.icon} size={23} />
             <span class="section-name">{tab.label}</span>
             <span class="count" aria-hidden="true">{compactCount(tab.count)}</span>
           </button>
         {/each}
       </div>
-      <button type="button" class="attachments-toggle" class:on={!!active && !!current && isRare(current.kind)} aria-expanded={expanded} aria-controls={prefix + "-tabs"}
-        aria-label={current && isRare(current.kind) ? "Ещё, " + current.label + " · " + formatCount(current.count) : "Ещё"}
-        bind:this={chooser} onclick={toggleChooser}>
-        <span class="toggle-label">Ещё{#if current && isRare(current.kind)} · {current.label}{/if}</span>
-        <Icon name={expanded ? "chevron-up" : "chevron-down"} size={17} />
-      </button>
       </div>
     </div>
   {/if}
@@ -241,7 +170,6 @@
     background: transparent;
     cursor: pointer;
   }
-  .attachments-toggle { display: none; }
   .tab-strip { display: contents; }
   button :global(.ox-icon) { flex: none; color: var(--tone); }
   .section-name { min-width: 0; overflow-wrap: anywhere; }
@@ -344,7 +272,7 @@
       flex: none;
       max-height: 70%;
       padding: var(--nav-gap);
-      overflow-x: auto;
+      overflow-x: hidden;
       overflow-y: auto;
       scrollbar-width: thin;
     }
@@ -372,48 +300,28 @@
       text-align: start;
       padding: 4px 6px;
     }
-    .tab-strip {
-      display: flex;
-      align-items: stretch;
-      gap: 3px;
-      min-width: 0;
-    }
+    .tab-strip { display: block; min-width: 0; }
     .tabs {
-      display: flex;
-      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 70px), 1fr));
       min-width: 0;
       gap: 2px;
-      overflow-x: auto;
-      scrollbar-width: thin;
     }
-    .attachments-toggle, .tabs button {
+    .tabs button {
       display: flex;
-      flex: 1 1 0;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       min-width: 0;
-      min-height: 55px;
+      min-height: 54px;
       gap: 2px;
       padding: 5px 2px;
       font-size: var(--nav-font);
       text-align: center;
       overflow-wrap: normal;
     }
-    .attachments-toggle {
-      flex: 0 0 auto;
-      min-width: 52px;
-      max-width: 100px;
-      border: 1px solid var(--contour-edge);
-    }
-    .tabs button:not(.rare) { flex: 0 0 70px; }
-    .attachments:not(.expanded) .tabs .rare { display: none; }
-    .tabs button { display: none; }
-    .tabs button:not(.rare) { display: flex; }
-    .attachments.expanded .tabs .rare { display: flex; flex: 0 0 88px; }
-    .tabs .section-name { white-space: nowrap; }
+    .tabs .section-name { white-space: normal; }
     .tabs .count { font-size: 10px; min-width: 0; padding: .12em .3em; }
-    .toggle-label { min-width: 0; overflow-wrap: anywhere; }
   }
   @container profile-panel (width < 222px) or (width < 15.5em) {
     .library .sections :global(.ox-icon) { display: none; }
@@ -422,7 +330,6 @@
   }
   @container profile-panel (width < 11.4em) {
     .library .sections { grid-template-columns: minmax(0, 1fr); }
-    .attachments-toggle { padding-inline: 4px; font-size: var(--fs-xs); }
   }
   @container profile-panel (width < 206px) or (width < 11em) {
     .tabs button { padding-inline: 5px; column-gap: 4px; font-size: var(--fs-xs); }
@@ -431,7 +338,6 @@
   @container profile-panel (width < 9.65em) {
     .tabs button { flex-wrap: wrap; justify-content: center; }
     .tabs button .count { margin-inline-start: 0; }
-    .attachments-toggle :global(.ox-icon:first-child) { display: none; }
   }
   @media (forced-colors: active) {
     .library button.on { outline: 1px solid Highlight; outline-offset: -1px; }

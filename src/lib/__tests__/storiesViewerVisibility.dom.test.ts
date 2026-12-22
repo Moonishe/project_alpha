@@ -92,6 +92,23 @@ it("ignores Back on the first paused story and lets the user retry a failed phot
   expect(callsOf("stories_mark_read")).toHaveLength(1);
 });
 
+it("sanitizes story titles and captions before rendering", async () => {
+  const groups: PeerStoryGroup[] = [{
+    peerId: 500, title: "Али\u202Eса", username: null, maxReadId: 0, unreadCount: 1,
+    items: [{
+      id: 1, peerId: 500, date: 1700000000, expireDate: 1700086400, kind: "photo",
+      caption: "Тест\u0301\u0301\u0301\u0301\u0301\u0301", duration: 0, pinned: false, closeFriends: false,
+      mediaKey: "1.jpg", noforwards: false, out: false, viewsCount: null,
+    }],
+  }];
+  const { container } = render(StoriesViewerModal, { props: { groups, initialPeerId: 500, slot: "acc1", onclose: vi.fn() } });
+  await vi.advanceTimersByTimeAsync(0);
+  flushSync();
+  expect(container.querySelector(".stories-title")?.textContent).toBe("Алиса");
+  expect(container.querySelector(".stories-caption")?.textContent).toBe("Тест\u0301\u0301");
+  expect(container.textContent).not.toContain("\u202E");
+});
+
 it("keeps the selected story when a single explicit video refresh completes late", async () => {
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
   const { container, getByLabelText, getByRole } = await openStory("video", true);

@@ -42,8 +42,12 @@ export function buildContactsVcf(contacts: readonly VcfContact[]): string {
   return cards.join("\r\n");
 }
 
-export function downloadContactsVcf(contacts: readonly VcfContact[], filename = "project_alpha-contacts.vcf"): boolean {
-  if (typeof document === "undefined" || contacts.length === 0) return false;
+export function downloadContactsVcf(
+  contacts: readonly VcfContact[],
+  filename = "project_alpha-contacts.vcf",
+  allowExport = true,
+): boolean {
+  if (!allowExport || typeof document === "undefined" || contacts.length === 0) return false;
   const vcf = buildContactsVcf(contacts);
   const blob = new Blob([vcf], { type: "text/vcard;charset=utf-8" });
   const url = URL.createObjectURL(blob);

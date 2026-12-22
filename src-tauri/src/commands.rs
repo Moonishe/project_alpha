@@ -601,6 +601,22 @@ pub async fn stage_file(
     if offset == 0 { Ok(generation) } else { Ok(result) }
 }
 
+/// Best-effort cleanup for a staged upload whose frontend staging operation
+/// failed before it could be handed to a send or queue command. The exact
+/// generation is part of the path, so a late cleanup cannot touch a newer
+/// login's staged bytes.
+#[tauri::command]
+pub async fn discard_staged_file(
+    window: tauri::Window,
+    slot: String,
+    token: String,
+    generation: u64,
+) -> Done {
+    ensure_main_window(&window)?;
+    actions::discard_staged_for_generation(&slot, &token, generation).await;
+    Ok(())
+}
+
 /// Captures the active backend lifecycle before the frontend starts staging a
 /// file, so a delayed first chunk cannot attach itself to a later login.
 #[tauri::command]
@@ -1024,7 +1040,9 @@ pub async fn search_people(
     query: String,
 ) -> Result<Vec<actions::FoundChat>, UiError> {
     ensure_main_window(&window)?;
-    actions::search_people(&tg, slot.as_deref(), &query, 20).await
+    // Telegram contacts.Search accepts at most 100 results per request; this
+    // command exposes that full single response to picker and global search.
+    actions::search_people(&tg, slot.as_deref(), &query, 100).await
 }
 
 #[tauri::command]
@@ -1733,8 +1751,15 @@ pub async fn read_local_pdf_bytes(
     slot: Option<String>,
     peer_id: i64,
     message_id: i32,
+    cancel_token: Option<String>,
 ) -> Result<Vec<u8>, UiError> {
     ensure_main_window(&window)?;
+    let cancel_handle = cancel_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(chats::register_save_cancel);
+    let _cancel_guard = chats::SaveCancelGuard::new(cancel_token.as_deref());
     let validated_slot = resolve_validated_pdf_slot(slot.as_deref())?;
     let cached_path = chats::download_pdf_bounded(
         &tg,
@@ -1742,12 +1767,22 @@ pub async fn read_local_pdf_bytes(
         peer_id,
         message_id,
         MAX_LOCAL_PDF_BYTES as u64,
+        cancel_handle.as_ref(),
     )
     .await?;
+    if let Some(cancel) = cancel_handle.as_ref() {
+        cancel.check()?;
+    }
     let path = std::path::PathBuf::from(cached_path);
-    tokio::task::spawn_blocking(move || read_bounded_pdf_file(&path))
+    let bytes = tokio::task::spawn_blocking(move || read_bounded_pdf_file(&path))
         .await
-        .map_err(UiError::internal)?
+        .map_err(UiError::internal)??;
+    if let Some(cancel) = cancel_handle {
+        if !cancel.complete() {
+            return Err(crate::download::cancelled_error());
+        }
+    }
+    Ok(bytes)
 }
 
 /// Saves the attachment to Downloads or Documents/project_alpha and returns its path.
@@ -1969,6 +2004,23 @@ pub fn get_settings(
     Ok(redact_settings_for_ui(&tg, settings))
 }
 
+async fn restore_auto_mute_policy_snapshots(
+    tg: &Telegram,
+    snapshots: Vec<(String, crate::store::auto_mute::PolicySnapshot)>,
+) {
+    for (slot, snapshot) in snapshots {
+        if let Err(err) = tg
+            .with_slot_db_local_even_if_hidden(Some(&slot), move |conn| {
+                crate::store::auto_mute::restore_policy(conn, snapshot)
+                    .map_err(UiError::internal)
+            })
+            .await
+        {
+            tracing::warn!(error = %err.message, "failed to restore auto-mute policy after settings save failure");
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn set_setting(
     window: tauri::Window,
@@ -1982,26 +2034,47 @@ pub async fn set_setting(
     let is_auto_mute = matches!(key.as_str(), "autoMuteNewChats" | "auto_mute_new_chats");
     let is_streamer_mode = matches!(key.as_str(), "streamerMode" | "streamer_mode");
     let is_bypass_vpn = matches!(key.as_str(), "bypassProxyOnVpn" | "bypass_proxy_on_vpn");
+    let mut synced_auto_mute_slots: Vec<(String, crate::store::auto_mute::PolicySnapshot)> =
+        Vec::new();
+    if is_auto_mute {
+        // Synchronize the per-slot policy first. The global setting is only
+        // committed after every visible database accepted the new value. Keep
+        // exact account-local state because sync_policy resets readiness and
+        // retry state, so syncing the old boolean is not a reversible rollback.
+        for slot in tg.visible_slots() {
+            let snapshot = tg
+                .with_slot_db_local(Some(&slot), move |conn| {
+                    crate::store::auto_mute::sync_policy_with_snapshot(conn, value)
+                        .map_err(UiError::internal)
+                })
+                .await;
+            match snapshot {
+                Ok(Some(snapshot)) => synced_auto_mute_slots.push((slot, snapshot)),
+                Ok(None) => {}
+                Err(err) => {
+                    restore_auto_mute_policy_snapshots(&tg, synced_auto_mute_slots).await;
+                    return Err(err);
+                }
+            }
+        }
+    }
     let settings = std::sync::Arc::clone(&tg.settings);
-    let updated = tokio::task::spawn_blocking(move || settings.set(&key, value))
+    let settings_result = tokio::task::spawn_blocking(move || settings.set(&key, value))
         .await
-        .map_err(UiError::internal)??;
+        .map_err(UiError::internal)
+        .and_then(|result| result);
+    let updated = match settings_result {
+        Ok(updated) => updated,
+        Err(err) => {
+            restore_auto_mute_policy_snapshots(&tg, synced_auto_mute_slots).await;
+            return Err(err);
+        }
+    };
     if is_bypass_vpn {
         crate::notify_vpn_watch(updated.bypass_proxy_on_vpn);
     }
     if is_lazy_accounts {
         tg.apply_lazy_accounts_setting(value).await;
-    }
-    if is_auto_mute {
-        // Establish the opt-in boundary before returning the new setting.
-        // Sleeping accounts are opened locally and never connected for this.
-        for slot in tg.visible_slots() {
-            tg.with_slot_db_local(Some(&slot), move |conn| {
-                crate::store::auto_mute::sync_policy(conn, value)?;
-                Ok(())
-            })
-            .await?;
-        }
     }
     if is_streamer_mode {
         crate::tray::set_streamer_mode(&app, value);

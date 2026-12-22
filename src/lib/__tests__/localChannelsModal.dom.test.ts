@@ -38,6 +38,15 @@ it("keeps one remove in flight and blocks opening its row until it settles", asy
   expect(screen.getByRole("alert").textContent).not.toContain("[object Object]");
 });
 
+it("announces the initial channel list loading state", async () => {
+  const request = deferredInvoke("list_local_channels");
+  render(LocalChannelsModal, { props });
+  expect((await screen.findByRole("status")).textContent).toContain("Загрузка");
+  request.resolve([]);
+  await screen.findByText(/Добавьте публичный канал/);
+  expect(screen.getByRole("status").textContent?.trim()).toBe("");
+});
+
 it("drops a late remove failure and the old typed channel when an account is revisited", async () => {
   const request = deferredInvoke("remove_local_channel");
   const view = render(LocalChannelsModal, { props });

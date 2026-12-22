@@ -147,6 +147,9 @@
       </button>
     </header>
     <div class="msg-info">
+      <span class="msg-info-loading-a11y-status" role="status" aria-live="polite" aria-atomic="true">
+        {info.loadingExtra ? "Загрузка сведений…" : ""}
+      </span>
       <div class="msg-info-row">
         <span>Автор</span>
         <button
@@ -209,7 +212,7 @@
       {/if}
 
       {#if info.loadingExtra}
-        <div class="msg-info-loading">Загрузка сведений…</div>
+        <div class="msg-info-loading" aria-hidden="true">Загрузка сведений…</div>
       {/if}
 
       {#if infoMsg.outgoing && dialogKind === "group" && info.participants.length > 0}
@@ -304,6 +307,18 @@
 </div>
 
 <style>
+  .msg-info-loading-a11y-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .revisions {
     position: fixed;
     inset: 0;

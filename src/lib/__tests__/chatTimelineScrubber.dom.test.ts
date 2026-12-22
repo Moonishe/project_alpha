@@ -12,11 +12,11 @@ it("projects new heights without rescanning pins and reactions, then refreshes c
   const view = render(ChatTimelineScrubber, props);
   const markers = () => [...view.container.querySelectorAll<HTMLElement>(".timeline-marker")];
   expect(lookup).toHaveBeenCalledTimes(800);
-  expect(markers().map(m => m.classList.contains("pin"))).toEqual([true, false]);
+  expect(markers().map(m => m.classList.contains("pin"))).toEqual([false, true]);
   const cumHeights = Float64Array.from(items, (_, i) => i * 10);
   await view.rerender({ cumHeights, totalHeight: 10000 });
   expect(lookup).toHaveBeenCalledTimes(800);
-  expect(markers()[0].style.top).toContain("0.6");
+  expect(markers().find((marker) => marker.classList.contains("pin"))?.style.top).toContain("0.6");
   const changed = items.slice();
   changed[200] = { first: { ...items[200].first, reactions: [] } };
   await view.rerender({ ...props, items: changed, localPinIds: new Set([300]) });
@@ -32,6 +32,25 @@ it("refreshes the accessible date after an edit at the same scroll position", as
   expect(rail.getAttribute("aria-valuetext")).toMatch(/2023/);
   await view.rerender({ ...props, items: [{ first: { id: 1, date: 1740000000 } }] });
   expect(rail.getAttribute("aria-valuetext")).toMatch(/2025/);
+  view.unmount();
+});
+
+it("keeps deleted and edited message points available while idle and jumps to exact album parts", async () => {
+  const onjump = vi.fn();
+  const view = render(ChatTimelineScrubber, {
+    visible: false,
+    items: [
+      { first: { id: 1, date: 1700000000 }, parts: [{ id: 1, date: 1700000000 }, { id: 2, date: 1700000000, edited: true }] },
+      { first: { id: 3, date: 1700000100, deleted: true } },
+    ],
+    onscrub: vi.fn(),
+    onjump,
+  });
+  const edited = view.getByRole("button", { name: /Изменённое сообщение 2/ });
+  const deleted = view.getByRole("button", { name: /Удалённое сообщение 3/ });
+  await fireEvent.click(edited, { detail: 1 });
+  await fireEvent.click(deleted, { detail: 0 });
+  expect(onjump.mock.calls).toEqual([[2, true], [3, false]]);
   view.unmount();
 });
 

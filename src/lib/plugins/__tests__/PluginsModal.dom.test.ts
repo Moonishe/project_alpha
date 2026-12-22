@@ -13,6 +13,7 @@ vi.mock("../ayuFilterBrowser", async () => {
 import { api } from "../../ipc";
 import example from "../../../../docs/plugins/context-actions.js?raw";
 import { toastState } from "../../notify.svelte";
+import ContextMenu from "../../ContextMenu.svelte";
 import PluginsModal from "../../PluginsModal.svelte";
 import { pluginEngine } from "../engine.svelte";
 import { resetTauriMock } from "../../test-setup/tauri";
@@ -34,6 +35,8 @@ describe("PluginsModal UI", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Установить" }));
     await fireEvent.click(screen.getByRole("button", { name: "Загрузить пример" }));
     expect(screen.queryByRole("button", { name: "Загрузить пример" })).toBeNull();
+    expect((screen.getByRole("checkbox", { name: "Пункты меню" }) as HTMLInputElement).checked).toBe(false);
+    await fireEvent.click(screen.getByRole("checkbox", { name: "Пункты меню" }));
     await fireEvent.click(screen.getByRole("button", { name: "Установить и включить" }));
     const card = (await screen.findByRole("checkbox", { name: "Включить Быстрые команды" })).closest(".pm-card")!;
     await fireEvent.click(card.querySelector(".pm-card-actions button")!);
@@ -104,6 +107,26 @@ describe("PluginsModal UI", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Включить всё" }));
     await waitFor(() => expect(pluginEngine.activeCount).toBe(2));
     expect(child.checked).toBe(true);
+  });
+
+  it("asks before deleting a custom plugin and preserves it on cancellation", async () => {
+    await pluginEngine.init();
+    await pluginEngine.installFromSource('// @id delete-confirmation\n// @name Плагин для удаления\nreturn {};', ["ui"], false);
+    render(ContextMenu);
+    render(PluginsModal, { props: { onclose: vi.fn() } });
+    const openDeleteMenu = async () => {
+      await fireEvent.click(screen.getByRole("button", { name: "Ещё действия для Плагин для удаления" }));
+      await fireEvent.click(await screen.findByRole("menuitem", { name: "Удалить" }));
+    };
+
+    await openDeleteMenu();
+    expect(screen.getByRole("alertdialog").textContent).toContain("Плагин для удаления");
+    await fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    expect(pluginEngine.plugins.some((plugin) => plugin.id === "delete-confirmation")).toBe(true);
+
+    await openDeleteMenu();
+    await fireEvent.click(screen.getByRole("button", { name: "Удалить плагин" }));
+    await waitFor(() => expect(pluginEngine.plugins.some((plugin) => plugin.id === "delete-confirmation")).toBe(false));
   });
 
   it("restores the checkbox after a failed settings write", async () => {
@@ -244,11 +267,16 @@ describe("PluginsModal UI", () => {
       },
     });
     expect(screen.getByText("Средний риск")).toBeTruthy();
+    expect(
+      (screen.getByRole("checkbox", { name: "Отправка и изменение сообщений" }) as HTMLInputElement)
+        .checked,
+    ).toBe(false);
 
     await fireEvent.click(screen.getByRole("button", { name: "Установить и включить" }));
     await new Promise((r) => setTimeout(r, 30));
 
     expect(pluginEngine.plugins.find((p) => p.id === "custom-hi")?.enabled).toBe(true);
+    expect(pluginEngine.plugins.find((p) => p.id === "custom-hi")?.grantedPermissions).toEqual(["ui"]);
     expect(screen.getByText("Приветствие")).toBeTruthy();
 
     const safeSwitch = screen.getByTitle("Отключает выполнение всех плагинов без удаления").querySelector("input")!;

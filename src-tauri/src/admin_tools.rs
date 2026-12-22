@@ -106,21 +106,36 @@ pub(crate) fn extract_admin_rights(rights: &tl::types::ChatAdminRights) -> Vec<S
 pub(crate) fn permissions_from_channel_flags(
     is_creator: bool,
     admin_rights: Option<&tl::types::ChatAdminRights>,
+    personal_banned: Option<&tl::types::ChatBannedRights>,
     default_banned: Option<&tl::types::ChatBannedRights>,
+    is_channel: bool,
+    is_broadcast: bool,
 ) -> ChatPermissionsSnapshot {
     let is_admin = is_creator || admin_rights.is_some();
-    let can_send_polls = if is_admin {
+    let is_restricted = |banned: Option<&tl::types::ChatBannedRights>, field: fn(&tl::types::ChatBannedRights) -> bool| {
+        banned.is_some_and(|rights| field(rights))
+    };
+    let can_send_polls = if is_creator {
         true
+    } else if is_admin {
+        !is_broadcast || admin_rights.is_some_and(|rights| rights.post_messages)
+    } else if is_broadcast {
+        false
     } else {
-        default_banned.map(|b| !b.send_polls && !b.send_messages).unwrap_or(true)
+        !is_restricted(personal_banned, |rights| rights.send_polls || rights.send_messages)
+            && !is_restricted(default_banned, |rights| rights.send_polls || rights.send_messages)
     };
     ChatPermissionsSnapshot {
-        can_view_admins: is_admin,
-        can_view_admin_log: is_admin,
+        // Telegram exposes the administrators list to chat members; the event log
+        // remains restricted to administrators. Both endpoints require a channel peer.
+        can_view_admins: is_channel,
+        can_view_admin_log: is_channel && is_admin,
         can_send_polls,
         can_pin_messages: is_creator
             || admin_rights.is_some_and(|r| r.pin_messages)
-            || (!is_admin && default_banned.is_some_and(|b| !b.pin_messages)),
+            || (!is_admin
+                && !is_restricted(personal_banned, |rights| rights.pin_messages)
+                && !is_restricted(default_banned, |rights| rights.pin_messages)),
         can_delete_messages: is_creator || admin_rights.is_some_and(|r| r.delete_messages),
         can_ban_users: is_creator || admin_rights.is_some_and(|r| r.ban_users),
         is_creator,
@@ -197,9 +212,13 @@ pub async fn chat_permissions(
                         Some(tl::enums::ChatBannedRights::Rights(r)) => Some(r),
                         None => None,
                     };
-                    permissions_from_channel_flags(c.creator, admin_rights.as_ref(), default_banned.as_ref())
+                    let personal_banned = match c.banned_rights {
+                        Some(tl::enums::ChatBannedRights::Rights(r)) => Some(r),
+                        None => None,
+                    };
+                    permissions_from_channel_flags(c.creator, admin_rights.as_ref(), personal_banned.as_ref(), default_banned.as_ref(), true, c.broadcast)
                 }
-                None => permissions_from_channel_flags(false, None, None),
+                None => permissions_from_channel_flags(false, None, None, None, true, false),
             }
         }
         tl::enums::InputPeer::Chat(ch) => {
@@ -224,9 +243,9 @@ pub async fn chat_permissions(
                         Some(tl::enums::ChatBannedRights::Rights(r)) => Some(r),
                         None => None,
                     };
-                    permissions_from_channel_flags(c.creator, admin_rights.as_ref(), default_banned.as_ref())
+                    permissions_from_channel_flags(c.creator, admin_rights.as_ref(), None, default_banned.as_ref(), false, false)
                 }
-                None => permissions_from_channel_flags(false, None, None),
+                None => permissions_from_channel_flags(false, None, None, None, false, false),
             }
         }
         _ => ChatPermissionsSnapshot {
@@ -511,23 +530,43 @@ mod tests {
 
     #[test]
     fn permissions_distinguish_creator_partial_admin_and_regular_member() {
-        let creator = permissions_from_channel_flags(true, None, None);
+        let creator = permissions_from_channel_flags(true, None, None, None, true, false);
         assert!(creator.is_creator && creator.is_admin);
         assert!(creator.can_view_admins && creator.can_view_admin_log && creator.can_send_polls);
         assert!(creator.can_pin_messages && creator.can_delete_messages && creator.can_ban_users);
 
         let mut partial_rights = empty_admin_rights();
         partial_rights.pin_messages = true;
-        let partial = permissions_from_channel_flags(false, Some(&partial_rights), None);
+        let partial = permissions_from_channel_flags(false, Some(&partial_rights), None, None, true, false);
         assert!(!partial.is_creator && partial.is_admin);
         assert!(partial.can_pin_messages);
         assert!(!partial.can_delete_messages && !partial.can_ban_users);
 
         let mut no_polls = empty_banned_rights();
         no_polls.send_polls = true;
-        let member = permissions_from_channel_flags(false, None, Some(&no_polls));
-        assert!(!member.is_admin && !member.can_view_admins && !member.can_view_admin_log);
+        let member = permissions_from_channel_flags(false, None, None, Some(&no_polls), true, false);
+        assert!(!member.is_admin && member.can_view_admins && !member.can_view_admin_log);
         assert!(!member.can_send_polls);
+
+        let unrestricted = empty_banned_rights();
+        let restricted_member = permissions_from_channel_flags(false, None, Some(&no_polls), Some(&unrestricted), true, false);
+        assert!(!restricted_member.can_send_polls, "individual restrictions must be included");
+
+        let subscriber = permissions_from_channel_flags(false, None, None, None, true, true);
+        assert!(!subscriber.can_send_polls, "broadcast subscribers cannot post polls");
+        assert!(subscriber.can_view_admins && !subscriber.can_view_admin_log);
+
+        let broadcast_admin = permissions_from_channel_flags(true, None, None, None, true, true);
+        assert!(broadcast_admin.can_view_admins && broadcast_admin.can_view_admin_log);
+        assert!(broadcast_admin.can_send_polls);
+
+        let mut partial_no_post = empty_admin_rights();
+        partial_no_post.pin_messages = true;
+        let partial_broadcast_admin = permissions_from_channel_flags(false, Some(&partial_no_post), None, None, true, true);
+        assert!(!partial_broadcast_admin.can_send_polls);
+
+        let basic_group_admin = permissions_from_channel_flags(false, Some(&partial_rights), None, None, false, false);
+        assert!(!basic_group_admin.can_view_admins && !basic_group_admin.can_view_admin_log);
     }
 
     #[test]

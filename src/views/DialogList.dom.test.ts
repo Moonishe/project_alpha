@@ -629,6 +629,45 @@ describe("DialogList global search states", () => {
     }
   });
 
+  it("stops global pagination at 500 results and explains the limit", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = deferredInvoke<SearchGlobalPage>("search_global");
+      const view = mountList();
+      search(view.target, "needle");
+      await vi.advanceTimersByTimeAsync(450);
+      first.resolve(globalPage(Array.from({ length: 30 }, (_, idx) => ({
+        message: makeMessage(idx + 1, { peerId: 7, text: `hit ${idx + 1}` }),
+        peer: makePeer({ title: "Seven" }),
+      })), "s1", true));
+      await settle();
+
+      for (let pageNumber = 1; pageNumber <= 16; pageNumber += 1) {
+        const next = deferredInvoke<SearchGlobalPage>("search_global");
+        view.target.querySelector<HTMLButtonElement>(".search-load-more")!.click();
+        await settle();
+        expect(callsOf("search_global")[pageNumber]?.args[0]).toMatchObject({ cursor: `s${pageNumber}` });
+        next.resolve(globalPage(Array.from({ length: 30 }, (_, idx) => {
+          const messageId = pageNumber * 30 + idx + 1;
+          return {
+            message: makeMessage(messageId, { peerId: 7, text: `hit ${messageId}` }),
+            peer: makePeer({ title: "Seven" }),
+          };
+        }), `s${pageNumber + 1}`, true));
+        await settle();
+      }
+
+      expect(view.target.querySelectorAll(".dialog.hit")).toHaveLength(500);
+      expect(view.target.textContent).toContain("Поиск ограничен 500 результатами");
+      expect(view.target.textContent).not.toContain("hit 510");
+      expect(view.target.querySelector(".search-load-more")).toBeNull();
+      expect(callsOf("search_global")).toHaveLength(17);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("continues after an empty filtered global page when hasMore is true", async () => {
     vi.useFakeTimers();
     try {
@@ -2793,6 +2832,38 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
     } finally {
       document.elementFromPoint = prevElementFromPoint;
       foreign.remove();
+      view.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("pulls the dragged chat into its folder before committing the folder drop", async () => {
+    vi.useFakeTimers();
+    const view = mountWave2({ folders: [makeFolder(10)] });
+    const previousElementFromPoint = document.elementFromPoint;
+    const folderTab = view.target.querySelector<HTMLButtonElement>('.tab[data-folder-id="10"]')!;
+    document.elementFromPoint = () => folderTab;
+    try {
+      const row = view.target.querySelector<HTMLButtonElement>('[data-dialog-id="1"]')!;
+      pinRowRect(row, 360);
+      row.dispatchEvent(makePtr("pointerdown", 20, 20));
+      await vi.advanceTimersByTimeAsync(270);
+      await flush();
+      expect(view.target.querySelector(".drag-ghost")).not.toBeNull();
+
+      window.dispatchEvent(makePtr("pointerup", 20, 20));
+      await flush();
+
+      expect(view.target.querySelector(".drag-ghost.folder-eject-ghost")).not.toBeNull();
+      expect(folderTab.classList.contains("folder-drop-confirmed")).toBe(true);
+      expect(view.onaddtofolder).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(190);
+      await flush();
+      expect(view.onaddtofolder).toHaveBeenCalledWith(10, [1]);
+      expect(view.target.querySelector(".drag-ghost")).toBeNull();
+    } finally {
+      document.elementFromPoint = previousElementFromPoint;
       view.cleanup();
       vi.useRealTimers();
     }

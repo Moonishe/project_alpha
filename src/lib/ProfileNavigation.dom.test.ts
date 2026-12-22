@@ -28,34 +28,31 @@ async function renderNavigation(onselect = vi.fn()) {
       onactivity: vi.fn(),
     },
   });
-  const more = view.getByRole("button", { name: "Ещё" });
-  Object.defineProperty(more, "offsetWidth", { configurable: true, value: 52 });
+  const panel = view.container.querySelector<HTMLElement>(".library")?.parentElement;
+  if (panel) panel.getBoundingClientRect = () => ({ width: 340, height: 600, x: 0, y: 0, top: 0, left: 0, right: 340, bottom: 600, toJSON: () => ({}) });
   window.dispatchEvent(new Event("resize"));
   await tick();
-  return { ...view, more, onselect };
+  return { ...view, onselect };
 }
 
 describe("ProfileNavigation narrow layout", () => {
-  it("keeps common attachment tabs visible and places rare tabs under Ещё", async () => {
-    // Container queries cannot be laid out by jsdom; exercise the compact state
-    // through the same measured control used by the resize/focus recovery path.
-    const { container, more } = await renderNavigation();
+  it("keeps every attachment category visible in the compact layout", async () => {
+    const { container } = await renderNavigation();
     const tablist = container.querySelector<HTMLElement>('[role="tablist"]')!;
     expect(tablist.getAttribute("aria-orientation")).toBe("horizontal");
-    expect([...tablist.querySelectorAll<HTMLElement>("[role=tab]")].filter(tab => !tab.classList.contains("rare"))).toHaveLength(3);
-    expect([...tablist.querySelectorAll<HTMLElement>("[role=tab].rare")]).toHaveLength(2);
-    expect(more.getAttribute("aria-expanded")).toBe("false");
+    expect(tablist.querySelectorAll("[role=tab]")).toHaveLength(5);
+    expect(container.querySelector(".attachments-toggle")).toBeNull();
+    expect([...tablist.querySelectorAll<HTMLElement>("[role=tab]")].map(tab => tab.getAttribute("aria-label"))).toEqual([
+      "Медиа · 12", "Файлы · 5", "Ссылки · 9", "Голосовые · 3", "Музыка · 2",
+    ]);
   });
 
-  it("opens Ещё for rare categories and preserves tab selection and counts", async () => {
-    const { container, more, onselect } = await renderNavigation();
+  it("selects the voice category directly and preserves its accessible count", async () => {
+    const { container, onselect } = await renderNavigation();
     const voice = container.querySelector<HTMLButtonElement>('[role="tab"][data-kind="voice"]')!;
     expect(voice.getAttribute("aria-label")).toBe("Голосовые · 3");
-    await fireEvent.click(more);
-    expect(more.getAttribute("aria-expanded")).toBe("true");
     await fireEvent.click(voice);
     expect(onselect).toHaveBeenCalledExactlyOnceWith("voice");
-    expect(more.getAttribute("aria-expanded")).toBe("false");
   });
 
   it.each([300, 340, 380, 560])("updates orientation and keyboard selection after an observed resize to %ipx", async (width) => {
@@ -68,16 +65,17 @@ describe("ProfileNavigation narrow layout", () => {
       disconnect = disconnect;
     });
     try {
-      const { container, more, onselect, unmount } = await renderNavigation();
+      const { container, onselect, unmount } = await renderNavigation();
       expect(observe).toHaveBeenCalled();
-      Object.defineProperty(more, "offsetWidth", { configurable: true, value: width < 480 ? 52 : 0 });
+      const panel = container.querySelector<HTMLElement>(".library")?.parentElement;
+      if (panel) panel.getBoundingClientRect = () => ({ width, height: 600, x: 0, y: 0, top: 0, left: 0, right: width, bottom: 600, toJSON: () => ({}) });
       notify();
       await tick();
       expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe(width < 480 ? "horizontal" : "vertical");
       const media = container.querySelector<HTMLButtonElement>('[data-kind="media"]')!;
       media.focus();
       await fireEvent.keyDown(media, { key: "End" });
-      expect(onselect).toHaveBeenLastCalledWith(width < 480 ? "link" : "audio");
+      expect(onselect).toHaveBeenLastCalledWith("audio");
       unmount();
       expect(disconnect).toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
@@ -86,8 +84,9 @@ describe("ProfileNavigation narrow layout", () => {
   it("keeps the profile header centered through 480px while preserving the two-column layout above it", () => {
     expect(navigationSource).toContain("@container profile-panel (max-width: 479.98px)");
     expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
-    expect(navigationSource).toContain(".attachments:not(.expanded) .tabs .rare { display: none; }");
-    expect(navigationSource).toContain(".attachments.expanded .tabs .rare { display: flex; flex: 0 0 88px; }");
+    expect(navigationSource).toContain("grid-template-columns: repeat(auto-fit, minmax(min(100%, 70px), 1fr));");
+    expect(navigationSource).not.toContain(".tabs {\n      display: flex;");
+    expect(navigationSource).not.toContain("overflow-x: auto;");
     expect(infoPanelSource).toMatch(/@container profile-panel \(max-width: 479\.98px\)\s*\{\s*\.hero \{[^}]*justify-items: center; text-align: center;/);
     expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
     const compactRule = navigationSource.match(/@container profile-panel \(max-width: 479\.98px\)/)?.[0];

@@ -151,9 +151,12 @@ describe("DownloadCenterModal", () => {
     invoker.focus();
 
     const registry = createDownloadRegistry();
-    for (let i = 0; i < 1000; i += 1) {
-      registry.startDownload({ slot: "42", fileKey: `bulk-${i}`, fileName: `f-${i}.bin`, consumerId: "c1" });
-    }
+    const first = registry.startDownload({ slot: "42", fileKey: "bulk-0", fileName: "f-0.bin", consumerId: "c1" });
+    // Exercise the UI's overflow formatting against a legacy/imported snapshot
+    // without bypassing the registry's active-download admission limit.
+    vi.spyOn(registry, "activeItems").mockReturnValue(
+      Array.from({ length: 1000 }, (_, index) => ({ ...first, id: `bulk-${index}`, fileKey: `bulk-${index}`, fileName: `f-${index}.bin` })),
+    );
 
     const view = render(DownloadCenterModal, {
       props: { slot: "42", registry, onclose: vi.fn() },

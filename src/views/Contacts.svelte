@@ -223,10 +223,10 @@
           class="contacts-export-btn"
           aria-label="Экспорт всех контактов в VCF"
           title="Экспорт всех контактов в VCF"
-          disabled={loading || contacts.length === 0}
+          disabled={loading || contacts.length === 0 || masked}
           use:squish={{ dragPull: true, scale: 0.94 }}
           onclick={() => {
-            if (downloadContactsVcf(contacts)) {
+            if (downloadContactsVcf(contacts, undefined, !masked)) {
               showToast(`Экспортировано контактов: ${contacts.length}`, "ok");
             }
           }}

@@ -75,6 +75,24 @@ static VPN_WATCH_ENABLED: std::sync::atomic::AtomicBool =
 static VPN_WATCH_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+/// Secret migration is a startup invariant: continuing would leave legacy
+/// credentials in settings.json and make a failed migration look successful.
+fn migrate_legacy_secrets_or_fail(
+    settings: &settings::Settings,
+    vault: &vault::SecretVault,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match settings.migrate_secrets_to_vault(vault) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            tracing::error!(code = %err.code, "required secret migration failed; startup is blocked");
+            Err(std::io::Error::other(
+                "secure credential migration failed; resolve storage access and restart",
+            )
+            .into())
+        }
+    }
+}
+
 pub(crate) fn notify_vpn_watch(enabled: bool) {
     VPN_WATCH_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
     VPN_WATCH_NOTIFY.notify_one();
@@ -234,13 +252,10 @@ pub fn run() {
             app.manage(plugin_store);
             app.manage(currency::CurrencyCache::new(config_dir.join("currency-rates.json")));
             let secret_vault = vault::SecretVault::new(config_dir.clone());
-            if let Err(err) = app
-                .state::<tg::Telegram>()
-                .settings
-                .migrate_secrets_to_vault(&secret_vault)
-            {
-                eprintln!("secret migration warning: {}", err.code);
-            }
+            migrate_legacy_secrets_or_fail(
+                &app.state::<tg::Telegram>().settings,
+                &secret_vault,
+            )?;
             app.manage(secret_vault);
             app.manage(vault::AppPasscodeStore::new(config_dir.clone()));
             #[cfg(windows)]
@@ -593,6 +608,7 @@ pub fn run() {
             commands::send_voice,
             commands::upload_file,
             commands::stage_file,
+            commands::discard_staged_file,
             commands::staging_generation,
             commands::send_album,
             commands::set_typing,
@@ -852,4 +868,58 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod secret_migration_startup_tests {
+    use super::migrate_legacy_secrets_or_fail;
+
+    #[test]
+    fn failed_vault_migration_blocks_startup_without_scrubbing_source() {
+        let root = std::env::temp_dir().join(format!(
+            "project_alpha-secret-startup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = "legacy-secret-kept-for-retry";
+        let settings_path = root.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec(&serde_json::json!({
+                "translationDeeplKey": legacy,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // A corrupt vault makes the migration fail before it can safely scrub
+        // settings.json. Startup must not continue in this state.
+        std::fs::write(root.join("secrets.vault.json"), b"not-json").unwrap();
+
+        let settings = crate::settings::Settings::new(root.clone());
+        let vault = crate::vault::SecretVault::new(root.clone());
+        assert!(migrate_legacy_secrets_or_fail(&settings, &vault).is_err());
+        assert!(std::fs::read_to_string(&settings_path)
+            .unwrap()
+            .contains(legacy));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_legacy_secrets_allow_startup_without_creating_a_vault() {
+        let root = std::env::temp_dir().join(format!(
+            "project_alpha-secret-startup-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let settings = crate::settings::Settings::new(root.clone());
+        let vault = crate::vault::SecretVault::new(root.clone());
+        assert!(migrate_legacy_secrets_or_fail(&settings, &vault).is_ok());
+        assert!(!root.join("secrets.vault.json").exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

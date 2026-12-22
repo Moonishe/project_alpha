@@ -3,185 +3,185 @@ import type { AccountPrivacyProfile } from "./AccountPrivacyProfile";
 import type { ProxyEntry } from "./ProxyEntry";
 import type { ProxySubscription } from "./ProxySubscription";
 
-export type AppSettings = {
+export type AppSettings = { 
 /**
  * Process-local order of successful saves, for out-of-order IPC replies.
  */
-revision?: number,
+revision?: number, 
 /**
  * Read messages without sending read receipts to Telegram.
  */
-ghostRead: boolean,
+ghostRead: boolean, 
 /**
  * Never tell the other side that the user is typing.
  */
-ghostTyping: boolean,
+ghostTyping: boolean, 
 /**
  * Hide the online status: every send is followed by an offline packet
  * a second later, closing the window the send itself opened.
  */
-ghostOnline: boolean,
+ghostOnline: boolean, 
 /**
  * When `ghost_read` is enabled, automatically mark the chat read after
  * sending an outgoing message there.
  */
-markReadAfterSend: boolean,
+markReadAfterSend: boolean, 
 /**
  * Per-account Ghost Mode & Spoiler Chats overrides keyed by account slot.
  */
-accountPrivacy: { [key in string]: AccountPrivacyProfile },
+accountPrivacy: { [key in string]: AccountPrivacyProfile }, 
 /**
  * Keep messages the other side deleted (anti-delete).
  */
-saveDeleted: boolean,
+saveDeleted: boolean, 
 /**
  * Keep media past its self-destruct timer (TTL).
  */
-saveTtl: boolean,
+saveTtl: boolean, 
 /**
  * Keep chats that were deleted or that the user was kicked from:
  * they move to the archive instead of vanishing, history readable.
  */
-cacheRemovedChats: boolean,
+cacheRemovedChats: boolean, 
 /**
  * Strip tracking parameters from links before opening them (AdGuard
  * URL Tracking Protection filter).
  */
-stripTrackingOnOpen: boolean,
+stripTrackingOnOpen: boolean, 
 /**
  * Strip tracking parameters from links inside pasted text.
  */
-stripTrackingOnPaste: boolean,
+stripTrackingOnPaste: boolean, 
 /**
  * Show the original date beside a forwarded message's header.
  */
-dateOfForwardedMsg: boolean,
+dateOfForwardedMsg: boolean, 
 /**
  * Show poll results before voting when the server already sent them
  * (UI only — never votes on the user's behalf).
  */
-showResultsBeforeVoting: boolean,
+showResultsBeforeVoting: boolean, 
 /**
  * Pin unlimited chats locally: no server RPC, this device only.
  */
-unlimitedPins: boolean,
+unlimitedPins: boolean, 
 /**
  * Overwrite own text messages briefly before deleting for everyone.
  */
-shredBeforeDelete: boolean,
+shredBeforeDelete: boolean, 
 /**
  * Connect only the active account at startup; the other signed-in
  * accounts stay lazy (no live connection or update task) and their
  * unread is swept from SQLite. Opt-in RAM saving: off (the default)
  * keeps every account fully live so all of them ring from the tray.
  */
-lazyAccounts: boolean,
+lazyAccounts: boolean, 
 /**
  * Mute newly discovered chats on Telegram after the first complete dialog sync.
  */
-autoMuteNewChats: boolean,
+autoMuteNewChats: boolean, 
 /**
  * Show seconds in message timestamps.
  */
-showSeconds: boolean,
+showSeconds: boolean, 
 /**
  * Hide incoming messages from peers on Telegram's main block list.
  */
-hideBlockedMessages: boolean,
+hideBlockedMessages: boolean, 
 /**
  * Also hide incoming replies that directly quote a blocked sender.
  */
-hideBlockedReplies: boolean,
+hideBlockedReplies: boolean, 
 /**
  * A Socks5 proxy every connection goes through, `host:port` (empty:
  * direct connection).
  */
-proxyUrl: string,
+proxyUrl: string, 
 /**
  * Custom MTProto `initConnection` device model (empty = grammers default).
  */
-deviceModel: string,
+deviceModel: string, 
 /**
  * Custom MTProto `initConnection` system version (empty = grammers default).
  */
-systemVersion: string,
+systemVersion: string, 
 /**
  * Custom MTProto `initConnection` app version (empty = crate version).
  */
-appVersion: string,
+appVersion: string, 
 /**
  * Parallel chunk workers for media downloads/uploads:
  * 0 = normal (4), 1 = fast (8), 2 = extreme (12).
  */
-downloadBoost: number,
+downloadBoost: number, 
 /**
  * Win32 capture protection: 0 = off, 1 = black (WDA_MONITOR), 2 = hidden (WDA_EXCLUDEFROMCAPTURE).
  */
-captureProtection: number,
+captureProtection: number, 
 /**
  * Block automatic/background downloads of Windows executable/script extensions.
  */
-blockDangerousAutoDownload: boolean,
+blockDangerousAutoDownload: boolean, 
 /**
  * Block automatic/background downloads of archive formats (.zip, .7z, .rar, .iso, ...).
  */
-blockArchiveAutoDownload: boolean,
+blockArchiveAutoDownload: boolean, 
 /**
  * Built-in TG WS-Proxy (adapted from tg-ws-proxy-android).
  */
-tgWsProxyEnabled: boolean,
+tgWsProxyEnabled: boolean, 
 /**
  * Optional custom `DC:IP` overrides for TG WS-Proxy (comma/newline separated).
  */
-tgWsProxyDcMap: string,
+tgWsProxyDcMap: string, 
 /**
  * Multi-proxy list (`SOCKS5`, `MTProto`, `WebProxy`).
  */
-proxies: Array<ProxyEntry>,
+proxies: Array<ProxyEntry>, 
 /**
  * Selected proxy ID from `proxies`.
  */
-activeProxyId: string | null,
+activeProxyId: string | null, 
 /**
  * Master switch for the multi-proxy list.
  */
-proxyEnabled: boolean,
+proxyEnabled: boolean, 
 /**
  * Auto-switch to the fastest reachable proxy when connection stalls/fails.
  */
-proxyRotationEnabled: boolean,
+proxyRotationEnabled: boolean, 
 /**
  * Stall timeout (seconds) before triggering proxy auto-rotation (`5..=60`).
  */
-proxyRotationTimeoutSec: number,
+proxyRotationTimeoutSec: number, 
 /**
  * Bypass Telegram proxy without overwriting saved config when system VPN is active.
  */
-bypassProxyOnVpn: boolean,
+bypassProxyOnVpn: boolean, 
 /**
  * IP family strategy: 0 = Auto, 1 = IPv4 only, 2 = IPv6 only.
  */
-ipStrategy: number,
+ipStrategy: number, 
 /**
  * DNS-over-HTTPS provider: 0 = System, 1 = Auto, 2 = Cloudflare, 3 = Google, 4 = AdGuard, 5 = DNS.SB, 6 = Custom.
  */
-dohProvider: number,
+dohProvider: number, 
 /**
  * Custom DoH JSON endpoint URL when `doh_provider == 6`.
  */
-customDohUrl: string,
+customDohUrl: string, 
 /**
  * URL-based proxy subscriptions (VLESS / Hysteria2 / SOCKS5 / MTProto / WebProxy).
  */
-proxySubscriptions: Array<ProxySubscription>,
+proxySubscriptions: Array<ProxySubscription>, 
 /**
  * Separate route for Telegram media/files (`same`, `direct`, `ws`, `proxy`).
  */
-mediaRouteMode: string,
+mediaRouteMode: string, 
 /**
  * Proxy ID used when `media_route_mode == "proxy"`.
  */
-mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, hasTranslationDeeplKey: boolean, translationDeeplKey?: string, llmProvider: string, llmBaseUrl: string, llmModel: string, hasLlmApiKeys: boolean, llmApiKeys?: string, llmSystemPrompt: string,
+mediaProxyId: string | null, translationProvider: string, translationTargetLang: string, translationKeepMarkdown: boolean, hasTranslationDeeplKey: boolean, translationDeeplKey?: string, llmProvider: string, llmBaseUrl: string, llmModel: string, hasLlmApiKeys: boolean, llmApiKeys?: string, llmSystemPrompt: string, 
 /**
  * Explicit consent to send drafts to the configured LLM. Never implied by translation settings.
  */

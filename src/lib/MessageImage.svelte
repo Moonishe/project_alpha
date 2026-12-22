@@ -310,7 +310,7 @@
     releaseSrc();
     if (assetRetryCount < 1) {
       assetRetryCount += 1;
-      invalidateMessageMedia(message.peerId, message.id, slot);
+      invalidateMessageMedia(message.peerId, message.id, cacheSlot);
       retry += 1;
     } else {
       failed = true;
@@ -420,7 +420,10 @@
     });
   });
   $effect(() => {
-    if (mask.enabled()) manualPlay = false;
+    if (mask.enabled()) {
+      manualPlay = false;
+      loopQueued = false;
+    }
   });
   const loops = $derived(
     !spoilerHidden && !mask.enabled() &&
@@ -432,6 +435,8 @@
   let video = $state<HTMLVideoElement>();
   let visible = $state(false);
   let hasLoopSlot = $state(false);
+  let loopQueued = $state(false);
+  let handleLoopError: ((event: Event) => void) | null = null;
 
   $effect(() => {
     void retry;
@@ -492,8 +497,23 @@
     const onGrant = () => {
       if (!current || !visible || !pageVisible()) return;
       if (requestLoopSlot(loopToken, onGrant)) {
+        loopQueued = false;
         hasLoopSlot = true;
         load();
+      } else {
+        loopQueued = true;
+      }
+    };
+    handleLoopError = (event) => {
+      if (!current || event.currentTarget !== video || !video?.isConnected || !loopSrc) return;
+      releaseVideo(video);
+      releaseLoopFile();
+      loopSrc = null;
+      failed = true;
+      loopQueued = false;
+      if (hasLoopSlot) {
+        hasLoopSlot = false;
+        releaseLoopSlot(loopToken, onGrant);
       }
     };
 
@@ -536,6 +556,8 @@
     return () => {
       current = false;
       hasLoopSlot = false;
+      loopQueued = false;
+      if (handleLoopError) handleLoopError = null;
       releaseLoopFile();
       releaseLoopSlot(loopToken, onGrant);
       stopNear();
@@ -697,7 +719,7 @@
   aria-label={spoilerHidden ? "Показать скрытое медиа" : onopen
     ? "Открыть медиа"
     : canManualLoop
-      ? (manualPlay ? "Остановить анимацию" : "Воспроизвести анимацию")
+      ? (failed ? "Повторить анимацию" : loopQueued ? "Анимация в очереди" : manualPlay ? "Остановить анимацию" : "Воспроизвести анимацию")
       : "Загрузить изображение"}
   style:aspect-ratio={cover ? undefined : `${message.imageW || 320} / ${message.imageH || 240}`}
   style:width={cover ? undefined : `${width}px`}
@@ -736,6 +758,7 @@
         onopen(originalSrc ?? src ?? "");
       } else {
         failed = false;
+        manualPlay = canManualLoop;
         assetRetryCount = 0;
         src = null;
         originalSrc = null;
@@ -751,7 +774,7 @@
     <span class="spoiler-label"><Icon name="eye-off" size={22} />Скрытое медиа</span>
   {:else if loops && loopSrc && hasLoopSlot}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video use:videoLifecycle bind:this={video} src={loopSrc} muted loop playsinline preload="metadata" poster={src ?? undefined}></video>
+    <video use:videoLifecycle bind:this={video} src={loopSrc} muted loop playsinline preload="metadata" poster={src ?? undefined} onerror={(event) => handleLoopError?.(event)}></video>
   {:else if src}
     <img class="loaded-img" {src} alt="" draggable="false" decoding="async" onerror={handleImgError} />
   {:else if placeholder}

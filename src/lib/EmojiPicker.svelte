@@ -1342,7 +1342,10 @@
         <button
           type="button"
           role="tab"
+          id="emoji-picker-tab-emoji"
+          aria-controls="emoji-picker-mode-panel"
           aria-selected={pickerTab === "emoji"}
+          tabindex={pickerTab === "emoji" ? 0 : -1}
           class:on={pickerTab === "emoji"}
           onclick={() => (pickerTab = "emoji")}
         >
@@ -1352,7 +1355,10 @@
           <button
             type="button"
             role="tab"
+            id="emoji-picker-tab-stickers"
+            aria-controls="emoji-picker-mode-panel"
             aria-selected={pickerTab === "stickers"}
+            tabindex={pickerTab === "stickers" ? 0 : -1}
             class:on={pickerTab === "stickers"}
             onclick={() => void openStickersTab()}
           >
@@ -1364,7 +1370,10 @@
           <button
             type="button"
             role="tab"
+            id="emoji-picker-tab-gifs"
+            aria-controls="emoji-picker-mode-panel"
             aria-selected={pickerTab === "gifs"}
+            tabindex={pickerTab === "gifs" ? 0 : -1}
             class:on={pickerTab === "gifs"}
             onclick={() => void openGifsTab()}
           >
@@ -1399,6 +1408,12 @@
     {/if}
   </div>
 
+  <div
+    id="emoji-picker-mode-panel"
+    class="picker-mode-panel"
+    role={hasMediaTabs ? "tabpanel" : undefined}
+    aria-labelledby={hasMediaTabs ? `emoji-picker-tab-${pickerTab}` : undefined}
+  >
   {#if pickerTab === "stickers"}
     <div class="sticker-packs">
       {#each stickerSets as set (set.id)}
@@ -1582,6 +1597,7 @@
     {/each}
   </div>
   {/if}
+  </div>
 </div>
 
 <style>
@@ -1752,6 +1768,15 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 2px 0 4px;
+  }
+
+  .picker-mode-panel {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
 
   .group {

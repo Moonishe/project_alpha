@@ -221,7 +221,9 @@ describe("modal overlays own the keyboard", () => {
     expect(document.querySelector(".chat")).not.toBeNull();
     await fireEvent.keyDown(input, { key: "Escape", code: "Escape" });
     await settle();
-    expect(document.querySelector(".chat")).toBeNull();
+    const parkedHost = document.querySelector<HTMLElement>(".primary-chat-host");
+    expect(parkedHost?.inert).toBe(true);
+    expect(parkedHost?.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("Escape with the compact search open closes the search, not the chat", async () => {

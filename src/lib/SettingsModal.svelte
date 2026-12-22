@@ -15,7 +15,7 @@
   import SettingsAccordionCard from "./SettingsAccordionCard.svelte";
   import CommandsCatalogEditor from "./commandsCatalog/CommandsCatalogEditor.svelte";
   import CommandsTrainer from "./commandsCatalog/CommandsTrainer.svelte";
-  import type { Overrides, Context } from "./commandsCatalog";
+  import type { Overrides, Context, Trigger } from "./commandsCatalog";
   import TelegramAppearance from "./TelegramAppearance.svelte";
   import WallpaperPattern from "./WallpaperPattern.svelte";
   import StorageRing from "./StorageRing.svelte";
@@ -121,6 +121,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     pctToBubbleRadius,
     pctToListDensity,
     pctToTextSize,
+    MIN_TEXT_SCALE_PCT,
+    MAX_TEXT_SCALE_PCT,
+    normalizeTextScalePct,
     saveSettings,
     saveSettingsOnly,
     flushSettings,
@@ -958,6 +961,18 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let privacyBusyFields = $state<GhostBusyFieldMap>({});
   let privacyReqSeqByTarget: Record<string, number> = {};
   let privacySessionId = 0;
+  const DOUBLE_RMB_COMMAND_IDS = ["reply", "copy", "forward", "pin", "delete", "select"] as const;
+  function setDoubleRmbAction(action: DoubleRmbAction): void {
+    prefs.doubleRmbAction = action;
+    const next: Record<string, readonly Trigger[] | null> = { ...commandOverrides };
+    for (const id of DOUBLE_RMB_COMMAND_IDS) {
+      next[`message.${id}`] = action === id
+        ? [{ kind: "mouse", button: 2, clicks: 2, alt: false, anyModifiers: true }]
+        : null;
+    }
+    void (onCommandOverridesChange ?? oncommandsChanged)?.(next);
+    saveSettings();
+  }
   let ghostEditorGen = 0;
   let lastGhostInitSlot: string | null = null;
   let securitySubTab = $state<"passcode" | "hidden">("passcode");
@@ -1897,7 +1912,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   function setTextScalePct(raw: number, persist = true) {
-    const pct = Math.max(0, Math.min(200, Math.round(raw)));
+    const pct = normalizeTextScalePct(raw);
     prefs.textScalePct = pct;
     prefs.textSize = pctToTextSize(pct);
     if (persist) {
@@ -2486,6 +2501,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
       searchMatchCount = [...container.querySelectorAll<HTMLElement>(".stage-panel > .stage-section")]
         .filter((section) => section.style.display !== "none").length;
+      searchMatchedTabs = [...matches];
       // A selector can reveal its dependent controls without a new query.
       searchHint = searchMatchCount === 1 ? settingsSearchHint(container, q) : "";
     });
@@ -2526,7 +2542,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         await tick();
       }
       if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
-      searchMatchedTabs = [...matches].filter((tab) => tab !== activeTab);
+      searchMatchedTabs = [...matches];
       searchProbeTab = null;
       await tick();
       if (cancelled || generation !== searchGeneration || container !== hubStageEl || q !== normalizedQuery) return;
@@ -3051,6 +3067,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
           {#if isSearching}
             <div class="search-summary">
               <span class="search-status" role="status" aria-live="polite">{searchScanning ? "Ищем настройки…" : "Найдено разделов — " + searchMatchCount}</span>
+              {#if !searchScanning && searchMatchedTabs.length > 0}
+                <span class="search-categories" aria-label="Категории результатов">
+                  Категории: {TABS.filter((tab) => searchMatchedTabs.includes(tab.id)).map((tab) => tab.label).join(" · ")}
+                </span>
+              {/if}
               {#if searchMatchCount > 0}
                 <button type="button" class="ghost search-jump" title="Enter — следующее совпадение, Shift + Enter — предыдущее"
                   aria-label="Перейти к совпадению" disabled={searchScanning} onclick={() => jumpToMatch()}>
@@ -5534,15 +5555,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       use:rangeFill={prefs.textScalePct}
                       aria-valuetext="{prefs.textScalePct}%"
                       type="range"
-                      min="0"
-                      max="200"
+                      min={MIN_TEXT_SCALE_PCT}
+                      max={MAX_TEXT_SCALE_PCT}
                       step="1"
                       value={prefs.textScalePct}
                       oninput={(event) => setTextScalePct(Number(event.currentTarget.value), false)}
                       onchange={(event) => setTextScalePct(Number(event.currentTarget.value), true)}
                     />
                     <div class="chip-row">
-                      {#each [75, 100, 125, 150, 200] as pct (pct)}
+                      {#each [80, 100, 125, 150, 200] as pct (pct)}
                         <button
                           type="button"
                           class="chip-pill"
@@ -6671,8 +6692,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     aria-label="Двойной правый клик (ПКМ) по сообщению"
                     value={prefs.doubleRmbAction}
                     onchange={(event) => {
-                      prefs.doubleRmbAction = event.currentTarget.value as DoubleRmbAction;
-                      saveSettings();
+                      setDoubleRmbAction(event.currentTarget.value as DoubleRmbAction);
                     }}
                   >
                     {#each DOUBLE_RMB_ACTIONS as act (act)}
@@ -8271,6 +8291,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     min-height: 30px;
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     border-radius: 16px;
+  }
+
+  .search-categories {
+    flex-basis: 100%;
+    min-width: 0;
+    color: var(--text-dim);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.35;
+    overflow-wrap: anywhere;
   }
 
   .search-hint {

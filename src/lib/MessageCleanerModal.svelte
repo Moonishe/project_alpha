@@ -30,12 +30,14 @@
   let {
     dialogs,
     initialPeerId = null,
+    onlyPeerId = null,
     slot = getCurrentAccountSlot(),
     onclose,
     ondeleted,
   }: {
     dialogs: Dialog[];
     initialPeerId?: number | null;
+    onlyPeerId?: number | null;
     slot?: string;
     onclose: () => void;
     ondeleted?: (peerId: number) => void;
@@ -80,6 +82,7 @@
   let statusText = $state("");
   let errorText = $state("");
   const busy = $derived(running || scanning || deleting);
+  const availableDialogs = $derived(onlyPeerId === null ? dialogs : dialogs.filter((dialog) => dialog.id === onlyPeerId));
 
   // svelte-ignore state_referenced_locally
   let prevSlot = slot;
@@ -114,12 +117,12 @@
 
   const filteredDialogs = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
-    if (!needle) return dialogs;
-    return dialogs.filter((d) => dialogTitle(d).toLocaleLowerCase().includes(needle));
+    if (!needle) return availableDialogs;
+    return availableDialogs.filter((d) => dialogTitle(d).toLocaleLowerCase().includes(needle));
   });
 
-  const peers = $derived(new Map(dialogs.map(d => [d.id, d.kind])));
-  const selectedDialogs = $derived(dialogs.filter((d) => selectedIds.has(d.id)));
+  const peers = $derived(new Map(availableDialogs.map(d => [d.id, d.kind])));
+  const selectedDialogs = $derived(availableDialogs.filter((d) => selectedIds.has(d.id)));
   $effect(() => {
     if (busy || selectedIds.size === selectedDialogs.length) return;
     if (statusText.startsWith("Найдено")) statusText = "";
@@ -232,7 +235,7 @@
   }
 
   function togglePeer(peerId: number) {
-    if (busy || masked) return;
+    if (busy || masked || (onlyPeerId !== null && peerId !== onlyPeerId)) return;
     purgeGen++;
     clearFeedback();
     const next = new Set(selectedIds);
@@ -529,7 +532,7 @@
           {@const checked = selectedIds.has(dialog.id)}
           {@const title = dialogTitle(dialog)}
           <label class="dialog-row" data-dialog-id={dialog.id} class:checked {title}>
-            <input type="checkbox" {checked} disabled={busy} onchange={() => togglePeer(dialog.id)} />
+            <input type="checkbox" {checked} disabled={busy || onlyPeerId !== null} onchange={() => togglePeer(dialog.id)} />
             <Avatar peerId={dialog.id} photoId={dialog.photoId} {title} {slot}
               saved={dialog.kind === "saved"} size={32} />
             <span class="row-title">{title}</span>

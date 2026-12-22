@@ -389,7 +389,7 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
       expect(labels).toEqual([
         "Ответить",
         "Переслать",
-        "Повторить как копию",
+        "Отправить копию",
         "Копировать текст",
         "Перевести",
         "Пересказать кратко",
@@ -400,6 +400,7 @@ describe("ContextMenu hold-to-morph, ordering & copy toast", () => {
         "Команды (Wiki / GitHub)",
         "Удалить",
       ]);
+      expect(contextMenu.items.find((i) => i.label === "Отправить копию")?.icon).toBe("copy");
       expect(labels).not.toContain("Детали сообщения");
       expect(contextMenu.items.find((i) => i.label === "Выделить")?.separator).toBe(true);
       expect(contextMenu.items.find((i) => i.label === "Удалить")?.separator).toBe(true);

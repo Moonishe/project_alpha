@@ -395,6 +395,48 @@
     void loadMedia();
   }
 
+  function folderTabId(id: string): string {
+    return `photo-picker-folder-tab-${encodeURIComponent(id)}`;
+  }
+
+  function handleFolderTabsKeydown(event: KeyboardEvent) {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const tablist = event.currentTarget as HTMLElement;
+    const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)')];
+    const index = tabs.indexOf(event.target as HTMLButtonElement);
+    if (index < 0 || tabs.length === 0) return;
+
+    let next = index;
+    if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else next = tabs.length - 1;
+
+    const folderId = tabs[next].dataset.folderId;
+    if (!folderId) return;
+    event.preventDefault();
+    selectFolder(folderId);
+    tabs[next].focus();
+  }
+
+  function handleFilterKeydown(event: KeyboardEvent) {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+    const group = event.currentTarget as HTMLElement;
+    const radios = [...group.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)')];
+    const index = radios.indexOf(event.target as HTMLButtonElement);
+    if (index < 0 || radios.length === 0) return;
+
+    let next = index;
+    if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index - 1 + radios.length) % radios.length;
+    else if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % radios.length;
+    else if (event.key === "Home") next = 0;
+    else next = radios.length - 1;
+
+    event.preventDefault();
+    setFilter(FILTER_OPTIONS[next].id);
+    radios[next].focus();
+  }
+
   async function submitAddCustomFolder(event?: Event) {
     event?.preventDefault();
     const trimmed = customFolderDraft.trim();
@@ -625,12 +667,13 @@
         <span class="pp-count">{items.length}</span>
       </div>
       <div class="pp-head-controls">
-        <div class="pp-filter-seg" role="radiogroup" aria-label="Фильтр медиа">
+        <div class="pp-filter-seg" role="radiogroup" aria-label="Фильтр медиа" tabindex="-1" onkeydown={handleFilterKeydown}>
           {#each FILTER_OPTIONS as opt (opt.id)}
             <button
               type="button"
               role="radio"
               aria-checked={mediaFilter === opt.id}
+              tabindex={mediaFilter === opt.id ? 0 : -1}
               class="pp-seg-btn"
               class:active={mediaFilter === opt.id}
               onclick={() => setFilter(opt.id)}
@@ -656,11 +699,16 @@
       </div>
     </header>
 
-    <div class="pp-folders" role="tablist" aria-label="Папки медиа">
+    <div class="pp-folder-bar">
+      <div class="pp-folders" role="tablist" aria-label="Папки медиа" tabindex="-1" onkeydown={handleFolderTabsKeydown}>
       <button
         type="button"
         role="tab"
+        id={folderTabId("all")}
+        data-folder-id="all"
+        aria-controls="photo-picker-folder-panel"
         aria-selected={activeFolderId === "all"}
+        tabindex={activeFolderId === "all" ? 0 : -1}
         class="pp-folder-chip"
         class:active={activeFolderId === "all"}
         onclick={() => selectFolder("all")}
@@ -669,32 +717,31 @@
 
       {#each folders as folder (folder.id)}
         {#if folder.kind === "custom"}
-          <div class="pp-folder-chip-wrap" class:active={activeFolderId === folder.id}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeFolderId === folder.id}
-              class="pp-folder-chip pp-folder-chip-inner"
-              class:active={activeFolderId === folder.id}
-              onclick={() => selectFolder(folder.id)}
-              use:squish={{ dragPull: true, scale: 0.94 }}
-            >
-              <span>{folder.name}</span>
-              <span class="pp-folder-count">{folder.count}</span>
-            </button>
-            <button
-              type="button"
-              class="pp-folder-remove"
-              aria-label={`Удалить папку ${folder.name}`}
-              title="Удалить папку"
-              onclick={() => void removeCustomFolder(folder.path)}
-            ><Icon name="close" size={14} tone="solid" /></button>
-          </div>
+          <button
+            type="button"
+            role="tab"
+            id={folderTabId(folder.id)}
+            data-folder-id={folder.id}
+            aria-controls="photo-picker-folder-panel"
+            aria-selected={activeFolderId === folder.id}
+            tabindex={activeFolderId === folder.id ? 0 : -1}
+            class="pp-folder-chip"
+            class:active={activeFolderId === folder.id}
+            onclick={() => selectFolder(folder.id)}
+            use:squish={{ dragPull: true, scale: 0.94 }}
+          >
+            <span>{folder.name}</span>
+            <span class="pp-folder-count">{folder.count}</span>
+          </button>
         {:else}
           <button
             type="button"
             role="tab"
+            id={folderTabId(folder.id)}
+            data-folder-id={folder.id}
+            aria-controls="photo-picker-folder-panel"
             aria-selected={activeFolderId === folder.id}
+            tabindex={activeFolderId === folder.id ? 0 : -1}
             class="pp-folder-chip"
             class:active={activeFolderId === folder.id}
             onclick={() => selectFolder(folder.id)}
@@ -706,6 +753,18 @@
         {/if}
       {/each}
 
+      </div>
+
+      <div class="pp-folder-actions" role="group" aria-label="Управление папками медиа">
+      {#each folders.filter((folder) => folder.kind === "custom") as folder (folder.id)}
+        <button
+          type="button"
+          class="pp-folder-remove"
+          aria-label={`Удалить папку ${folder.name}`}
+          title="Удалить папку"
+          onclick={() => void removeCustomFolder(folder.path)}
+        ><Icon name="close" size={14} tone="solid" /></button>
+      {/each}
       <button
         type="button"
         class="pp-add-folder-btn"
@@ -713,6 +772,7 @@
         onclick={toggleAddFolderForm}
         use:squish={{ dragPull: true, scale: 0.94 }}
       >+ Папка</button>
+      </div>
     </div>
 
     {#if addingFolder}
@@ -738,7 +798,15 @@
         <div class="pp-date-pill" aria-live="polite">{scrollDateLabel}</div>
       {/if}
 
-      <div class="pp-grid-scroll" bind:this={gridViewport} onscroll={onGridScroll}>
+      <div
+        id="photo-picker-folder-panel"
+        class="pp-grid-scroll"
+        role="tabpanel"
+        aria-labelledby={folderTabId(activeFolderId)}
+        tabindex="0"
+        bind:this={gridViewport}
+        onscroll={onGridScroll}
+      >
         {#if loading}
           <div class="pp-state">Загрузка медиа…</div>
         {:else if errorMsg}
@@ -1005,13 +1073,29 @@
   }
 
   .pp-folders {
-    flex: none;
+    flex: 1 1 auto;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 6px;
     overflow-x: auto;
     padding-bottom: 2px;
     scrollbar-width: thin;
+  }
+
+  .pp-folder-bar {
+    flex: none;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .pp-folder-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
   }
 
   .pp-folder-chip,
@@ -1045,33 +1129,6 @@
     font-weight: 600;
   }
 
-  .pp-folder-chip-wrap {
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    border-radius: 999px;
-    border: 1px solid var(--contour-edge);
-    background: color-mix(in srgb, var(--bg-input) 78%, transparent);
-    overflow: hidden;
-    transition: background-color 140ms ease, border-color 140ms ease;
-  }
-
-  .pp-folder-chip-wrap.active {
-    background: color-mix(in srgb, var(--accent) 22%, var(--bg-input));
-    border-color: var(--accent);
-  }
-
-  .pp-folder-chip-inner {
-    border: none;
-    background: transparent;
-    border-radius: 0;
-    padding-right: 6px;
-  }
-
-  .pp-folder-chip-inner.active {
-    background: transparent;
-  }
-
   .pp-folder-remove {
     flex: none;
     width: 26px;
@@ -1098,7 +1155,7 @@
     color: var(--text);
   }
 
-  .pp-folder-chip-inner:focus-visible,
+  .pp-folder-chip:focus-visible,
   .pp-folder-remove:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
@@ -1407,27 +1464,20 @@
   }
 
   :global(:root[data-theme="light"]) .pp-folder-chip,
-  :global(:root[data-theme="light"]) .pp-add-folder-btn,
-  :global(:root[data-theme="light"]) .pp-folder-chip-wrap {
+  :global(:root[data-theme="light"]) .pp-add-folder-btn {
     background: rgb(255 255 255 / 78%);
     border-color: rgb(15 23 42 / 12%);
     color: var(--text);
   }
 
-  :global(:root[data-theme="light"]) .pp-folder-chip.active,
-  :global(:root[data-theme="light"]) .pp-folder-chip-wrap.active {
+  :global(:root[data-theme="light"]) .pp-folder-chip.active {
     background: color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 92%));
     border-color: var(--accent);
   }
 
-  :global(:root[data-theme="light"]) .pp-folder-chip-inner,
-  :global(:root[data-theme="light"]) .pp-folder-chip-inner.active {
-    background: transparent;
-  }
-
-  :global(:root[data-theme="light"]) .pp-folder-chip:not(.pp-folder-chip-inner):hover:not(.active),
+  :global(:root[data-theme="light"]) .pp-folder-chip:hover:not(.active),
   :global(:root[data-theme="light"]) .pp-add-folder-btn:hover,
-  :global(:root[data-theme="light"]) .pp-folder-chip-wrap:hover:not(.active) {
+  :global(:root[data-theme="light"]) .pp-folder-remove:hover {
     background: rgb(255 255 255 / 96%);
     border-color: rgb(15 23 42 / 22%);
   }
@@ -1463,7 +1513,6 @@
     .pp-seg-btn,
     .pp-folder-chip,
     .pp-add-folder-btn,
-    .pp-folder-chip-wrap,
     .pp-folder-remove,
     .pp-tile,
     .pp-order-pill
@@ -1480,7 +1529,6 @@
     .pp-seg-btn,
     .pp-folder-chip,
     .pp-add-folder-btn,
-    .pp-folder-chip-wrap,
     .pp-folder-remove,
     .pp-tile,
     .pp-order-pill {

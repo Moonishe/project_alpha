@@ -148,6 +148,32 @@ describe("pdfLocal helpers", () => {
 });
 
 describe("LocalPdfViewerModal", () => {
+  it("associates PDF mode tabs with their panel and skips unavailable tabs by keyboard", async () => {
+    Object.defineProperty(navigator, "pdfViewerEnabled", { configurable: true, value: false });
+    const view = render(LocalPdfViewerModal, {
+      props: { bytes: SAMPLE_MULTI_PAGE_PDF, fileName: "keyboard.pdf", onclose: vi.fn() },
+    });
+    await tick();
+
+    const tablist = view.getByRole("tablist", { name: "Режим просмотра PDF" });
+    const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const panel = document.body.querySelector<HTMLElement>('[role="tabpanel"]')!;
+    expect(tabs.map((tab) => tab.id)).toEqual(["local-pdf-text-tab"]);
+    expect(tabs.every((tab) => tab.getAttribute("aria-controls") === panel.id)).toBe(true);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs.map((tab) => tab.tabIndex)).toEqual([0]);
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+
+    tabs[0].focus();
+    await fireEvent.keyDown(tabs[0], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    await fireEvent.keyDown(tabs[0], { key: "Home" });
+    expect(document.activeElement).toBe(tabs[0]);
+
+    view.unmount();
+  });
+
   it("renders a valid multi-page PDF with navigation, zoom, text view, save callback, and blob cleanup", async () => {
     const onclose = vi.fn();
     const onsavecopy = vi.fn();

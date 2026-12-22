@@ -409,6 +409,7 @@ describe("SettingsModal", () => {
     const control = stage.querySelector('select[aria-label="Движок перевода"]')!;
     expect(control.closest('[inert], [style*="display: none"]')).toBeNull();
     expect(stage.querySelector(".search-status")?.textContent?.trim()).toBe("Найдено разделов — 1");
+    expect(stage.querySelector(".search-categories")?.textContent).toContain("Категории: Инструменты");
     await searchFor("TranslationEntities");
     expect(stage.querySelector(".search-status")?.textContent?.trim()).toBe("Найдено разделов — 1");
   });
@@ -417,15 +418,19 @@ describe("SettingsModal", () => {
     mountSettingsModal();
     const stage = await searchFor("late mutation needle");
     expect(stage.querySelector(".search-status")?.textContent?.trim()).toBe("Найдено разделов — 0");
+    expect(stage.querySelector(".search-categories")).toBeNull();
+    const activeCategory = document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.textContent?.trim();
 
     const section = stage.querySelector<HTMLElement>(".stage-section")!;
     section.dataset.searchNotes = "late mutation needle";
     await settleSearch();
     expect(stage.querySelector(".search-status")?.textContent?.trim()).toBe("Найдено разделов — 1");
+    expect(stage.querySelector(".search-categories")?.textContent).toContain(activeCategory);
 
     section.dataset.searchNotes = "changed after indexing";
     await settleSearch();
     expect(stage.querySelector(".search-status")?.textContent?.trim()).toBe("Найдено разделов — 0");
+    expect(stage.querySelector(".search-categories")).toBeNull();
   });
 
   it("restarts an in-flight search after a settings mutation", async () => {
@@ -1069,7 +1074,7 @@ describe("SettingsModal", () => {
     expect(toggle.checked).toBe(true);
   });
 
-  it("Fix #5: uses Russian typing animation heading, toggles incoming/outgoing, and scales text 0-200%", async () => {
+  it("Fix #5: uses Russian typing animation heading, toggles incoming/outgoing, and scales text 80-200%", async () => {
     mountSettingsModal("settings");
     await settle();
 
@@ -1097,17 +1102,17 @@ describe("SettingsModal", () => {
     await settle();
     expect(settings.neuralTyping.animateOutgoing).toBe(false);
 
-    // Text scaling 0% - 200% via slider and chips
+    // Text scaling 80% - 200% via slider and chips
     const slider = document.querySelector<HTMLInputElement>("#text-scale-pct")!;
     expect(slider).not.toBeNull();
-    expect(slider.min).toBe("0");
+    expect(slider.min).toBe("80");
     expect(slider.max).toBe("200");
 
     await fireEvent.input(slider, { target: { value: "0" } });
     await settle();
-    expect(settings.textScalePct).toBe(0);
-    expect(document.documentElement.style.getPropertyValue("--scale")).toBe("0.35");
-    expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("0.35");
+    expect(settings.textScalePct).toBe(80);
+    expect(document.documentElement.style.getPropertyValue("--scale")).toBe("0.8");
+    expect(document.documentElement.style.getPropertyValue("--text-scale")).toBe("0.8");
 
     const textScaleStack = slider.closest(".pref-stack")!;
     const chip200 = [...textScaleStack.querySelectorAll<HTMLButtonElement>("button.chip-pill")].find(

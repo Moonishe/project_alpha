@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { flushSync } from "svelte";
-import { click, messageMenuAction, mountChat, settle } from "../../lib/test-setup/chat";
+import { click, messageMenuAction, mountChat, openContextMenu, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
 
 /** Three rows so a drag has a range to cover. */
@@ -72,6 +72,94 @@ function pointer(
 }
 
 describe("Chat row selection", () => {
+  it("only forwards exportable messages from a mixed selection and hides protected row forwarding", async () => {
+    const { handlers } = mountChat({
+      cached: [
+        makeMessage(1, { text: "Forwardable" }),
+        makeMessage(2, { text: "Protected", exportProtected: true }),
+        makeMessage(3, { text: "Retained", deleted: true }),
+      ],
+    });
+    await settle();
+
+    const protectedMenu = openContextMenu(document.querySelector<HTMLElement>('.message[data-key="2"]')!);
+    expect(protectedMenu.some((item) => item.label.startsWith("Переслать"))).toBe(false);
+
+    messageMenuAction(1, "Выделить");
+    messageMenuAction(2, "Выделить");
+    messageMenuAction(3, "Выделить");
+    await settle();
+    click(".select-bar button[aria-label=\"Переслать\"]");
+    await settle();
+
+    expect(handlers.onforward).toHaveBeenCalledTimes(1);
+    expect(handlers.onforward).toHaveBeenCalledWith([1]);
+  });
+
+  it("copies only live, exportable messages from a mixed selection", async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    mountChat({
+      cached: [
+        makeMessage(1, { text: "Forwardable" }),
+        makeMessage(2, { text: "Protected", exportProtected: true }),
+        makeMessage(3, { text: "Retained", deleted: true }),
+        makeMessage(4, { text: "Ephemeral", ephemeral: true }),
+      ],
+    });
+    await settle();
+
+    messageMenuAction(1, "Выделить");
+    messageMenuAction(2, "Выделить");
+    messageMenuAction(3, "Выделить");
+    messageMenuAction(4, "Выделить");
+    await settle();
+    click(".select-bar button[aria-label=\"Копировать\"]");
+    await settle();
+
+    expect(writeText).toHaveBeenCalledWith("Forwardable");
+    expect(document.querySelectorAll(".row.selected")).toHaveLength(0);
+  });
+
+  it("keeps the selection when clipboard writing fails so the user can retry", async () => {
+    let rejectWrite!: (reason: Error) => void;
+    const writeText = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectWrite = reject; }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    mountChat({ slot: "111", cached: [makeMessage(1, { text: "Retry this copy" })] });
+    await settle();
+
+    messageMenuAction(1, "Выделить");
+    await settle();
+    click('.select-bar button[aria-label="Копировать"]');
+    await settle();
+    expect(document.querySelector(".sb-count")?.textContent).toBe("Выбрано: 1");
+
+    rejectWrite(new Error("clipboard unavailable"));
+    await settle();
+    expect(document.querySelector(".sb-count")?.textContent).toBe("Выбрано: 1");
+    expect(document.querySelectorAll(".row.selected")).toHaveLength(1);
+  });
+
+  it("does not clear a newer selection when an earlier clipboard write completes", async () => {
+    let resolveWrite!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((resolve) => { resolveWrite = resolve; }));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    mountChat({ slot: "111", cached: [makeMessage(1, { text: "First" }), makeMessage(2, { text: "Second" })] });
+    await settle();
+
+    messageMenuAction(1, "Выделить");
+    await settle();
+    click('.select-bar button[aria-label="Копировать"]');
+    await settle();
+    click('.row[data-row-key="2"] .row-check');
+    await settle();
+    expect(document.querySelector(".sb-count")?.textContent).toBe("Выбрано: 2");
+
+    resolveWrite();
+    await settle();
+    expect(document.querySelectorAll(".row.selected")).toHaveLength(2);
+  });
+
   it("selects a row with its checkbox in select mode and deselects again", async () => {
     mountRows();
     await settle();

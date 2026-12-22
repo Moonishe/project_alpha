@@ -373,17 +373,40 @@ struct Undo {
     after: tl::types::DialogFilter,
     delta: Vec<FolderMembershipChange>,
 }
+#[derive(Clone, Copy)]
+struct Revision {
+    value: u64,
+    updated: Instant,
+}
 #[derive(Default)]
 struct Receipts {
     next: u64,
     intents: HashMap<String, Intent>,
     undo: HashMap<String, Undo>,
-    revisions: HashMap<(String, u64, i32), u64>,
+    revisions: HashMap<(String, u64, i32), Revision>,
 }
 static RECEIPTS: LazyLock<Mutex<Receipts>> = LazyLock::new(|| Mutex::new(Receipts::default()));
 fn prune_expired(r: &mut Receipts, max_age: Duration) {
     r.intents.retain(|_, x| x.created.elapsed() < max_age);
     r.undo.retain(|_, x| x.intent.created.elapsed() < max_age);
+    // Keep epochs referenced by live receipts. A consumed intent can still be
+    // in its asynchronous write/readback phase, so also retain recently
+    // updated orphaned epochs for one receipt lifetime before pruning them.
+    let active_revisions: HashSet<_> = r
+        .intents
+        .values()
+        .map(|intent| (intent.slot.clone(), intent.generation, intent.folder_id))
+        .chain(r.undo.values().map(|receipt| {
+            (
+                receipt.intent.slot.clone(),
+                receipt.intent.generation,
+                receipt.intent.folder_id,
+            )
+        }))
+        .collect();
+    r.revisions.retain(|key, revision| {
+        active_revisions.contains(key) || revision.updated.elapsed() < max_age
+    });
 }
 fn receipts() -> Result<std::sync::MutexGuard<'static, Receipts>, UiError> {
     let mut r = RECEIPTS.lock().map_err(UiError::internal)?;
@@ -397,16 +420,20 @@ fn token(r: &mut Receipts) -> String {
 fn revision(r: &Receipts, slot: &str, generation: u64, folder_id: i32) -> u64 {
     r.revisions
         .get(&(slot.to_owned(), generation, folder_id))
-        .copied()
+        .map(|revision| revision.value)
         .unwrap_or_default()
 }
 fn bump_revision(r: &mut Receipts, slot: &str, generation: u64, folder_id: i32) -> u64 {
     let value = r
         .revisions
         .entry((slot.to_owned(), generation, folder_id))
-        .or_default();
-    *value = value.saturating_add(1);
-    *value
+        .or_insert(Revision {
+            value: 0,
+            updated: Instant::now(),
+        });
+    value.value = value.value.saturating_add(1);
+    value.updated = Instant::now();
+    value.value
 }
 
 /// Mark a local folder write performed by the general folder editor or pin
@@ -1216,9 +1243,14 @@ mod transaction_tests {
         let mut receipts = Receipts::default();
         let mut old_intent = intent(vec![50], MembershipOperation::Add);
         old_intent.created = Instant::now() - Duration::from_secs(601);
-        let fresh_intent = intent(vec![60], MembershipOperation::Add);
-        receipts.intents.insert("old-intent".into(), old_intent.clone());
-        receipts.intents.insert("fresh-intent".into(), fresh_intent.clone());
+        let mut fresh_intent = intent(vec![60], MembershipOperation::Add);
+        fresh_intent.slot = "fresh-account".into();
+        receipts
+            .intents
+            .insert("old-intent".into(), old_intent.clone());
+        receipts
+            .intents
+            .insert("fresh-intent".into(), fresh_intent.clone());
         receipts.undo.insert(
             "old-undo".into(),
             Undo {
@@ -1239,12 +1271,46 @@ mod transaction_tests {
                 delta: vec![],
             },
         );
+        let old_epoch = Instant::now() - Duration::from_secs(601);
+        receipts.revisions.insert(
+            ("account".into(), 4, 8),
+            Revision {
+                value: 1,
+                updated: old_epoch,
+            },
+        );
+        receipts.revisions.insert(
+            ("fresh-account".into(), 4, 8),
+            Revision {
+                value: 2,
+                updated: old_epoch,
+            },
+        );
+        receipts.revisions.insert(
+            ("orphaned-account".into(), 9, 10),
+            Revision {
+                value: 3,
+                updated: old_epoch,
+            },
+        );
+        receipts.revisions.insert(
+            ("in-flight-account".into(), 9, 10),
+            Revision {
+                value: 4,
+                updated: Instant::now(),
+            },
+        );
 
         prune_expired(&mut receipts, Duration::from_secs(600));
         assert!(!receipts.intents.contains_key("old-intent"));
         assert!(receipts.intents.contains_key("fresh-intent"));
         assert!(!receipts.undo.contains_key("old-undo"));
         assert!(receipts.undo.contains_key("fresh-undo"));
+        assert_eq!(revision(&receipts, "account", 4, 8), 0);
+        assert_eq!(revision(&receipts, "fresh-account", 4, 8), 2);
+        assert_eq!(revision(&receipts, "orphaned-account", 9, 10), 0);
+        assert_eq!(revision(&receipts, "in-flight-account", 9, 10), 4);
+        assert_eq!(receipts.revisions.len(), 2);
     }
 
     #[tokio::test]

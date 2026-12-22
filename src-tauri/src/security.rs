@@ -165,7 +165,10 @@ impl SecurityStore {
                 if strict {
                     return Err(err.into());
                 }
-                tracing::warn!(?err, "cannot stat .security-provisioned marker; trusting loaded security.json");
+                tracing::warn!(
+                    ?err,
+                    "cannot stat .security-provisioned marker; trusting loaded security.json"
+                );
                 Ok(false)
             }
         }
@@ -442,18 +445,22 @@ impl SecurityStore {
     // the caller cannot race a lock/PIN change between validation and commit.
     fn checked_attempt<T>(
         &self,
-        check: impl FnOnce(&SecurityFile) -> (bool, T),
+        check: impl FnOnce(&SecurityFile) -> Result<(bool, T), UiError>,
     ) -> Result<(MutexGuard<'_, Option<SecurityFile>>, SecurityFile, T), UiError> {
         const MAX_DELAY: Duration = Duration::from_secs(30);
 
         let mut deadline = self.attempt_gate.lock();
-        let (generation, snapshot, delay) = {
+        let previous_deadline = *deadline;
+        let (generation, snapshot, delay, previous_attempt_state) = {
             let mut guard = self.lock();
             let mut f = self.ensure_loaded_locked(&mut guard).clone();
             self.reject_if_corrupt()?;
+            let previous_attempt_state = (f.failed_attempts, f.cooldown_until_unix);
 
             let now = Instant::now();
-            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
 
             if deadline.is_none() && f.cooldown_until_unix != 0 {
                 let cap = Self::ceil_secs(wall + MAX_DELAY);
@@ -496,10 +503,35 @@ impl SecurityStore {
                 *deadline = (secs != 0).then(|| now + delay);
             }
 
-            (self.generation.load(Ordering::Relaxed), f, delay)
+            (
+                self.generation.load(Ordering::Relaxed),
+                f,
+                delay,
+                previous_attempt_state,
+            )
         };
 
-        let (authenticated, value) = check(&snapshot);
+        let (authenticated, value) = match check(&snapshot) {
+            Ok(result) => result,
+            Err(err) => {
+                if snapshot.pin_hash.is_some() || snapshot.panic_pin_hash.is_some() {
+                    let mut guard = self.lock();
+                    let mut f = self.ensure_loaded_locked(&mut guard).clone();
+                    self.reject_if_corrupt()?;
+                    if self.generation.load(Ordering::Relaxed) != generation {
+                        return Err(UiError::new(
+                            "PIN_STATE_CHANGED",
+                            "состояние PIN изменилось; повторите попытку",
+                        ));
+                    }
+                    f.failed_attempts = previous_attempt_state.0;
+                    f.cooldown_until_unix = previous_attempt_state.1;
+                    self.save_locked(&mut guard, f)?;
+                }
+                *deadline = previous_deadline;
+                return Err(err);
+            }
+        };
         let mut guard = self.lock();
         let mut f = self.ensure_loaded_locked(&mut guard).clone();
         self.reject_if_corrupt()?;
@@ -520,7 +552,9 @@ impl SecurityStore {
             // Reserve the attempt on disk before checking, then start the actual
             // cooldown after the check. Slow verification must not consume it.
             *deadline = Some(Instant::now() + delay);
-            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
             let until = Self::ceil_secs(wall + delay);
             if until > f.cooldown_until_unix {
                 f.cooldown_until_unix = until;
@@ -534,10 +568,14 @@ impl SecurityStore {
         &self,
         pin: Option<&str>,
     ) -> Result<(MutexGuard<'_, Option<SecurityFile>>, SecurityFile), UiError> {
-        let (mut guard, mut file, result) = self.checked_attempt(|f| {
-            let result = verify_existing_pin_if_set(f, pin);
-            (result.is_ok(), result)
-        })?;
+        let (mut guard, mut file, result) =
+            self.checked_attempt(|f| match verify_existing_pin_if_set(f, pin)? {
+                true => Ok((true, Ok(()))),
+                false => Ok((
+                    false,
+                    Err(UiError::new("PIN_WRONG", "неверный текущий PIN-код")),
+                )),
+            })?;
         result?;
         if file.pin_hash.is_some() && file.pin_pepper.is_none() {
             if let Some(provided) = pin.map(str::trim).filter(|s| !s.is_empty()) {
@@ -574,7 +612,7 @@ impl SecurityStore {
             file.panic_pin_salt.as_deref(),
             file.panic_pin_hash.as_deref(),
             file.panic_pin_pepper.as_ref(),
-        ) {
+        )? {
             return Err(UiError::new(
                 "PIN_CONFLICT",
                 "обычный PIN и Panic PIN не могут совпадать",
@@ -648,7 +686,7 @@ impl SecurityStore {
                     file.pin_salt.as_deref(),
                     file.pin_hash.as_deref(),
                     file.pin_pepper.as_ref(),
-                ) {
+                )? {
                     return Err(UiError::new(
                         "PIN_CONFLICT",
                         "Panic PIN должен отличаться от обычного PIN",
@@ -688,13 +726,13 @@ impl SecurityStore {
                 f.panic_pin_salt.as_deref(),
                 f.panic_pin_hash.as_deref(),
                 f.panic_pin_pepper.as_ref(),
-            );
+            )?;
             let is_main = matches_hash(
                 pin,
                 f.pin_salt.as_deref(),
                 f.pin_hash.as_deref(),
                 f.pin_pepper.as_ref(),
-            );
+            )?;
             let outcome = if is_panic {
                 PinOutcome::Panic
             } else if is_main {
@@ -702,7 +740,7 @@ impl SecurityStore {
             } else {
                 PinOutcome::Invalid
             };
-            (outcome != PinOutcome::Invalid, outcome)
+            Ok((outcome != PinOutcome::Invalid, outcome))
         })?;
 
         // Transparently upgrade legacy unpeppered v1 PINs to OS-sealed pepper on match.
@@ -743,7 +781,8 @@ impl SecurityStore {
         let mut guard = self.lock();
         let mut file = self.ensure_loaded_locked(&mut guard).clone();
         self.reject_if_corrupt()?;
-        file.hidden_slots.retain(|slot| !wiped_slots.iter().any(|w| w == slot));
+        file.hidden_slots
+            .retain(|slot| !wiped_slots.iter().any(|w| w == slot));
         if file
             .safe_slot
             .as_deref()
@@ -813,7 +852,10 @@ fn validate_pin(pin: &str) -> Result<(), UiError> {
     Ok(())
 }
 
-fn verify_existing_pin_if_set(file: &SecurityFile, current_pin: Option<&str>) -> Result<(), UiError> {
+fn verify_existing_pin_if_set(
+    file: &SecurityFile,
+    current_pin: Option<&str>,
+) -> Result<bool, UiError> {
     if file.pin_hash.is_some() && file.pin_salt.is_some() {
         let provided = current_pin.unwrap_or("").trim();
         if !matches_hash(
@@ -821,11 +863,11 @@ fn verify_existing_pin_if_set(file: &SecurityFile, current_pin: Option<&str>) ->
             file.pin_salt.as_deref(),
             file.pin_hash.as_deref(),
             file.pin_pepper.as_ref(),
-        ) {
-            return Err(UiError::new("PIN_WRONG", "неверный текущий PIN-код"));
+        )? {
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn hash_pin(pin: &str) -> Result<(String, String, crate::vault::SealedPepper), UiError> {
@@ -841,12 +883,12 @@ fn matches_hash(
     salt_hex: Option<&str>,
     expected_hex: Option<&str>,
     pepper: Option<&crate::vault::SealedPepper>,
-) -> bool {
+) -> Result<bool, UiError> {
     let (Some(salt_hex), Some(expected_hex)) = (salt_hex, expected_hex) else {
-        return false;
+        return Ok(false);
     };
     let (Ok(salt), Ok(expected)) = (hex::decode(salt_hex), hex::decode(expected_hex)) else {
-        return false;
+        return Ok(false);
     };
     crate::vault::verify_optional_peppered_hash(
         pin.trim().as_bytes(),
@@ -883,7 +925,10 @@ mod tests {
     use super::*;
 
     fn test_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("project_alpha-security-{name}-{}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "project_alpha-security-{name}-{}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -907,16 +952,13 @@ mod tests {
             )
             .unwrap();
         // Hidden config ignores safe_slot if it equals one of the hidden slots.
-        assert_eq!(store.hidden_and_safe_slots(), (vec!["111".into(), "222".into()], None));
+        assert_eq!(
+            store.hidden_and_safe_slots(),
+            (vec!["111".into(), "222".into()], None)
+        );
 
         store
-            .set_hidden_config(
-                vec!["222".into()],
-                Some("111".into()),
-                90,
-                true,
-                false,
-            )
+            .set_hidden_config(vec!["222".into()], Some("111".into()), 90, true, false)
             .unwrap();
         store.set_panic_pin(Some("2468"), Some("9999")).unwrap();
 
@@ -927,9 +969,16 @@ mod tests {
         assert!(!store.is_slot_hidden_now("111"));
 
         // Modifying hidden config while locked fails cleanly.
-        assert!(store.set_hidden_config(vec![], None, 60, false, false).is_err());
+        assert!(
+            store
+                .set_hidden_config(vec![], None, 60, false, false)
+                .is_err()
+        );
 
-        assert_eq!(store.verify_pin("0000").unwrap().outcome, PinOutcome::Invalid);
+        assert_eq!(
+            store.verify_pin("0000").unwrap().outcome,
+            PinOutcome::Invalid
+        );
         let ok = store.verify_pin("2468").unwrap();
         assert_eq!(ok.outcome, PinOutcome::Ok);
         assert_eq!(ok.status.hidden_slots, vec!["222".to_string()]);
@@ -937,7 +986,10 @@ mod tests {
 
         // Persisted hashes must reload properly in a fresh SecurityStore instance.
         let reloaded = SecurityStore::new(dir.clone());
-        assert_eq!(reloaded.verify_pin("9999").unwrap().outcome, PinOutcome::Panic);
+        assert_eq!(
+            reloaded.verify_pin("9999").unwrap().outcome,
+            PinOutcome::Panic
+        );
         assert!(!reloaded.is_revealed());
 
         let _ = fs::remove_dir_all(&dir);
@@ -959,7 +1011,11 @@ mod tests {
         assert!(store.is_slot_hidden_now("slot1"));
         assert!(store.should_hide_notifications("slot1"));
         assert!(store.set_pin(None, "1234").is_err());
-        assert!(store.set_hidden_config(vec![], None, 60, true, true).is_err());
+        assert!(
+            store
+                .set_hidden_config(vec![], None, 60, true, true)
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), b"{not valid json!!!");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1032,7 +1088,10 @@ mod tests {
 
         let reloaded = SecurityStore::new(dir.clone());
         assert!(!reloaded.is_slot_hidden_now("222"));
-        assert_eq!(reloaded.hidden_and_safe_slots(), (Vec::<String>::new(), None));
+        assert_eq!(
+            reloaded.hidden_and_safe_slots(),
+            (Vec::<String>::new(), None)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1078,15 +1137,69 @@ mod tests {
         let store = SecurityStore::new(dir.clone());
         store.set_pin(None, "2468").unwrap();
         for _ in 0..4 {
-            drop(store.checked_attempt(|_| (false, ())).unwrap());
+            drop(store.checked_attempt(|_| Ok((false, ()))).unwrap());
         }
-        let (guard, _, finished) = store.checked_attempt(|_| (false, Instant::now())).unwrap();
+        let (guard, _, finished) = store
+            .checked_attempt(|_| Ok((false, Instant::now())))
+            .unwrap();
         let returned = Instant::now();
         drop(guard);
-        let deadline = (*store.attempt_gate.lock())
-            .expect("a failed fifth attempt must start the cooldown");
+        let deadline =
+            (*store.attempt_gate.lock()).expect("a failed fifth attempt must start the cooldown");
         assert!(deadline >= finished + Duration::from_secs(2));
         assert!(deadline <= returned + Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifier_error_does_not_consume_or_start_a_pin_attempt() {
+        let dir = test_dir("verifier-error-attempt");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+
+        let error = store
+            .checked_attempt::<()>(|_| {
+                Err(UiError::new(
+                    "VAULT_KEYSTORE_UNAVAILABLE",
+                    "key store unavailable",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "VAULT_KEYSTORE_UNAVAILABLE");
+
+        let saved: SecurityFile =
+            serde_json::from_slice(&fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(saved.failed_attempts, 0);
+        assert_eq!(saved.cooldown_until_unix, 0);
+
+        // A genuine mismatch still follows the existing persistent lockout path.
+        drop(store.checked_attempt(|_| Ok((false, ()))).unwrap());
+        let saved: SecurityFile =
+            serde_json::from_slice(&fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(saved.failed_attempts, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_pin_pepper_is_not_reported_as_a_wrong_pin_or_counted() {
+        let dir = test_dir("corrupt-pin-pepper");
+        let _ = fs::remove_dir_all(&dir);
+        let store = SecurityStore::new(dir.clone());
+        store.set_pin(None, "2468").unwrap();
+
+        let path = dir.join(FILE_NAME);
+        let mut saved: SecurityFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved.pin_pepper.as_mut().unwrap().enc = "unsupported-test-encoding".to_owned();
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let reloaded = SecurityStore::new(dir.clone());
+        let error = reloaded.verify_pin("2468").unwrap_err();
+        assert_eq!(error.code, "VAULT_UNSUPPORTED_ENC");
+
+        let saved: SecurityFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.failed_attempts, 0);
+        assert_eq!(saved.cooldown_until_unix, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1097,7 +1210,10 @@ mod tests {
         let store = SecurityStore::new(dir.clone());
         store.set_pin(None, "2468").unwrap();
         for _ in 0..5 {
-            assert_eq!(store.verify_pin("0000").unwrap().outcome, PinOutcome::Invalid);
+            assert_eq!(
+                store.verify_pin("0000").unwrap().outcome,
+                PinOutcome::Invalid
+            );
         }
         assert_eq!(
             store.set_pin(Some("2468"), "1357").unwrap_err().code,
@@ -1194,7 +1310,13 @@ mod tests {
 
         for invalid in ["", "..", "safe/1", "safe\\\\1"] {
             let err = store
-                .set_hidden_config(vec!["hidden-1".into()], Some(invalid.into()), 60, true, false)
+                .set_hidden_config(
+                    vec!["hidden-1".into()],
+                    Some(invalid.into()),
+                    60,
+                    true,
+                    false,
+                )
                 .unwrap_err();
             assert_eq!(err.code, "SLOT_INVALID", "safe slot {invalid:?}");
             assert_eq!(store.hidden_and_safe_slots(), before);
@@ -1362,7 +1484,10 @@ mod tests {
 
         let res = store.verify_pin("9999").unwrap();
         assert_eq!(res.outcome, PinOutcome::Panic);
-        assert!(!res.status.revealed, "panic PIN must never reveal hidden slots");
+        assert!(
+            !res.status.revealed,
+            "panic PIN must never reveal hidden slots"
+        );
         assert!(res.status.hidden_slots.is_empty());
 
         // Simulate partial wipe where only hidden-a succeeded and hidden-b failed.
@@ -1400,7 +1525,11 @@ mod tests {
             "hideNotifications": true,
             "hideSettingsWhenMasked": true
         });
-        fs::write(dir.join(FILE_NAME), serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        fs::write(
+            dir.join(FILE_NAME),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
 
         let store = SecurityStore::new(dir.clone());
         let res = store.verify_pin("4321").unwrap();
@@ -1408,9 +1537,15 @@ mod tests {
 
         let updated: SecurityFile =
             serde_json::from_slice(&fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
-        assert!(updated.pin_pepper.is_some(), "v1 PIN must migrate to sealed pepper");
+        assert!(
+            updated.pin_pepper.is_some(),
+            "v1 PIN must migrate to sealed pepper"
+        );
         assert_eq!(store.verify_pin("4321").unwrap().outcome, PinOutcome::Ok);
-        assert_eq!(store.verify_pin("0000").unwrap().outcome, PinOutcome::Invalid);
+        assert_eq!(
+            store.verify_pin("0000").unwrap().outcome,
+            PinOutcome::Invalid
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

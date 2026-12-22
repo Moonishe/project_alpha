@@ -57,6 +57,7 @@
   let lastScannedId = $state("");
   let confirmInstallDeps = $state(false);
   let pendingDepToggle = $state<{ id: string; name: string; disabled: string[] } | null>(null);
+  let pendingPluginRemoval = $state<{ id: string; name: string } | null>(null);
   let installBusy = $state(false);
   let installError = $state("");
   let fileInput = $state<HTMLInputElement>();
@@ -65,6 +66,14 @@
   let backupJson = $state("");
   let backupBusy = $state(false);
   let backupError = $state("");
+  let pendingBackupImport = $state<{
+    rawJson: string;
+    importedCount: number;
+    addedCount: number;
+    replacedCount: number;
+    removedCount: number;
+  } | null>(null);
+  let undoBackupJson = $state("");
 
   const PROTECTION_LABELS: Record<PluginProtectionLevel, string> = {
     maximum: "Максимум",
@@ -115,7 +124,9 @@
         const prevGranted = new Set(existing.grantedPermissions ?? existing.permissions);
         selectedGrants = new Set(rep.manifest.permissions.filter((perm) => prevGranted.has(perm)));
       } else {
-        selectedGrants = new Set(rep.manifest.permissions);
+        // Keep new installs least-privilege by default; every sensitive
+        // capability must be selected deliberately by the user.
+        selectedGrants = new Set<PluginPermission>(["ui"]);
       }
       confirmInstallDeps = false;
       confirmExpandedPerms = false;
@@ -333,8 +344,13 @@
     }
   }
 
-  async function removePlugin(id: string) {
+  function requestPluginRemoval(id: string, name: string) {
     if (busyIds.includes(id)) return;
+    pendingPluginRemoval = { id, name };
+  }
+
+  async function removePlugin(id: string): Promise<boolean> {
+    if (busyIds.includes(id)) return false;
     busyIds = [...busyIds, id];
     try {
       await pluginEngine.remove(id);
@@ -346,10 +362,20 @@
         activityOnlyBlocked = false;
       }
       showToast("Плагин удалён");
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       busyIds = busyIds.filter((busy) => busy !== id);
+    }
+  }
+
+  async function confirmPluginRemoval() {
+    const pending = pendingPluginRemoval;
+    if (!pending) return;
+    if (await removePlugin(pending.id) && pendingPluginRemoval?.id === pending.id) {
+      pendingPluginRemoval = null;
     }
   }
 
@@ -579,13 +605,67 @@
       backupError = "Вставьте JSON бэкапа";
       return;
     }
+    if (backupJson.length > 4 * 1024 * 1024) {
+      backupError = "Бэкап превышает лимит 4 МБ";
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(backupJson);
+    } catch {
+      backupError = "Некорректный JSON бэкапа";
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray((parsed as { plugins?: unknown }).plugins)) {
+      backupError = "В JSON не найден список плагинов";
+      return;
+    }
+    const incoming = (parsed as { plugins: Array<Record<string, unknown>> }).plugins
+      .filter((plugin) => plugin && typeof plugin === "object" && !Array.isArray(plugin) && typeof plugin.id === "string");
+    const currentIds = new Set(pluginEngine.plugins.map((plugin) => plugin.id));
+    const incomingIds = new Set(incoming.map((plugin) => plugin.id as string));
+    const addedCount = [...incomingIds].filter((id) => !currentIds.has(id)).length;
+    const replacedCount = [...incomingIds].filter((id) => currentIds.has(id)).length;
+    const removedCount = [...currentIds].filter((id) => !incomingIds.has(id)).length;
+    pendingBackupImport = {
+      rawJson: backupJson,
+      importedCount: incoming.length,
+      addedCount,
+      replacedCount,
+      removedCount,
+    };
+    backupError = "";
+  }
+
+  async function confirmBackupImport() {
+    const pending = pendingBackupImport;
+    if (!pending) return;
     backupBusy = true;
     backupError = "";
     try {
-      await pluginEngine.importBackup(backupJson);
+      const previous = await pluginEngine.exportBackup();
+      await pluginEngine.importBackup(pending.rawJson);
       if (!alive) return;
+      undoBackupJson = previous;
+      pendingBackupImport = null;
       activeTab = "installed";
-      showToast("Бэкап плагинов восстановлен");
+      showToast("Бэкап восстановлен; плагины отключены до проверки");
+    } catch (err) {
+      backupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function undoBackupImport() {
+    if (!undoBackupJson || backupBusy) return;
+    backupBusy = true;
+    backupError = "";
+    try {
+      await pluginEngine.importBackup(undoBackupJson);
+      if (!alive) return;
+      undoBackupJson = "";
+      showToast("Прежний список плагинов восстановлен без их запуска и разрешений");
     } catch (err) {
       backupError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -1096,7 +1176,7 @@
                               icon: "delete",
                               danger: true,
                               disabled: busyIds.includes(plugin.id),
-                              action: () => void removePlugin(plugin.id),
+                              action: () => requestPluginRemoval(plugin.id, plugin.name),
                             },
                           ]
                         : []),
@@ -1306,13 +1386,21 @@
       {/if}
     {:else if activeTab === "backup"}
       <div class="pm-backup">
+        <p class="pm-muted">
+          Восстановление заменит текущий список плагинов. Импортированные плагины будут отключены, а их права сброшены до повторной проверки.
+        </p>
         <div class="pm-backup-actions">
           <button type="button" class="ghost" disabled={backupBusy} onclick={handleExportBackup}>
             Экспортировать JSON
           </button>
           <button type="button" class="primary-btn" disabled={backupBusy || !backupJson.trim()} onclick={handleImportBackup}>
-            Импортировать JSON
+            Проверить импорт
           </button>
+          {#if undoBackupJson}
+            <button type="button" class="ghost" disabled={backupBusy} onclick={undoBackupImport}>
+              Отменить импорт
+            </button>
+          {/if}
         </div>
         {#if backupError}
           <p class="pm-err-note">{backupError}</p>
@@ -1343,6 +1431,30 @@
       await togglePlugin(id, true, true);
     }}
     oncancel={() => (pendingDepToggle = null)}
+  />
+{/if}
+
+{#if pendingBackupImport}
+  {@const pending = pendingBackupImport}
+  <Confirm
+    title="Заменить список плагинов?"
+    text={`В бэкапе: ${pending.importedCount} плагинов. Добавится ${pending.addedCount}, заменится ${pending.replacedCount}, будет удалено ${pending.removedCount}. Запуск плагинов и их разрешения будут отключены; их можно проверить и включить отдельно после восстановления.`}
+    confirmLabel="Заменить и отключить плагины"
+    tone="primary"
+    onconfirm={confirmBackupImport}
+    oncancel={() => (pendingBackupImport = null)}
+  />
+{/if}
+
+{#if pendingPluginRemoval}
+  {@const pending = pendingPluginRemoval}
+  <Confirm
+    title="Удалить плагин?"
+    text={`Плагин «${pending.name}» и его исходный код будут удалены с устройства. Продолжить?`}
+    confirmLabel="Удалить плагин"
+    tone="danger"
+    onconfirm={confirmPluginRemoval}
+    oncancel={() => (pendingPluginRemoval = null)}
   />
 {/if}
 

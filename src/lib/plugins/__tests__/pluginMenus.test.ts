@@ -47,7 +47,7 @@ describe("conditional plugin menus", () => {
   });
 
   it("filters locally and scopes duplicate IDs per menu location", async () => {
-    await pluginEngine.installFromSource(menuSource);
+    await pluginEngine.installFromSource(menuSource, ["menus", "ui", "messages.read", "messages.send"]);
     const context = { ...message, hasText: true };
     const labels = (ctx: typeof context) => pluginEngine.getMenuItems("message", ctx).map((m) => m.label);
     expect(labels(context)).toEqual(["Message", "Legacy", "Clear"]);

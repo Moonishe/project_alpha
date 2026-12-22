@@ -36,9 +36,15 @@ it.each([
   await settle();
   expect(settings.photoPickerCustomFolders).toEqual([typed]);
   expect(callsOf("list_local_media").at(-1)?.args[0]).toMatchObject({ folderPaths: [canonical] });
-  expect.soft(document.querySelector(".pp-folder-chip-inner")?.getAttribute("aria-selected")).toBe("true");
+  const selectedFolderTab = document.querySelector<HTMLButtonElement>(
+    '.pp-folders [role="tab"][data-folder-id="custom:demo"]',
+  );
+  expect(selectedFolderTab?.getAttribute("aria-selected")).toBe("true");
+  expect(document.querySelector(".pp-folders .pp-folder-remove")).toBeNull();
+  expect(document.querySelector(".pp-folder-actions .pp-folder-remove")).not.toBeNull();
+  expect(document.querySelector('.pp-folders [role="tab"][data-folder-id="custom:demo"]')).not.toBeNull();
   await fireEvent.click(document.querySelector(".pp-folder-remove")!);
   await settle();
   expect(settings.photoPickerCustomFolders).toEqual([]);
-  expect(document.querySelector(".pp-folder-chip-inner")).toBeNull();
+  expect(document.querySelector('.pp-folders [role="tab"][data-folder-id="custom:demo"]')).toBeNull();
 });

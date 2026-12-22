@@ -156,7 +156,7 @@
           <h2 id="dl-center-title">Центр загрузок</h2>
           <p class="dl-sub">Удаление записи из списка не удаляет файл с диска.</p>
         </div>
-        <button type="button" class="dl-close" aria-label="Закрыть центр загрузок" onclick={onclose}>×</button>
+        <button type="button" class="dl-close ui-hit-target" aria-label="Закрыть центр загрузок" onclick={onclose}>×</button>
       </header>
 
       <div class="dl-tabs" role="tablist" aria-label="Разделы загрузок">
@@ -168,7 +168,7 @@
             aria-selected={activeTab === tab.id}
             aria-controls={`dl-panel-${tab.id}`}
             tabindex={activeTab === tab.id ? 0 : -1}
-            class="dl-tab"
+            class="dl-tab ui-hit-target"
             class:is-active={activeTab === tab.id}
             onclick={() => (activeTab = tab.id)}
             onkeydown={(event) => handleTabKeydown(event, index)}
@@ -225,25 +225,25 @@
                   {#if item.status === "active"}
                     <button
                       type="button"
-                      class="dl-btn dl-btn-danger"
+                      class="dl-btn dl-btn-danger ui-hit-target"
                       onclick={() => registry.cancelDownload(slot, item.id)}
                     >
                       Отменить
                     </button>
                   {:else if item.status === "completed"}
                     {#if onopenfile}
-                      <button type="button" class="dl-btn dl-btn-primary" onclick={() => onopenfile(item)}>
+                      <button type="button" class="dl-btn dl-btn-primary ui-hit-target" onclick={() => onopenfile(item)}>
                         Открыть
                       </button>
                     {/if}
                     {#if onrevealfile}
-                      <button type="button" class="dl-btn" onclick={() => onrevealfile(item)}>
+                      <button type="button" class="dl-btn ui-hit-target" onclick={() => onrevealfile(item)}>
                         Показать в папке
                       </button>
                     {/if}
                     <button
                       type="button"
-                      class="dl-btn"
+                      class="dl-btn ui-hit-target"
                       aria-label={`Убрать из списка «${displayName(item)}» (файл на диске сохранится)`}
                       onclick={() => registry.removeRecord(slot, item.id)}
                     >
@@ -252,14 +252,14 @@
                   {:else}
                     <button
                       type="button"
-                      class="dl-btn dl-btn-primary"
+                      class="dl-btn dl-btn-primary ui-hit-target"
                       onclick={() => registry.retryDownload(slot, item.id)}
                     >
                       Повторить
                     </button>
                     <button
                       type="button"
-                      class="dl-btn"
+                      class="dl-btn ui-hit-target"
                       aria-label={`Убрать запись «${displayName(item)}»`}
                       onclick={() => registry.removeRecord(slot, item.id)}
                     >

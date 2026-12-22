@@ -30,7 +30,7 @@
     // dropAuthor rides along so the picker owns the "without author" choice;
     // dropCaption strips media captions when forwarding inside the same account.
     // targetSlot is present when forwarding to another logged-in account.
-    onpick: (dialog: Dialog, dropAuthor: boolean, targetSlot?: string, topicId?: number, dropCaption?: boolean) => void;
+    onpick: (dialog: Dialog, dropAuthor: boolean, targetSlot?: string, topicId?: number, dropCaption?: boolean) => void | boolean | Promise<void | boolean>;
     onclose: () => void;
   } = $props();
 
@@ -40,6 +40,8 @@
   let limit = $state(LIMIT);
   let listEl = $state<HTMLDivElement>();
   let foreignError = $state("");
+  let pickInFlight = $state(false);
+  let pickError = $state("");
   const RECENT_KEY_PREFIX = "project_alpha.recentForwards.v1:";
   const RECENT_MAX = 15;
 
@@ -236,7 +238,7 @@
   }
 
   function finishPick(dialog: Dialog, topicId?: number) {
-    if (masked || activeSlot !== prevActiveSlot) return;
+    if (masked || activeSlot !== prevActiveSlot || pickInFlight) return;
     if (requireConfirmation) {
       pendingConfirm = { dialog, topicId };
       void tick().then(() => confirmBtnEl?.focus());
@@ -245,24 +247,36 @@
     commitPick(dialog, topicId);
   }
 
-  function commitPick(dialog: Dialog, topicId?: number) {
-    if (masked || activeSlot !== prevActiveSlot) return;
-    pendingConfirm = null;
-    recentIds = recordRecentForward(selectedSlot || activeSlot, dialog.id);
-    if (!isCrossAccount && dropCaption) {
-      onpick(dialog, dropAuthor, undefined, topicId, true);
-    } else {
-      onpick(dialog, isCrossAccount || dropAuthor, isCrossAccount ? selectedSlot : undefined, topicId);
+  async function commitPick(dialog: Dialog, topicId?: number) {
+    if (masked || activeSlot !== prevActiveSlot || pickInFlight) return;
+    pickInFlight = true;
+    pickError = "";
+    try {
+      const succeeded = !isCrossAccount && dropCaption
+        ? await onpick(dialog, dropAuthor, undefined, topicId, true)
+        : await onpick(dialog, isCrossAccount || dropAuthor, isCrossAccount ? selectedSlot : undefined, topicId);
+      if (succeeded === false) return;
+      recentIds = recordRecentForward(selectedSlot || activeSlot, dialog.id);
+      onclose();
+    } catch {
+      pickError = "Не удалось переслать. Повторите попытку.";
+    } finally {
+      pickInFlight = false;
     }
   }
 
   function cancelPendingConfirm() {
+    if (pickInFlight) return;
     pendingConfirm = null;
     void tick().then(() => input?.focus());
   }
 
+  function closePicker() {
+    if (!pickInFlight) onclose();
+  }
+
   function pickDialog(dialog: Dialog) {
-    if (masked || forumDestination) return;
+    if (masked || forumDestination || pickInFlight) return;
     if (!isPossibleForum(dialog)) {
       finishPick(dialog);
       return;
@@ -367,7 +381,7 @@
       event.stopImmediatePropagation();
       if (pendingConfirm) cancelPendingConfirm();
       else if (forumDestination) backToDialogs();
-      else onclose();
+      else closePicker();
     } else if (event.key === "Tab") {
       trapFocusInContainer(event, box);
     }
@@ -377,7 +391,7 @@
 <svelte:window onkeydowncapture={onkeydown} />
 
 <div class="picker">
-  <button type="button" class="backdrop" tabindex="-1" aria-hidden="true" onclick={onclose}></button>
+  <button type="button" class="backdrop" tabindex="-1" aria-hidden="true" disabled={pickInFlight} onclick={closePicker}></button>
   <div
     class="box glass-panel-static glass-sheet"
     role="dialog"
@@ -393,7 +407,8 @@
         type="button"
         class="sheet-close-btn"
         aria-label="Закрыть"
-        onclick={onclose}
+        disabled={pickInFlight}
+        onclick={closePicker}
         use:squish={{ dragPull: true, scale: 0.94 }}
       >
         <Icon name="close" size={16} />
@@ -408,18 +423,21 @@
           <button
             type="button"
             class="primary"
+            disabled={pickInFlight}
             bind:this={confirmBtnEl}
             onclick={() => {
               const target = pendingConfirm;
               if (target) commitPick(target.dialog, target.topicId);
             }}
-          >Подтвердить пересылку</button>
+          >{pickInFlight ? "Пересылка…" : "Подтвердить пересылку"}</button>
           <button
             type="button"
             class="ghost"
+            disabled={pickInFlight}
             onclick={cancelPendingConfirm}
           >Изменить адресата</button>
         </div>
+        {#if pickError}<p class="empty" role="alert">{pickError}</p>{/if}
       </div>
     {:else if forumDestination}
       <div class="destination-topics">

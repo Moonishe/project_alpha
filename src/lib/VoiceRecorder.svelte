@@ -45,7 +45,10 @@
   let sent = $state(false);
 
   let recording = $state(true);
+  let paused = $state(false);
   let seconds = $state(0);
+  let elapsedMs = 0;
+  let segmentBeganAt = 0;
   /** 0..1, the current loudness, for the pulsing icon. */
   let level = $state(0);
   // The meter has a fixed number of bars. Update their heights in place so
@@ -59,7 +62,7 @@
   let analyser: AnalyserNode | null = null;
   let disposed = false;
   let ready = $state(false);
-  const micState = $derived(!ready ? "waiting" : recording ? "recording" : "ready");
+  const micState = $derived(!ready ? "waiting" : recording ? paused ? "paused" : "recording" : "ready");
   let frame = 0;
   let timer = 0;
   const chunks: Blob[] = [];
@@ -164,6 +167,7 @@
     pending = null;
     sent = false;
     recording = false;
+    paused = false;
     error = "Запись голосового прервана.";
     disposed = true;
     teardown();
@@ -185,6 +189,29 @@
     }
     try {
       recorder.stop();
+    } catch {
+      recordingFailed();
+    }
+  }
+
+  function pauseRecording() {
+    if (!recorder || !recording || paused || recorder.state !== "recording") return;
+    try {
+      recorder.pause();
+      elapsedMs += Math.max(0, performance.now() - segmentBeganAt);
+      seconds = Math.floor(elapsedMs / 1000);
+      paused = true;
+    } catch {
+      recordingFailed();
+    }
+  }
+
+  function resumeRecording() {
+    if (!recorder || !recording || !paused || recorder.state !== "paused") return;
+    try {
+      recorder.resume();
+      segmentBeganAt = performance.now();
+      paused = false;
     } catch {
       recordingFailed();
     }
@@ -272,6 +299,7 @@
       };
       recorder.onstop = () => {
         recording = false;
+        paused = false;
         teardown();
         if (disposed) return;
         if (chunks.length === 0) {
@@ -339,6 +367,12 @@
               return;
             }
             lastPulseMs = nowMs;
+            if (paused) {
+              level = 0;
+              for (let i = 0; i < WAVE_BARS; i++) bars[i] = RESTING_BARS[i];
+              frame = requestAnimationFrame(pulse);
+              return;
+            }
             node.getByteTimeDomainData(data);
             // RMS of the signal (its 0..255 bytes centered at 128) as 0..1.
             let sum = 0;
@@ -369,9 +403,9 @@
         stopPulse();
       }
 
-      const began = performance.now();
+      segmentBeganAt = performance.now();
       timer = window.setInterval(() => {
-        seconds = Math.floor((performance.now() - began) / 1000);
+        seconds = Math.floor((elapsedMs + (paused ? 0 : performance.now() - segmentBeganAt)) / 1000);
         if (seconds >= MAX_SECONDS) stop();
       }, 250);
     } catch {
@@ -415,10 +449,11 @@
     <span
       class="mic"
       class:active={micState === "recording"}
+      class:paused={micState === "paused"}
       data-state={micState}
       style:--mic-scale={micState === "recording" ? 1 + level * 0.24 : 1}
       role="img"
-      aria-label={micState === "recording" ? "Идёт запись" : micState === "ready" ? "Запись готова" : "Запуск микрофона"}
+      aria-label={micState === "recording" ? "Идёт запись" : micState === "paused" ? "Запись приостановлена" : micState === "ready" ? "Запись готова" : "Запуск микрофона"}
     >
       <Icon name="mic" size={18} tone="solid" animate={false} />
     </span>
@@ -507,6 +542,15 @@
           title="Остановить запись и прослушать"
           onclick={stop}
         ><span class="stop-glyph" aria-hidden="true"></span>Стоп</button>
+      {:else if micState === "paused"}
+        <button type="button" class="ghost recorder-action" use:squish={{ scale: 0.94 }} aria-label="Продолжить запись" title="Продолжить запись" onclick={resumeRecording}>
+          <Icon name="play" size={15} tone="solid" />Продолжить
+        </button>
+      {/if}
+      {#if micState === "recording"}
+        <button type="button" class="ghost recorder-action" use:squish={{ scale: 0.94 }} aria-label="Приостановить запись" title="Приостановить запись" onclick={pauseRecording}>
+          <Icon name="pause" size={15} tone="solid" />Пауза
+        </button>
       {/if}
       {#if ondictate}
         <button
@@ -583,6 +627,8 @@
     background: var(--danger);
     color: var(--danger-text);
   }
+
+  .mic.paused { color: var(--text-dim); }
 
   .mic.active :global(.ox-icon) {
     transform-origin: var(--glyph-origin, center);

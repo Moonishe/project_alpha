@@ -227,3 +227,19 @@ it("starts a new filtered list at the top and moves between search and contacts"
   await fireEvent.keyDown(row, { key: "ArrowUp" });
   expect(document.activeElement).toBe(input);
 });
+
+it("does not export real contact data while streamer masking is enabled", async () => {
+  const previous = settings.streamerMode;
+  settings.streamerMode = true;
+  try {
+    stubCommand("contacts", [alice]);
+    const view = mountContacts();
+    await tick();
+    const exportButton = view.container.querySelector<HTMLButtonElement>(".contacts-export-btn")!;
+    expect(exportButton.disabled).toBe(true);
+    expect(view.container.textContent).toContain("Чат 1");
+    expect(view.container.textContent).not.toContain("Alice");
+  } finally {
+    settings.streamerMode = previous;
+  }
+});

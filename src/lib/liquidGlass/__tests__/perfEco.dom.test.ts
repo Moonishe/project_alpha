@@ -380,4 +380,26 @@ describe("perfEco coordinator", () => {
       });
     }
   });
+
+  it("keeps a minimized native snapshot in eco mode during startup", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === "window_motion_state"
+        ? { minimized: true, visible: true, focused: false, bgIdle: false }
+        : undefined,
+    );
+
+    const { initPerfEco } = await import("../perfEco.svelte");
+    const stop = initPerfEco();
+    try {
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("window_motion_state"));
+      await vi.waitFor(() => expect(document.documentElement.dataset.eco).toBe("true"));
+    } finally {
+      stop();
+    }
+  });
 });

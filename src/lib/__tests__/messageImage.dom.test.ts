@@ -94,6 +94,26 @@ describe("MessageImage loop memory", () => {
     }
   });
 
+  it("releases decoder-failed GIF slots so queued animations can start and retry", async () => {
+    const first = render(MessageImage, { props: { message: makeMessage(901, { kind: "gif", playable: true }) } });
+    const second = render(MessageImage, { props: { message: makeMessage(902, { kind: "gif", playable: true }) } });
+    const third = render(MessageImage, { props: { message: makeMessage(903, { kind: "gif", playable: true }) } });
+    fire("100px", true);
+    await vi.waitFor(() => expect(first.container.querySelector("video")).not.toBeNull());
+    await vi.waitFor(() => expect(second.container.querySelector("video")).not.toBeNull());
+    expect(third.container.querySelector("video")).toBeNull();
+    expect(third.container.querySelector("button.image")?.getAttribute("aria-label")).toBe("Анимация в очереди");
+
+    first.container.querySelector("video")!.dispatchEvent(new Event("error"));
+    await vi.waitFor(() => expect(third.container.querySelector("video")).not.toBeNull());
+    expect(first.container.querySelector("button.image")?.getAttribute("aria-label")).toBe("Повторить анимацию");
+
+    second.container.querySelector("video")!.dispatchEvent(new Event("error"));
+    expect(first.container.querySelector("video")).toBeNull();
+    first.container.querySelector<HTMLButtonElement>("button.image")!.click();
+    await vi.waitFor(() => expect(first.container.querySelector("video")).not.toBeNull());
+  });
+
   it("reports the position of the currently mounted GIF when its bubble opens", async () => {
     const onopen = vi.fn();
     render(MessageImage, { props: { message: makeMessage(201, { kind: "gif", playable: true }), onopen } });

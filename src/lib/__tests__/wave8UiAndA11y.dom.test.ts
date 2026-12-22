@@ -99,6 +99,17 @@ describe("Wave 8 UI decomposition & modal a11y", () => {
     expect(onloadmore).toHaveBeenCalledTimes(1);
   });
 
+  it("announces initial pinned-message loading", () => {
+    const { getByRole } = render(ChatPinsDrawer, {
+      props: {
+        mergedPins: [], localPinsCount: 0, localPinById: new Map(), serverPinById: new Map(), byId: new Map(),
+        loading: true, snippetOf: (m) => m.text, onclearlocal: vi.fn(), onjump: vi.fn(),
+        onunpinlocal: vi.fn(), onunpinserver: vi.fn(), onloadmore: vi.fn(),
+      },
+    });
+    expect(getByRole("status").textContent).toContain("Загрузка");
+  });
+
   it("ChatComposerBanner renders reply bar, outgoing queue, failed jobs, and uploads", async () => {
     const msg = makeMessage(7, "Original message");
     const queueEntry: QueueEntry = {

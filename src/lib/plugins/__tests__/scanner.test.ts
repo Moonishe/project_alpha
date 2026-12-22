@@ -40,7 +40,7 @@ describe("plugin manifest parser & static security scanner", () => {
     expect(report.risk).toBe("low");
   });
 
-  it("flags eval, fetch, and __TAURI__ as high risk and rejects invalid ids", () => {
+  it("blocks dynamic code while retaining high-risk findings for fetch and __TAURI__", () => {
     const dangerous = `
       // @id bad-plugin
       fetch("https://evil.example");
@@ -49,7 +49,7 @@ describe("plugin manifest parser & static security scanner", () => {
       return {};
     `;
     const report = scanPluginSource(dangerous);
-    expect(report.valid).toBe(true);
+    expect(report.valid).toBe(false);
     expect(report.risk).toBe("high");
     expect(report.findings.some((f) => f.pattern === "fetch()")).toBe(true);
     expect(report.findings.some((f) => f.pattern === "eval()")).toBe(true);
@@ -104,11 +104,24 @@ describe("plugin manifest parser & static security scanner", () => {
     const rep = scanPluginSource(dynImport, { level: "standard" });
     expect(rep.risk).toBe("high");
     expect(rep.findings.some((f) => f.severity === "high")).toBe(true);
+    expect(rep.valid).toBe(false);
+    expect(scanPluginSource(dynImport, { level: "optimal" }).valid).toBe(false);
     expect(scanPluginSource(dynImport, { level: "maximum" }).valid).toBe(false);
 
     const clean = `// @id clean-block\nreturn {};`;
     const missingSha = scanPluginSource(clean, { blockedHashes: ["a".repeat(64)] });
     expect(missingSha.valid).toBe(false);
+  });
+
+  it("continues scanning after Unicode line separators end line comments", () => {
+    for (const lineSeparator of [String.fromCharCode(0x2028), String.fromCharCode(0x2029)]) {
+      const source = `// @id unicode-import-test\n// harmless${lineSeparator}import("data:text/javascript,export default 1");\nreturn {};`;
+      expect(() => new Function(source), `valid JavaScript with ${lineSeparator}`).not.toThrow();
+
+      const report = scanPluginSource(source);
+      expect(report.valid, `scanner should block import() after ${lineSeparator}`).toBe(false);
+      expect(report.findings.some((finding) => finding.pattern === "import()"), `${lineSeparator} import finding`).toBe(true);
+    }
   });
 
   it("catches comment-split eval/import, indirect eval, Reflect.construct(Function), and preserves asterisks in metadata", () => {
@@ -138,6 +151,79 @@ describe("plugin manifest parser & static security scanner", () => {
     const r2 = scanPluginSource(regexBypass2, { level: "maximum" });
     expect(r2.valid).toBe(false);
     expect(r2.risk).toBe("high");
+  });
+
+  it("rejects direct and reflective aliases for dynamic code at every protection level", () => {
+    for (const source of [
+      `// @id direct-alias\nconst F = Function; F("return 1"); return {};`,
+      `// @id global-function-property\nconst F = globalThis.Function; F("return 1"); return {};`,
+      `// @id self-function-property\nconst F = self.Function; F("return 1"); return {};`,
+      `// @id optional-global-function-property\nglobalThis?.Function("return 1"); return {};`,
+      `// @id optional-computed-global-function\nconst F = self?.["Function"]; F("return 1"); return {};`,
+      `// @id optional-joined-global-function\nconst F = self?.["Fun" + "ction"]; F("return 1"); return {};`,
+      `// @id global-eval-property\nglobalThis.eval("1+1"); return {};`,
+      `// @id bracket-alias\nconst F = globalThis["Function"]; F("return 1"); return {};`,
+      `// @id reflect-alias\nconst e = Reflect.get(globalThis, "eval"); e("1+1"); return {};`,
+      `// @id computed-constructor\n[]["filter"]["constructor"]("return 1")(); return {};`,
+      `// @id reflect-constructor\nconst C = Reflect.get([], "constructor"); C("return 1")(); return {};`,
+      `// @id optional-eval\neval?.("1+1"); return {};`,
+      `// @id template-import\nconst x = \`prefix \${import/*x*/("data:text/javascript,export default 1")}\`; return {};`,
+    ]) {
+      for (const level of ["optimal", "standard", "maximum"] as const) {
+        const report = scanPluginSource(source, { level });
+        expect(report.valid, `${level}: ${source}`).toBe(false);
+        expect(report.risk).toBe("high");
+      }
+    }
+  });
+
+  it("does not block documentation strings or comments that mention dynamic code", () => {
+    for (const source of [
+      `// @id prose-import\nconst note = "Plugins may use import('x') in examples"; return {};`,
+      `// @id template-prose\nconst note = \`Use import("x") to load a module\`; return {};`,
+      `// @id comment-prose\n// Example: import("x") is forbidden\nreturn {};`,
+      `// @id prose-function\nconst note = "Function('x') is blocked"; return {};`,
+      `// @id prose-constructor\nconst note = "The constructor property is restricted"; return {};`,
+      `// @id prose-ignored-function\nconst label = "Function"; return {};`,
+      `// @id prose-tauri\nconst note = "window.__TAURI__.invoke('x')"; return {};`,
+    ]) {
+      expect(scanPluginSource(source).valid, source).toBe(true);
+    }
+  });
+
+  it("still blocks computed constructor and dynamic-global access after masking prose", () => {
+    for (const source of [
+      `// @id computed-constructor-doc\nconst note = "constructor is blocked in examples"; ({} )["constructor"]("return 1"); return {};`,
+      `// @id computed-function\nconst F = globalThis["Function"]; F("return 1"); return {};`,
+      `// @id computed-joined-function\nconst F = globalThis["Fun" + "ction"]; F("return 1"); return {};`,
+      `// @id reflected-eval\nconst e = Reflect.get(globalThis, "eval"); e("1+1"); return {};`,
+    ]) {
+      expect(scanPluginSource(source).valid, source).toBe(false);
+    }
+  });
+
+  it("keeps scanning after regex literals, including regexes inside template expressions", () => {
+    const topLevelRegex = `// @id regex-before-import
+const expression = /'/;
+import("data:text/javascript,export default 1");
+return {};`;
+    const templateRegex = `// @id regex-template-import
+const value = \`\${/}/.test("x"), import("data:text/javascript,export default 1")}\`;
+return {};`;
+    const templateDivisionRegex = `// @id regex-template-division-import
+const value = \`\${1 / /}/.test("x"), import("data:text/javascript,export default 1")}\`;
+return {};`;
+    const harmlessRegex = `// @id harmless-regex
+const expression = /import\\("x"\\)/;
+return {};`;
+
+    expect(scanPluginSource(topLevelRegex).valid).toBe(false);
+    expect(scanPluginSource(topLevelRegex).findings.some((finding) => finding.pattern === "import()")).toBe(true);
+    expect(scanPluginSource(templateRegex).valid).toBe(false);
+    expect(scanPluginSource(templateRegex).findings.some((finding) => finding.pattern === "import()")).toBe(true);
+    expect(scanPluginSource(templateDivisionRegex).valid).toBe(false);
+    expect(scanPluginSource(templateDivisionRegex).findings.some((finding) => finding.pattern === "import()")).toBe(true);
+    expect(scanPluginSource(harmlessRegex).valid).toBe(true);
   });
 
   it("enforces the 256 KiB source limit in UTF-8 bytes even when UTF-16 length is below 256k", () => {

@@ -317,6 +317,39 @@ describe("Chat single audio player", () => {
     expect(messageElement(22).textContent).not.toContain("Отменено");
   });
 
+  it("times out a stuck audio download and allows retry without reviving the old flight", async () => {
+    forgetMediaUrls();
+    stubCommand("message_file", "asset://retry.ogg");
+    mountChat({ cached: [makeMessage(23, { kind: "voice", playable: true })] });
+    await settle();
+    const pending = deferredInvoke<string>("message_file");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      playButton(23).click();
+      await settle();
+      expect(playButton(23).disabled).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settle();
+      expect(playButton(23).disabled).toBe(false);
+      expect(messageElement(23).textContent).toContain("Превышено время ожидания загрузки");
+      expect(callsOf("cancel_download")).toHaveLength(1);
+
+      playButton(23).click();
+      await settle();
+      const retry = mediaElement(23)!;
+      expect(retry.src).toContain("retry.ogg");
+      pending.resolve("asset://late-old-flight.ogg");
+      await settle();
+      expect(mediaElement(23)).toBe(retry);
+      expect(retry.src).toContain("retry.ogg");
+    } finally {
+      if (!pending.settled) pending.resolve("asset://late-old-flight.ogg");
+      vi.useRealTimers();
+      forgetMediaUrls();
+    }
+  });
+
   it("recovers from a decoder error and does not let an old error destroy the next player", async () => {
     stubCommand("message_file", () => "asset://song.mp3");
     mountChat({ cached: [makeMessage(31, { kind: "audio", playable: true })] });

@@ -109,7 +109,9 @@ describe("Chat delete account binding (N-02/N-11)", () => {
     if (errorFirst) deliver();
     else reject();
     await settle();
-    expect(view.target.textContent).toContain("Удалено 100 из 101 сообщений");
+    expect(view.target.textContent).toContain(
+      "Удалено 100 из 101 сообщений. Некоторые сообщения не удалось удалить.",
+    );
     expect(view.target.querySelectorAll(".message[data-key]")).toHaveLength(1);
     expect(maybeMessageElement(101)).not.toBeNull();
   });
@@ -132,6 +134,74 @@ describe("Chat delete account binding (N-02/N-11)", () => {
     expect(query(".confirm h2")?.textContent).toContain("Удалить 2 сообщ.");
   });
 
+  it("keeps the bulk selection when the delete confirmation is cancelled or fails", async () => {
+    const del = deferredInvoke<void>("delete_messages");
+    mountChat({ slot: "111", cached: [makeMessage(1), makeMessage(2)] });
+    await settle();
+
+    messageMenuAction(1, "Выделить");
+    await settle();
+    click('.row[data-row-key="2"] .row-check');
+    await settle();
+    click(".select-bar .danger-text");
+    expect(query(".sb-count")?.textContent).toContain("2");
+    click(".confirm .ghost");
+    expect(query(".confirm")).toBeNull();
+    expect(query(".sb-count")?.textContent).toContain("2");
+
+    click(".select-bar .danger-text");
+    click(".confirm .danger");
+    await settle();
+    del.reject(new Error("temporary failure"));
+    await settle();
+
+    expect(query(".error[role=alert]")?.textContent).toContain("temporary failure");
+    expect(query(".sb-count")?.textContent).toContain("2");
+    expect(document.querySelectorAll(".row.selected")).toHaveLength(2);
+  });
+
+  it("rekeys a partially deleted selected album to its surviving message", async () => {
+    const del = deferredInvoke<void>("delete_messages");
+    const view = mountChat({ slot: "111", cached: [
+      makeMessage(1, { groupedId: "album", kind: "photo", text: "" }),
+      makeMessage(2, { groupedId: "album", kind: "photo", text: "" }),
+    ] });
+    await settle();
+
+    messageMenuAction(1, "Выделить");
+    await settle();
+    click(".select-bar .danger-text");
+    click(".confirm .danger");
+    await settle();
+    expect(callsOf("delete_messages")[0].args[0]).toMatchObject({ ids: [1, 2] });
+
+    view.component.receive({ type: "deleted", peerId: 7, ids: [1], keepLocally: false });
+    del.reject({ code: "PARTIAL_DELETE", message: "удалилось не всё" });
+    await settle();
+
+    expect(query(".sb-count")?.textContent).toContain("1");
+    expect(document.querySelector('.row[data-row-key="2"]')?.classList.contains("selected")).toBe(true);
+  });
+
+  it("clears the selected rows after a successful bulk delete", async () => {
+    const del = deferredInvoke<void>("delete_messages");
+    mountChat({ slot: "111", cached: [makeMessage(1)] });
+    await settle();
+
+    messageMenuAction(1, "Выделить");
+    await settle();
+    click(".select-bar .danger-text");
+    click(".confirm .danger");
+    await settle();
+
+    del.resolve(undefined);
+    await settle();
+
+    expect(maybeMessageElement(1)).toBeNull();
+    expect(query(".select-bar")).toBeNull();
+    expect(query(".error[role=alert]")).toBeNull();
+  });
+
   it("removes the row when no switch happens", async () => {
     const del = deferredInvoke<void>("delete_messages");
     mountChat({ slot: "111", cached: [makeMessage(1)] });
@@ -140,7 +210,6 @@ describe("Chat delete account binding (N-02/N-11)", () => {
     messageMenuAction(1, "Удалить");
     click(".confirm .danger");
     await settle();
-
     del.resolve(undefined);
     await settle();
 

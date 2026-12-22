@@ -688,19 +688,30 @@ fn parse_socks_url_to_entry(raw: &str) -> Option<ProxyEntry> {
 }
 
 /// Bulk-parses whitespace/newline-separated proxy links (with Base64 fallback).
+const MAX_PROXY_INPUT_BYTES: usize = 1 << 20;
+const MAX_PROXY_ENTRIES: usize = 500;
+
 pub fn parse_proxy_links(raw: &str) -> Vec<ProxyEntry> {
-    parse_proxy_links_bounded(raw, usize::MAX)
+    parse_proxy_links_bounded(raw, MAX_PROXY_ENTRIES)
 }
 
 pub fn parse_proxy_links_bounded(raw: &str, max_entries: usize) -> Vec<ProxyEntry> {
     if max_entries == 0 {
         return Vec::new();
     }
-    let direct = collect_tokens_bounded(raw, max_entries);
+    let bounded = raw
+        .char_indices()
+        .take_while(|(offset, _)| *offset < MAX_PROXY_INPUT_BYTES)
+        .last()
+        .map_or("", |(offset, ch)| {
+            let end = offset + ch.len_utf8();
+            if end <= MAX_PROXY_INPUT_BYTES { &raw[..end] } else { &raw[..offset] }
+        });
+    let direct = collect_tokens_bounded(bounded, max_entries);
     if !direct.is_empty() {
         return direct;
     }
-    let trimmed = raw.trim();
+    let trimmed = bounded.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
@@ -776,6 +787,20 @@ mod tests {
             }
         );
         assert!(parse_mtproto_secret("short").is_none());
+    }
+
+    #[test]
+    fn bounds_bulk_proxy_input_and_entry_count() {
+        let many = (0..600)
+            .map(|port| format!("tg://socks?server=127.0.0.1&port={}", 1000 + port))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(parse_proxy_links(&many).len(), MAX_PROXY_ENTRIES);
+        let oversized = format!(
+            "{}tg://socks?server=127.0.0.1&port=1080",
+            "x".repeat(MAX_PROXY_INPUT_BYTES)
+        );
+        assert!(parse_proxy_links(&oversized).is_empty());
     }
 
     #[test]

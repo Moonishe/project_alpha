@@ -52,6 +52,8 @@
     toggleIgnoreOwedPeer,
     type OwedStatus,
   } from "../lib/owedTracker";
+  // Keep accumulated remote search state and rendered hits bounded per query/filter.
+  const GLOBAL_SEARCH_RESULT_LIMIT = 500;
 
   let {
     dialogs,
@@ -687,6 +689,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   let searchSequence = 0;
   let searchCursor = $state<string | null>(null);
   let searchHasMore = $state(false);
+  let searchLimitReached = $state(false);
   let searchLoadingMore = $state(false);
   let searchLoadMoreError = $state("");
   $effect(() => {
@@ -696,6 +699,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     messageHits = [];
     searchCursor = null;
     searchHasMore = false;
+    searchLimitReached = false;
     searchLoadingMore = false;
     searchLoadMoreError = "";
     const searchSlot = slot;
@@ -721,9 +725,12 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       req.then(
         (page) => {
           if (!live || sequence !== searchSequence) return;
-          messageHits = mergeGlobalSearchHits([], page.messages);
-          searchCursor = page.nextCursor;
-          searchHasMore = page.hasMore && page.nextCursor !== null;
+          const mergedHits = mergeGlobalSearchHits([], page.messages);
+          searchLimitReached = mergedHits.length > GLOBAL_SEARCH_RESULT_LIMIT ||
+            (mergedHits.length >= GLOBAL_SEARCH_RESULT_LIMIT && page.hasMore && page.nextCursor !== null);
+          messageHits = mergedHits.slice(0, GLOBAL_SEARCH_RESULT_LIMIT);
+          searchCursor = searchLimitReached ? null : page.nextCursor;
+          searchHasMore = !searchLimitReached && page.hasMore && page.nextCursor !== null;
           remoteSearch = messageHits.length > 0 || searchHasMore ? "results" : "empty";
         },
         (err) => {
@@ -753,9 +760,12 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     try {
       const page = await api.searchGlobal(needle, searchSlot, activeFilter, cursor);
       if (!current()) return;
-      messageHits = mergeGlobalSearchHits(messageHits, page.messages);
-      searchCursor = page.nextCursor;
-      searchHasMore = page.hasMore && page.nextCursor !== null;
+      const mergedHits = mergeGlobalSearchHits(messageHits, page.messages);
+      searchLimitReached = mergedHits.length > GLOBAL_SEARCH_RESULT_LIMIT ||
+        (mergedHits.length >= GLOBAL_SEARCH_RESULT_LIMIT && page.hasMore && page.nextCursor !== null);
+      messageHits = mergedHits.slice(0, GLOBAL_SEARCH_RESULT_LIMIT);
+      searchCursor = searchLimitReached ? null : page.nextCursor;
+      searchHasMore = !searchLimitReached && page.hasMore && page.nextCursor !== null;
       remoteSearch = messageHits.length > 0 || searchHasMore ? "results" : "empty";
     } catch (err) {
       if (current()) {
@@ -1772,6 +1782,12 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   let selectionNotice = $state("");
   let dragPeerIds = $state.raw<number[]>([]);
   let dragFolderTargetId = $state<number | null>(null);
+  let folderDropEjecting = $state(false);
+  let folderEjectTargetId = $state<number | null>(null);
+  let folderEjectDx = $state(0);
+  let folderEjectDy = $state(0);
+  let folderEjectFromY = $state(0);
+  let folderEjectTimer: ReturnType<typeof setTimeout> | null = null;
   let folderScrollRaf = 0;
   let folderScrollTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -2009,6 +2025,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
 
   function finishChatDrag(suppressTrailing: boolean, waitForPointerRelease = false) {
     cleanupChatDragResources();
+    if (folderEjectTimer !== null) clearTimeout(folderEjectTimer);
+    folderEjectTimer = null;
     if (folderScrollTimer !== null) clearTimeout(folderScrollTimer);
     folderScrollTimer = null;
     if (folderScrollRaf) cancelAnimationFrame(folderScrollRaf);
@@ -2023,6 +2041,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     dragScrollTop = 0;
     dragPeerIds = [];
     dragFolderTargetId = null;
+    folderDropEjecting = false;
+    folderEjectTargetId = null;
     pendingDrag = null;
     rowGesture = null;
     if (suppressTrailing) {
@@ -2152,6 +2172,63 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     if (dragFolderTargetId !== null) folderScrollRaf = requestAnimationFrame(stepFolderAutoScroll);
   }
 
+  function finishFolderDropEject(folderId: number, peerIds: number[]) {
+    const canMove = activeFolderId >= 2 && activeFolderId !== folderId && Boolean(onmovetofolder);
+    if (!canMove && !onaddtofolder) {
+      finishChatDrag(false);
+      return;
+    }
+
+    const ghost = listStageEl?.querySelector<HTMLElement>(".drag-ghost");
+    const target = stripEl?.querySelector<HTMLElement>(`.tab[data-folder-id="${folderId}"]`);
+    if (!ghost || !target) {
+      if (canMove) movePeersToFolderFromMenu(folderId, peerIds);
+      else addPeersToFolderFromMenu(folderId, peerIds);
+      finishChatDrag(false);
+      return;
+    }
+
+    const ghostRect = ghost.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const deltaX = targetRect.left + targetRect.width / 2 - (ghostRect.left + ghostRect.width / 2);
+    const deltaY = targetRect.top + targetRect.height / 2 - (ghostRect.top + ghostRect.height / 2);
+    const maxPull = Math.max(42, Math.min(92, rowHeight * 1.2));
+    const scale = Math.min(1, maxPull / Math.max(Math.abs(deltaX), Math.abs(deltaY), 1));
+
+    cleanupChatDragResources();
+    if (folderScrollTimer !== null) clearTimeout(folderScrollTimer);
+    folderScrollTimer = null;
+    if (folderScrollRaf) cancelAnimationFrame(folderScrollRaf);
+    folderScrollRaf = 0;
+    dragFolderTargetId = null;
+    folderEjectTargetId = folderId;
+    folderEjectDx = deltaX * scale;
+    folderEjectDy = deltaY * scale;
+    folderEjectFromY = dragGhostY;
+    folderDropEjecting = true;
+
+    const capturedSlot = slot;
+    const capturedGeneration = rowGestureGeneration;
+    const reducedMotion = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) ||
+      document.documentElement.matches(':is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])');
+    if (reducedMotion) {
+      if (!listDestroyed && slot === capturedSlot && rowGestureGeneration === capturedGeneration) {
+        if (canMove) movePeersToFolderFromMenu(folderId, peerIds);
+        else addPeersToFolderFromMenu(folderId, peerIds);
+      }
+      finishChatDrag(false);
+      return;
+    }
+    folderEjectTimer = setTimeout(() => {
+      folderEjectTimer = null;
+      if (!listDestroyed && slot === capturedSlot && rowGestureGeneration === capturedGeneration) {
+        if (canMove) movePeersToFolderFromMenu(folderId, peerIds);
+        else addPeersToFolderFromMenu(folderId, peerIds);
+      }
+      finishChatDrag(false);
+    }, 190);
+  }
+
   function onDragPointerUp(event: PointerEvent) {
     if (!pendingDrag || !rowGesture || event.pointerId !== pendingDrag.pointerId) return;
     if (pendingDrag.slot !== slot || modalOpen() || !shown.some(d => d.id === pendingDrag!.dialog.id)) { cancelChatDrag(); return; }
@@ -2195,14 +2272,11 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     const targetIdx = dragTargetIndex;
     const currentIds = shown.map(d => d.id);
     const currentFromIdx = movedId !== undefined ? currentIds.indexOf(movedId) : -1;
-    finishChatDrag(false);
     if (folderTarget !== null && draggedPeers.length > 0) {
-      if (activeFolderId >= 2 && activeFolderId !== folderTarget && onmovetofolder) movePeersToFolderFromMenu(folderTarget, draggedPeers);
-      else addPeersToFolderFromMenu(folderTarget, draggedPeers);
-      dragPeerIds = [];
-      dragFolderTargetId = null;
+      finishFolderDropEject(folderTarget, draggedPeers);
       return;
     }
+    finishChatDrag(false);
     if (insideList && selectedPeerIds.length === 0 && !showArchive && !query.trim() && movedId !== undefined && targetIdx >= 0 && currentFromIdx !== -1 && targetIdx !== currentFromIdx) {
       const nextOrder = moveChatInOrder(currentIds, movedId, targetIdx);
       manualOrder = nextOrder;
@@ -2806,6 +2880,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
         class:folder-hold-charging={folderHoldChargingId === f.id}
         class:folder-dragging={folderReorderActive && folderDragId === f.id}
         class:folder-drop-target={dragFolderTargetId === f.id}
+        class:folder-drop-confirmed={folderEjectTargetId === f.id}
         class:folder-drop-before={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx < folderDragFromIdx}
         class:folder-drop-after={folderReorderActive && folderDragTargetIdx !== folderDragFromIdx && idx === folderDragTargetIdx && folderDragTargetIdx > folderDragFromIdx}
         title={label}
@@ -3467,6 +3542,9 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
                 </span>
               </button>
             {/each}
+            {#if searchLimitReached}
+              <p class="dim search-limit-note" role="status">Поиск ограничен 500 результатами. Уточните запрос или фильтр, чтобы сузить список.</p>
+            {/if}
             {#if searchLoadMoreError}
               <div class="search-error search-load-more-error" role="alert">
                 <p>{searchLoadMoreError}</p>
@@ -3558,6 +3636,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
             <div
               class="list-stage"
               class:dragging={dragActive}
+              class:folder-ejecting={folderDropEjecting}
               bind:this={listStageEl}
               onlostpointercapture={(event) => {
                 if (pendingDrag && event.pointerId === pendingDrag.pointerId) onDragPointerCancel(event);
@@ -3578,8 +3657,13 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
                   class="drag-ghost glass-surface"
                   class:compact-row={compact && !compactSearchOpen}
                   class:masked-ghost={hideDragPreview}
+                  class:folder-targeted={dragFolderTargetId !== null}
+                  class:folder-eject-ghost={folderDropEjecting}
                   style:height="{rowHeight}px"
-                  style:transform="translate3d(0, {dragGhostY}px, 0) scale(1.02)"
+                  style:transform="translate3d(0, {dragGhostY}px, 0)"
+                  style:--folder-eject-x="{folderEjectDx}px"
+                  style:--folder-eject-y="{folderEjectDy}px"
+                  style:--folder-eject-from-y="{folderEjectFromY}px"
                   aria-hidden="true"
                 >
                   {#if hideDragPreview}
@@ -3695,6 +3779,13 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       background calc(150ms * var(--anim-speed-scale, 1)) ease,
       border-color calc(150ms * var(--anim-speed-scale, 1)) ease,
       color calc(150ms * var(--anim-speed-scale, 1)) ease;
+  }
+
+  @media (pointer: coarse) {
+    .icon {
+      min-width: var(--hit-touch);
+      min-height: var(--hit-touch);
+    }
   }
 
   .icon:hover {
@@ -4062,7 +4153,40 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     box-shadow:
       var(--glass-shadow),
       0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
-    will-change: transform;
+    scale: 1.02;
+    rotate: 0deg;
+    transition:
+      scale 170ms var(--ease-out-expo),
+      rotate 170ms var(--ease-out-expo),
+      opacity 170ms var(--ease-out-expo),
+      filter 170ms var(--ease-out-expo);
+    will-change: transform, scale, rotate;
+  }
+
+  .drag-ghost.folder-targeted {
+    scale: 0.9;
+    rotate: -1.5deg;
+    opacity: 0.88;
+    filter: blur(0.35px);
+  }
+
+  .drag-ghost.folder-eject-ghost {
+    scale: 1;
+    rotate: 0deg;
+    animation: folder-chat-eject 190ms cubic-bezier(0.2, 0.72, 0.24, 1) forwards;
+  }
+
+  @keyframes folder-chat-eject {
+    from {
+      transform: translate3d(0, var(--folder-eject-from-y), 0) scale(1);
+      opacity: 0.88;
+      filter: blur(0.35px);
+    }
+    to {
+      transform: translate3d(var(--folder-eject-x), calc(var(--folder-eject-from-y) + var(--folder-eject-y)), 0) rotate(5deg) scale(0.76);
+      opacity: 0;
+      filter: blur(1.5px);
+    }
   }
 
   .drag-count {
@@ -4102,6 +4226,26 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     animation-duration: 0s !important;
   }
 
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) :is(.drag-ghost.folder-eject-ghost, .tab.folder-drop-confirmed) {
+    animation: none !important;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .dialog.drag-origin {
+    transform: none;
+    opacity: 0.22;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .drag-ghost.folder-targeted {
+    scale: 1;
+    rotate: 0deg;
+    filter: none;
+  }
+
+  :global(:root[data-reduced-motion="true"]) .tab.folder-drop-target {
+    transform: none;
+    box-shadow: none;
+  }
+
   :global(:root:is([data-eco="true"], [data-bg-idle="true"])) :is(header, .icon, .collapse-chrome, .folders-wrap.side, .body, .tab, .tab-ico) {
     transition: none;
   }
@@ -4114,6 +4258,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
 
     .collapse-chrome,
     .drag-drop-indicator,
+    .drag-ghost.folder-eject-ghost,
+    .tab.folder-drop-confirmed,
     .dialog,
     .archive,
     .folder-pill,
@@ -4143,7 +4289,11 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     color: var(--text);
     font-weight: 400;
     text-align: left;
-    transition: background-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui);
+    transition:
+      background-color calc(120ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      transform 170ms var(--ease-out-expo),
+      opacity 170ms var(--ease-out-expo),
+      box-shadow 170ms var(--ease-out-expo);
   }
 
   .dialog {
@@ -4184,8 +4334,11 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   }
 
   .dialog.drag-origin {
-    opacity: 0.22;
-    transform: scale(0.98);
+    opacity: 0.14;
+    transform: translate3d(-7px, 0, 0) rotate(-0.8deg) scale(0.96);
+    transform-origin: left center;
+    outline: 1px solid color-mix(in srgb, var(--accent) 58%, transparent);
+    outline-offset: -1px;
   }
 
   .archive {
@@ -4232,6 +4385,46 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     color: var(--accent);
     outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
     outline-offset: -2px;
+    transform: scale(1.05) rotate(-1deg);
+    box-shadow: 0 5px 16px color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+
+  .tab.folder-drop-confirmed {
+    animation: folder-drop-receive 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+
+  @keyframes folder-drop-receive {
+    0% { transform: scale(1); }
+    48% { transform: scale(1.075); }
+    100% { transform: scale(1); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .dialog.drag-origin {
+      transition: none;
+      transform: none;
+      opacity: 0.22;
+      box-shadow: none;
+    }
+
+    .drag-ghost {
+      transition: none;
+      scale: 1;
+      rotate: 0deg;
+      filter: none;
+    }
+
+    .drag-ghost.folder-targeted {
+      scale: 1;
+      rotate: 0deg;
+      filter: none;
+    }
+
+    .folders .tab.folder-drop-target {
+      transition: none;
+      transform: none;
+      box-shadow: none;
+    }
   }
 
   @media (forced-colors: active) {
@@ -4307,7 +4500,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   .channel-meta {
     flex-direction: column;
     align-items: flex-end;
-    gap: 1px;
+    gap: 3px;
     line-height: 1.05;
   }
 
@@ -4323,6 +4516,31 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     line-height: 1.05;
     white-space: nowrap;
     unicode-bidi: isolate;
+    opacity: 0;
+    transform: translateY(-2px);
+    transition:
+      opacity calc(160ms * var(--anim-speed-scale, 1)) var(--ease-ui),
+      transform calc(160ms * var(--anim-speed-scale, 1)) var(--ease-out-expo);
+  }
+
+  .channel-meta:hover .channel-time,
+  .dialog:focus-visible .channel-time {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .channel-time {
+      opacity: 0.62;
+      transform: none;
+      transition: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .channel-time {
+      transition: none;
+    }
   }
 
   .ticks {
@@ -4665,7 +4883,11 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     background: transparent;
     color: var(--text-dim);
     font-weight: 600;
-    transition: color var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
+    transition:
+      color var(--dur-ui) var(--ease-ui),
+      background-color var(--dur-ui) var(--ease-ui),
+      transform 170ms var(--ease-out-expo),
+      box-shadow 170ms var(--ease-out-expo);
   }
 
   .tab.lens-hovered {

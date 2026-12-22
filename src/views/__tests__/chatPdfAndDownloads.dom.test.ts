@@ -264,7 +264,12 @@ describe("Chat Wave B PDF viewer, download registry, and mini-player lyrics", ()
     expect((callsOf("cancel_save_file")[0].args[0] as { cancelToken?: string })?.cancelToken).toBe(token);
 
     resolveSave("C:\\Downloads\\big-video.mp4");
-    await tick();
+    await waitFor(() => {
+      expect(view.container.textContent).toContain("Загрузка отменена.");
+      expect(view.queryByText("Сохранено · показать в папке")).toBeNull();
+      expect(downloadRegistry.completedItems("1")).toHaveLength(0);
+      expect(downloadRegistry.failedItems("1")).toHaveLength(1);
+    });
     view.unmount();
   });
 });

@@ -156,7 +156,7 @@ describe("ui-chat-core Chat.svelte audit fixes", () => {
     let failLocal = false;
     stubCommand("pinned_summary", () => Promise.reject({ code: "NETWORK", message: "offline" }));
     stubCommand("list_local_message_pins", () => {
-      if (failLocal) return Promise.reject({ code: "STORAGE_ERR", message: "db error" });
+      if (failLocal) return Promise.reject({ code: "STORAGE", message: "db error" });
       return [{ peerId: 7, messageId: 60, pinnedAt: 1_700_000_000, message: localMsg }];
     });
     stubCommand("shared_media", () => Promise.reject({ code: "NETWORK", message: "pins unreachable" }));
@@ -169,7 +169,7 @@ describe("ui-chat-core Chat.svelte audit fixes", () => {
     // Open drawer with 0 server rows and local load failing: existing local pin preserved + alert shown.
     click(".pin-all");
     await settle();
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("db error");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("локальным данным");
     expect(document.querySelector(".pins-retry-btn")).not.toBeNull();
   });
 

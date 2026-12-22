@@ -69,6 +69,10 @@ const UNREAD_EVERY: Duration = Duration::from_secs(1);
 /// open; without the TTL a free account's chat opening would cost two extra
 /// round-trips every time, with it only once per slot per window.
 const REACTION_STATE_TTL: Duration = Duration::from_secs(20 * 60);
+/// A server authorization probe is a real RPC. Revalidate an apparently-ready
+/// session at this cadence so revocation is eventually reflected without
+/// making every UI state read wait on the network.
+const AUTH_PROBE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Serialize, Default, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -196,6 +200,9 @@ struct Connection {
     /// no is_finished): the wrapper clears it when `run` ends, the offline
     /// supervisor reads it to tell a dead task from a rebuilt one.
     update_alive: Arc<std::sync::atomic::AtomicBool>,
+    /// When `is_authorized` was last checked. This also throttles repeated
+    /// offline failures; a recent check never proves more than its result did.
+    auth_probe_at: Option<Instant>,
     /// The `connection_seq` value stamped when this connection was built.
     /// Supervisors and the half-finished `connect_slot` compare it after every
     /// lock reacquire, so a stale task can never write an identity/file into —
@@ -970,6 +977,7 @@ struct SignOutGate {
 #[derive(Default)]
 struct TestNet {
     authorized: Option<bool>,
+    authorized_calls: usize,
     authorized_err: Option<UiError>,
     me: Option<Me>,
     me_err: Option<UiError>,
@@ -2338,6 +2346,7 @@ impl Accounts {
         }
         let authorized = match self.probe_authorized(&client).await {
             Ok(authorized) => authorized,
+            Err(err) if Self::terminal_auth_denial(&err) => false,
             Err(_) => {
                 // Offline: serve the cached identity; the update task's
                 // supervisor rebuilds the connection when the network returns.
@@ -2361,6 +2370,7 @@ impl Accounts {
                     .and_then(|account| account.connection.as_mut())
                 {
                     connection.me = Some(Me::from(&me));
+                    connection.auth_probe_at = Some(Instant::now());
                 }
                 // E1 hardening: a switch may have raced this connect while the
                 // probe ran. In lazy mode a non-active (or already-demoted)
@@ -2378,6 +2388,21 @@ impl Accounts {
             }
         };
         if !authorized {
+            let mut inner = self.inner.lock().await;
+            if !self.connection_is_current(&inner, slot, generation, &session) {
+                return false;
+            }
+            let has_stale_identity = inner
+                .accounts
+                .get(slot)
+                .and_then(|account| account.connection.as_ref())
+                .is_some_and(|connection| connection.me.is_some());
+            if has_stale_identity {
+                // A positive server denial is terminal for this session. Drop
+                // its cached identity and update stream so the account cannot
+                // remain Ready after revocation.
+                self.disconnect(&mut inner, slot).await;
+            }
             return true;
         }
         let me = match self.fetch_me(&client).await {
@@ -2400,6 +2425,7 @@ impl Accounts {
                         .and_then(|account| account.connection.as_mut())
                     {
                         connection.me = Some(Me::from(&cached_me));
+                        connection.auth_probe_at = Some(Instant::now());
                     }
                     if self.lazy_accounts_on()
                         && (inner.lazy.contains(slot)
@@ -2436,6 +2462,7 @@ impl Accounts {
             .and_then(|account| account.connection.as_mut())
         {
             connection.me = Some(me.clone());
+            connection.auth_probe_at = Some(Instant::now());
         }
         // Persist the identity even if this connection is about to be demoted:
         // the lazy unread sweep reads account.json beside the database.
@@ -3096,6 +3123,12 @@ impl Accounts {
     /// later account switches cannot retarget the RPC, UI events or database.
     pub async fn handles_for(&self, slot: &str) -> Result<Handles, UiError> {
         validate_slot(slot)?;
+        // Pending login directories are scratch state for login commands only.
+        // They may exist in `inner.accounts`, so relying on `known_slots` below
+        // would let a direct action IPC check out a half-authenticated login.
+        if slot.starts_with(PENDING_PREFIX) {
+            return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
+        }
         if self.slot_hidden_async(slot).await? {
             return Err(UiError::new("NOT_AUTHORIZED", "not signed in"));
         }
@@ -3109,6 +3142,9 @@ impl Accounts {
             self.known_slots_async().await?
         };
         let mut inner = self.inner.lock().await;
+        if self.is_logging_out(slot) {
+            return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
+        }
         if !inner.accounts.contains_key(slot)
             && (self.lifecycle_gen(slot) != slot_generation
                 || !known_slots.iter().any(|known| known == slot))
@@ -3127,6 +3163,15 @@ impl Accounts {
             .me
             .as_ref()
             .ok_or_else(|| UiError::new("NOT_AUTHORIZED", "not signed in"))?;
+        // State resolution adopts authenticated scratch slots under Telegram's
+        // user id. Explicit action checkout must never bypass that check and
+        // route one directory's events/database through another identity.
+        if slot != me.id.to_string() {
+            return Err(UiError::new(
+                "ACCOUNT_ID_MISMATCH",
+                "account identity does not match its slot",
+            ));
+        }
         Ok(Handles {
             client: connection.client.clone(),
             media_client: connection.media_client.clone(),
@@ -3265,6 +3310,10 @@ impl Accounts {
             name: format!("User {id}"),
             ..Default::default()
         });
+        // The helper models an already-authorized connection. Keep the probe
+        // fresh so tests that switch between seeded accounts do not perform a
+        // real Telegram authorization RPC.
+        conn.auth_probe_at = Some(Instant::now());
         drop(inner);
         self.handles_for(slot).await.unwrap()
     }
@@ -3848,6 +3897,11 @@ impl Accounts {
     /// command addresses, connected if it was not yet.
     pub async fn accounts_switch(&self, slot: &str) -> Result<UiState, UiError> {
         validate_slot(slot)?;
+        // Login scratch slots are not selectable accounts, even while a
+        // pending account object is present in memory.
+        if slot.starts_with(PENDING_PREFIX) {
+            return Err(UiError::new("ACCOUNT_UNKNOWN", "no such account"));
+        }
         if self.slot_hidden_async(slot).await? {
             return Err(UiError::new("ACCOUNT_HIDDEN", "аккаунт скрыт"));
         }
@@ -4611,12 +4665,38 @@ impl Accounts {
     where
         T: Send + 'static,
     {
+        self.with_slot_db_local_inner(slot, f, false).await
+    }
+
+    /// Internal account-local maintenance for rollback of a setting change
+    /// that began while the account was visible. Keeps all registration and
+    /// lifecycle guards, but permits the target to become masked mid-operation.
+    pub(crate) async fn with_slot_db_local_even_if_hidden<T>(
+        &self,
+        slot: Option<&str>,
+        f: impl FnOnce(&mut rusqlite::Connection) -> Result<T, UiError> + Send + 'static,
+    ) -> Result<T, UiError>
+    where
+        T: Send + 'static,
+    {
+        self.with_slot_db_local_inner(slot, f, true).await
+    }
+
+    async fn with_slot_db_local_inner<T>(
+        &self,
+        slot: Option<&str>,
+        f: impl FnOnce(&mut rusqlite::Connection) -> Result<T, UiError> + Send + 'static,
+        allow_hidden: bool,
+    ) -> Result<T, UiError>
+    where
+        T: Send + 'static,
+    {
         let slot = match slot {
             Some(s) => s.to_owned(),
             None => self.active_slot_name().await,
         };
         validate_slot(&slot)?;
-        if self.slot_hidden_async(&slot).await? {
+        if !allow_hidden && self.slot_hidden_async(&slot).await? {
             return Err(UiError::new("ACCOUNT_GONE", "the account is not available"));
         }
 
@@ -4646,7 +4726,7 @@ impl Accounts {
             let slot_dir_exists = tokio::fs::metadata(account_dir(&self.data_dir, &slot))
                 .await
                 .is_ok_and(|metadata| metadata.is_dir());
-            let hidden = self.slot_hidden_async(&slot).await?;
+            let hidden = !allow_hidden && self.slot_hidden_async(&slot).await?;
             if let Ok(inner) = self.inner.try_lock() {
                 let registered = !self.is_logging_out(&slot)
                     && !slot.starts_with(PENDING_PREFIX)
@@ -5233,6 +5313,7 @@ impl Accounts {
                 .test_net
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            net.authorized_calls = net.authorized_calls.saturating_add(1);
             if net.offline {
                 return Err(UiError::new("NETWORK", "offline (test override)"));
             }
@@ -5244,6 +5325,20 @@ impl Accounts {
             }
         }
         with_login_timeout(client.is_authorized()).await
+    }
+
+    /// These RPC denials mean the session cannot become authorized by waiting
+    /// for the transport to recover. Other errors (including NETWORK and
+    /// timeouts) retain the cached identity for the existing offline path.
+    fn terminal_auth_denial(err: &UiError) -> bool {
+        matches!(
+            err.code.as_str(),
+            "AUTH_KEY_UNREGISTERED"
+                | "AUTH_KEY_INVALID"
+                | "SESSION_REVOKED"
+                | "USER_DEACTIVATED"
+                | "USER_DEACTIVATED_BAN"
+        )
     }
 
     /// The account directories on disk, pending logins excluded.
@@ -5524,11 +5619,14 @@ impl Accounts {
 
         let connection = self.connect(inner, slot).await?;
         if let Some(me) = &connection.me {
-            // A-C1: Ready must name the adopted numeric slot. A cached identity
-            // sitting under a scratch/mismatched slot (a login that never
-            // adopted, or a legacy dir) falls through to re-resolve and adopt
-            // under the real id instead of serving Ready from the wrong slot.
-            if slot == me.id.to_string() {
+            // A cached identity can bypass another server round-trip only while
+            // its authorization probe is fresh. This bounds revoke detection
+            // to AUTH_PROBE_TTL while avoiding a network call on each state read.
+            if slot == me.id.to_string()
+                && connection
+                    .auth_probe_at
+                    .is_some_and(|checked| checked.elapsed() < AUTH_PROBE_TTL)
+            {
                 return Ok(UiState::Ready { me: me.clone() });
             }
         }
@@ -5542,15 +5640,22 @@ impl Accounts {
         let authorized = if connection.session.has_auth_key() {
             match self.probe_authorized(&connection.client).await {
                 Ok(authorized) => authorized,
+                Err(err) if Self::terminal_auth_denial(&err) => false,
                 Err(_) => {
                     // F-4: a corrupt/missing account.json recovers from the
                     // session (B9) offline too, instead of bouncing a signed-in
                     // account back to the phone screen.
-                    let home = account_dir(&self.data_dir, slot);
-                    if let Some(account) =
-                        read_account_file_with_fallback_async(home, slot.to_owned()).await
-                    {
-                        let me = Me::from(&account);
+                    let cached_me = if let Some(me) = connection.me.clone() {
+                        Some(me)
+                    } else {
+                        let home = account_dir(&self.data_dir, slot);
+                        read_account_file_with_fallback_async(home, slot.to_owned())
+                            .await
+                            .map(|account| Me::from(&account))
+                    };
+                    connection.auth_probe_at = Some(Instant::now());
+                    if let Some(me) = cached_me {
+                        connection.auth_probe_at = Some(Instant::now());
                         // A-C1: a cached identity under a scratch/mismatched
                         // slot is adopted under its real id (this works offline
                         // too) rather than served Ready from the wrong slot.
@@ -5577,6 +5682,7 @@ impl Accounts {
             false
         };
         if authorized {
+            connection.auth_probe_at = Some(Instant::now());
             let me = self.fetch_me(&connection.client).await?;
             // A-C1: a finished login still sitting in its scratch slot (a
             // transient fetch_me failure after sign-in left it Idle) is adopted
@@ -5600,6 +5706,12 @@ impl Accounts {
             self.request_unread_refresh(inner);
             return Ok(UiState::Ready { me });
         }
+        if connection.me.is_some() {
+            // `false` is a terminal authorization result, unlike an offline
+            // error above. Tear down cached identity and update tasks before
+            // entering a login flow; otherwise handles stay authorized locally.
+            self.disconnect(inner, slot).await;
+        }
         // No (usable) session: show the QR code instead of asking for a
         // phone. The token is exported once; the poll task watches for the
         // scan, and `qr_refresh` replaces the token when it expires. Offline
@@ -5607,6 +5719,7 @@ impl Accounts {
         // fallback.
         // The handles are cloned out of `connection` before the call: it
         // holds a borrow of `inner` that the call needs back.
+        let connection = self.connect(inner, slot).await?;
         let client = connection.client.clone();
         let session = Arc::clone(&connection.session);
         match self.start_qr_login(inner, slot, client, session).await {
@@ -6049,6 +6162,7 @@ impl Accounts {
         // round-trips, each of which costs a bad-salt retry on the fresh pool.
         let connection = self.connect(inner, &final_slot).await?;
         connection.me = Some(me.clone());
+        connection.auth_probe_at = Some(Instant::now());
         self.start_updates(inner, &final_slot);
         Ok(UiState::Ready { me })
     }
@@ -6607,6 +6721,7 @@ impl Accounts {
                 // connection that never got there must not look alive to the
                 // supervisor's stand-down check.
                 update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                auth_probe_at: None,
                 generation: self.next_connection_seq(),
                 proxy_url,
                 route_sig: conn_spec.route_sig,
@@ -8891,6 +9006,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_checkout_rejects_pending_and_mismatched_identity_slots() {
+        let dir = tree("checkout-slot-identity");
+        let tg = Telegram::new(dir.join("config"), dir.join("data"), dir.join("cache"));
+        {
+            let mut inner = tg.inner.lock().await;
+            tg.ensure_account(&mut inner, "111");
+            tg.connect(&mut inner, "111").await.unwrap().me = Some(Me {
+                id: 222,
+                ..Default::default()
+            });
+            tg.ensure_account(&mut inner, "pending-1");
+            tg.connect(&mut inner, "pending-1").await.unwrap().me = Some(Me {
+                id: 333,
+                ..Default::default()
+            });
+            inner.active = "111".to_owned();
+        }
+
+        assert_eq!(
+            tg.handles_for("pending-1").await.err().unwrap().code,
+            "NOT_AUTHORIZED"
+        );
+        assert_eq!(
+            tg.handles_for("111").await.err().unwrap().code,
+            "ACCOUNT_ID_MISMATCH"
+        );
+        assert_eq!(
+            tg.accounts_switch("pending-1").await.err().unwrap().code,
+            "ACCOUNT_UNKNOWN"
+        );
+        assert_eq!(tg.inner.lock().await.active, "111");
+
+        let mut inner = tg.inner.lock().await;
+        tg.disconnect(&mut inner, "111").await;
+        tg.disconnect(&mut inner, "pending-1").await;
+        drop(inner);
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// N-02/N-11: a command that captured an explicit slot must keep addressing
     /// that account after another one became active. Ghost mode keeps mark_read
     /// fully local, the typing exception forces the pre-RPC peer lookup, and
@@ -9072,7 +9228,7 @@ mod tests {
         let err = crate::chats::avatar(&tg, Some("222"), 7, "999")
             .await
             .expect_err("logging-out slot must not serve cached disk avatar");
-        assert_eq!(err.code, "NOT_AUTHORIZED");
+        assert_eq!(err.code, "ACCOUNT_GONE");
 
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
@@ -9647,6 +9803,103 @@ mod tests {
         assert!(account_dir(&dir.join("data"), "77").join(ACCOUNT_FILE).is_file());
         // handles() now serves the adopted account, not a stale active slot.
         assert_eq!(tg.handles().await.unwrap().self_id, 77);
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cached Ready identity is revalidated after the probe TTL, while a
+    /// confirmed Telegram denial retires the identity and update connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_auth_probe_clears_ready_identity_after_terminal_denial() {
+        let dir = tree("auth-probe-revoked");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache"));
+        seed_ready_account(&data, "111", 111);
+        {
+            let mut inner = tg.inner.lock().await;
+            inner.keys = config::ApiKeys::parse(9999, "0123456789abcdef0123456789abcdef");
+            inner.active = "111".to_owned();
+            tg.ensure_account(&mut inner, "111");
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+
+        assert!(matches!(tg.state().await.unwrap(), UiState::Ready { me } if me.id == 111));
+        assert_eq!(tg.test_net.lock().unwrap().authorized_calls, 1);
+
+        // Calls inside the fresh interval reuse the successful identity.
+        assert!(matches!(tg.state().await.unwrap(), UiState::Ready { me } if me.id == 111));
+        assert_eq!(tg.test_net.lock().unwrap().authorized_calls, 1);
+
+        // Model a later state read after the maximum stale-authorization
+        // window. AUTH_KEY_UNREGISTERED is a terminal denial, not offline.
+        {
+            let mut inner = tg.inner.lock().await;
+            inner.accounts.get_mut("111").unwrap().connection.as_mut().unwrap().auth_probe_at =
+                Some(Instant::now() - AUTH_PROBE_TTL - Duration::from_secs(1));
+        }
+        tg.test_net.lock().unwrap().authorized_err =
+            Some(UiError::new("AUTH_KEY_UNREGISTERED", "revoked"));
+        let state = tg.state().await.unwrap();
+        assert!(matches!(state, UiState::NeedPhone));
+        assert_eq!(tg.test_net.lock().unwrap().authorized_calls, 2);
+        {
+            let inner = tg.inner.lock().await;
+            let connection = inner.accounts["111"].connection.as_ref().unwrap();
+            assert!(connection.me.is_none(), "a revoked session must not retain Ready identity");
+            assert!(connection.update_task.is_none(), "a revoked session must stop live updates");
+            assert!(connection.auth_probe_at.is_none());
+        }
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transient failure after the TTL must preserve an already-known
+    /// identity, and the failed probe is throttled until its retry window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_auth_probe_transient_error_preserves_ready_identity() {
+        let dir = tree("auth-probe-offline");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache"));
+        seed_ready_account(&data, "111", 111);
+        {
+            let mut inner = tg.inner.lock().await;
+            inner.keys = config::ApiKeys::parse(9999, "0123456789abcdef0123456789abcdef");
+            inner.active = "111".to_owned();
+            tg.ensure_account(&mut inner, "111");
+        }
+        {
+            let mut net = tg.test_net.lock().unwrap();
+            net.authorized = Some(true);
+            net.me = Some(Me { id: 111, name: "Alice".into(), ..Default::default() });
+        }
+
+        assert!(matches!(tg.state().await.unwrap(), UiState::Ready { me } if me.id == 111));
+        {
+            let mut inner = tg.inner.lock().await;
+            inner.accounts.get_mut("111").unwrap().connection.as_mut().unwrap().auth_probe_at =
+                Some(Instant::now() - AUTH_PROBE_TTL - Duration::from_secs(1));
+        }
+        tg.test_net.lock().unwrap().authorized_err =
+            Some(UiError::new("NETWORK", "temporarily offline"));
+
+        assert!(matches!(tg.state().await.unwrap(), UiState::Ready { me } if me.id == 111));
+        assert_eq!(tg.test_net.lock().unwrap().authorized_calls, 2);
+        // The UI may ask for state many times while offline; avoid repeated
+        // RPC attempts until the backoff expires while retaining the identity.
+        assert!(matches!(tg.state().await.unwrap(), UiState::Ready { me } if me.id == 111));
+        assert_eq!(tg.test_net.lock().unwrap().authorized_calls, 2);
+        {
+            let inner = tg.inner.lock().await;
+            let connection = inner.accounts["111"].connection.as_ref().unwrap();
+            assert_eq!(connection.me.as_ref().map(|me| me.id), Some(111));
+            assert!(connection.auth_probe_at.is_some());
+        }
 
         drop(tg);
         let _ = std::fs::remove_dir_all(&dir);
@@ -12948,6 +13201,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn local_auto_mute_rollback_can_restore_a_slot_masked_mid_save() {
+        let dir = tree("hidden-local-auto-mute-rollback");
+        let data = dir.join("data");
+        let tg = Telegram::new(dir.join("config"), data.clone(), dir.join("cache").join("media"));
+        seed_ready_account(&data, "111", 111);
+        tg.with_slot_db_local(Some("111"), |conn| {
+            crate::store::auto_mute::sync_policy(conn, true).map_err(UiError::internal)?;
+            crate::store::auto_mute::finish_baseline(conn).map_err(UiError::internal)?;
+            crate::store::auto_mute::observe(conn, 7, "channel").map_err(UiError::internal)?;
+            crate::store::auto_mute::failed(conn, 7, 100, 30).map_err(UiError::internal)
+        })
+        .await
+        .unwrap();
+        let snapshot = tg
+            .with_slot_db_local(Some("111"), |conn| {
+                crate::store::auto_mute::sync_policy_with_snapshot(conn, false)
+                    .map_err(UiError::internal)?
+                    .ok_or_else(|| UiError::internal("expected a changed auto-mute policy"))
+            })
+            .await
+            .unwrap();
+
+        tg.security.set_pin(None, "2468").unwrap();
+        tg.security
+            .set_hidden_config(vec!["111".into()], None, 60, true, true)
+            .unwrap();
+        tg.security.lock_hidden();
+        assert!(tg.security.is_slot_hidden_now("111"));
+        assert_eq!(
+            tg.with_slot_db_local(Some("111"), |_| Ok(()))
+                .await
+                .unwrap_err()
+                .code,
+            "ACCOUNT_GONE",
+            "normal local database access must stay masked"
+        );
+
+        tg.with_slot_db_local_even_if_hidden(Some("111"), move |conn| {
+            crate::store::auto_mute::restore_policy(conn, snapshot).map_err(UiError::internal)
+        })
+        .await
+        .unwrap();
+        let restored = tg
+            .with_slot_db_local_even_if_hidden(Some("111"), |conn| {
+                Ok((
+                    crate::store::auto_mute::baseline_ready(conn).map_err(UiError::internal)?,
+                    crate::store::auto_mute::due(conn, 135).map_err(UiError::internal)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(restored, (true, vec![7]));
+
+        drop(tg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn evict_message_media_cache_uses_the_local_album_and_refuses_a_busy_member() {
         let dir = tree("targeted-media-cache");
         let data = dir.join("data");
@@ -13015,6 +13326,11 @@ mod tests {
         let h1 = tokio::spawn(async move { tg1.accounts_logout("222").await });
         parked.notified().await;
         assert!(tg.is_logging_out("222"));
+        assert_eq!(
+            tg.handles_for("222").await.err().unwrap().code,
+            "ACCOUNT_GONE",
+            "a fresh account checkout must not race an in-progress logout"
+        );
 
         let tg2 = Arc::clone(&tg);
         let h2 = tokio::spawn(async move { tg2.accounts_logout("222").await });
@@ -13370,6 +13686,7 @@ mod tests {
                 me: None,
                 online: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 update_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                auth_probe_at: None,
                 generation: 1,
                 proxy_url: None,
                 route_sig: sig.to_owned(),

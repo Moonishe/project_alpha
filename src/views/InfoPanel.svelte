@@ -2062,11 +2062,11 @@
         <button
           type="button"
           class="members-toggle admin-audit-trigger"
-          aria-label="Администраторы, журнал и права"
+          aria-label="Права и управление чатом"
           onclick={() => (adminAuditOpen = true)}
         >
           <span class="ico"><Icon name="shield" size={18} /></span>
-          <span class="members-title">Администраторы и журнал</span>
+          <span class="members-title">Права и управление</span>
           <span class="members-chev" aria-hidden="true">›</span>
         </button>
       </div>
@@ -2590,6 +2590,13 @@
     justify-content: center;
     cursor: pointer;
     transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  @media (pointer: coarse) {
+    .sheet-layout-btn {
+      min-width: var(--hit-touch);
+      min-height: var(--hit-touch);
+    }
   }
 
   .sheet-layout-btn:hover {

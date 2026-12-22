@@ -112,7 +112,7 @@ describe("Wave 3 & 4 UI controls", () => {
     const input = container.querySelector('input[type="search"]') as HTMLInputElement;
     await fireEvent.input(input, { target: { value: "llm" } });
     const item = [...container.querySelectorAll<HTMLButtonElement>(".qs-item")].find((el) =>
-      el.textContent?.includes("Переводчик"),
+      el.textContent?.includes("Перевод сообщений"),
     );
     expect(item).toBeTruthy();
     await fireEvent.click(item!);

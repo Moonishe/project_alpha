@@ -212,75 +212,53 @@ describe("profile navigation and activity", () => {
     expect(callsOf("shared_media")).toHaveLength(0);
   });
 
-  it("lets a narrow panel preview choices with arrows, dismiss with Escape and load only the confirmed section", async () => {
+  it("shows every narrow attachment tab and loads only the selected section", async () => {
     stubCommand("peer_info", makePeerInfo(7, [{ kind: "voice", count: 2 }, { kind: "audio", count: 4 }]));
     stubCommand("shared_media", []);
     const { container } = mountPanel(7, { docked: true });
     await settle();
-    const toggle = container.querySelector<HTMLButtonElement>(".attachments-toggle")!;
-    Object.defineProperty(toggle, "offsetWidth", { configurable: true, value: 218 });
-    const choices = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    const key = async (key: string) => {
-      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-      await settle();
-    };
-    toggle.focus();
-    toggle.click();
-    await settle();
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(document.activeElement).toBe(choices[0]);
-    await key("End");
-    expect(document.activeElement).toBe(choices[1]);
+    const choices = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(choices.map(choice => choice.getAttribute("aria-label"))).toEqual(["Голосовые · 2", "Музыка · 4"]);
+    expect(container.querySelector(".attachments-toggle")).toBeNull();
     expect(callsOf("shared_media")).toHaveLength(0);
-    await key("Escape");
-    expect(document.activeElement).toBe(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(container.querySelector(".profile-home.on")).toBeTruthy();
-    toggle.click();
-    await settle();
-    await key("ArrowUp");
+
     choices[1].click();
     await settle();
-    expect(toggle.getAttribute("aria-label")).toBe("Ещё, Музыка · 4");
-    expect(document.activeElement).toBe(toggle);
-    expect(callsOf("shared_media")).toHaveLength(1);
-    toggle.click();
-    await settle();
-    await key("Home");
-    await key("Escape");
     expect(choices[1].getAttribute("aria-selected")).toBe("true");
     expect(callsOf("shared_media")).toHaveLength(1);
-    await key("Escape");
-    expect(document.activeElement).toBe(container.querySelector(".profile-home"));
   });
 
-  it("keeps keyboard focus on the selected attachment when the layout changes, without stealing focus", async () => {
+  it("keeps keyboard focus on the selected attachment when its layout changes", async () => {
     stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 2 }, { kind: "file", count: 4 }]));
     stubCommand("shared_media", []);
     const { container } = mountPanel(7, { docked: true });
     await settle();
-    const toggle = container.querySelector<HTMLButtonElement>(".attachments-toggle")!;
+    const library = container.querySelector<HTMLElement>("nav.library")!;
+    const host = library.parentElement!;
+    let width = 560;
+    host.getBoundingClientRect = () => ({ width, height: 600, x: 0, y: 0, top: 0, left: 0, right: width, bottom: 600, toJSON: () => ({}) });
     const files = container.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1];
     const home = container.querySelector<HTMLButtonElement>(".profile-home")!;
-    let compact = false;
-    Object.defineProperty(toggle, "offsetWidth", { configurable: true, get: () => compact ? 212 : 0 });
-    Object.defineProperty(files, "offsetWidth", { configurable: true, get: () => compact ? 0 : 76 });
-    const resize = async (narrow: boolean) => {
-      compact = narrow;
+    const resize = async (nextWidth: number) => {
+      width = nextWidth;
       window.dispatchEvent(new Event("resize"));
       await settle();
     };
+    await resize(width);
+    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("vertical");
+
     files.focus();
     files.click();
     await settle();
-    await resize(true);
-    expect(document.activeElement).toBe(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    await resize(false);
+    await resize(340);
+    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
+    expect(document.activeElement).toBe(files);
+    await resize(560);
+    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("vertical");
     expect(document.activeElement).toBe(files);
     expect(files.getAttribute("aria-selected")).toBe("true");
     home.focus();
-    await resize(true);
+    await resize(340);
     expect(document.activeElement).toBe(home);
     expect(callsOf("shared_media")).toHaveLength(1);
   });

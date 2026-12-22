@@ -25,7 +25,7 @@ beforeEach(async () => {
   pluginEngine.reset();
   settings.filterExcludeGroups = false;
   await pluginEngine.init();
-  await pluginEngine.installFromSource(incoming);
+  await pluginEngine.installFromSource(incoming, ["ui", "messages.read", "filters"]);
 });
 afterEach(() => {
   settings.filterExcludeGroups = excludeGroups;
@@ -35,7 +35,7 @@ afterEach(() => {
 
 describe("incoming plugin filters in Chat", () => {
   it("reuses hook membership across messages and reloads it when permissions or source change", async () => {
-    await pluginEngine.installFromSource(incoming.replace("live-filter", "no-listener").replace("onIncomingMessage", "onNotification"));
+    await pluginEngine.installFromSource(incoming.replace("live-filter", "no-listener").replace("onIncomingMessage", "onNotification"), ["ui", "messages.read", "filters"]);
     const call = vi.spyOn(PluginSandboxHost.prototype, "callHook").mockResolvedValue(null);
     const message = { peerId: 12, slot: "1", chatKind: "group" as const, text: "ok", messageId: 1, senderName: "Ada", outgoing: false };
     expect(pluginEngine.hasIncomingHooks).toBe(true);
@@ -110,7 +110,7 @@ describe("incoming plugin filters in Chat", () => {
   it("keeps badges after a late incoming decision and discards it on reset", async () => {
     await pluginEngine.installFromSource(`// @id always-badge
 // @permissions messages.read, render
-return { onRenderMessage() { return { badges: [{ label: "Метка" }] }; } };`);
+return { onRenderMessage() { return { badges: [{ label: "Метка" }] }; } };`, ["ui", "messages.read", "render"]);
     const { component } = mountChat({ dialog: { kind: "group" } });
     await settle();
     let finish!: (value: unknown) => void;

@@ -79,4 +79,41 @@ describe("ForwardPicker confirmation mode (E3)", () => {
     expect(onpick).toHaveBeenCalledTimes(1);
     expect(onpick.mock.calls[0][0].id).toBe(10);
   });
+
+  it("prevents duplicate commits and keeps the destination retryable after failure", async () => {
+    const alice = makeDialog({ id: 10, title: "Алиса" });
+    let finishFirst!: (succeeded: boolean) => void;
+    const firstAttempt = new Promise<boolean>((resolve) => { finishFirst = resolve; });
+    const onpick = vi.fn()
+      .mockImplementationOnce(() => firstAttempt)
+      .mockResolvedValueOnce(true);
+    const onclose = vi.fn();
+    const view = render(ForwardPicker, {
+      props: {
+        dialogs: [alice],
+        requireConfirmation: true,
+        onpick,
+        onclose,
+      },
+    });
+    await settle();
+
+    await fireEvent.click(view.getByRole("button", { name: /Алиса/ }));
+    await settle();
+    const confirm = view.getByRole("button", { name: "Подтвердить пересылку" });
+    await fireEvent.click(confirm);
+    await fireEvent.click(confirm);
+    expect(onpick).toHaveBeenCalledTimes(1);
+    expect(onclose).not.toHaveBeenCalled();
+
+    finishFirst(false);
+    await settle();
+    expect(view.getByRole("region", { name: "Подтверждение пересылки" })).not.toBeNull();
+    expect(onclose).not.toHaveBeenCalled();
+
+    await fireEvent.click(view.getByRole("button", { name: "Подтвердить пересылку" }));
+    await settle();
+    expect(onpick).toHaveBeenCalledTimes(2);
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
 });

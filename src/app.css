@@ -305,7 +305,7 @@
 
   color-scheme: dark;
   font-family: "Twemoji Country Flags", "Open Sans", "Segoe UI", "Segoe UI Emoji", "Segoe UI Symbol", system-ui, -apple-system, "Noto Sans", sans-serif;
-  font-size: calc(15px * var(--text-scale, var(--scale, 1)));
+  font-size: max(12px, calc(15px * var(--text-scale, var(--scale, 1))));
   line-height: 1.4;
 }
 
@@ -3292,6 +3292,14 @@ button.pref-row:active:not(:disabled),
   .os-select {
     min-width: var(--hit-touch);
     min-height: var(--hit-touch);
+  }
+
+  /* Opt-in for compact controls whose layout can safely grow on touch. The
+     important minima beat component-scoped fixed-width rules while keeping
+     the visible icon and desktop geometry unchanged. */
+  .ui-hit-target {
+    min-width: var(--hit-touch) !important;
+    min-height: var(--hit-touch) !important;
   }
 }
 

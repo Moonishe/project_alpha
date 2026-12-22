@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import contextMenuSource from "../ContextMenu.svelte?raw";
+import quickChatsDockSource from "../QuickChatsDock.svelte?raw";
 import settingsModalSource from "../SettingsModal.svelte?raw";
+import welcomeIntroSource from "../WelcomeIntro.svelte?raw";
 import dialogListSource from "../../views/DialogList.svelte?raw";
 import mainSource from "../../views/Main.svelte?raw";
 import chatSource from "../../views/Chat.svelte?raw";
@@ -11,7 +13,9 @@ import { componentCss, declaration, mediaBlock, ruleBody } from "../test-setup/s
 
 const appCss = readFileSync(fileURLToPath(new URL("../../app.css", import.meta.url)), "utf8");
 const menuCss = componentCss(contextMenuSource);
+const quickChatsDockCss = componentCss(quickChatsDockSource);
 const settingsCss = componentCss(settingsModalSource);
+const welcomeIntroCss = componentCss(welcomeIntroSource);
 const dialogListCss = componentCss(dialogListSource);
 const mainCss = componentCss(mainSource);
 const chatCss = componentCss(chatSource);
@@ -34,6 +38,25 @@ function mediaBlocks(css: string, condition: string): string[] {
 }
 
 describe("W06 motion timing & feedback targets", () => {
+  it("removes glass blur in eco and reduced-transparency modes and uses system colors in forced-colors", () => {
+    const dockEco = ruleBody(quickChatsDockCss, ':global(:root[data-eco="true"]) .quick-chats-dock');
+    expect(dockEco).toContain("backdrop-filter: none");
+    const dockTransparency = mediaBlock(quickChatsDockCss, "(prefers-reduced-transparency: reduce)");
+    expect(dockTransparency).toMatch(/\.quick-chats-dock\s*\{[^}]*backdrop-filter:\s*none/s);
+    const dockForcedColors = mediaBlock(quickChatsDockCss, "(forced-colors: active)");
+    expect(dockForcedColors).toContain("background: Canvas");
+    expect(dockForcedColors).toContain("border-color: CanvasText");
+    expect(dockForcedColors).toContain("color: ButtonText");
+
+    const welcomeEco = ruleBody(welcomeIntroCss, ':global(:root[data-eco="true"]) .welcome-capsule-bg');
+    expect(welcomeEco).toContain("backdrop-filter: none");
+    const welcomeTransparency = mediaBlock(welcomeIntroCss, "(prefers-reduced-transparency: reduce)");
+    expect(welcomeTransparency).toMatch(/\.welcome-capsule-bg\s*\{[^}]*backdrop-filter:\s*none/s);
+    const welcomeForcedColors = mediaBlock(welcomeIntroCss, "(forced-colors: active)");
+    expect(welcomeForcedColors).toContain("background: Canvas");
+    expect(welcomeForcedColors).toContain("border-color: CanvasText");
+  });
+
   it("contains zero `transition: all` declarations across core UI stylesheets", () => {
     for (const [name, css] of [
       ["app.css", appCss],

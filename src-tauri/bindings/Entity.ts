@@ -3,13 +3,13 @@
 /**
  * One span of formatting or a link inside a message text.
  */
-export type Entity = {
+export type Entity = { 
 /**
  * "bold", "italic", "underline", "strike", "code", "pre", "spoiler",
  * "quote", "url", "textUrl", "mention", "mentionName", "hashtag",
  * "email", "phone", "command".
  */
-kind: string, offset: number, length: number,
+kind: string, offset: number, length: number, 
 /**
  * URL, mention user ID, custom emoji document ID, or fenced-code language (pre).
  */
