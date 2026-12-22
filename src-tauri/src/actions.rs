@@ -1246,7 +1246,7 @@ fn album_media_replacement_allowed(old_kind: &str, as_photo: bool, is_video: boo
 }
 
 pub async fn edit_message_media(
-    tg: &Telegram, slot: &str, message_id: i32, file: OutgoingFile, spoiler: bool,
+    tg: &Telegram, slot: &str, message_id: i32, file: OutgoingFile,
     link_preview: Option<crate::link_preview::LinkPreviewOptions>, expected_generation: u64,
 ) -> Result<Option<MessageRow>, UiError> {
     if let Some(preview) = &link_preview { preview.validate()?; }
@@ -1285,11 +1285,7 @@ pub async fn edit_message_media(
     let peer = resolve_peer(&handles, peer_id).await?;
     let uploaded = upload_source(&handles, &file.name, &file.token,
         UploadSource::Staged { path: &path, size: metadata.len() }, tg.settings.snapshot().download_boost).await?;
-    let attrs = file.video.map(|(seconds, w, h)| vec![grammers_client::media::Attribute::Video {
-        round_message: false, supports_streaming: true, duration: std::time::Duration::from_secs(seconds), w, h,
-    }.into()]).unwrap_or_default();
-    let media = if file.as_photo { raw_uploaded_photo(uploaded, spoiler) }
-        else { raw_uploaded_document(uploaded, mime_for_name(&file.name), attrs, spoiler) };
+    let media = file.uploaded_media(uploaded);
     if !tg.settings.network_allowed() { return Err(UiError::new("SETTINGS_UNAVAILABLE", "network is blocked")); }
     crate::media::ensure_account_current(tg, slot, handles.generation)?;
     tg.ensure_send_current(&handles)?;
@@ -3632,6 +3628,24 @@ pub struct OutgoingFile {
     pub schedule_date: Option<i32>,
 }
 
+impl OutgoingFile {
+    fn uploaded_media(&self, uploaded: grammers_client::media::Uploaded) -> tl::enums::InputMedia {
+        if self.as_photo {
+            return raw_uploaded_photo(uploaded, self.spoiler);
+        }
+        let attributes = self.video.map(|(seconds, w, h)| {
+            vec![grammers_client::media::Attribute::Video {
+                round_message: false,
+                supports_streaming: true,
+                duration: std::time::Duration::from_secs(seconds),
+                w,
+                h,
+            }.into()]
+        }).unwrap_or_default();
+        raw_uploaded_document(uploaded, mime_for_name(&self.name), attributes, self.spoiler)
+    }
+}
+
 /// Uploads `bytes` and sends them as a photo or a document.
 async fn send_file_inner(
     tg: &Telegram,
@@ -3661,47 +3675,12 @@ async fn send_file_inner(
     let boost = tg.settings.snapshot().download_boost;
     let uploaded = upload_source(&handles, &file.name, &file.token, source, boost).await?;
 
-    let raw_attributes = file
-        .video
-        .map(|(seconds, w, h)| {
-            vec![
-                grammers_client::media::Attribute::Video {
-                    round_message: false,
-                    supports_streaming: true,
-                    duration: std::time::Duration::from_secs(seconds),
-                    w,
-                    h,
-                }
-                .into(),
-            ]
-        })
-        .unwrap_or_default();
-    let raw_media = if file.as_photo {
-        raw_uploaded_photo(uploaded.clone(), file.spoiler)
-    } else {
-        raw_uploaded_document(uploaded.clone(), mime_for_name(&file.name), raw_attributes, file.spoiler)
-    };
+    let raw_media = file.uploaded_media(uploaded);
     let message = InputMessage::new()
         .text(caption.clone())
         .fmt_entities(entities.clone())
-        .reply_to(file.reply_to);
-    let message = if file.as_photo {
-        message.photo(uploaded)
-    } else if let Some((seconds, w, h)) = file.video {
-        // Without this attribute Telegram files the upload under documents:
-        // no inline player, no preview, in every client.
-        message
-            .document(uploaded)
-            .attribute(grammers_client::media::Attribute::Video {
-                round_message: false,
-                supports_streaming: true,
-                duration: std::time::Duration::from_secs(seconds),
-                w,
-                h,
-            })
-    } else {
-        message.document(uploaded)
-    };
+        .reply_to(file.reply_to)
+        .media(raw_media.clone());
 
     let schedule_date = crate::chats::validate_schedule_date(schedule_date)?;
     let random_id = replay.map_or_else(generate_random_id, |replay| replay.random_id);
@@ -3728,6 +3707,7 @@ async fn send_file_inner(
     pending.file_name = file.name;
     pending.file_size = size as i64;
     pending.playable = file.video.is_some();
+    pending.media_spoiler = file.spoiler;
     if let Some((seconds, w, h)) = file.video {
         pending.duration = seconds.try_into().unwrap_or(i32::MAX);
         pending.image_w = w;
@@ -4066,6 +4046,10 @@ fn valid_staging_key(key: &[u8]) -> bool {
 // The temp directory is shared. Require the writer's complete filename format
 // before charging quota or deleting anything. Older uploads had no generation.
 fn upload_owner(name: &str) -> Option<(&str, Option<u64>)> {
+    if let Some(legacy) = name.strip_prefix("kyus-upload-") {
+        let (slot, token) = legacy.strip_suffix(".part")?.split_once('.')?;
+        return (valid_encoded_key(slot) && valid_encoded_key(token)).then_some((slot, None));
+    }
     let body = name.strip_prefix("project_alpha-upload-")?.strip_suffix(".part")?;
     let (owner, token) = body.split_once('.')?;
     let (slot, generation) = match owner.split_once("-g") {
@@ -4091,13 +4075,13 @@ fn valid_encoded_key(key: &str) -> bool {
 }
 
 fn is_staged_upload(name: &str) -> bool {
+    if upload_owner(name).is_some() {
+        return true;
+    }
     let Some(legacy) = name.strip_prefix("kyus-upload-") else {
-        return upload_owner(name).is_some();
+        return false;
     };
     let Some(body) = legacy.strip_suffix(".part") else { return false };
-    if let Some((slot, token)) = body.split_once('.') {
-        return valid_encoded_key(slot) && valid_encoded_key(token);
-    }
     // The earliest kyus names joined two unencoded keys with a hyphen.
     let bytes = body.as_bytes();
     valid_staging_key(bytes) && bytes.len() >= 3 && bytes[1..bytes.len() - 1].contains(&b'-')
@@ -4199,11 +4183,9 @@ fn purge_staged_files(slot: &str, generation: u64) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let retired = if let Some((owner, file_generation)) = upload_owner(name) {
-            owner == slot_hex && file_generation.is_some_and(|g| g < generation)
-        } else {
-            false
-        };
+        let retired = upload_owner(name).is_some_and(|(owner, file_generation)| {
+            owner == slot_hex && file_generation.is_none_or(|g| g < generation)
+        });
         if !retired { continue }
         let path = entry.path();
         if std::fs::symlink_metadata(&path)
@@ -4753,6 +4735,20 @@ pub(crate) async fn resend_staged_album(
     send_uploaded_album(tg, handles, peer, peer_id, &items, uploads, &caption, &entities, reply_to, topic_id, random_ids).await
 }
 
+fn album_media_reference(
+    media: grammers_client::media::Media,
+    spoiler: bool,
+) -> Option<tl::enums::InputMedia> {
+    let mut reference = media.to_raw_input_media()?;
+    // The library resets the spoiler when it builds a photo/document reference.
+    match &mut reference {
+        tl::enums::InputMedia::Photo(photo) => photo.spoiler = spoiler,
+        tl::enums::InputMedia::Document(document) => document.spoiler = spoiler,
+        _ => return None,
+    }
+    Some(reference)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_uploaded_album(
     tg: &Telegram,
@@ -4801,7 +4797,7 @@ async fn send_uploaded_album(
             .client
             .upload_media(peer, media)
             .await?
-            .and_then(|media| media.to_raw_input_media())
+            .and_then(|media| album_media_reference(media, item.spoiler))
             .ok_or_else(|| UiError::new("UPLOAD_FAILED", "the media could not be prepared"))?;
         multi_media.push(
             tl::types::InputSingleMedia {
@@ -6488,16 +6484,45 @@ mod tests {
     #[test]
     fn uploaded_photo_and_document_keep_the_requested_spoiler_flag() {
         use grammers_client::tl;
-        let photo = super::raw_uploaded_photo(uploaded_file("photo.jpg"), true);
-        assert!(matches!(photo, tl::enums::InputMedia::UploadedPhoto(media) if media.spoiler));
+        for spoiler in [false, true] {
+            let mut file = OutgoingFile {
+                peer_id: 1, name: "photo.jpg".into(), caption: String::new(),
+                reply_to: None, topic_id: None, as_photo: true, spoiler,
+                token: "token".into(), video: None, silent: false, schedule_date: None,
+            };
+            let photo = file.uploaded_media(uploaded_file(&file.name));
+            assert!(matches!(photo, tl::enums::InputMedia::UploadedPhoto(m) if m.spoiler == spoiler));
 
-        let document = super::raw_uploaded_document(
-            uploaded_file("video.mp4"),
-            "video/mp4".to_owned(),
-            Vec::new(),
-            true,
-        );
-        assert!(matches!(document, tl::enums::InputMedia::UploadedDocument(media) if media.spoiler));
+            file.as_photo = false;
+            file.name = "video.mp4".into();
+            file.video = Some((5, 640, 480));
+            let video = file.uploaded_media(uploaded_file(&file.name));
+            let tl::enums::InputMedia::UploadedDocument(doc) = video else { panic!("expected video") };
+            assert_eq!(doc.spoiler, spoiler);
+            assert!(doc.attributes.iter().any(|a| matches!(a, tl::enums::DocumentAttribute::Video(_))));
+        }
+    }
+
+    #[test]
+    fn album_references_apply_each_items_spoiler_after_conversion() {
+        use grammers_client::{media::Media, tl};
+        let photo = tl::types::MessageMediaPhoto {
+            spoiler: false, live_photo: false, ttl_seconds: None, video: None,
+            photo: Some(tl::types::PhotoEmpty { id: 10 }.into()),
+        };
+        let video = tl::types::MessageMediaDocument {
+            nopremium: false, spoiler: false, video: true, round: false, voice: false,
+            document: Some(tl::types::DocumentEmpty { id: 20 }.into()), alt_documents: None,
+            ttl_seconds: None, video_cover: None, video_timestamp: None,
+        };
+        for spoiler in [true, false] {
+            let photo = Media::from_raw(photo.clone().into()).unwrap();
+            let video = Media::from_raw(video.clone().into()).unwrap();
+            assert!(matches!(super::album_media_reference(photo, spoiler),
+                Some(tl::enums::InputMedia::Photo(m)) if m.spoiler == spoiler));
+            assert!(matches!(super::album_media_reference(video, spoiler),
+                Some(tl::enums::InputMedia::Document(m)) if m.spoiler == spoiler));
+        }
     }
 
     fn new_echo(id: i32, user: i64, scheduled: bool) -> grammers_client::tl::enums::Update {
@@ -7188,6 +7213,35 @@ mod tests {
         let saved = std::fs::read(&backup);
         let _ = std::fs::remove_file(backup);
         assert_eq!(saved.unwrap(), b"keep");
+    }
+
+    #[test]
+    fn retired_slot_purge_matches_generationless_hex_uploads_exactly() {
+        let slot = format!("legacy-{}", rand::random::<u64>());
+        let owner = hex::encode(&slot);
+        let other = hex::encode(format!("{slot}-child"));
+        let root = std::env::temp_dir();
+        let retired = [
+            root.join(format!("kyus-upload-{owner}.61.part")),
+            root.join(format!("project_alpha-upload-{owner}.62.part")),
+        ];
+        let keep = [
+            root.join(format!("kyus-upload-{other}.61.part")),
+            root.join(format!("project_alpha-upload-{other}.62.part")),
+            root.join(format!("kyus-upload-{owner}-g0.61.part")),
+            root.join(format!("kyus-upload-{owner}.61.backup.part")),
+        ];
+        for path in retired.iter().chain(&keep) {
+            std::fs::write(path, b"staged").unwrap();
+        }
+        super::purge_staged_files(&slot, 1);
+        let left = retired.iter().filter(|p| p.exists()).count();
+        let preserved = keep.iter().all(|p| p.exists());
+        for path in retired.iter().chain(&keep) {
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(left, 0);
+        assert!(preserved);
     }
 
     #[test]

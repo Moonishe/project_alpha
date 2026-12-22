@@ -15,11 +15,12 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::net::doh;
 use crate::net::proxy_store::{ProxyEntry, decode_webproxy_secret};
 use crate::net::raw_ws::RawWebSocket;
+use crate::net::stall::IDLE_TIMEOUT;
 use crate::net_log::NetLog;
 
 const FRAME_OPEN: u8 = 0x01;
@@ -371,6 +372,8 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
         return;
     }
 
+    let half_closed = Notify::new();
+    let progress = Notify::new();
     let (mut c_read, mut c_write) = tokio::io::split(client);
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
@@ -381,9 +384,12 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
             };
             if n == 0 {
                 encode_frame_into(FRAME_CLOSE, STREAM_ID, &[], &mut frame);
-                let _ = ws.send_binary(&frame).await;
+                if ws.send_binary(&frame).await.is_err() {
+                    return;
+                }
                 // A TCP read half-close only ends the client's upload. Keep
                 // the downstream reader alive so the remote can flush its reply.
+                half_closed.notify_one();
                 std::future::pending::<()>().await;
             }
             encode_frame_into(FRAME_DATA, STREAM_ID, &buf[..n], &mut frame);
@@ -410,8 +416,11 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
             for (ftype, sid, payload) in frame_iter(&frames) {
                 match ftype {
                     FRAME_DATA if sid == STREAM_ID => {
-                        if !payload.is_empty() && c_write.write_all(payload).await.is_err() {
-                            return;
+                        if !payload.is_empty() {
+                            if c_write.write_all(payload).await.is_err() {
+                                return;
+                            }
+                            progress.notify_one();
                         }
                     }
                     FRAME_CLOSE if sid == STREAM_ID => return,
@@ -429,6 +438,7 @@ async fn bridge_websocket(client: TcpStream, sess: &WebProxySession) {
     tokio::select! {
         _ = up => {},
         _ = down => {},
+        _ = wait_for_half_close_idle(&half_closed, &progress, IDLE_TIMEOUT) => {},
     }
     ws.close().await;
 }
@@ -453,14 +463,30 @@ async fn read_bounded_body(
 }
 
 async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
+    let base_url = format_base_url(&sess.host, sess.port);
+    bridge_https_at(client, sess, &base_url, IDLE_TIMEOUT).await;
+}
+
+async fn wait_for_half_close_idle(half_closed: &Notify, progress: &Notify, idle_timeout: Duration) {
+    half_closed.notified().await;
+    while tokio::time::timeout(idle_timeout, progress.notified()).await.is_ok() {}
+}
+
+async fn bridge_https_at(
+    client: TcpStream,
+    sess: &WebProxySession,
+    base_url: &str,
+    idle_timeout: Duration,
+) {
     use std::fmt::Write as _;
 
-    let base_url = format_base_url(&sess.host, sess.port);
     let up_url = format!("{base_url}/api/v1/up");
     let down_url = format!("{base_url}/api/v1/down");
     let auth_header = format!("Bearer {}", sess.session_token);
     let is_lanes = sess.carrier_mode == "https-lanes";
     let seq = AtomicU64::new(1);
+    let half_closed = Notify::new();
+    let progress = Notify::new();
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     let _ = tx.send(encode_frame(FRAME_OPEN, STREAM_ID, &[])).await;
@@ -488,6 +514,7 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
     let up_task = async {
         let mut seq_buf = String::with_capacity(20);
         while let Some(frame) = rx.recv().await {
+            let closes_upload = frame.first() == Some(&FRAME_CLOSE);
             let s = seq.fetch_add(1, Ordering::Relaxed);
             seq_buf.clear();
             let _ = write!(seq_buf, "{s}");
@@ -504,6 +531,9 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
             match req.send().await {
                 Ok(r) if r.status().is_success() => {}
                 _ => return Err(()),
+            }
+            if closes_upload {
+                half_closed.notify_one();
             }
         }
         Ok(())
@@ -553,8 +583,9 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
             for (ftype, sid, payload) in frame_iter(&frames) {
                 match ftype {
                     FRAME_DATA if sid == STREAM_ID => {
-                        if !payload.is_empty() && c_write.write_all(payload).await.is_err() {
-                            return Err(());
+                        if !payload.is_empty() {
+                            c_write.write_all(payload).await.map_err(|_| ())?;
+                            progress.notify_one();
                         }
                     }
                     FRAME_CLOSE if sid == STREAM_ID => return Ok(()),
@@ -578,12 +609,149 @@ async fn bridge_https(client: TcpStream, sess: &WebProxySession) {
     tokio::select! {
         _ = up_side => {}
         _ = down_task => {}
+        _ = wait_for_half_close_idle(&half_closed, &progress, idle_timeout) => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Copy)]
+    enum HalfCloseReply {
+        Data,
+        Empty,
+        UploadError,
+    }
+
+    async fn https_half_close(reply: HalfCloseReply) {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let (close_seen, mut closed) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut close_seen = Some(close_seen);
+            let mut request = Vec::new();
+            loop {
+                let (socket, _) = relay.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let is_up = line.starts_with("POST /api/v1/up ");
+                assert!(is_up || line.starts_with("POST /api/v1/down "));
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; content_length];
+                stream.read_exact(&mut body).await.unwrap();
+                let (status, payload) = if is_up {
+                    let frames = decode_frames(&mut body).unwrap();
+                    assert_eq!(frames.len(), 1);
+                    match frames[0].0 {
+                        FRAME_OPEN => {},
+                        FRAME_DATA => request.extend_from_slice(&frames[0].2),
+                        FRAME_CLOSE => {
+                            assert_eq!(request, b"request");
+                            close_seen.take().unwrap().send(()).unwrap();
+                        }
+                        other => panic!("unexpected upstream frame {other}"),
+                    }
+                    if close_seen.is_none() && matches!(reply, HalfCloseReply::UploadError) {
+                        ("500 Internal Server Error", Vec::new())
+                    } else {
+                        ("204 No Content", Vec::new())
+                    }
+                } else if close_seen.is_none() && matches!(reply, HalfCloseReply::Data) {
+                    let mut payload = encode_frame(FRAME_DATA, STREAM_ID, b"late reply");
+                    payload.extend(encode_frame(FRAME_CLOSE, STREAM_ID, &[]));
+                    ("200 OK", payload)
+                } else {
+                    ("204 No Content", Vec::new())
+                };
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let socket = stream.get_mut();
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(&payload).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(front.local_addr().unwrap()).await.unwrap();
+        let (bridge_socket, _) = front.accept().await.unwrap();
+        let sess = WebProxySession {
+            host: relay_addr.ip().to_string(),
+            port: relay_addr.port(),
+            host_ip: relay_addr.ip(),
+            session_token: "test".to_owned(),
+            down_cursor: String::new(),
+            carrier_mode: "https".to_owned(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let idle = if matches!(reply, HalfCloseReply::UploadError) {
+            // An upload error must finish the bridge before its idle deadline.
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(1)
+        };
+        let base_url = format!("http://{relay_addr}");
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let (_, received) = tokio::join!(
+                bridge_https_at(bridge_socket, &sess, &base_url, idle),
+                async {
+                    client.write_all(b"request").await.unwrap();
+                    client.shutdown().await.unwrap();
+                    let mut received = Vec::new();
+                    client.read_to_end(&mut received).await.unwrap();
+                    received
+                }
+            );
+            received
+        }).await;
+        let saw_close = closed.try_recv();
+        if server.is_finished() {
+            server.await.unwrap();
+        } else {
+            server.abort();
+            let _ = server.await;
+        }
+        let received = result.expect("WebProxy bridge did not finish after upload EOF");
+        saw_close.expect("relay never received the client's close frame");
+        if matches!(reply, HalfCloseReply::Data) {
+            assert_eq!(received, b"late reply");
+        } else {
+            assert!(received.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn https_half_close_preserves_the_relay_reply() {
+        https_half_close(HalfCloseReply::Data).await;
+    }
+
+    #[tokio::test]
+    async fn https_half_close_expires_while_the_relay_returns_empty_polls() {
+        https_half_close(HalfCloseReply::Empty).await;
+    }
+
+    #[tokio::test]
+    async fn https_half_close_stops_when_the_relay_rejects_the_close_frame() {
+        https_half_close(HalfCloseReply::UploadError).await;
+    }
 
     #[test]
     fn capability_bootstrap_and_frame_roundtrip() {

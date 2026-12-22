@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -41,7 +42,7 @@ fn demote_live_source(source: &mut Option<String>) {
 pub struct CurrencyCache {
     path: PathBuf,
     inner: Mutex<Option<CurrencyRatesSnapshot>>,
-    disk: tokio::sync::Mutex<()>,
+    disk: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CurrencyCache {
@@ -49,7 +50,7 @@ impl CurrencyCache {
         Self {
             path,
             inner: Mutex::new(None),
-            disk: tokio::sync::Mutex::new(()),
+            disk: Arc::default(),
         }
     }
 
@@ -94,7 +95,7 @@ impl CurrencyCache {
     }
 
     async fn store_cached(&self, snapshot: &CurrencyRatesSnapshot) {
-        let _disk = self.disk.lock().await;
+        let disk = self.disk.clone().lock_owned().await;
         let mut cached = snapshot.clone();
         cached.source = "cache".to_owned();
         demote_live_source(&mut cached.fiat_source);
@@ -103,31 +104,13 @@ impl CurrencyCache {
             return;
         };
         *self.inner.lock() = Some(cached);
-        if let Some(parent) = self.path.parent() {
-            if tokio::fs::create_dir_all(parent).await.is_err() {
-                return;
-            }
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        if tokio::fs::write(&tmp, json).await.is_ok() {
-            match tokio::fs::rename(&tmp, &self.path).await {
-                Ok(()) => {}
-                Err(err)
-                    if cfg!(windows)
-                        && matches!(
-                            err.kind(),
-                            std::io::ErrorKind::AlreadyExists
-                                | std::io::ErrorKind::PermissionDenied
-                        ) =>
-                {
-                    // Windows does not replace an existing destination during rename.
-                    if tokio::fs::remove_file(&self.path).await.is_ok() {
-                        let _ = tokio::fs::rename(&tmp, &self.path).await;
-                    }
-                }
-                Err(_) => {}
-            }
-        }
+        let path = self.path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            // Keep writes ordered even if the caller stops waiting for this task.
+            let _disk = disk;
+            crate::config::write_private_json(&path, json.as_bytes())
+        })
+        .await;
     }
 }
 
@@ -434,6 +417,27 @@ mod tests {
         assert!(!is_fresh(&loaded, 1_000_001 + RATES_TTL_SECS));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn failed_cache_replacement_leaves_no_partial_file_and_can_retry() {
+        let dir = std::env::temp_dir().join(format!("alpha-rates-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("currency-rates.json");
+        let cache = CurrencyCache::new(destination.clone());
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("sentinel"), b"preserve").unwrap();
+        cache.store_cached(&fallback_snapshot(123)).await;
+        assert_eq!(std::fs::read(destination.join("sentinel")).unwrap(), b"preserve");
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(cache.load_cached().await.unwrap().updated_at, 123);
+
+        std::fs::remove_dir_all(&destination).unwrap();
+        cache.store_cached(&fallback_snapshot(456)).await;
+        let reloaded = CurrencyCache::new(destination).load_cached().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reloaded.updated_at, 456);
+        assert_eq!(entries, 1, "failed publish left a temporary file behind");
     }
 
     #[test]

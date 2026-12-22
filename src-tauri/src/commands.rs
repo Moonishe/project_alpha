@@ -1444,7 +1444,7 @@ pub async fn edit_message_media(
     actions::staging_path_for_generation(&slot, &token, generation)?;
     let file = actions::OutgoingFile { peer_id, name, caption, reply_to: None, topic_id: None,
         as_photo: !as_file, spoiler, token: token.clone(), video: actions::parse_video(&video), silent: false, schedule_date: None };
-    let result = actions::edit_message_media(&tg, &slot, message_id, file, spoiler, link_preview, generation).await;
+    let result = actions::edit_message_media(&tg, &slot, message_id, file, link_preview, generation).await;
     actions::discard_staged_for_generation(&slot, &token, generation).await;
     result
 }
