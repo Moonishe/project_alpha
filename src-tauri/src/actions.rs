@@ -4087,12 +4087,15 @@ fn staging_aggregate_bytes(directory: &std::path::Path) -> u64 {
             if (name.starts_with("project_alpha-upload-") || name.starts_with("kyus-upload-"))
                 && name.ends_with(".part")
             {
-                entry.metadata().ok().filter(|meta| meta.is_file()).map(|meta| meta.len())
+                std::fs::symlink_metadata(entry.path())
+                    .ok()
+                    .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                    .map(|meta| meta.len())
             } else {
                 None
             }
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Slot-wide lock serializes chunk writes with lifecycle cleanup. Chunk writes
@@ -7100,6 +7103,44 @@ mod tests {
         let path = staging_path("slot", &token).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
         discard_staged("slot", &token).await;
+    }
+
+    #[test]
+    fn staging_quota_ignores_symlinks() {
+        let directory = std::env::temp_dir().join(format!(
+            "project-alpha-staging-symlink-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let ordinary = directory.join("project_alpha-upload-normal.part");
+        std::fs::write(&ordinary, b"12345").unwrap();
+
+        #[cfg(unix)]
+        let linked = {
+            use std::os::unix::fs::symlink;
+            let target = directory.join("large-target");
+            std::fs::write(&target, vec![0; 1024]).unwrap();
+            let linked = directory.join("project_alpha-upload-linked.part");
+            symlink(target, &linked).unwrap();
+            linked
+        };
+        #[cfg(windows)]
+        let linked = {
+            use std::os::windows::fs::symlink_file;
+            let target = directory.join("large-target");
+            std::fs::write(&target, vec![0; 1024]).unwrap();
+            let linked = directory.join("project_alpha-upload-linked.part");
+            if symlink_file(target, &linked).is_err() {
+                let _ = std::fs::remove_dir_all(&directory);
+                return;
+            }
+            linked
+        };
+
+        assert!(linked.exists());
+        assert_eq!(super::staging_aggregate_bytes(&directory), 5);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
