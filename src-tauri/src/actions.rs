@@ -4049,21 +4049,69 @@ fn staging_path_for_generation_in(
     token: &str,
     generation: u64,
 ) -> Result<std::path::PathBuf, UiError> {
-    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !safe(slot) || !safe(token) {
+    if !valid_staging_key(slot.as_bytes()) || !valid_staging_key(token.as_bytes()) {
         return Err(UiError::new("BAD_REQUEST", "invalid upload staging key"));
     }
-    use std::fmt::Write as _;
-    let mut slot_hex = String::with_capacity(slot.len() * 2);
-    for byte in slot.bytes() {
-        write!(slot_hex, "{byte:02x}").unwrap();
-    }
-    let mut token_hex = String::with_capacity(token.len() * 2);
-    for byte in token.bytes() {
-        write!(token_hex, "{byte:02x}").unwrap();
-    }
+    let slot_hex = hex::encode(slot);
+    let token_hex = hex::encode(token);
     let name = format!("project_alpha-upload-{slot_hex}-g{generation}.{token_hex}.part");
     Ok(directory.join(name))
+}
+
+fn valid_staging_key(key: &[u8]) -> bool {
+    !key.is_empty() && key.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+}
+
+// The temp directory is shared. Require the writer's complete filename format
+// before charging quota or deleting anything. Older uploads had no generation.
+fn upload_owner(name: &str) -> Option<(&str, Option<u64>)> {
+    let body = name.strip_prefix("project_alpha-upload-")?.strip_suffix(".part")?;
+    let (owner, token) = body.split_once('.')?;
+    let (slot, generation) = match owner.split_once("-g") {
+        Some((slot, raw)) => {
+            let generation = raw.parse::<u64>().ok()?;
+            if generation.to_string() != raw {
+                return None;
+            }
+            (slot, Some(generation))
+        }
+        None => (owner, None),
+    };
+    if valid_encoded_key(slot) && valid_encoded_key(token) {
+        Some((slot, generation))
+    } else {
+        None
+    }
+}
+
+fn valid_encoded_key(key: &str) -> bool {
+    !key.bytes().any(|b| b.is_ascii_uppercase())
+        && hex::decode(key).is_ok_and(|bytes| valid_staging_key(&bytes))
+}
+
+fn is_staged_upload(name: &str) -> bool {
+    let Some(legacy) = name.strip_prefix("kyus-upload-") else {
+        return upload_owner(name).is_some();
+    };
+    let Some(body) = legacy.strip_suffix(".part") else { return false };
+    if let Some((slot, token)) = body.split_once('.') {
+        return valid_encoded_key(slot) && valid_encoded_key(token);
+    }
+    // The earliest kyus names joined two unencoded keys with a hyphen.
+    let bytes = body.as_bytes();
+    valid_staging_key(bytes) && bytes.len() >= 3 && bytes[1..bytes.len() - 1].contains(&b'-')
+}
+
+fn is_staged_copy(name: &str) -> bool {
+    let Some(body) = name.strip_prefix("project_alpha-copy-").or_else(|| name.strip_prefix("kyus-copy-")) else {
+        return false;
+    };
+    let Some((stem, ext)) = body.split_once('.') else { return false };
+    let Some((id, token)) = stem.rsplit_once('-') else { return false };
+    // copy_temp_path uses the message id, an unsigned_abs i64 and MediaInfo::file_ext.
+    matches!(ext, "bin" | "jpg" | "mp4" | "mov" | "mkv" | "webm" | "ogg" | "mp3" | "m4a")
+        && id.parse::<i32>().is_ok_and(|n| n.to_string() == id)
+        && token.parse::<u64>().is_ok_and(|n| n <= i64::MIN.unsigned_abs() && n.to_string() == token)
 }
 
 type StageLock = std::sync::Arc<std::sync::Mutex<()>>;
@@ -4084,16 +4132,11 @@ fn staging_aggregate_bytes(directory: &std::path::Path) -> u64 {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            if (name.starts_with("project_alpha-upload-") || name.starts_with("kyus-upload-"))
-                && name.ends_with(".part")
-            {
-                std::fs::symlink_metadata(entry.path())
-                    .ok()
-                    .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
-                    .map(|meta| meta.len())
-            } else {
-                None
+            if !is_staged_upload(name) {
+                return None;
             }
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then_some(meta.len())
         })
         .fold(0u64, u64::saturating_add)
 }
@@ -4150,26 +4193,27 @@ pub(crate) fn forget_staged_slot(slot: &str, generation: u64) {
 }
 
 fn purge_staged_files(slot: &str, generation: u64) {
-    let mut slot_hex = String::with_capacity(slot.len() * 2);
-    use std::fmt::Write as _;
-    for byte in slot.bytes() {
-        write!(slot_hex, "{byte:02x}").unwrap();
-    }
-    let current_prefix = format!("project_alpha-upload-{slot_hex}-g");
-    let legacy_prefix = format!("project_alpha-upload-{slot_hex}.");
+    let slot_hex = hex::encode(slot);
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let retired = name.starts_with(&legacy_prefix)
-            || name
-                .strip_prefix(&current_prefix)
-                .and_then(|tail| tail.split_once('.'))
-                .and_then(|(value, _)| value.parse::<u64>().ok())
-                .is_some_and(|file_generation| file_generation < generation);
-        if !retired {
-            continue;
-        }
+        let retired = if let Some((owner, file_generation)) = upload_owner(name) {
+            owner == slot_hex && file_generation.is_some_and(|g| g < generation)
+        } else if let Some(body) = name
+            .strip_prefix(&format!("kyus-upload-{slot}-"))
+            .and_then(|value| value.strip_suffix(".part"))
+            .filter(|token| valid_staging_key(token.as_bytes()))
+        {
+            // The old unencoded format had no generation. Its slot is the
+            // prefix, so only files belonging to this slot are safe to remove
+            // during account retirement. Keep the token check to avoid
+            // deleting a similarly named user file.
+            !body.is_empty()
+        } else {
+            false
+        };
+        if !retired { continue }
         let path = entry.path();
         if std::fs::symlink_metadata(&path)
             .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
@@ -4337,11 +4381,7 @@ fn prune_staging(folder: &std::path::Path, now: std::time::SystemTime) {
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let staging = (name.starts_with("project_alpha-upload-") || name.starts_with("kyus-upload-"))
-            && name.ends_with(".part");
-        // Copy-resend also stages a full media file in the temp dir.
-        let copy = name.starts_with("project_alpha-copy-") || name.starts_with("kyus-copy-");
-        if !staging && !copy {
+        if !is_staged_upload(name) && !is_staged_copy(name) {
             continue;
         }
         let stale = std::fs::symlink_metadata(entry.path())
@@ -7023,42 +7063,49 @@ mod tests {
             std::fs::File::options().write(true).open(path).unwrap()
                 .set_modified(now - Duration::from_secs(7200)).unwrap();
         }
-        #[cfg(unix)]
-        let linked = {
-            use std::os::unix::fs::symlink;
-            let target = root.join("fresh-target");
-            std::fs::write(&target, b"fresh target").unwrap();
-            let linked = root.join("project_alpha-upload-31.63.part");
-            symlink(target, &linked).unwrap();
-            linked
-        };
-        #[cfg(windows)]
-        let linked = {
-            use std::os::windows::fs::symlink_file;
-            let target = root.join("fresh-target");
-            std::fs::write(&target, b"fresh target").unwrap();
-            let linked = root.join("project_alpha-upload-31.63.part");
-            if symlink_file(target, &linked).is_err() {
-                std::fs::remove_dir_all(&root).unwrap();
-                return;
-            }
-            linked
-        };
-        let future = now + Duration::from_secs(7200);
-        std::fs::File::options().write(true).open(&fresh).unwrap()
-            .set_modified(future).unwrap();
-        std::fs::File::options().write(true).open(linked.parent().unwrap().join("fresh-target")).unwrap()
-            .set_modified(future).unwrap();
         assert!(super::claim_staging_prune(&last, start + super::STAGING_PRUNE_INTERVAL));
-        super::prune_staging(&root, future);
+        super::prune_staging(&root, now);
         assert!(!old.exists());
-        assert!(!linked.exists(), "stale staging symlink is removed even when its target is fresh");
         for path in [&fresh, &queued] {
             assert_eq!(std::fs::read(path).unwrap(), b"test");
             std::fs::remove_file(path).unwrap();
         }
-        std::fs::remove_file(root.join("fresh-target")).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn staging_scans_preserve_lookalikes_and_count_only_uploads() {
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("alpha-scan-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let uploads = [
+            "project_alpha-upload-31-g0.61.part",
+            "project_alpha-upload-31.62.part",
+            "kyus-upload-31.63.part",
+            "kyus-upload-slot-old_token.part",
+        ];
+        let copies = ["project_alpha-copy-42-123.jpg", "kyus-copy--7-456.bin"];
+        let unrelated = [
+            "project_alpha-upload-notes.part",
+            "project_alpha-upload-31-g0.61.backup.part",
+            "project_alpha-upload-31-g1.2f.part",
+            "project_alpha-upload-31-g+2.61.part",
+            "kyus-upload-notes.part",
+            "project_alpha-copy-invoices.csv",
+            "project_alpha-copy-42-123.jpg.bak",
+            "kyus-copy-1-2.txt",
+        ];
+        for name in uploads.into_iter().chain(copies).chain(unrelated) {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let counted = super::staging_aggregate_bytes(&root);
+        super::prune_staging(&root, SystemTime::now() + Duration::from_secs(7200));
+        let missing = unrelated.into_iter().filter(|name| !root.join(name).exists()).collect::<Vec<_>>();
+        let remaining = uploads.into_iter().chain(copies).filter(|name| root.join(name).exists()).collect::<Vec<_>>();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(missing.is_empty(), "removed unrelated files: {missing:?}; quota counted {counted} bytes");
+        assert!(remaining.is_empty(), "missed stale files: {remaining:?}");
+        assert_eq!(counted, uploads.len() as u64);
     }
 
     #[test]
@@ -7094,6 +7141,10 @@ mod tests {
         let current_path = super::staging_path_for_generation(&slot, "current", 1).unwrap();
         let other_path = super::staging_path_for_generation("other-stage-slot", "same", 0).unwrap();
         super::stage_chunk_for_generation(&slot, "old", b"old bytes", 0, 0).unwrap();
+        let legacy_path = std::env::temp_dir().join(format!("kyus-upload-{slot}-legacy.part"));
+        std::fs::write(&legacy_path, b"legacy bytes").unwrap();
+        let other_legacy = std::env::temp_dir().join("kyus-upload-other-stage-slot-legacy.part");
+        std::fs::write(&other_legacy, b"keep").unwrap();
         {
             let mut generations = super::STAGING_GENERATIONS
                 .get_or_init(Default::default)
@@ -7106,6 +7157,8 @@ mod tests {
 
         let stale = super::stage_chunk_for_generation(&slot, "old", b"late", 8, 0).unwrap_err();
         assert_eq!(stale.code, "ACCOUNT_GONE");
+        let backup = old_path.with_extension("backup");
+        std::fs::write(&backup, b"keep").unwrap();
         let lock = super::staging_slot_lock_for(&slot);
         {
             let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -7113,10 +7166,16 @@ mod tests {
         }
 
         assert!(!old_path.exists(), "retired upload is purged");
+        assert!(!legacy_path.exists(), "retired legacy upload is purged");
         assert_eq!(std::fs::read(&current_path).unwrap(), b"new bytes");
         assert_eq!(std::fs::read(&other_path).unwrap(), b"other bytes");
+        assert_eq!(std::fs::read(&other_legacy).unwrap(), b"keep");
         let _ = std::fs::remove_file(current_path);
         let _ = std::fs::remove_file(other_path);
+        let _ = std::fs::remove_file(other_legacy);
+        let saved = std::fs::read(&backup);
+        let _ = std::fs::remove_file(backup);
+        assert_eq!(saved.unwrap(), b"keep");
     }
 
     #[tokio::test]
@@ -7133,40 +7192,37 @@ mod tests {
     }
 
     #[test]
-    fn staging_quota_ignores_symlinks() {
+    fn staging_quota_ignores_symlinks_and_prune_preserves_the_target() {
         let directory = std::env::temp_dir().join(format!(
             "project-alpha-staging-symlink-{}-{}",
             std::process::id(),
             rand::random::<u64>()
         ));
         std::fs::create_dir(&directory).unwrap();
-        let ordinary = directory.join("project_alpha-upload-normal.part");
+        let ordinary = directory.join("project_alpha-upload-31-g0.61.part");
         std::fs::write(&ordinary, b"12345").unwrap();
-
+        let target = directory.join("large-target");
+        std::fs::write(&target, [0; 1024]).unwrap();
+        let linked = directory.join("project_alpha-upload-31-g0.62.part");
         #[cfg(unix)]
-        let linked = {
-            use std::os::unix::fs::symlink;
-            let target = directory.join("large-target");
-            std::fs::write(&target, vec![0; 1024]).unwrap();
-            let linked = directory.join("project_alpha-upload-linked.part");
-            symlink(target, &linked).unwrap();
-            linked
-        };
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
         #[cfg(windows)]
-        let linked = {
-            use std::os::windows::fs::symlink_file;
-            let target = directory.join("large-target");
-            std::fs::write(&target, vec![0; 1024]).unwrap();
-            let linked = directory.join("project_alpha-upload-linked.part");
-            if symlink_file(target, &linked).is_err() {
-                let _ = std::fs::remove_dir_all(&directory);
+        if let Err(err) = std::os::windows::fs::symlink_file(&target, &linked) {
+            std::fs::remove_dir_all(&directory).unwrap();
+            if err.raw_os_error() == Some(1314) {
                 return;
             }
-            linked
-        };
-
-        assert!(linked.exists());
+            panic!("could not create staging symlink: {err}");
+        }
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(7200);
+        std::fs::File::options().write(true).open(&target).unwrap().set_modified(future).unwrap();
+        let entry = std::fs::read_dir(&directory).unwrap().flatten().find(|e| e.path() == linked).unwrap();
+        assert!(entry.metadata().unwrap().is_symlink());
+        assert_eq!(entry.metadata().unwrap().modified().unwrap(), std::fs::symlink_metadata(&linked).unwrap().modified().unwrap());
         assert_eq!(super::staging_aggregate_bytes(&directory), 5);
+        super::prune_staging(&directory, future);
+        assert!(std::fs::symlink_metadata(&linked).is_err());
+        assert_eq!(std::fs::read(target).unwrap(), [0; 1024]);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
