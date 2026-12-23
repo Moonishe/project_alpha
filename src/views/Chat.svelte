@@ -7148,22 +7148,26 @@
 
   // The local store only has an all-or-nothing counter. A partial or failed
   // history, a hidden pane and a jump to an older post cannot clear it.
-  let localReadSent = 0;
+  let localReadSent: { subscriptionId: string; latest: number } | null = null;
   $effect(() => {
-    if (!localChannel || scopeUnread <= 0 || loading || readBlocked || blockEReadBlocked || masked || !atBottom || pinReturn || !scroller) return;
+    const subscriptionId = dialog.localSubscriptionId;
+    // Migrated subscriptions have an empty ID; unsaved previews have none.
+    if (!localChannel || subscriptionId === undefined || scopeUnread <= 0 || loading || readBlocked || blockEReadBlocked || masked || !atBottom || pinReturn || !scroller) return;
     void winTop;
     void overlayRevision;
     const latest = messages.at(-1)?.id ?? 0;
-    if (latest < dialog.lastId || latest <= localReadSent || !visibleTail(true)) return;
+    if (latest <= 0 || latest < dialog.lastId || !visibleTail(true)) return;
+    if (localReadSent?.subscriptionId === subscriptionId && latest <= localReadSent.latest) return;
     const job = mountJob;
     const current = dialog;
     const slot = accountSlot;
     const notify = onlocalchannelchange;
-    localReadSent = latest;
-    void api.markLocalChannelRead(current.id, slot).then(() => {
-      if (accountJobIsCurrent(job)) notify?.(current, slot, "read");
+    const request = { subscriptionId, latest };
+    localReadSent = request;
+    void api.markLocalChannelRead(current.id, subscriptionId, slot).then((marked) => {
+      if (marked && accountJobIsCurrent(job)) notify?.(current, slot, "read");
     }, () => {
-      if (jobLive(job) && localReadSent === latest) localReadSent = 0;
+      if (jobLive(job) && localReadSent === request) localReadSent = null;
     });
   });
 

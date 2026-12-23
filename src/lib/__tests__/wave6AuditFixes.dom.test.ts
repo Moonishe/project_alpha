@@ -263,6 +263,7 @@ describe("Wave 6 audit regression fixes (#019, #020, #031, #032, #033, #048, #07
         lastText: "hi",
         lastDate: 100,
         addedAt: 1,
+        subscriptionId: "joined",
       },
     ]);
     hoisted.api.markRead.mockImplementation(

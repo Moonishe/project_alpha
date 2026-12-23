@@ -16,6 +16,7 @@
     dialogs = [],
     onmarkread,
     onlocalchannels,
+    onlocalread,
     onopenpost,
     onclose,
   }: {
@@ -23,6 +24,7 @@
     dialogs?: Dialog[];
     onmarkread?: (peerId: number, slot: string, snapshot: Dialog) => void;
     onlocalchannels?: (rows: LocalChannelRow[]) => void;
+    onlocalread?: (snapshot: LocalChannelRow) => void;
     onopenpost: (post: FeedPost) => void;
     onclose: () => void;
   } = $props();
@@ -335,13 +337,16 @@
       for (const lc of locals) {
         if (!current()) return;
         try {
-          await api.markLocalChannelRead(lc.peerId, slot);
+          const applied = await api.markLocalChannelRead(lc.peerId, lc.subscriptionId, slot);
           if (!current()) return;
+          if (!applied) continue;
           ++localLoadSeq;
           localChannels = localChannels.map((item) =>
-            item.peerId === lc.peerId && item.lastMsgId === lc.lastMsgId ? { ...item, unreadCount: 0 } : item,
+            item.peerId === lc.peerId && item.subscriptionId === lc.subscriptionId && item.lastMsgId === lc.lastMsgId
+              ? { ...item, unreadCount: 0 } : item,
           );
-          onlocalchannels?.(localChannels);
+          // Main may already have a newer subscription. Send only the read snapshot.
+          onlocalread?.(lc);
           ++marked;
         } catch {
           ++failed;

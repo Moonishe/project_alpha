@@ -416,6 +416,8 @@ export type Dialog = {
   bot: boolean;
   /** Private chats only; null when unknown. */
   presence: Presence | null;
+  /** Opaque identity for locally followed channel subscriptions. */
+  localSubscriptionId?: string;
 };
 
 export type Entity = {
@@ -1146,6 +1148,7 @@ export type LocalChannelRow = {
   lastText: string;
   lastDate: number;
   addedAt: number;
+  subscriptionId: string;
 };
 
 export type AddLocalChannelResult = {
@@ -2613,8 +2616,8 @@ export const api = {
     invoke<AddLocalChannelResult>("add_local_channel", { slot, usernameOrLink }),
   removeLocalChannel: (peerId: number, slot = currentAccountSlot) =>
     invoke<void>("remove_local_channel", { slot, peerId }),
-  markLocalChannelRead: (peerId: number, slot = currentAccountSlot) =>
-    invoke<void>("mark_local_channel_read", { slot, peerId }),
+  markLocalChannelRead: (peerId: number, subscriptionId: string, slot = currentAccountSlot) =>
+    invoke<boolean>("mark_local_channel_read", { slot, peerId, subscriptionId }),
   refreshLocalChannels: (slot = currentAccountSlot) =>
     invoke<RefreshLocalChannelsResult>("refresh_local_channels", { slot }),
   channelStatus: (peerId: number, slot = currentAccountSlot) =>

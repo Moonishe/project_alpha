@@ -31,10 +31,12 @@ function open(context: typeof contexts[number], target: number | null) {
   stubCommand("cached_history", rows);
   stubCommand(topic ? "forum_topic_history" : "history", { messages: rows, nextBeforeId: null, serverHeadId: 90 });
   const receipt = topic ? "forum_topic_mark_read" : context === "local" ? "mark_local_channel_read" : "mark_read";
-  stubCommand(receipt, undefined);
+  stubCommand(receipt, context === "local" ? true : undefined);
   const onjumped = vi.fn();
+  const onlocalchannelchange = vi.fn();
   const view = render(Chat, { props: {
-    dialog: makeDialog({ id: peerId, kind, lastId: 90, unread: 1 }), slot: "111", now: 1_700_000_000,
+    dialog: makeDialog({ id: peerId, kind, lastId: 90, unread: 1, localSubscriptionId: context === "local" ? "" : undefined }),
+    slot: "111", now: 1_700_000_000, onlocalchannelchange,
     forumTopic: topic, localChannel: context === "local", jumpTo: messageJump("111", peerId, target, topic?.id),
     onjumped, onread: vi.fn(), onforward: vi.fn(), onsent: vi.fn(), onopenchat: vi.fn(), ondraft: vi.fn(), oninfo: vi.fn(),
   } });
@@ -48,7 +50,7 @@ function open(context: typeof contexts[number], target: number | null) {
   vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
     scroller.scrollTop = this.dataset.key === "90" ? 1200 : 500;
   });
-  return { view, onjumped, scroller, receipt, peerId, topicId };
+  return { view, onjumped, onlocalchannelchange, scroller, receipt, peerId, topicId };
 }
 
 function expectNoReads() {
@@ -86,6 +88,23 @@ it.each(contexts)("still reads the visible tail on an ordinary %s open", async c
   await settle(18);
   expect(view.component.isViewingLatest()).toBe(true);
   expect(callsOf(receipt)).toHaveLength(1);
+});
+
+it("allows a new local subscription to read the same tail after a legacy read was rejected", async () => {
+  const { view, receipt, peerId, onlocalchannelchange } = open("local", null);
+  const old = deferredInvoke(receipt);
+  await settle(18);
+  expect(callsOf(receipt)[0].args[0]).toEqual({ peerId, slot: "111", subscriptionId: "" });
+  const preview = makeDialog({ id: peerId, kind: "channel", lastId: 90, unread: 1 });
+  await view.rerender({ dialog: preview });
+  old.resolve(false);
+  await settle();
+  expect(onlocalchannelchange).not.toHaveBeenCalled();
+  expect(callsOf(receipt)).toHaveLength(1);
+  await view.rerender({ dialog: { ...preview, localSubscriptionId: "new" } });
+  await settle();
+  expect(callsOf(receipt)[1].args[0]).toEqual({ peerId, slot: "111", subscriptionId: "new" });
+  expect(onlocalchannelchange).toHaveBeenCalledOnce();
 });
 
 it("rechecks the visible tail once Main consumes a jump to the latest message", async () => {

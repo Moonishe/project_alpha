@@ -369,9 +369,11 @@ const info = {
   ],
 } satisfies Row;
 
+let demoLocalSequence = 0;
 let demoLocalChannels: Row[] = [
   {
     peerId: -1001004,
+    subscriptionId: "demo-0",
     accessHash: 1004001,
     username: "rust_ru",
     title: "Rust по-русски",
@@ -501,9 +503,10 @@ mockIPC((cmd, args) => {
       return [...demoLocalChannels];
     case "add_local_channel": {
       const raw = String(a.usernameOrLink ?? "").trim().replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
-      const peerId = -1002000 - demoLocalChannels.length;
+      const peerId = -1002000 - ++demoLocalSequence;
       const channel: Row = {
         peerId,
+        subscriptionId: `demo-${demoLocalSequence}`,
         accessHash: Math.abs(peerId) * 10,
         username: raw || `channel_${demoLocalChannels.length + 1}`,
         title: raw ? `@${raw}` : "Локальный канал",
@@ -520,9 +523,12 @@ mockIPC((cmd, args) => {
     case "remove_local_channel":
       demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);
       return null;
-    case "mark_local_channel_read":
-      demoLocalChannels = demoLocalChannels.map((c) => (c.peerId === a.peerId ? { ...c, unreadCount: 0 } : c));
-      return null;
+    case "mark_local_channel_read": {
+      const row = demoLocalChannels.find((c) => c.peerId === a.peerId && c.subscriptionId === a.subscriptionId);
+      if (!row) return false;
+      demoLocalChannels = demoLocalChannels.map((c) => c === row ? { ...c, unreadCount: 0 } : c);
+      return true;
+    }
     case "refresh_local_channels":
       return { refreshed: demoLocalChannels.length, newMessages: 0, floodWaitSec: null };
     case "channel_status": {

@@ -484,7 +484,11 @@ export type LinkedDiscussion = { id: number, title: string, photoId: string | nu
 /**
  * A public channel followed locally without subscribing on Telegram.
  */
-export type LocalChannelRow = { peerId: number, accessHash: number, username: string, title: string, photoId: number | null, lastMsgId: number, unreadCount: number, lastText: string, lastDate: number, addedAt: number, };
+export type LocalChannelRow = { peerId: number, accessHash: number, username: string, title: string, photoId: number | null, lastMsgId: number, unreadCount: number, lastText: string, lastDate: number, addedAt: number,
+/**
+ * Hex identity assigned by SQLite on insert. Migrated rows have an empty ID.
+ */
+subscriptionId: string, };
 
 export type LocalMediaFolder = { id: string, name: string, path: string, kind: string, count: number, };
 

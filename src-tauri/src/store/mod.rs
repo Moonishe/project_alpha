@@ -1808,7 +1808,9 @@ mod tests {
                 chats::list_local_channels(&conn).unwrap()[0].unread_count,
                 3
             );
-            chats::mark_local_channel_read(&conn, peer_id).unwrap();
+            let channel = chats::list_local_channels(&conn).unwrap().pop().unwrap();
+            assert!(channel.subscription_id.is_empty());
+            assert!(chats::mark_local_channel_read(&conn, peer_id, &channel.subscription_id).unwrap());
             assert_eq!(
                 chats::list_local_channels(&conn).unwrap()[0].unread_count,
                 0

@@ -171,6 +171,24 @@ describe("ChannelFeedModal", () => {
     expect(screen.getByText("Post 56")).toBeTruthy();
   });
 
+  it.each([false, true])("publishes only applied bulk reads before reloading a replaced subscription (applied=%s)", async (applied) => {
+    const old = { peerId: -7, title: "Local", subscriptionId: "old", unreadCount: 3, lastMsgId: 50 };
+    const fresh = { ...old, subscriptionId: "new", unreadCount: 4 };
+    stubCommand("list_local_channels", [old]);
+    stubCommand("channel_feed", []);
+    const read = deferredInvoke("mark_local_channel_read");
+    const onlocalchannels = vi.fn();
+    const onlocalread = vi.fn();
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn(), onlocalchannels, onlocalread } });
+    await fireEvent.click(await screen.findByText("Прочитать все"));
+    expect(callsOf("mark_local_channel_read")[0].args[0]).toEqual({ slot: "0", peerId: -7, subscriptionId: "old" });
+    stubCommand("list_local_channels", [fresh]);
+    read.resolve(applied);
+    await waitFor(() => expect(document.querySelector(".feed-unread-pill")?.textContent?.trim()).toBe("4"));
+    expect(onlocalchannels.mock.calls).toEqual([[[old]], [[fresh]]]);
+    expect(onlocalread.mock.calls).toEqual(applied ? [[old]] : []);
+  });
+
   it("keeps the feed on a local list failure and retries the missing list only", async () => {
     const local = deferredInvoke("list_local_channels");
     stubCommand("channel_feed", [makePost({ id: 30 })]);

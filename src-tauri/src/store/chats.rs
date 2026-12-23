@@ -1816,12 +1816,15 @@ pub struct LocalChannelRow {
     pub last_text: String,
     pub last_date: i64,
     pub added_at: i64,
+    /// Hex identity assigned by SQLite on insert. Migrated rows have an empty ID.
+    pub subscription_id: String,
 }
 
 pub fn list_local_channels(conn: &Connection) -> rusqlite::Result<Vec<LocalChannelRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT lc.peer_id, lc.access_hash, lc.username, lc.title, lc.photo_id, lc.last_msg_id,
-                lc.unread_count, lc.last_text, lc.last_date, lc.added_at
+                lc.unread_count, lc.last_text, lc.last_date, lc.added_at,
+                lower(hex(lc.subscription_id))
          FROM local_channels lc
          WHERE NOT EXISTS (
              SELECT 1 FROM dialogs d WHERE d.peer_id = lc.peer_id AND d.kind = 'channel'
@@ -1840,41 +1843,8 @@ pub fn list_local_channels(conn: &Connection) -> rusqlite::Result<Vec<LocalChann
             last_text: row.get(7)?,
             last_date: row.get(8)?,
             added_at: row.get(9)?,
+            subscription_id: row.get(10)?,
         })
-    })?
-    .collect()
-}
-
-/// Refresh workers carry this identity from selection through commit. Reusing
-/// a peer ID after remove-and-add must not make an old response current again.
-pub(crate) fn list_local_channels_for_refresh(
-    conn: &Connection,
-) -> rusqlite::Result<Vec<(LocalChannelRow, Vec<u8>)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT lc.peer_id, lc.access_hash, lc.username, lc.title, lc.photo_id, lc.last_msg_id,
-                lc.unread_count, lc.last_text, lc.last_date, lc.added_at, lc.subscription_id
-         FROM local_channels lc
-         WHERE NOT EXISTS (
-             SELECT 1 FROM dialogs d WHERE d.peer_id = lc.peer_id AND d.kind = 'channel'
-         )
-         ORDER BY lc.last_date DESC, lc.added_at DESC",
-    )?;
-    stmt.query_map([], |row| {
-        Ok((
-            LocalChannelRow {
-                peer_id: row.get(0)?,
-                access_hash: row.get(1)?,
-                username: row.get(2)?,
-                title: row.get(3)?,
-                photo_id: row.get(4)?,
-                last_msg_id: row.get(5)?,
-                unread_count: row.get(6)?,
-                last_text: row.get(7)?,
-                last_date: row.get(8)?,
-                added_at: row.get(9)?,
-            },
-            row.get(10)?,
-        ))
     })?
     .collect()
 }
@@ -1959,12 +1929,24 @@ pub(crate) fn remove_local_channel_subscription(
     })
 }
 
-pub fn mark_local_channel_read(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
+/// A delayed read may only clear the unread IDs of the displayed subscription.
+pub(crate) fn mark_local_channel_read(
+    conn: &Connection,
+    peer_id: i64,
+    subscription_id: &str,
+) -> rusqlite::Result<bool> {
     atomic_write(conn, |conn| {
-        clear_local_channel_unread(conn, peer_id)?;
-        conn.prepare_cached("UPDATE local_channels SET unread_count = 0 WHERE peer_id = ?1")?
-            .execute([peer_id])?;
-        Ok(())
+        let marked = conn
+            .prepare_cached(
+                "UPDATE local_channels SET unread_count = 0
+                 WHERE peer_id = ?1 AND lower(hex(subscription_id)) = ?2",
+            )?
+            .execute(params![peer_id, subscription_id])?
+            > 0;
+        if marked {
+            clear_local_channel_unread(conn, peer_id)?;
+        }
+        Ok(marked)
     })
 }
 
@@ -2170,20 +2152,19 @@ pub fn local_channel_is_current(
 pub(crate) fn local_channel_refresh_is_current(
     conn: &Connection,
     channel: &LocalChannelRow,
-    subscription_id: &[u8],
 ) -> rusqlite::Result<bool> {
-    local_channel_is_current_with_subscription(conn, channel, Some(subscription_id))
+    local_channel_is_current_with_subscription(conn, channel, Some(&channel.subscription_id))
 }
 
 fn local_channel_is_current_with_subscription(
     conn: &Connection,
     channel: &LocalChannelRow,
-    subscription_id: Option<&[u8]>,
+    subscription_id: Option<&str>,
 ) -> rusqlite::Result<bool> {
     conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM local_channels
          WHERE peer_id = ?1 AND added_at = ?2 AND username = ?3
-           AND last_msg_id = ?4 AND (?5 IS NULL OR subscription_id = ?5)
+           AND last_msg_id = ?4 AND (?5 IS NULL OR lower(hex(subscription_id)) = ?5)
            AND NOT EXISTS (
                 SELECT 1 FROM dialogs WHERE peer_id = ?1 AND kind = 'channel'
             ))",
@@ -2234,9 +2215,8 @@ pub(crate) fn local_channel_snapshot(
 pub(crate) fn local_channel_refresh_snapshot(
     conn: &Connection,
     channel: &LocalChannelRow,
-    subscription_id: &[u8],
 ) -> rusqlite::Result<Option<HistorySnapshot>> {
-    if !local_channel_refresh_is_current(conn, channel, subscription_id)? {
+    if !local_channel_refresh_is_current(conn, channel)? {
         return Ok(None);
     }
     history_snapshot(conn, channel.peer_id, None).map(Some)
@@ -6652,9 +6632,10 @@ mod tests {
             last_text: "10".into(),
             last_date: 100,
             added_at: 1,
+            subscription_id: String::new(),
         };
         upsert_local_channel(conn, &channel).unwrap();
-        channel
+        list_local_channels(conn).unwrap().pop().unwrap()
     }
 
     #[test]
@@ -7116,20 +7097,54 @@ mod tests {
     }
 
     #[test]
+    fn delayed_local_channel_read_preserves_readded_subscription_unread_ids() {
+        for legacy in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let conn = db.lock().unwrap();
+            let channel = local_channel_fixture(&conn);
+            let peer_id = channel.peer_id;
+            if legacy {
+                conn.execute("UPDATE local_channels SET subscription_id = X''", [])
+                    .unwrap();
+            }
+            let post = || {
+                update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[11], "post", 110, true)
+                    .unwrap();
+                list_local_channels(&conn).unwrap().pop().unwrap()
+            };
+            let pending = post();
+            assert_eq!(pending.subscription_id.is_empty(), legacy);
+            remove_local_channel(&conn, peer_id).unwrap();
+            upsert_local_channel(&conn, &channel).unwrap();
+            let current = post();
+            assert_eq!(pending.last_msg_id, current.last_msg_id);
+            assert_ne!(pending.subscription_id, current.subscription_id);
+            assert!(!mark_local_channel_read(&conn, peer_id, &pending.subscription_id).unwrap());
+            assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 1);
+            assert_eq!(tracked_ids_before(&conn, peer_id, None).unwrap(), vec![11]);
+            assert!(mark_local_channel_read(&conn, peer_id, &current.subscription_id).unwrap());
+            assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 0);
+            assert!(tracked_ids_before(&conn, peer_id, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn local_channel_unread_read_and_unsubscribe_roll_back_on_failure() {
         let db = store::open(":memory:").unwrap();
         let conn = db.lock().unwrap();
-        let peer_id = local_channel_fixture(&conn).peer_id;
+        let channel = local_channel_fixture(&conn);
+        let peer_id = channel.peer_id;
         update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[11], "post", 110, true)
             .unwrap();
         conn.execute_batch(
-            "CREATE TRIGGER block_read BEFORE UPDATE OF unread_count ON local_channels
+            "CREATE TRIGGER block_read BEFORE DELETE ON local_channel_unread
              BEGIN SELECT RAISE(ABORT, 'rollback'); END;
              CREATE TRIGGER block_remove BEFORE DELETE ON local_channels
              BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
         )
         .unwrap();
-        assert!(mark_local_channel_read(&conn, peer_id).is_err());
+        assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id).is_err());
+        conn.execute_batch("DROP TRIGGER block_read").unwrap();
         assert!(remove_local_channel(&conn, peer_id).is_err());
         assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 1);
         assert_eq!(
@@ -7174,7 +7189,7 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(page(&[10, 16], false), 1);
-            mark_local_channel_read(&conn, peer_id).unwrap();
+            assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id).unwrap());
             assert_eq!(page(&[12, 14, 16], true), 2);
             assert_eq!(unread(), 2);
             // The newer post was read before the missing page arrived.
@@ -7246,6 +7261,7 @@ mod tests {
                 last_text: "11".into(),
                 last_date: 300,
                 added_at: 1,
+                subscription_id: String::new(),
             };
             upsert_local_channel(&conn, &channel).unwrap();
             let post = |id| MessageRow {
@@ -10801,6 +10817,7 @@ mod tests {
                 last_text: String::new(),
                 last_date: 0,
                 added_at: 1,
+                subscription_id: String::new(),
             },
         )
         .unwrap();
@@ -10892,6 +10909,7 @@ mod tests {
                 last_text: "seed".into(),
                 last_date: 100,
                 added_at: 1,
+                subscription_id: String::new(),
             },
         )
         .unwrap();
@@ -11004,6 +11022,7 @@ mod tests {
                 last_text: String::new(),
                 last_date: 0,
                 added_at: 1,
+                subscription_id: String::new(),
             },
         )
         .unwrap();
@@ -11049,6 +11068,7 @@ mod tests {
                 last_text: "alive".into(),
                 last_date: 1010,
                 added_at: 1,
+                subscription_id: String::new(),
             };
             upsert_local_channel(&conn, &channel).unwrap();
             let live = MessageRow {
@@ -11104,55 +11124,41 @@ mod tests {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         let mut row = local_channel_fixture(&conn);
-        let (_, original_subscription_id) = list_local_channels_for_refresh(&conn)
-            .unwrap()
-            .pop()
-            .unwrap();
         remove_local_channel(&conn, row.peer_id).unwrap();
         row.last_msg_id = 0;
         row.last_date = 0;
         row.last_text.clear();
         upsert_local_channel(&conn, &row).unwrap();
-        let (pending, pending_subscription_id) = list_local_channels_for_refresh(&conn)
-            .unwrap()
-            .pop()
-            .unwrap();
-        assert_ne!(pending_subscription_id, original_subscription_id);
+        let pending = list_local_channels(&conn).unwrap().pop().unwrap();
+        assert_ne!(pending.subscription_id, row.subscription_id);
         assert!(
-            local_channel_refresh_snapshot(&conn, &pending, &pending_subscription_id)
+            local_channel_refresh_snapshot(&conn, &pending)
                 .unwrap()
                 .is_some()
         );
 
         // Repeating Add on an existing subscription must keep its refresh valid.
         upsert_local_channel(&conn, &row).unwrap();
-        assert!(
-            local_channel_refresh_is_current(&conn, &pending, &pending_subscription_id).unwrap()
-        );
+        assert!(local_channel_refresh_is_current(&conn, &pending).unwrap());
 
         // The first fetch is still pending. All visible fields, including
         // second-resolution added_at and the zero watermark, are identical.
         remove_local_channel(&conn, row.peer_id).unwrap();
         upsert_local_channel(&conn, &row).unwrap();
-        let (fresh, fresh_subscription_id) = list_local_channels_for_refresh(&conn)
-            .unwrap()
-            .pop()
-            .unwrap();
-        assert_ne!(fresh_subscription_id, pending_subscription_id);
+        let fresh = list_local_channels(&conn).unwrap().pop().unwrap();
+        assert_ne!(fresh.subscription_id, pending.subscription_id);
         assert_eq!(pending.added_at, fresh.added_at);
         assert_eq!(pending.username, fresh.username);
         assert_eq!(pending.last_msg_id, fresh.last_msg_id);
         let tx = conn.transaction().unwrap();
+        assert!(!local_channel_refresh_is_current(&tx, &pending).unwrap());
         assert!(
-            !local_channel_refresh_is_current(&tx, &pending, &pending_subscription_id).unwrap()
-        );
-        assert!(
-            local_channel_refresh_snapshot(&tx, &pending, &pending_subscription_id)
+            local_channel_refresh_snapshot(&tx, &pending)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            local_channel_refresh_snapshot(&tx, &fresh, &fresh_subscription_id)
+            local_channel_refresh_snapshot(&tx, &fresh)
                 .unwrap()
                 .is_some()
         );
@@ -11160,9 +11166,7 @@ mod tests {
             peer_id: row.peer_id,
             ..message(11)
         }];
-        let applied = if local_channel_refresh_is_current(&tx, &pending, &pending_subscription_id)
-            .unwrap()
-        {
+        let applied = if local_channel_refresh_is_current(&tx, &pending).unwrap() {
             save_local_channel_page_in_tx(&tx, row.peer_id, None, None, &stale_page, true).unwrap();
             true
         } else {
@@ -11248,6 +11252,7 @@ mod tests {
                 last_text: String::new(),
                 last_date: 300,
                 added_at: 1,
+                subscription_id: String::new(),
             };
             upsert_local_channel(&conn, &channel).unwrap();
             save_messages_inner(
@@ -11322,6 +11327,7 @@ mod tests {
                 last_text: "p12".into(),
                 last_date: 300,
                 added_at: 1,
+                subscription_id: String::new(),
             },
         )
         .unwrap();
@@ -11425,6 +11431,7 @@ mod tests {
                 last_text: "hi".into(),
                 last_date: 100,
                 added_at: 1,
+                subscription_id: String::new(),
             },
         )
         .unwrap();
@@ -11441,6 +11448,7 @@ mod tests {
                 last_text: "local".into(),
                 last_date: 200,
                 added_at: 2,
+                subscription_id: String::new(),
             },
         )
         .unwrap();
@@ -12544,6 +12552,7 @@ mod tests {
                 last_text: "media".into(),
                 last_date: 1000,
                 added_at: 900,
+                subscription_id: String::new(),
             },
         )
         .unwrap();

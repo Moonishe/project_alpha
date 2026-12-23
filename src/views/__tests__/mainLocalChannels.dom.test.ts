@@ -12,11 +12,13 @@ import Main from "../Main.svelte";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 const channel = {
+  subscriptionId: "original",
   peerId: -1000000000123, accessHash: 8, username: "private_publication", title: "Новости района",
   photoId: null, unreadCount: 3, lastMsgId: 234, lastDate: 1700000000, lastText: "Закрытая встреча", addedAt: 1600000000,
 };
 const { peerId } = channel;
 const joined = makeDialog({ id: peerId - 1, kind: "channel", title: "Подписка", unread: 2, lastId: 234 });
+const joinedLocal = { ...channel, peerId: joined.id, title: joined.title, unreadCount: 2, subscriptionId: "joined" };
 const post = makeMessage(234, { peerId, text: channel.lastText });
 const defaults = { localChannelsBarButton: settings.localChannelsBarButton, localChannelsJoinButton: settings.localChannelsJoinButton, streamerMode: settings.streamerMode };
 const badge = () => document.querySelector(".local-channels-badge")?.textContent?.trim();
@@ -36,13 +38,13 @@ beforeEach(() => {
   let unread = 3;
   stubCommand("list_local_channels", () => [
     { ...channel, unreadCount: unread },
-    { ...channel, peerId: joined.id, title: joined.title, unreadCount: 2 },
+    joinedLocal,
   ]);
   stubCommand("channel_status", (args: unknown[]) => ({
     joined: (args[0] as { peerId: number }).peerId === joined.id,
     canPost: false, isPublic: true, username: channel.username, isLocal: true,
   }));
-  stubCommand("mark_local_channel_read", () => { unread = 0; });
+  stubCommand("mark_local_channel_read", () => { unread = 0; return true; });
   stubCommand("mark_read", undefined);
   stubCommand("cached_history", []);
   stubCommand("history", (args: unknown[]) => [{ ...post, peerId: (args[0] as { peerId: number }).peerId }]);
@@ -102,9 +104,26 @@ it("opens a local channel without a user lookup and marks it only at the visible
   request.resolve([post]);
   await settle(20);
   expect.soft(callsOf("mark_local_channel_read")).toHaveLength(1);
+  expect(callsOf("mark_local_channel_read")[0].args[0]).toMatchObject({ peerId, subscriptionId: channel.subscriptionId });
   expect.soft(callsOf("mark_read")).toHaveLength(0);
   expect.soft(badge()).toBeUndefined();
   expect(document.querySelector(".lc-local.active")).not.toBeNull();
+});
+
+it("ignores a successful read response after the same channel was re-added", async () => {
+  const read = deferredInvoke("mark_local_channel_read");
+  render(Main, { props: { me, onstate: vi.fn() } });
+  await openList();
+  await selectChannel();
+  expect(callsOf("mark_local_channel_read")).toHaveLength(1);
+  stubCommand("list_local_channels", [{ ...channel, subscriptionId: "new", unreadCount: 7 }, joinedLocal]);
+  await openList();
+  expect(badge()).toBe("7");
+  const count = callsOf("list_local_channels").length;
+  read.resolve(true);
+  await settle(20);
+  expect(badge()).toBe("7");
+  expect(callsOf("list_local_channels")).toHaveLength(count);
 });
 
 it("discards a closed visit and defers the next one while streamer mode is enabled", async () => {
