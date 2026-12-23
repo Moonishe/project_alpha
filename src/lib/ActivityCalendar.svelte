@@ -216,7 +216,7 @@
     position: relative;
     display: grid;
     grid-template-columns: minmax(0,1fr);
-    gap: 10px;
+    gap: 8px;
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
   }
@@ -242,7 +242,7 @@
   button[aria-disabled="true"] { opacity: .4; cursor: default; }
   .period, .jump { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); font-size: var(--fs-sm); padding-inline: 9px; }
   .jump span { color: inherit; font-size: inherit; }
-  .charts { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+  .charts { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
   .range { display: flex; flex-wrap: wrap; gap: 3px 8px; justify-content: space-between; margin-bottom: 7px; }
   .chart { display: flex; gap: clamp(2px, 1.2cqi, 4px); }
   .large .chart { max-width: 270px; margin-inline: auto; }

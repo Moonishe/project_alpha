@@ -90,7 +90,7 @@
       {#if tabs.length}<div class="section-title" aria-hidden="true">{notifications ? 'В чате' : 'Вложения'}</div>{/if}
       <div class="tab-strip" class:full={tabs.length === 5 && !!notifications}>
       {#if tabs.length}
-      <div class="tabs" id={prefix + "-tabs"} role="tablist" aria-label="Вложения чата" aria-orientation={compactLayout ? "horizontal" : "vertical"} bind:this={list}>
+      <div class="tabs" id={prefix + "-tabs"} role="tablist" aria-label="Вложения чата" aria-orientation={compactLayout || activityOpen ? "horizontal" : "vertical"} bind:this={list}>
         {#each tabs as tab, idx (tab.kind)}
           {@const label = tab.label + " · " + formatCount(tab.count)}
           <button type="button" role="tab" data-kind={tab.kind}
@@ -342,6 +342,7 @@
       white-space: nowrap;
     }
     .sections button.on::before, .section-title { display: none; }
+    .library .notify .section-name { display: none; }
     .attachments {
       margin-top: 6px;
       display: grid;
@@ -406,18 +407,19 @@
     .tabs button .count { margin-inline-start: 0; }
   }
   .integrated.library { max-height: none; overflow: visible; }
-  /* Activity uses a single navigation rail above the chart. Keep all five
-     media shortcuts visible on one row in a wide profile; the compact rule
-     below switches to three columns when the panel gets narrow. */
+  /* Give activity shortcuts the full panel width. The profile/activity switch
+     stays on its own short row, with attachment shortcuts directly below. */
+  .library.activity { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .library.activity .sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .library.activity .attachments { display: block; }
   .library.activity .tab-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .library.activity .tab-strip button { display: flex; min-width: 0; min-height: 44px; flex-direction: column; justify-content: center; align-items: center; padding: 3px 2px; gap: 2px; font-size: var(--fs-2xs, 10px); text-align: center; }
+  .library.activity .tab-strip button { display: flex; min-width: 0; min-height: 42px; flex-direction: column; justify-content: center; align-items: center; padding: 3px 2px; gap: 2px; font-size: var(--fs-2xs, 10px); text-align: center; }
   .library.activity .tab-strip button :global(.ox-icon) { width: 18px; height: 18px; }
   .library.activity .tab-strip .section-name { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .library.activity .tab-strip .count { margin: 0; min-width: 0; padding: 1px 4px; border-radius: 999px; background: var(--tint); color: color-mix(in srgb, var(--tone) 80%, var(--text)); font-size: 9px; }
   @container profile-panel (max-width: 479.98px) {
     .library.activity .tab-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .library.activity .tab-strip button { min-height: 40px; }
+    .library.activity .tab-strip button { min-height: 38px; }
   }
   @media (forced-colors: active) {
     .library button.on { outline: 1px solid Highlight; outline-offset: -1px; }

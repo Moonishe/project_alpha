@@ -11035,9 +11035,10 @@
                 <div class="special-media" class:todo-special={file.kind === "todo"} class:todo-collapsed={file.kind === "todo" && collapsedTodoIds.has(message.id)}>
                   {#if file.kind === "todo"}
                     {@const todoLines = (file.fileName ?? "").split("\n")}
-                    {@const hasTitle = Boolean(todoLines[0] && !/^[☑☐]\s*/.test(todoLines[0]))}
-                    {@const todoTitle = hasTitle ? todoLines[0] : kindLabel(file.kind)}
-                    {@const todoItems = hasTitle ? todoLines.slice(1) : todoLines.filter(Boolean)}
+                    {@const explicitTitle = Boolean(todoLines[0]?.startsWith("\u2060"))}
+                    {@const hasTitle = explicitTitle || Boolean(todoLines[0] && !/^[☑☐]\s*/.test(todoLines[0]))}
+                    {@const todoTitle = hasTitle ? todoLines[0].replace(/^\u2060/, "") : kindLabel(file.kind)}
+                    {@const todoItems = hasTitle ? todoLines.slice(1).filter(Boolean) : todoLines.filter(Boolean)}
                     <div class="todo-heading">
                       <span class="todo-title"><Icon name="check-circle" size={16} tone="solid" />{todoTitle}</span>
                       {#if todoItems.length}
@@ -11062,7 +11063,7 @@
                       <div class="todo-items">
                         {#each todoItems as line, index (index)}
                           {@const completed = line.startsWith("☑")}
-                          <div class="todo-item"><span class:todo-done={completed} aria-hidden="true">{completed ? "✓" : "·"}</span><span class="todo-item-text">{line.replace(/^[☑☐]\s*/, "")}</span></div>
+                          <div class="todo-item"><span class:todo-done={completed} aria-hidden="true">{completed ? "✓" : "·"}</span><span class="todo-sr-status">{completed ? "Выполнено: " : "Не выполнено: "}</span><span class="todo-item-text">{line.replace(/^[☑☐]\s*/, "")}</span></div>
                         {/each}
                       </div>
                     </div>
@@ -16500,6 +16501,7 @@
     margin-top: -6px;
   }
   .todo-item {
+    position: relative;
     display: grid;
     grid-template-columns: 14px minmax(0, 1fr);
     gap: 5px;
@@ -16507,6 +16509,17 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
     line-height: 1.4;
     overflow-wrap: anywhere;
+  }
+  .todo-sr-status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
   .todo-item > span:first-child { color: var(--text-dim); font-weight: 700; text-align: center; }
   .todo-item > span.todo-done { color: var(--ok, #4caf50); }

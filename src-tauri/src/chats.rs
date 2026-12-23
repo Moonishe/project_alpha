@@ -4316,6 +4316,33 @@ pub struct PeerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub showcase: Option<crate::profile_media::ProfileShowcase>,
+    /// Active Telegram emoji status on the matched user or channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub emoji_status: Option<ProfileEmojiStatus>,
+}
+
+/// Official Telegram emoji status on a user or channel profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProfileEmojiStatus {
+    /// String because Telegram document IDs exceed JS MAX_SAFE_INTEGER.
+    pub document_id: String,
+    #[ts(type = "\"custom\" | \"collectible\"")]
+    pub kind: &'static str,
+    /// Unix timestamp (seconds) when the status expires, if temporary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub until: Option<i32>,
+    /// Collectible gift title when `kind == "collectible"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    /// Collectible slug when `kind == "collectible"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub slug: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, ts_rs::TS)]
@@ -4497,6 +4524,67 @@ pub fn extract_peer_warnings(
     }
 }
 
+/// Extracts an active Telegram emoji status for `peer_id` from the raw TL
+/// user/chat vectors returned with a full-peer response.
+pub fn extract_peer_emoji_status(
+    peer_id: i64,
+    kind: PeerKind,
+    users: &[tl::enums::User],
+    chats: &[tl::enums::Chat],
+    now_secs: i64,
+) -> Option<ProfileEmojiStatus> {
+    let raw = match kind {
+        PeerKind::User => users.iter().find_map(|user| match user {
+            tl::enums::User::User(u)
+                if PeerId::user(u.id).is_some_and(|pid| dialog_id(pid) == peer_id) =>
+            {
+                u.emoji_status.as_ref()
+            }
+            _ => None,
+        }),
+        PeerKind::Channel => chats.iter().find_map(|chat| match chat {
+            tl::enums::Chat::Channel(c)
+                if PeerId::channel(c.id).is_some_and(|pid| dialog_id(pid) == peer_id) =>
+            {
+                c.emoji_status.as_ref()
+            }
+            _ => None,
+        }),
+        PeerKind::Chat => None,
+    }?;
+    match raw {
+        tl::enums::EmojiStatus::Status(status) => {
+            if status.document_id == 0 || status.until.is_some_and(|u| i64::from(u) <= now_secs) {
+                return None;
+            }
+            Some(ProfileEmojiStatus {
+                document_id: status.document_id.to_string(),
+                kind: "custom",
+                until: status.until,
+                title: None,
+                slug: None,
+            })
+        }
+        tl::enums::EmojiStatus::Collectible(collectible) => {
+            if collectible.document_id == 0
+                || collectible.until.is_some_and(|u| i64::from(u) <= now_secs)
+            {
+                return None;
+            }
+            Some(ProfileEmojiStatus {
+                document_id: collectible.document_id.to_string(),
+                kind: "collectible",
+                until: collectible.until,
+                title: (!collectible.title.trim().is_empty()).then(|| collectible.title.clone()),
+                slug: (!collectible.slug.trim().is_empty()).then(|| collectible.slug.clone()),
+            })
+        }
+        tl::enums::EmojiStatus::Empty | tl::enums::EmojiStatus::InputEmojiStatusCollectible(_) => {
+            None
+        }
+    }
+}
+
 fn linked_discussion(
     linked_id: Option<i64>,
     source: PeerId,
@@ -4651,6 +4739,12 @@ pub async fn peer_info(
             media::ensure_account_current(tg, &handles.slot, handles.generation)?;
             extra.telegram_warnings =
                 extract_peer_warnings(peer_id, PeerKind::User, &full.users, &[]);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            extra.emoji_status =
+                extract_peer_emoji_status(peer_id, PeerKind::User, &full.users, &[], now_secs);
             let tl::enums::UserFull::Full(user) = full.full_user;
             if PeerId::user(user.id) != Some(peer_ref.id) {
                 return Err(UiError::new(
@@ -4732,6 +4826,17 @@ pub async fn peer_info(
             }
             extra.telegram_warnings =
                 extract_peer_warnings(peer_id, PeerKind::Channel, &full.users, &full.chats);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            extra.emoji_status = extract_peer_emoji_status(
+                peer_id,
+                PeerKind::Channel,
+                &full.users,
+                &full.chats,
+                now_secs,
+            );
             match full.full_chat {
                 ChatFull::ChannelFull(channel) => {
                     if summary.kind == "channel" {
@@ -4779,6 +4884,7 @@ pub async fn peer_info(
     }
     Ok(PeerInfo {
         showcase,
+        emoji_status: extra.emoji_status,
         id: peer_id,
         kind: summary.kind,
         title: summary.title,
@@ -4809,6 +4915,7 @@ struct Extra {
     muted: bool,
     telegram_warnings: Option<TelegramPeerWarnings>,
     linked_discussion: Option<LinkedDiscussion>,
+    emoji_status: Option<ProfileEmojiStatus>,
 }
 
 /// Basic groups that were upgraded to a supergroup, deleted, or left stay in
@@ -10173,6 +10280,87 @@ mod read_outbox_tests {
         assert_eq!(super::linked_discussion(None, source, &related), None);
         assert_eq!(super::linked_discussion(Some(100), source, &related), None);
         assert_eq!(super::linked_discussion(Some(999), source, &related), None);
+
+        // Emoji status extraction: active custom, collectible, expired, empty, and peer mismatch.
+        let mut user_with_status = make_user(100, false, false);
+        if let tl::enums::User::User(ref mut u) = user_with_status {
+            u.emoji_status = Some(tl::enums::EmojiStatus::Status(tl::types::EmojiStatus {
+                document_id: 9_007_199_254_740_993,
+                until: Some(2_000_000_000),
+            }));
+        }
+        assert_eq!(
+            super::extract_peer_emoji_status(
+                100,
+                PeerKind::User,
+                &[user_with_status.clone()],
+                &[],
+                1_900_000_000
+            ),
+            Some(super::ProfileEmojiStatus {
+                document_id: "9007199254740993".into(),
+                kind: "custom",
+                until: Some(2_000_000_000),
+                title: None,
+                slug: None,
+            })
+        );
+        // Expired status is omitted.
+        assert_eq!(
+            super::extract_peer_emoji_status(
+                100,
+                PeerKind::User,
+                &[user_with_status.clone()],
+                &[],
+                2_000_000_000
+            ),
+            None
+        );
+        // Non-matching user ID does not leak another user's status.
+        assert_eq!(
+            super::extract_peer_emoji_status(
+                200,
+                PeerKind::User,
+                &[user_with_status],
+                &[],
+                1_900_000_000
+            ),
+            None
+        );
+        // Collectible status on a channel preserves title and slug.
+        let mut channel_with_status = make_channel(777, false, false, false);
+        if let tl::enums::Chat::Channel(ref mut c) = channel_with_status {
+            c.emoji_status = Some(tl::enums::EmojiStatus::Collectible(
+                tl::types::EmojiStatusCollectible {
+                    collectible_id: 42,
+                    document_id: 5_368_324_170_671_202_286,
+                    title: "Plush Pepe".into(),
+                    slug: "PlushPepe-1".into(),
+                    pattern_document_id: 1,
+                    center_color: 0x112233,
+                    edge_color: 0x223344,
+                    pattern_color: 0x334455,
+                    text_color: 0xffffff,
+                    until: None,
+                },
+            ));
+        }
+        assert_eq!(
+            super::extract_peer_emoji_status(
+                ch_dialog,
+                PeerKind::Channel,
+                &[],
+                &[channel_with_status],
+                1_900_000_000
+            ),
+            Some(super::ProfileEmojiStatus {
+                document_id: "5368324170671202286".into(),
+                kind: "collectible",
+                until: None,
+                title: Some("Plush Pepe".into()),
+                slug: Some("PlushPepe-1".into()),
+            })
+        );
         assert_eq!(
             super::linked_discussion(Some(100), PeerId::channel(999).unwrap(), &related),
             None,

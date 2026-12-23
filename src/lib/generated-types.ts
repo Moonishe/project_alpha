@@ -650,7 +650,11 @@ linkedDiscussion?: LinkedDiscussion,
 /**
  * Identifiers and selected Telegram flags for the technical profile view.
  */
-technical?: PeerTechnicalInfo, showcase?: ProfileShowcase, };
+technical?: PeerTechnicalInfo, showcase?: ProfileShowcase,
+/**
+ * Active Telegram emoji status on the matched user or channel.
+ */
+emojiStatus?: ProfileEmojiStatus, };
 
 /**
  * How a chat is presented: enough to draw its row in the list.
@@ -729,6 +733,27 @@ export type ProfileChannel = { id: number, title: string, photoId: string | null
 export type ProfileCommonGroup = { id: number, title: string, photoId: string | null, };
 
 export type ProfileCommonGroupsPage = { groups: Array<ProfileCommonGroup>, nextMaxId: number | null, };
+
+/**
+ * Official Telegram emoji status on a user or channel profile.
+ */
+export type ProfileEmojiStatus = {
+/**
+ * String because Telegram document IDs exceed JS MAX_SAFE_INTEGER.
+ */
+documentId: string, kind: "custom" | "collectible",
+/**
+ * Unix timestamp (seconds) when the status expires, if temporary.
+ */
+until?: number,
+/**
+ * Collectible gift title when `kind == "collectible"`.
+ */
+title?: string,
+/**
+ * Collectible slug when `kind == "collectible"`.
+ */
+slug?: string, };
 
 export type ProfileGift = { key: string, title: string, number: number | null, artwork: string | null, animation: string | null, pattern: string | null, patternAnimation: string | null, patternColor: string | null, textColor: string | null, modelRarity: ProfileRarity | null, symbolRarity: ProfileRarity | null, backdropRarity: ProfileRarity | null, issued: number | null, supply: number | null, date: number, pinned: boolean, model: string | null, symbol: string | null, backdrop: string | null, center: string | null, edge: string | null, sender: string | null, senderId: number | null, anonymous: boolean, stars: string | null, slug: string | null, };
 

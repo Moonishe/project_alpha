@@ -12,7 +12,7 @@ import { localToday } from "../lib/activityCalendar";
 import { ALPHA_SMALL_ICONS } from "../lib/alphaSmallIconPaths";
 import { ICON_PATHS } from "../lib/iconPaths";
 import { settings } from "../lib/settings.svelte";
-import { clearLookerSlot, recordLookerEvent } from "../lib/theLooker.svelte";
+import { clearLookerSlot, notifyPeerActivitySignal, recordLookerEvent } from "../lib/theLooker.svelte";
 import { acceptBlockedPeers } from "../lib/moderation.svelte";
 import { toastState } from "../lib/notify.svelte";
 import { onTestCleanup } from "../lib/test-setup/cleanup";
@@ -160,6 +160,113 @@ describe("profile navigation and activity", () => {
       settings.theLookerEnabled = enabled;
       clearLookerSlot("111");
     }
+  });
+
+  it("keeps fresh observations visible between the parent's coarse clock ticks", async () => {
+    const enabled = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    vi.useFakeTimers();
+    const at = Math.floor(Date.now() / 1000);
+    vi.setSystemTime(at * 1000);
+    stubCommand("peer_info", makePeerInfo(7, []));
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now: at, onclose: () => {}, onmuted: () => {} } });
+    onTestCleanup(view.unmount);
+    try {
+      await settle();
+      vi.setSystemTime((at + 5) * 1000);
+      recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "typing", at: (at + 5) * 1000 });
+      await settle();
+      const button = view.container.querySelector<HTMLButtonElement>(".activity-peek");
+      expect(button).not.toBeNull();
+      button!.click();
+      await settle();
+      expect(view.container.querySelector(".evidence-row time")?.getAttribute("datetime")).toBe(new Date((at + 5) * 1000).toISOString());
+      // Replacing the per-chat observation must not remove the button either.
+      vi.setSystemTime((at + 10) * 1000);
+      recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "voice", at: (at + 10) * 1000 });
+      await settle();
+      expect(view.container.querySelector(".evidence-row")?.textContent).toContain("Запись голосового");
+    } finally {
+      view.unmount();
+      clearLookerSlot("111");
+      settings.theLookerEnabled = enabled;
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes cached approximate activity while open only for the matching account slot", async () => {
+    vi.useFakeTimers();
+    const at = Math.floor(Date.now() / 1000);
+    vi.setSystemTime(at * 1000);
+    let approxCalls = 0;
+    stubCommand("peer_info", makePeerInfo(7, []));
+    stubCommand("user_approx_activity", () => {
+      approxCalls += 1;
+      return approxCalls === 1
+        ? { at: at - 600, source: "dm", chatTitle: null }
+        : { at: at - 5, source: "read", chatTitle: null };
+    });
+    const { container, unmount } = mountPanel(7);
+    try {
+      await settle();
+      vi.advanceTimersByTime(10);
+      await settle();
+      expect(approxCalls).toBe(1);
+      const peek = container.querySelector<HTMLButtonElement>(".activity-peek")!;
+      peek.click();
+      await settle();
+      expect(container.querySelector(".evidence-row time")?.getAttribute("datetime")).toBe(new Date((at - 600) * 1000).toISOString());
+
+      // Activity for another account slot must not trigger a refresh.
+      notifyPeerActivitySignal("222", 7);
+      await settle();
+      vi.advanceTimersByTime(250);
+      await settle();
+      expect(approxCalls).toBe(1);
+
+      // Matching slot DM/read signal refreshes observedActivity without reopening.
+      notifyPeerActivitySignal("111", 7);
+      await settle();
+      vi.advanceTimersByTime(200);
+      await settle();
+      expect(approxCalls).toBe(2);
+      expect(container.querySelector(".evidence-row time")?.getAttribute("datetime")).toBe(new Date((at - 5) * 1000).toISOString());
+      expect(container.querySelector(".evidence-row")?.textContent).toContain("Отметка о прочтении");
+    } finally {
+      unmount();
+      clearLookerSlot();
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders Telegram emoji status beside the profile title and clears it on expiry", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    stubCommand(
+      "peer_info",
+      makePeerInfo(7, [], {
+        emojiStatus: {
+          documentId: "9007199254740993",
+          kind: "collectible",
+          until: now + 60,
+          title: "Plush Pepe",
+          slug: "PlushPepe-1",
+        },
+      }),
+    );
+    const view = render(InfoPanel, {
+      props: { peerId: 7, slot: "111", now, onclose: () => {}, onmuted: () => {} },
+    });
+    onTestCleanup(view.unmount);
+    await settle();
+    const badge = view.container.querySelector<HTMLElement>(".name-line .profile-emoji-status");
+    expect(badge).not.toBeNull();
+    expect(badge?.classList.contains("collectible")).toBe(true);
+    expect(badge?.getAttribute("aria-label")).toContain("Plush Pepe");
+
+    // Once `now` reaches `until`, the expired emoji status disappears.
+    await view.rerender({ peerId: 7, slot: "111", now: now + 60, onclose: () => {}, onmuted: () => {} });
+    await settle();
+    expect(view.container.querySelector(".profile-emoji-status")).toBeNull();
   });
 
   it("opens details only after a deliberate hold and cancels a short press", async () => {

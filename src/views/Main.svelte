@@ -75,7 +75,7 @@
   import { acceptBlockedPeers, blockedPeersFor, refreshBlockedPeers } from "../lib/moderation.svelte";
   import { acceptEphemeralEvent } from "../lib/welcomeMessages.svelte";
   import { evaluateAutoArchive, runAutoArchiveSweep, type AutoArchiveResult } from "../lib/autoArchiver";
-  import { recordLookerEvent, retractLookerEvent, recordLookerReactions } from "../lib/theLooker.svelte";
+  import { recordLookerEvent, retractLookerEvent, recordLookerReactions, notifyPeerActivitySignal } from "../lib/theLooker.svelte";
   import { DEVICE_PRESETS, type SettingsTab } from "../lib/devicePresets";
   import { lazyComponent } from "../lib/lazy.svelte";
   import SidebarUpdateCard from "../lib/SidebarUpdateCard.svelte";
@@ -5390,6 +5390,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       if (dialog && event.maxId > dialog.readOutbox) {
         batch.patch(event.peerId, { readOutbox: event.maxId });
       }
+      if (event.peerId > 0) notifyPeerActivitySignal(activeSlot, event.peerId);
       // Forward both sources to Chat. A dialog opened from search can be a
       // stub outside this list, and Chat uses the source for its read time.
       chatEvents.push(event);
@@ -5519,6 +5520,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           if (event.topicId === undefined) ontyping(event.message.peerId, 0, "cancel");
           ontyping(event.message.peerId, 0, "cancel", event.topicId ?? GENERAL_TOPIC_ID);
           const senderId = event.message.senderId ?? 0;
+          if (senderId > 0 && senderId !== me.id && event.message.peerId === senderId) {
+            notifyPeerActivitySignal(activeSlot, senderId);
+          }
           if (
             prefs.theLookerEnabled &&
             senderId > 0 &&

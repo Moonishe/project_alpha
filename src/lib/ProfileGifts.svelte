@@ -446,14 +446,16 @@
   .gift-tile {
     display: block; width: 100%; max-width: 132px; justify-self: center; border-radius: 14px;
     outline: 1px solid transparent;
-    outline-offset: 2px;
+    /* Feedback stays inside the tile: the compact gallery clips its edges. */
+    outline-offset: -2px;
+    scale: none;
     transition: transform calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui), outline-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
   @media (hover: hover) and (pointer: fine) {
-    .gift-tile:not(:disabled):hover { transform: translateY(-1px); outline-color: color-mix(in srgb, var(--accent) 54%, transparent); }
+    .gift-tile:not(:disabled):hover { outline-color: color-mix(in srgb, var(--accent) 54%, transparent); }
   }
-  .gift-tile:not(:disabled):active { transform: scale(.96); transition-duration: var(--dur-press); }
-  .gift-tile:not(:disabled) { will-change: transform; }
+  .gift-tile:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+  .gift-tile:not(:disabled):active { transform: scale(.98); transition-duration: var(--dur-press); }
   .preview { display: grid; gap: 10px; }
   .preview .heading { min-width: 0; gap: 8px; }
   .preview .gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 100%; }

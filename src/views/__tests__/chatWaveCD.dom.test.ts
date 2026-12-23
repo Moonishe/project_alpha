@@ -323,7 +323,25 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     expect(items[0].querySelector(".todo-done")?.textContent).toBe("✓");
     expect(items[1].querySelector(".todo-done")).toBeNull();
     expect(items[0].querySelector(".todo-item-text")?.textContent).toBe("First");
+    expect(items[0].querySelector(".todo-sr-status")?.textContent).toContain("Выполнено");
+    expect(items[1].querySelector(".todo-sr-status")?.textContent).toContain("Не выполнено");
     expect(messageElement(12).querySelector(".todo-toggle")).toBeNull();
+  });
+
+  it("preserves checkbox-prefixed todo titles encoded with a word joiner", async () => {
+    mountChat({
+      slot: "111",
+      cached: [
+        makeMessage(13, { kind: "todo", text: "", fileName: "\u2060☐ Release\n☑ Ship\n☐ Tag" }),
+      ],
+    });
+    await settle();
+    const list = messageElement(13);
+    expect(list.querySelector(".todo-title")?.textContent).toContain("☐ Release");
+    const items = list.querySelectorAll(".todo-item");
+    expect(items).toHaveLength(2);
+    expect(items[0].querySelector(".todo-item-text")?.textContent).toBe("Ship");
+    expect(items[1].querySelector(".todo-item-text")?.textContent).toBe("Tag");
   });
 
   it("keeps long todo lists fully expandable without a fixed height cap", async () => {

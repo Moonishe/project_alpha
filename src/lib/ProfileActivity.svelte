@@ -358,8 +358,8 @@
     container: activity / inline-size;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: var(--info-gutter, 10px);
-    margin: var(--info-gutter, 10px);
+    gap: clamp(6px, var(--info-gutter, 10px), 10px);
+    margin: clamp(6px, var(--info-gutter, 10px), 10px);
     font-size: var(--fs-sm);
     overflow-wrap: anywhere;
   }
@@ -372,7 +372,7 @@
   .sources button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
   button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bg-hover); }
   button:focus-visible, input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
-  .surface { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: clamp(8px, 4cqi, 16px); border-radius: 16px; background: var(--profile-card, var(--bg-input)); }
+  .surface { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: clamp(8px, 3cqi, 14px); border-radius: 16px; background: var(--profile-card, var(--bg-input)); }
   h3, .service label { margin: 0; font-weight: 580; font-size: var(--fs-sm); }
   .heading, .actions, .action, .icon-btn { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
   .heading { justify-content: space-between; }

@@ -1379,6 +1379,15 @@ export type ProfileShowcase = {
 export type ProfileGiftPage = { gifts: ProfileGift[]; total: number; nextOffset: string | null };
 export type ProfileMusicPage = { tracks: ProfileTrack[]; total: number; nextOffset: number | null };
 
+/** Mirrors `ProfileEmojiStatus` in src-tauri/src/chats.rs. */
+export type ProfileEmojiStatus = {
+  documentId: string;
+  kind: "custom" | "collectible";
+  until?: number;
+  title?: string;
+  slug?: string;
+};
+
 /** Mirrors `PeerInfo` in src-tauri/src/chats.rs. */
 export type PeerInfo = {
   id: number;
@@ -1402,6 +1411,7 @@ export type PeerInfo = {
   linkedDiscussion?: LinkedDiscussion;
   technical?: PeerTechnicalInfo;
   showcase?: ProfileShowcase;
+  emojiStatus?: ProfileEmojiStatus;
 };
 
 export type SharedKind = "media" | "file" | "link" | "voice" | "audio";

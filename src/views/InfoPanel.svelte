@@ -43,9 +43,10 @@
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { allowedLinkHref } from "../lib/richText";
   import { fallbackPeerTint } from "../lib/peerTint";
-  import { getLookerHistory, type LookerAction } from "../lib/theLooker.svelte";
+  import { getLookerHistory, getPeerActivitySignal, type LookerAction } from "../lib/theLooker.svelte";
   import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
+  import CustomEmoji from "../lib/CustomEmoji.svelte";
   import ProfileMusic from "../lib/ProfileMusic.svelte";
   import ProfileGifts from "../lib/ProfileGifts.svelte";
   import ProfileActivity from "../lib/ProfileActivity.svelte";
@@ -792,11 +793,13 @@
     let requested = false;
     let idleHandle: number | null = null;
     let fallbackHandle: ReturnType<typeof setTimeout> | null = null;
+    seenActivitySignal = untrack(() => getPeerActivitySignal(accountSlot, id));
     const loadSeen = () => {
       idleHandle = null;
       fallbackHandle = null;
       if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
       requested = true;
+      seenActivitySignal = untrack(() => getPeerActivitySignal(accountSlot, id));
       api.userApproxActivity(id, accountSlot).then(result => {
         if (profileCurrent()) observedActivity = result;
       }, () => {});
@@ -827,6 +830,48 @@
         window.cancelIdleCallback(idleHandle);
       }
       if (fallbackHandle !== null) clearTimeout(fallbackHandle);
+    };
+  });
+
+  let seenActivitySignal = 0;
+
+  $effect(() => {
+    const id = peerId;
+    const currentSlot = slot;
+    const isUser = info?.id === id && info.kind === "user";
+    const signal = getPeerActivitySignal(currentSlot, id);
+    if (masked || !isUser || signal <= seenActivitySignal) return;
+    let current = true;
+    const gen = generation;
+    const job = startAccountJob(currentSlot);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const valid = () =>
+      current &&
+      gen === generation &&
+      id === peerId &&
+      currentSlot === slot &&
+      accountJobIsCurrent(job);
+    const run = () => {
+      timer = null;
+      if (!valid() || document.visibilityState !== "visible") return;
+      seenActivitySignal = signal;
+      api.userApproxActivity(id, currentSlot).then(
+        (result) => {
+          if (valid()) observedActivity = result;
+        },
+        () => {},
+      );
+    };
+    const schedule = () => {
+      if (!valid() || document.visibilityState !== "visible" || timer !== null) return;
+      timer = setTimeout(run, 150);
+    };
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      current = false;
+      document.removeEventListener("visibilitychange", schedule);
+      if (timer !== null) clearTimeout(timer);
     };
   });
 
@@ -879,6 +924,13 @@
   );
   const person = $derived(displayed?.kind === "user" || (profile && displayed?.kind === "saved"));
   const showcase = $derived(person ? info?.showcase : undefined);
+  const activeEmojiStatus = $derived.by(() => {
+    if (masked || !info || info.id !== peerId) return null;
+    const status = info.emojiStatus;
+    if (!status || !status.documentId) return null;
+    if (status.until !== undefined && status.until <= now) return null;
+    return status;
+  });
   const profileTint = $derived(info ? (showcase?.accent ?? fallbackPeerTint(info.id)) : undefined);
   const showcaseCurrent = () => !masked && profileIsCurrent();
   const livePresence = $derived(summary?.id === peerId && slot === accountSlot ? summary.presence : null);
@@ -925,8 +977,11 @@
   const activityRows = $derived.by(() => {
     const rows: { at: number; action: LookerAction; source: string }[] = [];
     if (!showPresence) return rows;
+    // `now` is a coarse display clock. Live observations can legitimately be
+    // newer than its last tick; reject future evidence against wall time.
+    const observedNow = Math.max(now, Math.floor(Date.now() / 1000));
     function add(at: number, action: LookerAction, source: string) {
-      if (Number.isSafeInteger(at) && at > 0 && at <= now) rows.push({ at, action, source });
+      if (Number.isSafeInteger(at) && at > 0 && at <= observedNow) rows.push({ at, action, source });
     }
     // Only offline carries a last-visit timestamp. Never reuse an online expiry.
     for (const p of [livePresence, seen]) {
@@ -1738,6 +1793,20 @@
       <div class="profile-name">
         <div class="name-line">
         <h2 dir="auto">{title}</h2>
+        {#if activeEmojiStatus}
+          {@const statusLabel = activeEmojiStatus.kind === "collectible" && activeEmojiStatus.title
+            ? `Коллекционный статус Telegram: ${sanitizeDisplayLabel(activeEmojiStatus.title)}`
+            : "Эмодзи-статус Telegram"}
+          <span
+            class="profile-emoji-status"
+            class:collectible={activeEmojiStatus.kind === "collectible"}
+            role="img"
+            aria-label={statusLabel}
+            title={statusLabel}
+          >
+            <CustomEmoji id={activeEmojiStatus.documentId} size={20} slot={accountSlot} />
+          </span>
+        {/if}
         {#if info && (info.kind === "user" || info.kind === "saved")}
           <ClientBadges peerId={info.id} localProjectAlpha={profile || info.kind === "saved"} />
         {/if}
@@ -2756,7 +2825,9 @@
   .profile-details { display: flex; flex-direction: column; }
   .profile-details > :global(*) { flex-shrink: 0; }
   .profile-scroll.shared { flex: 0 0 max(11em, min(32cqw, 190px)); }
-  .profile-scroll.activity-navigation { flex: none; max-height: 45%; padding: 0; }
+  /* Use the intrinsic header height, but keep the calendar reachable in short
+     panels. Outrank shared/no-media rules consistently at every panel width. */
+  .profile-workspace.activity > .profile-scroll.activity-navigation { flex: 0 1 auto; max-height: 45%; padding: 0; }
   .content.activity-scroll { padding-bottom: 0; }
   .no-media .profile-scroll.shared { flex: none; max-height: 45%; }
   @container profile-panel (max-width: 479.98px) {
@@ -2937,7 +3008,15 @@
 
   .profile-name { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; width: 100%; }
   .name-line { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: 4px; }
-  .name-line:has(:global(.client-badges:empty)) { gap: 0; }
+  .name-line:has(:global(.client-badges:empty)):not(:has(.profile-emoji-status)) { gap: 0; }
+  .profile-emoji-status {
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    line-height: 1; vertical-align: middle;
+  }
+  .profile-emoji-status.collectible {
+    padding: 1px; border-radius: 6px;
+    background: color-mix(in srgb, var(--collectible, var(--accent)) 14%, transparent);
+  }
 
   @container profile-body (max-width: 320px) {
     .hero { grid-template-columns: minmax(0, 1fr); justify-items: center; text-align: center; gap: 12px; }

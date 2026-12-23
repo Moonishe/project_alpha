@@ -8,7 +8,9 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import ProfileGifts from "../lib/ProfileGifts.svelte";
+import GiftPlate from "../lib/GiftPlate.svelte";
 import profileGiftsSource from "../lib/ProfileGifts.svelte?raw";
+import giftPlateSource from "../lib/GiftPlate.svelte?raw";
 import InfoPanel from "./InfoPanel.svelte";
 import {
   accountJobIsCurrent, activateAccount, startAccountJob,
@@ -82,6 +84,52 @@ beforeEach(() => {
 });
 
 describe("ProfileGifts gallery", () => {
+  it("keeps hover and keyboard feedback inside the clipped preview without double press scaling", async () => {
+    await mountGifts();
+    expect(button(".gift-tile").querySelector(".pin .ox-icon")?.getAttribute("width")).toBe("16");
+    expect(giftPlateSource).toContain('size={16} pack="default"');
+    expect(giftPlateSource).toContain("width: clamp(20px, 24cqi, 24px)");
+    expect(profileGiftsSource).toContain("outline-offset: -2px;");
+    expect(profileGiftsSource).toContain("scale: none;");
+    expect(profileGiftsSource).toContain(".gift-tile:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }");
+    expect(profileGiftsSource).not.toContain("transform: translateY(-1px)");
+    expect(profileGiftsSource).not.toContain("will-change: transform");
+  });
+
+  it("keeps the static poster visible when hover ends before animation becomes ready", async () => {
+    const stillUrl = "data:image/png;base64,iVBORw0KGgo=";
+    const resolveAnims: Array<(value: string | null) => void> = [];
+    const loadArtwork = vi.fn((_id: string, animation = false) => {
+      if (!animation) return Promise.resolve(stillUrl);
+      return new Promise<string | null>((resolve) => { resolveAnims.push(resolve); });
+    });
+    const animatedGift = gift("Анимация", { artwork: "art-1", animation: "webm", pinned: true });
+    const view = render(GiftPlate, {
+      props: {
+        gift: animatedGift,
+        peerId: 7,
+        slot: "111",
+        current: () => true,
+        play: false,
+        allowMotion: true,
+        loadArtwork,
+      },
+    });
+    onTestCleanup(view.unmount);
+    await settle();
+    expect(view.container.querySelector(".artwork")?.classList.contains("concealed")).toBe(false);
+    expect(view.container.querySelector(".motion")?.classList.contains("ready")).toBe(false);
+
+    await view.rerender({ play: true });
+    await settle();
+    // Leave before animation resolves; late resolution must not swap out the poster.
+    await view.rerender({ play: false });
+    for (const resolve of resolveAnims) resolve("blob:late-gift");
+    await settle();
+    expect(view.container.querySelector(".artwork")?.classList.contains("concealed")).toBe(false);
+    expect(view.container.querySelector(".motion")?.classList.contains("ready")).toBe(false);
+  });
+
   it("reveals focused album buttons in both directions without changing the selected collection", async () => {
     await mountGifts();
     await click(toggle);

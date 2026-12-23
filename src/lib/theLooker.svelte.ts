@@ -45,9 +45,11 @@ const ACTIVE_ACTION_LABELS: Record<Exclude<LookerAction, "message" | "read" | "r
 };
 
 const slotUsers = new Map<string, Map<number, LookerEntry[]>>();
+const slotActivitySignals = new Map<string, Map<number, number>>();
 /** Active-expiry index keyed by `${slotKey}:${userId}:${peerId}` -> expiry timestamp (ms). */
 const activeExpiries = new Map<string, number>();
 let lookerVersion = $state(0);
+let activitySignalVersion = $state(0);
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 let expiryTargetMs = 0;
 let expiryBatchPending = false;
@@ -298,10 +300,17 @@ export function clearLookerSlot(slot?: string): void {
       slotUsers.clear();
       lookerVersion += 1;
     }
+    if (slotActivitySignals.size > 0) {
+      slotActivitySignals.clear();
+      activitySignalVersion += 1;
+    }
     scheduleNextExpiry();
     return;
   }
   const slotKey = normalizeSlot(slot);
+  if (slotKey && slotActivitySignals.delete(slotKey)) {
+    activitySignalVersion += 1;
+  }
   if (slotKey && slotUsers.delete(slotKey)) {
     const prefix = `${slotKey}:`;
     for (const key of activeExpiries.keys()) {
@@ -310,6 +319,40 @@ export function clearLookerSlot(slot?: string): void {
     lookerVersion += 1;
     requestExpiryRecompute();
   }
+}
+
+/**
+ * Notify mounted profile panels that new direct-message or read-receipt
+ * activity arrived for `(slot, peerId)` so cached `user_approx_activity`
+ * snapshots can refresh while open.
+ */
+export function notifyPeerActivitySignal(slot: string | undefined, peerId: number): void {
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey || !Number.isSafeInteger(peerId) || peerId <= 0) return;
+  let peers = slotActivitySignals.get(slotKey);
+  if (!peers) {
+    peers = new Map<number, number>();
+    slotActivitySignals.set(slotKey, peers);
+  }
+  const next = (peers.get(peerId) ?? 0) + 1;
+  if (peers.has(peerId)) {
+    peers.delete(peerId);
+  } else {
+    while (peers.size >= MAX_USERS_PER_SLOT) {
+      const oldest = peers.keys().next().value;
+      if (oldest === undefined) break;
+      peers.delete(oldest);
+    }
+  }
+  peers.set(peerId, next);
+  activitySignalVersion += 1;
+}
+
+export function getPeerActivitySignal(slot: string | undefined, peerId: number): number {
+  void activitySignalVersion;
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey || !Number.isSafeInteger(peerId) || peerId <= 0) return 0;
+  return slotActivitySignals.get(slotKey)?.get(peerId) ?? 0;
 }
 
 export function getLookerActiveExpiryCount(): number {

@@ -133,7 +133,7 @@
     </span>
     <span class="motion" class:ready bind:this={host}></span>
   </span>
-  {#if gift.pinned}<span class="pin"><Icon name="pin" size={11} tone="solid" filled animate={false} /></span>{/if}
+  {#if gift.pinned}<span class="pin"><Icon name="pin" size={16} pack="default" tone="solid" filled animate={false} /></span>{/if}
   {#if tag && !detail}<span class="ribbon" class:long={tag.length > 6} class:extended={tag.length >= 10}>{tag}</span>{/if}
 </span>
 
@@ -164,9 +164,12 @@
   .motion.ready { visibility: visible; }
   .pin, .ribbon { position: absolute; display: grid; place-items: center; color: white; }
   .pin {
-    top: 2px; left: 2px; width: clamp(14px, 21cqi, 18px); aspect-ratio: 1; border-radius: 50%;
+    top: 5px; left: 5px; width: clamp(20px, 24cqi, 24px); aspect-ratio: 1; border-radius: 8px;
     background: color-mix(in srgb, var(--outside) 56%, rgb(0 0 0 / 56%));
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 24%);
   }
+  .pin :global(.ox-icon) { width: clamp(12px, 17cqi, 16px); height: clamp(12px, 17cqi, 16px); }
+  .detail .pin { width: 28px; top: 6px; left: 6px; border-radius: 9px; }
   .ribbon {
     background: color-mix(in srgb, var(--outside) 26%, rgb(0 0 0 / 72%));
     font-size: clamp(9px, 15cqi, 11px); font-weight: 600; line-height: 1.25;

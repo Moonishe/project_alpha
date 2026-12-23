@@ -337,14 +337,21 @@ pub(crate) fn describe_raw_media(media: &tl::enums::MessageMedia) -> MediaInfo {
                 .iter()
                 .map(|tl::enums::TodoCompletion::Completion(c)| c.id)
                 .collect();
-            let mut lines = Vec::with_capacity(usize::from(!title.text.is_empty()) + list.list.len());
-            if !title.text.is_empty() {
-                lines.push(title.text.clone());
+            let clean_line = |raw: &str| raw.replace(['\r', '\n'], " ");
+            let clean_title = clean_line(&title.text);
+            let mut lines =
+                Vec::with_capacity(usize::from(!clean_title.is_empty()) + list.list.len());
+            if !clean_title.is_empty() {
+                if clean_title.starts_with(['☑', '☐', '\u{2060}']) {
+                    lines.push(format!("\u{2060}{clean_title}"));
+                } else {
+                    lines.push(clean_title);
+                }
             }
             for tl::enums::TodoItem::Item(item) in &list.list {
                 let tl::enums::TextWithEntities::Entities(item_title) = &item.title;
                 let mark = if completed_ids.contains(&item.id) { "☑" } else { "☐" };
-                lines.push(format!("{mark} {}", item_title.text));
+                lines.push(format!("{mark} {}", clean_line(&item_title.text)));
             }
             MediaInfo {
                 file_name: lines.join("\n"),
@@ -2170,5 +2177,34 @@ mod tests {
                 assert_eq!(lines[offset + (id - 1) as usize], format!("{mark} Task {id}"));
             }
         }
+    }
+
+    #[test]
+    fn todo_disambiguates_checkbox_prefixed_and_multiline_titles() {
+        let info = describe_raw_media(&tl::enums::MessageMedia::ToDo(
+            tl::types::MessageMediaToDo {
+                todo: tl::types::TodoList {
+                    others_can_append: false,
+                    others_can_complete: false,
+                    title: tl::types::TextWithEntities {
+                        text: "☐ Release\nChecklist".into(),
+                        entities: vec![],
+                    }
+                    .into(),
+                    list: vec![tl::enums::TodoItem::Item(tl::types::TodoItem {
+                        id: 1,
+                        title: tl::types::TextWithEntities {
+                            text: "Line 1\nLine 2".into(),
+                            entities: vec![],
+                        }
+                        .into(),
+                    })],
+                }
+                .into(),
+                completions: None,
+            },
+        ));
+        assert_eq!(info.kind, "todo");
+        assert_eq!(info.file_name, "\u{2060}☐ Release Checklist\n☐ Line 1 Line 2");
     }
 }

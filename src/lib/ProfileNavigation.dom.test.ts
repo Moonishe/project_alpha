@@ -84,6 +84,7 @@ describe("ProfileNavigation narrow layout", () => {
   it("keeps the profile header centered through 480px while preserving the two-column layout above it", () => {
     expect(navigationSource).toContain("@container profile-panel (max-width: 479.98px)");
     expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
+    expect(navigationSource).toContain(".library .notify .section-name { display: none; }");
     expect(navigationSource).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
     expect(navigationSource).toContain(".tab-strip .count");
     expect(navigationSource).toContain("@container profile-panel (width < 170px)");
@@ -94,5 +95,30 @@ describe("ProfileNavigation narrow layout", () => {
     const compactRule = navigationSource.match(/@container profile-panel \(max-width: 479\.98px\)/)?.[0];
     expect(compactRule).toBeTruthy();
 
+  });
+
+  it("uses two roomy rows in activity so every shortcut label has space", () => {
+    expect(navigationSource).toContain(".library.activity { grid-template-columns: minmax(0, 1fr); gap: 4px; }");
+    expect(navigationSource).toContain(".library.activity .tab-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }");
+    expect(navigationSource).toContain(".library.activity .tab-strip .section-name { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }");
+    expect(navigationSource).toContain(".library.activity .tab-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }");
+  });
+
+  it("announces horizontal activity shortcuts even in a wide panel", async () => {
+    const view = await renderNavigation();
+    const panel = view.container.querySelector<HTMLElement>(".library")!.parentElement!;
+    panel.getBoundingClientRect = () => ({ width: 560, height: 160, x: 0, y: 0, top: 0, left: 0, right: 560, bottom: 160, toJSON: () => ({}) });
+    window.dispatchEvent(new Event("resize"));
+    await tick();
+    await view.rerender({ activityOpen: true });
+    expect(view.container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
+    await view.rerender({ activityOpen: false });
+    expect(view.container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("vertical");
+  });
+
+  it("caps the intrinsic activity navigation in short panels regardless of media or width", () => {
+    // Layout is browser-owned; guard the explicit bound and its cascade scope here.
+    // Four classes outrank both the no-media (three) and narrow shared (two) rules.
+    expect(infoPanelSource).toMatch(/\.profile-workspace\.activity\s*>\s*\.profile-scroll\.activity-navigation\s*\{[^}]*flex:\s*0 1 auto;[^}]*max-height:\s*45%;[^}]*padding:\s*0;/);
   });
 });

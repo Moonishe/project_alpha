@@ -66,6 +66,7 @@ type _AiTextResult = Assert<Eq<ipc.AiTextResult, gen.AiTextResult>>;
 type _AiComposeMode = Assert<Eq<ipc.AiComposeMode, gen.AiComposeMode>>;
 type _PeerSummary = Assert<Eq<ipc.PeerSummary, gen.PeerSummary>>;
 type _PeerInfo = Assert<Eq<ipc.PeerInfo, gen.PeerInfo>>;
+type _ProfileEmojiStatus = Assert<Eq<ipc.ProfileEmojiStatus, gen.ProfileEmojiStatus>>;
 type _PublicActivityProvider = Assert<Eq<ipc.PublicActivityProvider, gen.PublicActivityProvider>>;
 type _PublicActivityDay = Assert<Eq<ipc.PublicActivityDay, gen.PublicActivityDay>>;
 type _PublicActivityLanguage = Assert<Eq<ipc.PublicActivityLanguage, gen.PublicActivityLanguage>>;
