@@ -12,13 +12,12 @@ import Main from "../Main.svelte";
 import ContextMenu from "../../lib/ContextMenu.svelte";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 import { messageElement, messageMenuAction, mountChat, settle } from "../../lib/test-setup/chat";
-import { stubCommand } from "../../lib/test-setup/tauri";
+import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
 import { modalOpen } from "../../lib/overlay";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
-function mountMain() {
-  const dialogs = [makeDialog({ id: 7, title: "Alice" }), makeDialog({ id: 9, title: "Bob" })];
+function mountMain(dialogs = [makeDialog({ id: 7, title: "Alice" }), makeDialog({ id: 9, title: "Bob" })]) {
   stubCommand("cached_dialogs", () => dialogs);
   stubCommand("load_dialogs", () => ({ dialogs, done: true, start: 0, resync_id: 1 }));
   stubCommand("folders", () => []);
@@ -128,6 +127,33 @@ describe("chat list motion", () => {
 });
 
 describe("modal overlays own the keyboard", () => {
+  it.each([true, false])("offers deletion only for a sender with a dialog (known: %s)", async (known) => {
+    const dialogs = [makeDialog({ id: -7, title: "Group", kind: "group" })];
+    if (known) dialogs.push(makeDialog({ id: 55, title: "Sender" }));
+    stubCommand("cached_history", [makeMessage(1, { peerId: -7, outgoing: false, senderId: 55, senderName: "Sender" })]);
+    stubCommand("peer_info", {
+      id: 55, kind: "user", title: "Sender", photoId: null, username: null, phone: null,
+      about: "", members: null, online: null, birthday: null, commonChats: null,
+      inviteLink: null, muted: false, media: [], telegramWarnings: null,
+    });
+    stubCommand("contact_last_seen", null);
+    mountMain(dialogs);
+    await settle();
+    await openChat("Group");
+    await fireEvent.click(messageElement(1).querySelector("button.sender")!);
+    await settle();
+    expect(document.querySelector(".panel .profile-name")?.textContent).toContain("Sender");
+    const remove = document.querySelector<HTMLButtonElement>(".panel .delete-chat-action");
+    if (known) {
+      await fireEvent.click(remove!);
+      await settle();
+      expect(document.querySelector(".confirm")?.textContent).toContain("«Sender»");
+    } else {
+      expect(remove).toBeNull();
+    }
+    expect(callsOf("delete_chat")).toHaveLength(0);
+  });
+
   it("Ctrl+Tab does not switch chats while a Confirm is open", async () => {
     mountMain();
     await settle();

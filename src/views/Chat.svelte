@@ -11034,26 +11034,42 @@
               {#if SPECIAL_MEDIA.has(file.kind)}
                 <div class="special-media" class:todo-special={file.kind === "todo"} class:todo-collapsed={file.kind === "todo" && collapsedTodoIds.has(message.id)}>
                   {#if file.kind === "todo"}
-                    <button
-                      type="button"
-                      class="todo-toggle"
-                      aria-expanded={!collapsedTodoIds.has(message.id)}
-                      aria-label={collapsedTodoIds.has(message.id) ? "Развернуть список дел" : "Свернуть список дел"}
-                      title={collapsedTodoIds.has(message.id) ? "Развернуть список дел" : "Свернуть список дел"}
-                      onclick={(event) => {
-                        event.stopPropagation();
-                        if (collapsedTodoIds.has(message.id)) collapsedTodoIds.delete(message.id);
-                        else collapsedTodoIds.add(message.id);
-                      }}
-                    >
-                      <Icon name="check-circle" size={15} tone="solid" />
-                      <span>{collapsedTodoIds.has(message.id) ? "Развернуть" : "Свернуть"}</span>
-                      <Icon name={collapsedTodoIds.has(message.id) ? "chevron-down" : "chevron-up"} size={13} tone="solid" />
-                    </button>
-                  {/if}
-                  <span class="special-badge">{kindLabel(file.kind)}</span>
-                  {#if file.fileName}
-                    <span class="special-text">{file.fileName}</span>
+                    {@const todoLines = (file.fileName ?? "").split("\n")}
+                    {@const hasTitle = Boolean(todoLines[0] && !/^[☑☐]\s*/.test(todoLines[0]))}
+                    {@const todoTitle = hasTitle ? todoLines[0] : kindLabel(file.kind)}
+                    {@const todoItems = hasTitle ? todoLines.slice(1) : todoLines.filter(Boolean)}
+                    <div class="todo-heading">
+                      <span class="todo-title"><Icon name="check-circle" size={16} tone="solid" />{todoTitle}</span>
+                      {#if todoItems.length}
+                      <button
+                        type="button"
+                        class="todo-toggle"
+                        aria-expanded={!collapsedTodoIds.has(message.id)}
+                        aria-label={collapsedTodoIds.has(message.id) ? "Развернуть список дел" : "Свернуть список дел"}
+                        title={collapsedTodoIds.has(message.id) ? "Развернуть список дел" : "Свернуть список дел"}
+                        onclick={(event) => {
+                          event.stopPropagation();
+                          if (collapsedTodoIds.has(message.id)) collapsedTodoIds.delete(message.id);
+                          else collapsedTodoIds.add(message.id);
+                        }}
+                      >
+                        <Icon name={collapsedTodoIds.has(message.id) ? "chevron-down" : "chevron-up"} size={15} tone="solid" />
+                      </button>
+                      {/if}
+                    </div>
+                    {#if todoItems.length}
+                    <div class="todo-body" aria-hidden={collapsedTodoIds.has(message.id)}>
+                      <div class="todo-items">
+                        {#each todoItems as line, index (index)}
+                          {@const completed = line.startsWith("☑")}
+                          <div class="todo-item"><span class:todo-done={completed} aria-hidden="true">{completed ? "✓" : "·"}</span><span class="todo-item-text">{line.replace(/^[☑☐]\s*/, "")}</span></div>
+                        {/each}
+                      </div>
+                    </div>
+                    {/if}
+                  {:else}
+                    <span class="special-badge">{kindLabel(file.kind)}</span>
+                    {#if file.fileName}<span class="special-text">{file.fileName}</span>{/if}
                   {/if}
                 </div>
               {:else}
@@ -16439,36 +16455,67 @@
     background: rgb(255 255 255 / 7%);
     border: 1px solid var(--border);
   }
-  .todo-toggle {
-    align-self: flex-start;
+  .todo-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .todo-title {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    min-height: 28px;
-    padding: 3px 7px;
+    gap: 7px;
+    min-width: 0;
+    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
+    font-weight: 650;
+  }
+  .todo-title :global(svg) { flex: none; color: var(--accent); }
+  .todo-toggle {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
     border-radius: 8px;
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 11%, transparent);
-    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
-    font-weight: 650;
     transition: background-color 140ms ease, transform 160ms var(--ease-out-expo, ease-out);
   }
   .todo-toggle:hover { background: color-mix(in srgb, var(--accent) 19%, transparent); }
   .todo-toggle:active { transform: scale(.96); }
-  .todo-special .special-text {
-    max-height: 420px;
+  .todo-body {
+    display: grid;
+    grid-template-rows: 1fr;
     overflow: hidden;
-    transition: max-height 220ms var(--ease-out-expo, ease-out), opacity 180ms ease;
+    transition: grid-template-rows 220ms var(--ease-out-expo, ease-out), opacity 180ms ease, margin-top 180ms ease;
+    margin-top: 1px;
   }
-  .todo-special.todo-collapsed .special-text {
-    max-height: 1.5em;
-    opacity: .78;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-    overflow: hidden;
+  .todo-items { min-height: 0; display: grid; gap: 4px; }
+  .todo-special.todo-collapsed .todo-body {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    margin-top: -6px;
+  }
+  .todo-item {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+    gap: 5px;
+    align-items: start;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .todo-item > span:first-child { color: var(--text-dim); font-weight: 700; text-align: center; }
+  .todo-item > span.todo-done { color: var(--ok, #4caf50); }
+  .todo-special.todo-collapsed .todo-heading { min-height: 32px; }
+  :global(:root[data-theme="light"]) .todo-special {
+    background: color-mix(in srgb, var(--bg-raised) 92%, var(--accent) 8%);
   }
   :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-toggle,
-  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-special .special-text {
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-body {
     transition: none;
   }
 

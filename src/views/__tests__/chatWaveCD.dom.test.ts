@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { formatDay, formatTime } from "../../lib/ipc";
+import chatSource from "../Chat.svelte?raw";
 import { contextMenu } from "../../lib/menu.svelte";
 import { settings } from "../../lib/settings.svelte";
 import {
@@ -265,8 +266,8 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     expect(messageElement(1).querySelector(".special-media")?.textContent).toContain("Платный контент");
     expect(messageElement(1).querySelector(".special-media")?.textContent).toContain("100 Stars");
-    expect(messageElement(2).querySelector(".special-media")?.textContent).toContain("Список дел");
-    expect(messageElement(2).querySelector(".special-text")?.textContent).toContain("Buy milk\nWrite tests");
+    expect(messageElement(2).querySelector(".todo-title")?.textContent).toContain("Buy milk");
+    expect(messageElement(2).querySelector(".todo-item")?.textContent).toContain("Write tests");
     expect(messageElement(3).querySelector(".special-media")?.textContent).toContain("Розыгрыш");
 
     const msg4 = messageElement(4);
@@ -290,17 +291,52 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     const toggle = message.querySelector<HTMLButtonElement>(".todo-toggle");
     const card = message.querySelector<HTMLElement>(".todo-special");
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle?.getAttribute("aria-label")).toBe("Свернуть список дел");
     expect(card?.classList.contains("todo-collapsed")).toBe(false);
+    expect(message.querySelectorAll(".todo-item")).toHaveLength(2);
 
     toggle?.click();
     await settle();
     expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle?.getAttribute("aria-label")).toBe("Развернуть список дел");
     expect(card?.classList.contains("todo-collapsed")).toBe(true);
+    expect(message.querySelector(".todo-body")?.getAttribute("aria-hidden")).toBe("true");
 
     toggle?.click();
     await settle();
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
     expect(card?.classList.contains("todo-collapsed")).toBe(false);
+    expect(message.querySelector(".todo-body")?.getAttribute("aria-hidden")).toBe("false");
+  });
+
+  it("keeps the first marked task in an untitled list and skips empty controls", async () => {
+    mountChat({ slot: "111", cached: [
+      makeMessage(11, { kind: "todo", text: "", fileName: "☑ First\n☐ Second" }),
+      makeMessage(12, { kind: "todo", text: "", fileName: "Title only" }),
+    ] });
+    await settle();
+    const list = messageElement(11);
+    expect(list.querySelector(".todo-title")?.textContent).toContain("Список дел");
+    const items = list.querySelectorAll(".todo-item");
+    expect(items).toHaveLength(2);
+    expect(items[0].textContent).toContain("First");
+    expect(items[0].querySelector(".todo-done")?.textContent).toBe("✓");
+    expect(items[1].querySelector(".todo-done")).toBeNull();
+    expect(items[0].querySelector(".todo-item-text")?.textContent).toBe("First");
+    expect(messageElement(12).querySelector(".todo-toggle")).toBeNull();
+  });
+
+  it("keeps long todo lists fully expandable without a fixed height cap", async () => {
+    const items = Array.from({ length: 100 }, (_, index) => `Item ${index + 1}`).join("\n");
+    mountChat({ slot: "111", cached: [makeMessage(10, { kind: "todo", text: "", fileName: `Checklist\n${items}` })] });
+    await settle();
+    const message = messageElement(10);
+    expect(message.querySelectorAll(".todo-item")).toHaveLength(100);
+    expect(message.querySelector(".todo-item:last-child")?.textContent).toContain("Item 100");
+    expect(chatSource).toMatch(/\.todo-body\s*\{[^}]*grid-template-rows:\s*1fr/);
+    expect(chatSource).toMatch(/\.todo-collapsed \.todo-body\s*\{[^}]*grid-template-rows:\s*0fr/);
+    expect(chatSource).not.toMatch(/\.todo-body\s*\{[^}]*max-height:\s*\d+px/s);
+    expect(message.querySelector(".todo-body")?.getAttribute("aria-hidden")).toBe("false");
   });
 
   it("#14 opens channel comments, loads thread, sends reply with topMsgId, and closes on Escape", async () => {

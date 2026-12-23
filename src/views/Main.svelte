@@ -6648,6 +6648,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   {#if panelPeerId !== null && InfoPanelLazy.current}
     {@const InfoPanel = InfoPanelLazy.current}
     {@const targetInfoId = panelPeerId}
+    {@const profileDialog = findDialog(dialogs, targetInfoId)}
     <div bind:this={infoLayer} class:dock={dockId !== null} class:glass-panel-static={dockId !== null} class:resizing={infoResizing}
       class:profile-layer={dockId === null}
       style:inset-inline-end={dockId === null && splitVisible ? `${effectiveSplitW + SPLIT_GRIP_W}px` : undefined}>
@@ -6710,7 +6711,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         <InfoPanel
           bind:this={infoPanel}
           peerId={targetInfoId}
-          summary={activeDialog?.id === targetInfoId ? activeDialog : findDialog(dialogs, targetInfoId)}
+          summary={activeDialog?.id === targetInfoId ? activeDialog : profileDialog}
           slot={activeSlot}
           {privacy}
           {now}
@@ -6721,10 +6722,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           ontogglehorizontal={toggleInfoHorizontal}
           onresizewidth={resizeInfoOverlay}
           onclose={closeInfoPanel}
-          ondeletechat={() => {
-            const dialog = findDialog(dialogs, targetInfoId);
-            if (dialog) pendingDelete = { kind: "delete", dialog };
-          }}
+          ondeletechat={profileDialog ? () => {
+            if (panelPeerId === targetInfoId) pendingDelete = { kind: "delete", dialog: profileDialog };
+          } : undefined}
           onpeermuted={(id, muted) => {
             patch(id, { muted });
             patchStoryMeta(id, { muted });
