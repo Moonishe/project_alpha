@@ -45,7 +45,7 @@ function makePeerInfo(
   };
 }
 
-function mountPanel(peerId = 7, options: { summary?: Pick<PeerInfo, "id" | "title" | "kind" | "photoId">; docked?: boolean; canpin?: boolean; onpinchange?: (pinned: boolean) => void; onmuted?: (muted: boolean) => void; onopenchat?: (target: { id: number }) => void } = {}) {
+function mountPanel(peerId = 7, options: { summary?: Pick<PeerInfo, "id" | "title" | "kind" | "photoId">; docked?: boolean; canpin?: boolean; onpinchange?: (pinned: boolean) => void; onmuted?: (muted: boolean) => void; onopenchat?: (target: { id: number }) => void; ondeletechat?: () => void } = {}) {
   const target = document.createElement("div");
   document.body.append(target);
   const view = render(InfoPanel, {
@@ -60,6 +60,7 @@ function mountPanel(peerId = 7, options: { summary?: Pick<PeerInfo, "id" | "titl
       onclose: vi.fn(),
       onmuted: options.onmuted ?? vi.fn(),
       onopenchat: options.onopenchat,
+      ondeletechat: options.ondeletechat,
     },
   });
   flushSync();
@@ -102,6 +103,28 @@ beforeEach(() => {
 });
 
 describe("profile navigation and activity", () => {
+  it("keeps activity navigation compact and exposes delete beside block actions", async () => {
+    const ondeletechat = vi.fn();
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 24 }, { kind: "file", count: 6 }, { kind: "link", count: 11 }, { kind: "voice", count: 8 }, { kind: "audio", count: 4 }]));
+    stubCommand("moderation_blocked_peers", { ready: true, revision: 1, peers: [] });
+    const { container } = mountPanel(7, { ondeletechat });
+    await settle();
+
+    const nav = container.querySelector<HTMLElement>("nav.library")!;
+    buttonContaining(nav, "Активность").click();
+    await settle();
+    expect(nav.classList.contains("activity")).toBe(true);
+    expect(container.querySelector(".activity-navigation")).not.toBeNull();
+    expect(nav.querySelectorAll(".tab-strip button")).toHaveLength(6);
+
+    const actions = container.querySelector<HTMLElement>(".chat-actions")!;
+    const remove = buttonContaining(actions, "Удалить чат");
+    expect(actions.contains(buttonContaining(actions, "Заблокировать"))).toBe(true);
+    expect(remove.closest(".media-viewer")).toBeNull();
+    remove.click();
+    expect(ondeletechat).toHaveBeenCalledTimes(1);
+  });
+
   it("expands the latest action beside the avatar with one exact visit and a separate observation", async () => {
     const enabled = settings.theLookerEnabled;
     const at = Math.floor(Date.now() / 1000) - 60;
@@ -375,6 +398,18 @@ describe("profile navigation and activity", () => {
     expect(onmuted).toHaveBeenLastCalledWith(false);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(callsOf("shared_media")).toHaveLength(0);
+  });
+
+  it("shows the delete action in the regular profile actions without opening the media viewer", async () => {
+    stubCommand("peer_info", makePeerInfo(7, []));
+    const ondeletechat = vi.fn();
+    const { container } = mountPanel(7, { ondeletechat });
+    await settle();
+    const action = container.querySelector<HTMLButtonElement>(".profile-details .delete-chat-action");
+    expect(action?.textContent).toContain("Удалить чат");
+    expect(container.querySelector(".viewer")).toBeNull();
+    action?.click();
+    expect(ondeletechat).toHaveBeenCalledOnce();
   });
 
   it("shows every narrow attachment tab and loads only the selected section", async () => {

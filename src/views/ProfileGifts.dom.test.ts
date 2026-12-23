@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import ProfileGifts from "../lib/ProfileGifts.svelte";
+import profileGiftsSource from "../lib/ProfileGifts.svelte?raw";
 import InfoPanel from "./InfoPanel.svelte";
 import {
   accountJobIsCurrent, activateAccount, startAccountJob,
@@ -146,6 +147,17 @@ describe("ProfileGifts gallery", () => {
     expect(icon(night)).toContain("13.webp");
     expect(icon(day)).toContain("11.webp");
     expect(callsOf("profile_gifts")).toHaveLength(3);
+  });
+
+  it("does not clip an expanded gallery with more than 1200px of content", async () => {
+    const manyGifts = Array.from({ length: 200 }, (_, index) => gift(`Подарок ${index + 1}`));
+    stubCommand("profile_gifts", page(manyGifts, null, manyGifts.length));
+    await mountGifts(manyGifts.length);
+    await click(toggle);
+    const shell = document.querySelector<HTMLElement>(".gallery-shell.expanded")!;
+    expect(shell).not.toBeNull();
+    expect(profileGiftsSource).toMatch(/\.gallery-shell\.expanded\s*\{[^}]*max-height:\s*none;[^}]*overflow:\s*visible;/s);
+    expect(shell.querySelectorAll(".gift-tile")).toHaveLength(200);
   });
 
   it("keeps long collection names discoverable and full serial numbers readable", async () => {

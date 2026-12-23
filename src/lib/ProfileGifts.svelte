@@ -442,7 +442,7 @@
   .sort { margin-left: auto; }
   .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(88px, 100%), 1fr)); gap: 10px; }
   .gallery-shell { max-height: 150px; overflow: hidden; transition: max-height 240ms var(--ease-out-expo, ease-out); }
-  .gallery-shell.expanded { max-height: 1200px; }
+  .gallery-shell.expanded { max-height: none; overflow: visible; }
   .gift-tile {
     display: block; width: 100%; max-width: 132px; justify-self: center; border-radius: 14px;
     outline: 1px solid transparent;

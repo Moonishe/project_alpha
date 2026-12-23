@@ -2196,13 +2196,24 @@
       </div>
     {/if}
 
-      {#if canBlock && (blockReady || blockError)}
-      {@const blockIcon = !blockReady ? "refresh" : blocked ? "user" : "ban"}
-      <button type="button" class="tile block-action" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
-        <Icon name={blockBusy ? "loading-ring" : blockIcon} size={17} />
-        <span>{!blockReady ? "Проверить блокировку" : blocked ? "Разблокировать" : "Заблокировать"}</span>
-      </button>
-      {#if blockError}<p class="error small" role="alert">{blockError}</p>{/if}
+    {@const showBlock = canBlock && (blockReady || blockError)}
+    {@const showDelete = !!ondeletechat && !profile && info.kind !== "saved"}
+    {#if showBlock || showDelete}
+      <div class="chat-actions">
+        {#if showBlock}
+          {@const blockIcon = !blockReady ? "refresh" : blocked ? "user" : "ban"}
+          <button type="button" class="tile block-action" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
+            <Icon name={blockBusy ? "loading-ring" : blockIcon} size={17} />
+            <span>{!blockReady ? "Проверить блокировку" : blocked ? "Разблокировать" : "Заблокировать"}</span>
+          </button>
+        {/if}
+        {#if showDelete}
+          <button type="button" class="tile delete-chat-action" onclick={ondeletechat}>
+            <Icon name="delete" size={17} /><span>{info.kind === "group" || info.kind === "channel" ? "Покинуть чат" : "Удалить чат"}</span>
+          </button>
+        {/if}
+      </div>
+      {#if showBlock && blockError}<p class="error small" role="alert">{blockError}</p>{/if}
     {/if}
     {:else if error}
       <div class="error" role="alert">
@@ -2460,11 +2471,6 @@
             closeViewer();
             jumpToMessage(id, topicId ?? undefined);
           }}><Icon name="chat" size={17} tone="solid" />К сообщению</button>
-      {/if}
-      {#if !profile && ondeletechat && info && info.kind !== "saved"}
-        <button type="button" class="tile delete-chat-action" onclick={ondeletechat}>
-          <Icon name="delete" size={17} /><span>{info.kind === "group" || info.kind === "channel" ? "Покинуть чат" : "Удалить чат"}</span>
-        </button>
       {/if}
       {#if viewer.playable && canSave(viewer)}
         {@const message = viewer}
@@ -2750,15 +2756,8 @@
   .profile-details { display: flex; flex-direction: column; }
   .profile-details > :global(*) { flex-shrink: 0; }
   .profile-scroll.shared { flex: 0 0 max(11em, min(32cqw, 190px)); }
-  .profile-scroll.activity-navigation {
-    flex: 0 0 auto;
-    align-self: stretch;
-    width: 100%;
-    max-height: 100%;
-    overflow: visible;
-    padding: 0;
-  }
-  .content.activity-scroll { flex: 1 1 0; min-height: 0; padding-bottom: max(var(--info-gutter), 12px); }
+  .profile-scroll.activity-navigation { flex: none; max-height: 45%; padding: 0; }
+  .content.activity-scroll { padding-bottom: 0; }
   .no-media .profile-scroll.shared { flex: none; max-height: 45%; }
   @container profile-panel (max-width: 479.98px) {
     .profile-scroll.shared { flex: none; max-height: 55%; }
@@ -3087,8 +3086,26 @@
   }
   .tile span { min-width: 0; overflow-wrap: normal; }
   .tile :global(svg) { flex: none; }
-  .block-action { flex: none; margin: 2px var(--info-gutter); background: transparent; color: var(--danger, #e7737d); }
-  .delete-chat-action { flex: none; margin: 0 var(--info-gutter) 8px; background: color-mix(in srgb, var(--danger, #e7737d) 10%, transparent); color: var(--danger, #e7737d); }
+  .chat-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px var(--info-gutter) 6px; }
+  .chat-actions .tile {
+    flex: 1 1 11.5em;
+    justify-content: center;
+    gap: 6px;
+    padding-inline: 6px;
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 9%, transparent);
+  }
+  .chat-actions .tile span { overflow-wrap: anywhere; }
+  .chat-actions .tile:hover { background: color-mix(in srgb, var(--danger) 16%, transparent); }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .chat-actions .tile {
+      transition: background-color 140ms ease, scale var(--dur-press) ease-out;
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .chat-actions .tile:active { scale: .97; }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .panel:not(.docked):not(:has(.panel-resize-grip.active)) {
+      transition: width calc(200ms * var(--anim-speed-scale, 1)) var(--ease-ui);
+    }
+  }
   .tile:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
   @container profile-panel (max-width: 330px) {
     .actions .tile { flex-basis: 108px; padding-inline: 6px; gap: 5px; }
