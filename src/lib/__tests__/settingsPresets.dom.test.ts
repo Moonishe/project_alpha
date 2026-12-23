@@ -13,6 +13,9 @@ import { importSettingsJson, settings } from "../settings.svelte";
 describe("settingsPresets & Saved Messages backup", () => {
   beforeEach(() => {
     localStorage.clear();
+    settings.chatWallpaperPattern = "none";
+    settings.chatWallpaperOpacity = 0.16;
+    settings.chatWallpaperCustom = "";
     settings.groqApiKey = "gsk_super_secret_12345";
     settings.atmosphere = "aurora";
     settings.stickerSizePx = 168;
@@ -183,6 +186,47 @@ describe("settingsPresets & Saved Messages backup", () => {
 
     expect(settings.atmosphere).toBe("aurora");
     expect(settings.doubleTapIncoming).toBe("copy");
+  });
+
+  it("restores explicit wallpaper defaults from a Saved Messages backup with appearance", () => {
+    settings.chatWallpaperPattern = "none";
+    settings.chatWallpaperOpacity = 0.16;
+    const message = buildSavedMessagesBackupPayload("Без обоев", true, "dark", "A");
+    const parsed = parseSavedMessagesBackupPayload(message);
+    expect(JSON.parse(message.slice(message.indexOf("\n") + 1)).settings).toMatchObject({
+      chatWallpaperPattern: "none",
+      chatWallpaperOpacity: 0.16,
+    });
+
+    settings.chatWallpaperPattern = "doodles";
+    settings.chatWallpaperOpacity = 0.24;
+    importSettingsJson(parsed.json);
+    expect(settings.chatWallpaperPattern).toBe("none");
+    expect(settings.chatWallpaperOpacity).toBe(0.16);
+  });
+
+  it("keeps the recipient's wallpaper when a backup excludes appearance", () => {
+    settings.chatWallpaperPattern = "none";
+    settings.chatWallpaperOpacity = 0.28;
+    const parsed = parseSavedMessagesBackupPayload(buildSavedMessagesBackupPayload("Без оформления", false, undefined, "A"));
+    expect(JSON.parse(parsed.json).settings).not.toHaveProperty("chatWallpaperPattern");
+    expect(JSON.parse(parsed.json).settings).not.toHaveProperty("chatWallpaperOpacity");
+    settings.chatWallpaperPattern = "doodles";
+    settings.chatWallpaperOpacity = 0.24;
+    importSettingsJson(parsed.json);
+    expect(settings.chatWallpaperPattern).toBe("doodles");
+    expect(settings.chatWallpaperOpacity).toBe(0.24);
+  });
+
+  it("omits oversized device wallpaper before checking compact preset limits", () => {
+    const wallpaper = `data:image/png;base64,${"A".repeat(600 * 1024)}`;
+    settings.chatWallpaperPattern = "custom";
+    settings.chatWallpaperCustom = wallpaper;
+    expect(() => saveSettingsPreset("Large wallpaper", "dark", "A")).not.toThrow();
+    const message = buildSavedMessagesBackupPayload("Large wallpaper", true, "dark", "A");
+    expect(message.length).toBeLessThanOrEqual(4096);
+    expect(message).not.toContain(wallpaper);
+    expect(listSettingsPresets("A")[0].json).not.toContain(wallpaper);
   });
 
   it("rejects oversized Saved Messages backup instead of silently dropping pluginBlockedHashes", () => {

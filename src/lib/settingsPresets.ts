@@ -145,7 +145,7 @@ export function saveSettingsPreset(name: string, theme?: Theme, slot = getCurren
   if (!cleanName) {
     throw new Error("Введите название пресета");
   }
-  const parsed = JSON.parse(exportSettingsJson(true, theme, slot)) as {
+  const parsed = JSON.parse(exportSettingsJson(true, theme, slot, true)) as {
     schemaVersion: number;
     themeIncluded: boolean;
     theme?: Theme;
@@ -201,7 +201,7 @@ export function buildSavedMessagesBackupPayload(
   presetName = "project_alpha", includeTheme = true, theme?: Theme, slot = getCurrentAccountSlot(),
 ): string {
   const cleanName = sanitizePresetName(presetName) || "project_alpha";
-  const parsed = JSON.parse(exportSettingsJson(includeTheme, theme, slot)) as {
+  const parsed = JSON.parse(exportSettingsJson(includeTheme, theme, slot, true)) as {
     schemaVersion: number;
     themeIncluded: boolean;
     theme?: Theme;
@@ -211,7 +211,9 @@ export function buildSavedMessagesBackupPayload(
   const delta: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(parsed.settings)) {
     if (SECRET_SETTING_KEYS.has(k) || k === "photoPickerCustomFolders" || k === "chatWallpaperCustom") continue;
-    if (JSON.stringify(v) !== JSON.stringify(defaults[k])) {
+    // Wallpaper defaults also carry intent: omitting "none" or the standard
+    // opacity makes importSettingsJson preserve the recipient's current value.
+    if (k === "chatWallpaperPattern" || k === "chatWallpaperOpacity" || JSON.stringify(v) !== JSON.stringify(defaults[k])) {
       delta[k] = v;
     }
   }

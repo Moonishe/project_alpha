@@ -1996,9 +1996,15 @@ function exceedsBackupLimit(raw: string): boolean {
     (raw.length > SETTINGS_BACKUP_MAX_BYTES / 3 && new TextEncoder().encode(raw).byteLength > SETTINGS_BACKUP_MAX_BYTES);
 }
 
-export function exportSettingsJson(includeTheme = true, theme?: "dark" | "light", slot?: string): string {
+export function exportSettingsJson(
+  includeTheme = true,
+  theme?: "dark" | "light",
+  slot?: string,
+  omitDeviceWallpaperAsset = false,
+): string {
   const snapshot: Record<string, unknown> = {
     ...settings,
+    ...(omitDeviceWallpaperAsset ? { chatWallpaperCustom: "" } : {}),
     iconGradients: {
       dark: settings.iconGradients.dark ? [...settings.iconGradients.dark] : null,
       light: settings.iconGradients.light ? [...settings.iconGradients.light] : null,
