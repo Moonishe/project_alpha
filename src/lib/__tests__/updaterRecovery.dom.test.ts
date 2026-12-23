@@ -11,6 +11,25 @@ afterEach(() => {
 });
 
 describe("restored updater operations", () => {
+  it("requires confirmation after resuming an interrupted download and signature check", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    const release = { update_id: "abc", version: "1.2.3", active_channel: updater.channel };
+    invoke.mockResolvedValueOnce({ ...release, phase: "downloading" })
+      .mockResolvedValueOnce({ ...release, phase: "verifying" })
+      .mockResolvedValueOnce({ ...release, phase: "ready" });
+    const check = updater.check(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.state).toMatchObject({ kind: "downloading", autoInstall: false });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(updater.state).toMatchObject({ kind: "verifying", step: "signature", autoInstall: false });
+    await vi.advanceTimersByTimeAsync(400);
+    await check;
+    expect(updater.state.kind).toBe("ready_to_install");
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(Array(3).fill("updater_status"));
+  });
+
   it("keeps cancellation retry available through polling until the backend accepts it", async () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {});
     vi.useFakeTimers();
@@ -56,7 +75,7 @@ describe("restored updater operations", () => {
     expect(updater.state.kind).toBe("downloading");
     expect(updater.isBusy).toBe(true);
     await vi.advanceTimersByTimeAsync(400);
-    expect(updater.state).toMatchObject({ kind: "downloading", cancelPending: true });
+    expect(updater.state).toMatchObject({ kind: "downloading", cancelPending: true, autoInstall: false });
     await updater.cancelDownload();
     expect(invoke.mock.calls.filter(([name]) => name === "updater_cancel_download")).toHaveLength(1);
     current = phase;

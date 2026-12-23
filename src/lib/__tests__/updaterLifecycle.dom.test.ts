@@ -92,6 +92,22 @@ describe("skipped update versions", () => {
 });
 
 describe("download and verification", () => {
+  it.each([true, false])("reports the actual restart choice through verification (autoInstall=%s)", async (autoInstall) => {
+    const updater = await controller();
+    const download = deferred();
+    invoke.mockReturnValueOnce(download.promise);
+    const started = updater.startDownload(autoInstall);
+    const progress = invoke.mock.calls[0]![1].progress;
+    expect(updater.state).toMatchObject({ kind: "downloading", autoInstall });
+    progress.onmessage({ type: "downloading", id: release.id, downloaded: 4, total: 4 });
+    expect(updater.state).toMatchObject({ kind: "downloading", autoInstall });
+    progress.onmessage({ type: "verifying", id: release.id });
+    expect(updater.state).toMatchObject({ kind: "verifying", step: "signature", autoInstall });
+    download.resolve();
+    await started;
+    expect(updater.state.kind).toBe(autoInstall ? "installing" : "ready_to_install");
+  });
+
   it("waits for the command after ready, ignoring other releases, duplicate clicks and late events", async () => {
     const updater = await controller();
     const download = deferred();
@@ -108,7 +124,7 @@ describe("download and verification", () => {
     expect(updater.state).toMatchObject({ receivedBytes: 10, totalBytes: 20 });
     progress.onmessage({ type: "verifying", id: release.id });
     progress.onmessage({ type: "ready", id: release.id });
-    expect(updater.state).toMatchObject({ kind: "verifying", step: "signature" });
+    expect(updater.state).toMatchObject({ kind: "verifying", step: "signature", autoInstall: false });
     await updater.cancelDownload();
     download.resolve();
     await started;
@@ -130,7 +146,7 @@ describe("download and verification", () => {
     if (outcome === "cancel_failed") {
       await cancel;
       invoke.mock.calls[0]![1].progress.onmessage({ type: "downloading", id: release.id, downloaded: 2, total: 4 });
-      expect(updater.state).toMatchObject({ kind: "downloading", receivedBytes: 2, cancelError: "IPC offline" });
+      expect(updater.state).toMatchObject({ kind: "downloading", receivedBytes: 2, cancelError: "IPC offline", autoInstall: false });
     }
     if (outcome === "cancelled") download.reject({ code: "cancelled" });
     else download.resolve();
@@ -155,12 +171,12 @@ describe("download and verification", () => {
     expect(updater.state).toMatchObject({ receivedBytes: 25, totalBytes: 100 });
     const cancel = updater.cancelDownload();
     event(100);
-    expect(updater.state).toMatchObject({ cancelPending: true, receivedBytes: 100 });
+    expect(updater.state).toMatchObject({ cancelPending: true, receivedBytes: 100, autoInstall: false });
     progress.onmessage({ type: "verifying", id: release.id });
     event(75);
     cancellation.reject(new Error("too late"));
     await cancel;
-    expect(updater.state).toMatchObject({ kind: "verifying", step: "signature" });
+    expect(updater.state).toMatchObject({ kind: "verifying", step: "signature", autoInstall: false });
     download.resolve();
     await started;
     expect(updater.state.kind).toBe("ready_to_install");
@@ -217,7 +233,7 @@ describe("installation and recovery", () => {
     expect(flush).not.toHaveBeenCalled();
     finishRecording();
     await saving.promise;
-    expect(updater.state).toMatchObject({ kind: "verifying", step: "drafts" });
+    expect(updater.state).toMatchObject({ kind: "verifying", step: "drafts", autoInstall: true });
     expect(updater.editingPausedForInstall).toBe(true);
     expect(invoke).not.toHaveBeenCalled();
     write.resolve();
@@ -251,7 +267,7 @@ describe("installation and recovery", () => {
     const installation = resumed ?? updater.installNow();
     await started.promise;
     updater.postponeInstall();
-    expect(updater.state).toMatchObject({ kind: "verifying", step: "drafts" });
+    expect(updater.state).toMatchObject({ kind: "verifying", step: "drafts", autoInstall: true });
     saving.resolve();
     await installation;
     expect(flush).toHaveBeenCalledOnce();

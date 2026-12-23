@@ -192,9 +192,14 @@
       return received ? `Получено ${received}` : "Загружаем пакет…";
     }
     if (updateState.kind === "verifying") {
-      return updateState.step === "signature"
-        ? "Проверяем подпись перед перезапуском…"
-        : "Сохраняем черновики перед перезапуском…";
+      if (updateState.step === "signature") {
+        return updateState.autoInstall
+          ? "Проверяем подпись перед перезапуском…"
+          : "Проверяем подпись обновления…";
+      }
+      return updateState.autoInstall
+        ? "Сохраняем черновики перед перезапуском…"
+        : "Сохраняем черновики…";
     }
     if (updateState.kind === "waiting_recording") {
       return "После обработки записи приложение перезапустится.";
@@ -228,9 +233,14 @@
       return `Доступно обновление ${formatVersionBadge(updateState.release.version, updateState.release.displayVersion)}`;
     }
     if (updateState.kind === "verifying") {
-      return updateState.step === "signature"
-        ? "Проверяем подпись обновления перед перезапуском"
-        : "Сохраняем черновики перед перезапуском";
+      if (updateState.step === "signature") {
+        return updateState.autoInstall
+          ? "Проверяем подпись обновления перед перезапуском"
+          : "Проверяем подпись обновления";
+      }
+      return updateState.autoInstall
+        ? "Сохраняем черновики перед перезапуском"
+        : "Сохраняем черновики";
     }
     if (updateState.kind === "waiting_recording") {
       return "Установка начнётся после обработки голосового сообщения. Можно отложить её.";
@@ -302,7 +312,7 @@
       <div class="update-card__cancel-error" role="alert">
         Не удалось отменить загрузку. Автоустановка отключена для этой загрузки.
       </div>
-    {:else if updateState.kind === "downloading"}
+    {:else if updateState.kind === "downloading" && updateState.autoInstall}
       <div class="update-card__restart-note">
         После загрузки приложение автоматически перезапустится для установки.
       </div>

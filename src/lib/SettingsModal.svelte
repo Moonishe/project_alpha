@@ -7748,7 +7748,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                         ? Math.min(100, Math.round((updater.state.receivedBytes / updater.state.totalBytes) * 100))
                         : null}
                     <div class="updater-inline-status" role="status">
-                      <span>Загрузка {verLabel}{pct !== null ? ` · ${pct}%` : "…"}{updater.state.cancelError ? "" : " · перезапуск после загрузки"}</span>
+                      <span>Загрузка {verLabel}{pct !== null ? ` · ${pct}%` : "…"}{updater.state.autoInstall && !updater.state.cancelError ? " · перезапуск после загрузки" : ""}</span>
                       <button
                         type="button"
                         class="ghost compact-reset"
@@ -7765,7 +7765,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     {/if}
                   {:else if updater.state.kind === "verifying"}
                     <div class="updater-inline-status" role="status">
-                      <span>{updater.state.step === "drafts" ? "Сохранение черновиков перед перезапуском…" : "Проверка подписи перед перезапуском…"}</span>
+                      <span>{updater.state.step === "drafts"
+                        ? updater.state.autoInstall ? "Сохранение черновиков перед перезапуском…" : "Сохранение черновиков…"
+                        : updater.state.autoInstall ? "Проверка подписи перед перезапуском…" : "Проверка подписи…"}</span>
                     </div>
                   {:else if updater.state.kind === "waiting_recording"}
                     <div class="updater-inline-status" role="status">

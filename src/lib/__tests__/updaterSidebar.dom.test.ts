@@ -53,6 +53,7 @@ describe("SidebarUpdateCard", () => {
   it("retries cancellation without restarting the download and disables pending requests", async () => {
     const state = {
       kind: "downloading" as const, release: SAMPLE_RELEASE, attemptId: "att-1",
+      autoInstall: false,
       receivedBytes: 7_100_000, totalBytes: 14_200_000, cancelError: "IPC offline",
     };
     const props = {
@@ -68,6 +69,24 @@ describe("SidebarUpdateCard", () => {
     await view.rerender({ ...props, state: { ...state, cancelPending: true, cancelError: null } });
     expect(view.queryByRole("alert")).toBeNull();
     expect(view.getByRole("button", { name: "Отменяем…" }).hasAttribute("disabled")).toBe(true);
+    expect(view.queryByText(/автоматически перезапустится/)).toBeNull();
+  });
+
+  it("only announces a restart for downloads that will install automatically", async () => {
+    const item = { release: SAMPLE_RELEASE, attemptId: "att-1", autoInstall: false };
+    const props = {
+      onDownload: vi.fn(), onRetry: vi.fn(), onInstall: vi.fn(), onOpenWhatsNew: vi.fn(),
+      state: { ...item, kind: "downloading" as const, receivedBytes: 1, totalBytes: 10 },
+    };
+    const view = render(SidebarUpdateCard, { props });
+    expect(view.queryByText(/автоматически перезапустится/)).toBeNull();
+    const verifying = { ...item, kind: "verifying" as const, step: "signature" as const };
+    await view.rerender({ ...props, state: verifying });
+    expect(view.getByRole("status").textContent).toContain("подпись");
+    expect(view.getByTestId("sidebar-update-card").textContent).not.toContain("перезапуск");
+    await view.rerender({ ...props, state: { ...verifying, autoInstall: true } });
+    expect(view.getByRole("status").textContent).toContain("перед перезапуском");
+    expect(view.getByRole("progressbar").getAttribute("aria-valuetext")).toContain("перед перезапуском");
   });
 
   it("formats Russian MB sizes and transitions cleanly from available -> downloading -> waiting_recording -> error retry", async () => {
@@ -113,6 +132,7 @@ describe("SidebarUpdateCard", () => {
     await rerender({
       state: {
         kind: "downloading",
+        autoInstall: true,
         release: SAMPLE_RELEASE,
         attemptId: "att-1",
         receivedBytes: 7_100_000,

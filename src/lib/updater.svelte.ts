@@ -30,6 +30,7 @@ export type UpdateState =
       attemptId: string;
       receivedBytes: number;
       totalBytes: number | null;
+      autoInstall: boolean;
       cancelPending?: boolean;
       cancelError?: string | null;
     }
@@ -38,6 +39,7 @@ export type UpdateState =
       release: UpdateRelease;
       attemptId: string;
       step: "signature" | "drafts";
+      autoInstall: boolean;
     }
   | { kind: "waiting_recording"; release: UpdateRelease; attemptId: string }
   | { kind: "ready_to_install"; release: UpdateRelease; attemptId: string }
@@ -435,14 +437,14 @@ class UpdaterController {
                 : null;
             const previous = this.state.kind === "downloading" && this.state.release.id === rel.id ? this.state : null;
             this.state = {
-              kind: "downloading", release: rel, attemptId, receivedBytes: received, totalBytes: total,
+              kind: "downloading", release: rel, attemptId, receivedBytes: received, totalBytes: total, autoInstall: false,
               cancelPending: previous?.cancelPending, cancelError: previous?.cancelError,
             };
           }
         } else if (current.phase === "verifying") {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
           if (rel) {
-            this.state = { kind: "verifying", release: rel, attemptId, step: "signature" };
+            this.state = { kind: "verifying", release: rel, attemptId, step: "signature", autoInstall: false };
           }
         } else if (current.phase !== "checking") {
           if (acquiredInstallBarriers) installConfirmedEnded = true;
@@ -613,6 +615,7 @@ class UpdaterController {
       attemptId,
       receivedBytes: 0,
       totalBytes: release.sizeBytes,
+      autoInstall,
     };
 
     this.autoInstallRequested = autoInstall;
@@ -631,6 +634,7 @@ class UpdaterController {
               kind: "downloading",
               release: total !== release.sizeBytes ? { ...release, sizeBytes: total } : release,
               attemptId,
+              autoInstall: current.autoInstall,
               cancelPending: current.cancelPending,
               cancelError: current.cancelError,
               receivedBytes: event.downloaded,
@@ -642,6 +646,7 @@ class UpdaterController {
               release: this.currentRelease() ?? release,
               attemptId,
               step: "signature",
+              autoInstall: this.autoInstallRequested,
             };
           }
           // Intentionally wait for `updater_download` promise resolution before marking
@@ -714,8 +719,7 @@ class UpdaterController {
     // A failed cancel IPC may leave the download running, but must never trigger a restart.
     this.autoInstallRequested = false;
     this.cancellingDownload = true;
-    this.state.cancelPending = true;
-    this.state.cancelError = null;
+    this.state = { ...this.state, autoInstall: false, cancelPending: true, cancelError: null };
     try {
       if (hasTauriRuntime()) {
         await invoke("updater_cancel_download");
@@ -830,6 +834,7 @@ class UpdaterController {
           release,
           attemptId,
           step: "drafts",
+          autoInstall: true,
         };
         await this.flushAllDrafts();
         if (myGen !== this.opGeneration) return;

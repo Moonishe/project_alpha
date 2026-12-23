@@ -803,12 +803,17 @@ describe("SettingsModal", () => {
     try {
       const state = {
         kind: "downloading" as const, attemptId: "att-1", receivedBytes: 15, totalBytes: 30,
+        autoInstall: false,
         release: { id: "abc", version: "1.2.3", displayVersion: "1.2.3", sizeBytes: 30, notes: [] },
       };
       updater.setStateForTest(state);
       const view = mountSettingsModal();
       await fireEvent.click(findTab("Аккаунт и устройство"));
       await settle();
+      expect(view.queryByText(/перезапуск после загрузки/)).toBeNull();
+      updater.setStateForTest({ ...state, autoInstall: true });
+      await settle();
+      expect(view.getByText(/перезапуск после загрузки/)).toBeTruthy();
       await fireEvent.click(view.getByText("Отменить загрузку"));
       expect(cancel).toHaveBeenCalledOnce();
       updater.setStateForTest({ ...state, cancelError: "IPC offline" });
@@ -820,6 +825,10 @@ describe("SettingsModal", () => {
       await settle();
       expect(view.getByText("Отменяем…").hasAttribute("disabled")).toBe(true);
       expect(view.queryByText(/Не удалось отменить загрузку/)).toBeNull();
+      expect(view.queryByText(/перезапуск после загрузки/)).toBeNull();
+      updater.setStateForTest({ ...state, kind: "verifying", step: "signature" });
+      await settle();
+      expect(view.getByText(/Проверка подписи/).textContent).not.toContain("перезапуск");
     } finally {
       cancel.mockRestore();
       updater.setStateForTest(previous);
