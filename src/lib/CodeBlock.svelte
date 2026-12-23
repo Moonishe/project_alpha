@@ -1,15 +1,23 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import Icon from "./Icon.svelte";
   import { CODE_LANGUAGES, tokenizeCodeBlock } from "./codeHighlight";
   import { settings } from "./settings.svelte";
 
   let { text, language = "", spoilerId }: { text: string; language?: string; spoilerId?: number } = $props();
   let chosen = $state("");
-  let copied = $state(false);
-  let copyFailed = $state(false);
+  let copyStatus = $state<"idle" | "copied" | "failed">("idle");
+  let copySeq = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  $effect(() => { void text; chosen = language.trim().toLowerCase(); copied = copyFailed = false; });
+  $effect(() => {
+    void text;
+    chosen = language.trim().toLowerCase();
+    return resetCopy;
+  });
+  function resetCopy() {
+    ++copySeq;
+    clearTimeout(timer);
+    copyStatus = "idle";
+  }
   const tokens = $derived(settings.codeSyntaxHighlight && chosen !== "plain" ? tokenizeCodeBlock(text, chosen) : [{ kind: "plain", text }]);
   // Keep the original Telegram alias as a stable option. Removing that option
   // while handling change can reset the browser's selectedIndex to Auto.
@@ -17,15 +25,19 @@
   const unknown = $derived(original && !CODE_LANGUAGES.includes(original) ? original : "");
   async function copy(event: MouseEvent) {
     event.stopPropagation();
+    resetCopy();
+    const seq = copySeq;
     try {
       if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
       await navigator.clipboard.writeText(text);
-      copied = true; copyFailed = false;
-    } catch { copyFailed = true; }
-    clearTimeout(timer);
-    timer = setTimeout(() => { copied = copyFailed = false; }, 1800);
+      if (seq !== copySeq) return;
+      copyStatus = "copied";
+    } catch {
+      if (seq !== copySeq) return;
+      copyStatus = "failed";
+    }
+    timer = setTimeout(resetCopy, 1800);
   }
-  onDestroy(() => clearTimeout(timer));
 </script>
 
 <span class="pre code-block" dir="ltr">
@@ -37,9 +49,9 @@
       {#each CODE_LANGUAGES as lang, i (i)}<option value={lang}>{lang}</option>{/each}
     </select>
     <button type="button" class="pre-copy-btn ui-hit-target" data-spoiler-id={spoilerId} aria-label="Копировать код" title="Копировать код" onclick={copy}>
-      <Icon name={copied ? "check-circle" : "copy"} size={13} tone="solid" />
+      <Icon name={copyStatus === "copied" ? "check-circle" : "copy"} size={13} tone="solid" />
     </button>
-    <span class="copy-status" role="status">{copied ? "Скопировано" : copyFailed ? "Не удалось скопировать" : ""}</span>
+    <span class="copy-status" role="status">{copyStatus === "copied" ? "Скопировано" : copyStatus === "failed" ? "Не удалось скопировать" : ""}</span>
   </span>
   <span class="code-body">{#each tokens as token, i (i)}{#if token.kind === "plain"}{token.text}{:else}<span class="tok-{token.kind}">{token.text}</span>{/if}{/each}</span>
 </span>

@@ -472,11 +472,43 @@ describe("R23-2: ScheduleSendModal input validation linkage", () => {
 });
 
 describe("R40-2: InstantViewModal clipboard rejection feedback", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("clears copy feedback when navigating to another article", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    stubCommand("load_instant_view", () => null);
+    const props = { url: "https://example.org/a", slot: "slot-1", onclose: vi.fn(), onlink: vi.fn() };
+    const view = render(InstantViewModal, { props });
+    await fireEvent.click(screen.getByRole("button", { name: "Копировать ссылку" }));
+    expect(screen.getByRole("status").textContent).toContain("Скопировано");
+    await view.rerender({ ...props, url: "https://example.org/b" });
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+
+  it.each(["slot", "retry"])("ignores a late clipboard error after a %s change", async (change) => {
+    let fail!: (reason: Error) => void;
+    const writeText = vi.fn().mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject; }))
+      .mockResolvedValueOnce(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    stubCommand("load_instant_view", () => null);
+    const props = { url: "https://example.org/a", slot: "slot-1", onclose: vi.fn(), onlink: vi.fn() };
+    const view = render(InstantViewModal, { props });
+    const button = screen.getByRole("button", { name: "Копировать ссылку" });
+    await fireEvent.click(button);
+    if (change === "slot") await view.rerender({ ...props, slot: "slot-2" });
+    else await fireEvent.click(button);
+    const toastSeq = toastState.seq;
+    fail(new Error("denied"));
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(toastState.seq).toBe(toastSeq);
+    expect(screen.getByRole("status").textContent).toBe(change === "slot" ? "" : "Скопировано в буфер обмена");
+  });
+
   it("shows error toast and alert when navigator.clipboard.writeText rejects", async () => {
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) },
-      configurable: true,
-    });
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     stubCommand("load_instant_view", {
       url: "https://example.org/article",
       displayUrl: "example.org/article",

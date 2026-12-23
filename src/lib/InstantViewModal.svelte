@@ -28,11 +28,10 @@
   let article = $state<InstantViewArticle | null>(null);
   let loading = $state(true);
   let error = $state("");
-  let copied = $state(false);
   let copyStatus = $state("");
   let copyError = $state("");
-  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
-  let copyErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let copySeq = 0;
   let loadSeq = 0;
 
   async function fetchArticle(targetUrl: string, targetSlot: string) {
@@ -58,6 +57,10 @@
 
   $effect(() => {
     void fetchArticle(url, slot);
+    return () => {
+      ++loadSeq;
+      resetCopy();
+    };
   });
 
   onMount(() => {
@@ -79,10 +82,7 @@
     };
     window.addEventListener("keydown", onKey, true);
     return () => {
-      ivDestroyed = true;
       window.removeEventListener("keydown", onKey, true);
-      if (copiedTimer) clearTimeout(copiedTimer);
-      if (copyErrorTimer) clearTimeout(copyErrorTimer);
       const active = document.activeElement;
       if ((!active || active === document.body || box?.contains(active)) && invoker?.isConnected) {
         invoker.focus();
@@ -90,37 +90,26 @@
     };
   });
 
-  let ivDestroyed = false;
+  function resetCopy() {
+    ++copySeq;
+    clearTimeout(copyTimer);
+    copyStatus = "";
+    copyError = "";
+  }
 
   async function copyText(value: string) {
-    if (copyErrorTimer) {
-      clearTimeout(copyErrorTimer);
-      copyErrorTimer = null;
-    }
-    copyError = "";
+    resetCopy();
+    const seq = copySeq;
     try {
       await navigator.clipboard.writeText(value);
-      if (ivDestroyed) return;
-      copied = true;
+      if (seq !== copySeq) return;
       copyStatus = "Скопировано в буфер обмена";
-      if (copiedTimer) clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => {
-        if (ivDestroyed) return;
-        copied = false;
-        copyStatus = "";
-        copiedTimer = null;
-      }, 1500);
+      copyTimer = setTimeout(resetCopy, 1500);
     } catch {
-      if (ivDestroyed) return;
-      copied = false;
-      copyStatus = "";
+      if (seq !== copySeq) return;
       copyError = "Не удалось скопировать в буфер обмена. Попробуйте ещё раз.";
       showToast(copyError, "error");
-      copyErrorTimer = setTimeout(() => {
-        if (ivDestroyed) return;
-        copyError = "";
-        copyErrorTimer = null;
-      }, 5000);
+      copyTimer = setTimeout(resetCopy, 5000);
     }
   }
 
@@ -158,7 +147,7 @@
       </div>
       <div class="iv-actions">
         <button type="button" class="iv-icon-btn" title="Копировать ссылку" aria-label="Копировать ссылку" onclick={copyUrl} use:squish>
-          <Icon name={copied ? "check-circle" : "copy"} size={16} />
+          <Icon name={copyStatus ? "check-circle" : "copy"} size={16} />
         </button>
         <button type="button" class="iv-icon-btn" title="Открыть в браузере" aria-label="Открыть в браузере" onclick={() => onlink(article?.url ?? url)} use:squish>
           <Icon name="external" size={16} />
