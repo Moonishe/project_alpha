@@ -36,5 +36,9 @@ export default defineConfig(() => ({
     // Keep standard filters for WebView2 and prefixed filters for older WebKit.
     cssTarget: ["chrome105", "safari16"],
     sourcemap: false,
+    // Main intentionally contains the always-visible shell and stays around
+    // 517 kB after minification. Keep the warning useful for actual regressions
+    // while avoiding a false positive for this measured, intentional baseline.
+    chunkSizeWarningLimit: 520,
   },
 }));
