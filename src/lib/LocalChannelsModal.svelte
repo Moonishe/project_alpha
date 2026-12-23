@@ -10,6 +10,8 @@
   let {
     open,
     accountSlot,
+    sharedRows,
+    getLocalListRevision,
     onopenchannel,
     onchanged,
     onremoved,
@@ -18,6 +20,8 @@
   }: {
     open: boolean;
     accountSlot: string | number;
+    sharedRows?: LocalChannelRow[];
+    getLocalListRevision?: () => number;
     onopenchannel: (peerId: number, channel: LocalChannelRow) => void;
     onchanged?: (channels: LocalChannelRow[]) => void;
     onremoved?: (channel: LocalChannelRow) => void;
@@ -28,7 +32,7 @@
   const idPrefix = $props.id();
   const mask = screenMask();
   const masked = $derived(mask.enabled());
-  let channels = $state.raw<LocalChannelRow[]>([]);
+  let standaloneRows = $state.raw<LocalChannelRow[]>([]);
   let removingPeer = $state<number | null>(null);
   let listError = $state("");
   let loading = $state(false);
@@ -37,7 +41,6 @@
   let input = $state("");
   let errorText = $state("");
   let noticeText = $state("");
-  let softWarning = $state(false);
 
   const busy = $derived(adding || refreshing || removingPeer !== null);
   const slotKey = $derived(String(accountSlot));
@@ -45,7 +48,9 @@
   let loadSeq = 0;
   let opSeq = 0;
   let visit = 0;
-  let loadedForSlot = "";
+  let loadedForSlot = $state("");
+  // Once loaded, follow changes made in either chat pane while the panel is open.
+  const channels = $derived(loadedForSlot === slotKey ? sharedRows ?? standaloneRows : []);
   onDestroy(() => {
     alive = false;
     restoreFocus();
@@ -71,24 +76,26 @@
     removingPeer = null;
     loading = false;
     input = "";
-    channels = [];
+    standaloneRows = [];
     loadedForSlot = "";
     errorText = listError = noticeText = "";
-    softWarning = false;
   });
 
-  async function loadChannels() {
+  async function loadChannels(): Promise<void> {
     const reqSlot = slotKey;
     const seq = ++loadSeq;
+    const revision = getLocalListRevision?.();
     loading = true;
     listError = "";
     try {
       const list = await api.listLocalChannels(reqSlot);
       if (!alive || slotKey !== reqSlot || seq !== loadSeq) return;
+      // A competing update may precede or follow a write from this panel.
+      // Re-read the store instead of publishing a snapshot of uncertain age.
+      if (revision !== getLocalListRevision?.()) return loadChannels();
       if (!Array.isArray(list)) throw new Error("Не удалось загрузить локальные каналы");
-      channels = list;
+      if (!sharedRows) standaloneRows = list;
       loadedForSlot = reqSlot;
-      softWarning = list.length > 30;
       onchanged?.(list);
     } catch (err) {
       if (!alive || slotKey !== reqSlot || seq !== loadSeq) return;
@@ -147,11 +154,8 @@
     errorText = "";
     noticeText = "";
     try {
-      const res = await api.addLocalChannel(raw, reqSlot);
-      if (alive && slotKey === reqSlot && op === opSeq) {
-        input = "";
-        if (res.softWarning) softWarning = true;
-      }
+      await api.addLocalChannel(raw, reqSlot);
+      if (alive && slotKey === reqSlot && op === opSeq) input = "";
       await refreshAfterWrite(reqSlot, account);
     } catch (err) {
       if (!alive || slotKey !== reqSlot || op !== opSeq) return;
@@ -204,8 +208,7 @@
     try {
       const removed = await api.removeLocalChannel(peerId, subscriptionId, reqSlot);
       if (removed && alive && slotKey === reqSlot && op === opSeq) {
-        channels = channels.filter((ch) => ch.peerId !== peerId || ch.subscriptionId !== subscriptionId);
-        softWarning = channels.length > 30;
+        if (!sharedRows) standaloneRows = channels.filter((ch) => ch.peerId !== peerId || ch.subscriptionId !== subscriptionId);
         // Main may already hold a newer list. Only report the exact removal.
         onremoved?.(channel);
       }
@@ -249,7 +252,7 @@
       <header class="head">
         <div class="title-wrap">
           <h2>Локальные каналы</h2>
-          {#if softWarning || channels.length > 30}
+          {#if channels.length > 30}
             <span class="warn-badge" title="Большое число каналов замедляет фоновое обновление">
               Всего {formatCount(channels.length)}
             </span>

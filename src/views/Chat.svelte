@@ -328,6 +328,7 @@
     suspended = false,
     localChannel = false,
     savedLocalChannel = undefined,
+    getLocalListRevision,
     onlocalchannelchange = undefined,
     paneKey = null,
     onlocalview = undefined,
@@ -403,6 +404,7 @@
     localChannel?: boolean;
     /** The local list can change while its channel is still open in this pane. */
     savedLocalChannel?: LocalChannelRow | null;
+    getLocalListRevision?: () => number;
     onlocalchannelchange?: (
       dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "refresh" | "read", snapshot?: LocalChannelRow,
     ) => void;
@@ -1661,7 +1663,7 @@
       if (join) {
         const next = await api.joinChannel(target.id, job.slot);
         if (!accountJobIsCurrent(job)) return;
-        if (next.joined) notify?.(target, job.slot, "joined");
+        if (next.joined) notify?.(target, job.slot, "joined", next.isLocal ? undefined : saved ?? undefined);
         if (!current()) return;
         channelStatus = next;
         if (next.joined) showToast("Вы подписались на канал");
@@ -1674,10 +1676,18 @@
         channelStatus = { ...(channelStatus ?? status), isLocal: false };
         showToast("Удалено из локальных каналов");
       } else if (status.username) {
+        const revision = getLocalListRevision?.();
         const { channel } = await api.addLocalChannel(status.username, job.slot);
         if (!accountJobIsCurrent(job)) return;
-        notify?.(target, job.slot, "added", channel);
-        if (!current()) return;
+        if (channel.peerId !== target.id) {
+          notify?.(target, job.slot, "refresh");
+          return;
+        }
+        // A newer list can already reflect a refresh, removal or re-add. Main
+        // still needs to retire the preview stub and reconcile with the store.
+        const fresh = revision === getLocalListRevision?.();
+        notify?.(target, job.slot, "added", fresh ? channel : undefined);
+        if (!fresh || !current()) return;
         channelStatus = { ...(channelStatus ?? status), isLocal: true };
         showToast("Добавлено в локальные каналы");
       }

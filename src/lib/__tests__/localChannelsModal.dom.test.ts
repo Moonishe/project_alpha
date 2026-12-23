@@ -63,6 +63,16 @@ it.each([false, true])("reconciles a delayed removal without publishing an obsol
   expect(document.querySelector(".unread-badge")?.textContent).toBe("7");
 });
 
+it("clears the large-list warning when a chat reduces the shared list to 30 channels", async () => {
+  const rows = Array.from({ length: 31 }, (_, i) => ({ ...channel, peerId: channel.peerId - i }));
+  stubCommand("list_local_channels", rows);
+  const view = render(LocalChannelsModal, { props: { ...props, sharedRows: rows } });
+  await screen.findByText(/Всего 31/);
+  await view.rerender({ ...props, sharedRows: rows.slice(1) });
+  expect(document.querySelectorAll(".row-main")).toHaveLength(30);
+  expect(document.querySelector(".warn-badge")).toBeNull();
+});
+
 it("announces the initial channel list loading state", async () => {
   const request = deferredInvoke("list_local_channels");
   render(LocalChannelsModal, { props });

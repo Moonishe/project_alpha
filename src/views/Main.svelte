@@ -1116,6 +1116,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   const publicChannelStubs = new WeakSet<Dialog>();
   let localListRevision = 0;
   let localListLoaded = $state(false);
+  const getLocalListRevision = () => localListRevision;
 
   function savedLocally(dialog: Dialog) {
     if (dialog.kind !== "channel" || !localListLoaded) return undefined;
@@ -1198,15 +1199,13 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     if (action === "joined") {
       publicChannelStubs.delete(dialog);
       if (!findDialog(dialogs, dialog.id)) {
-        dialogs = insertUnpinnedByDate(dialogs, { ...dialog, unread: 0 });
+        dialogs = insertUnpinnedByDate(dialogs, { ...dialog, localSubscriptionId: undefined, unread: 0 });
       }
     }
-    if (action === "added" && snapshot?.peerId === dialog.id) {
-      updateLocalChannels([snapshot, ...localChannelRows.filter((row) => row.peerId !== dialog.id)]);
-    } else if (action === "removed" && snapshot?.peerId === dialog.id) {
+    if (action === "added" && snapshot?.peerId === dialog.id && !savedLocally(dialog)) {
+      updateLocalChannels([snapshot, ...localChannelRows]);
+    } else if ((action === "removed" || action === "joined") && snapshot?.peerId === dialog.id) {
       applyLocalRemoval(snapshot);
-    } else if (action === "joined") {
-      updateLocalChannels(localChannelRows.filter((row) => row.peerId !== dialog.id));
     } else if (action === "read") {
       if (dialog.localSubscriptionId === undefined ||
           !applyLocalRead(dialog.id, dialog.localSubscriptionId, dialog.lastId, dialog.unread)) return;
@@ -6351,6 +6350,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           suspended={!mainChatVisible}
           localChannel={!findDialog(dialogs, mainChatDialog.id)}
           savedLocalChannel={savedLocally(mainChatDialog)}
+          {getLocalListRevision}
           onlocalchannelchange={localChannelChanged}
           paneKey={mainChatKey}
           dialog={renderedDialog}
@@ -6543,6 +6543,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
               readBlocked={chatObscured || localChannelsOpen || channelFeedOpen || !splitVisible}
               localChannel={!splitJoined}
               savedLocalChannel={savedLocally(splitDialog)}
+              {getLocalListRevision}
               onlocalchannelchange={localChannelChanged}
               paneKey={splitChatKey}
               dialog={splitDialog}
@@ -7404,6 +7405,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   <LocalChannelsModal
     open={localChannelsOpen}
     accountSlot={activeSlot}
+    sharedRows={localChannelRows}
+    {getLocalListRevision}
     onopenchannel={(peerId, row) => {
       localChannelsOpen = false;
       open(findDialog(dialogs, peerId) ?? localChannelDialog(row));

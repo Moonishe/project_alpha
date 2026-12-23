@@ -52,11 +52,11 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); Object.assign(settings, defaults); vi.restoreAllMocks(); });
 
-async function openList() {
+async function openList(expectedRows = 2) {
   await settle(20);
   await fireEvent.click(button(".local-channels-btn"));
   await settle(20);
-  await waitFor(() => expect(document.querySelectorAll(".row-main")).toHaveLength(2));
+  await waitFor(() => expect(document.querySelectorAll(".row-main")).toHaveLength(expectedRows));
 }
 
 async function selectChannel(index = 0) {
@@ -190,7 +190,7 @@ it("keeps partial or empty history unread until the actual last post is availabl
   expect(badge()).toBe("3");
 });
 
-it("keeps a public channel local after opening its mention and adding it from the preview", async () => {
+async function openMentionPreview() {
   const user = makeDialog({ id: 9, title: "Друг" });
   const mention = "@" + channel.username;
   stubCommand("cached_dialogs", [user]);
@@ -207,6 +207,10 @@ it("keeps a public channel local after opening its mention and adding it from th
   await fireEvent.click(view.getByText(mention));
   await settle(20);
   expect(document.querySelector(".peer .title")?.textContent).toBe(channel.title);
+}
+
+it("keeps a public channel local after opening its mention and adding it from the preview", async () => {
+  await openMentionPreview();
   stubCommand("add_local_channel", { channel: { ...channel, unreadCount: 0 }, softWarning: false });
   stubCommand("list_local_channels", [channel]);
   await fireEvent.click(button(".lc-local"));
@@ -215,6 +219,57 @@ it("keeps a public channel local after opening its mention and adding it from th
   expect.soft(badge()).toBe("3");
   expect(document.querySelector(".peer .title")?.textContent).toBe(channel.title);
   expect(document.querySelector(".lc-local.active")).not.toBeNull();
+});
+
+it.each(["original", "replacement", null])("ignores a delayed add after the local list changed (subscription=%s)", async (subscriptionId) => {
+  await openMentionPreview();
+  const add = deferredInvoke("add_local_channel");
+  await fireEvent.click(button(".lc-local"));
+  expect(callsOf("add_local_channel")).toHaveLength(1);
+  const fresh = { ...channel, subscriptionId: subscriptionId ?? "other", unreadCount: 7, title: "Обновлённый канал" };
+  const list = [subscriptionId === null ? { ...fresh, peerId: peerId - 2 } : fresh];
+  stubCommand("list_local_channels", list);
+  await openList(1);
+  await fireEvent.click(button(".local-modal .sheet-close-btn"));
+  await settle();
+  const loads = callsOf("list_local_channels").length;
+  const reload = deferredInvoke("list_local_channels");
+  add.resolve({ channel, softWarning: false });
+  await settle(20);
+  // Hold the follow-up reload so it cannot hide a transient rollback.
+  expect(callsOf("list_local_channels")).toHaveLength(loads + 1);
+  expect(badge()).toBe("7");
+  expect(document.querySelector(".peer .title")?.textContent).toBe(subscriptionId === null ? channel.title : fresh.title);
+  expect(button(".lc-local").getAttribute("aria-pressed")).toBe(String(subscriptionId !== null));
+  reload.resolve(list);
+  await settle(20);
+  expect(badge()).toBe("7");
+});
+
+it.each([false, true])("keeps the open modal and chat in sync across an add (modal resolves last=%s)", async (modalLast) => {
+  await openMentionPreview();
+  const add = deferredInvoke("add_local_channel");
+  await fireEvent.click(button(".lc-local"));
+  const loads = callsOf("list_local_channels").length;
+  const old = deferredInvoke("list_local_channels");
+  await fireEvent.click(button(".local-channels-btn"));
+  await waitFor(() => expect(callsOf("list_local_channels")).toHaveLength(loads + 1));
+  if (!modalLast) {
+    old.resolve([]);
+    await settle(20);
+  }
+  stubCommand("list_local_channels", [channel]);
+  add.resolve({ channel, softWarning: false });
+  await settle(20);
+  expect(badge()).toBe("3");
+  expect(callsOf("list_local_channels")).toHaveLength(loads + 2);
+  if (modalLast) {
+    old.resolve([]);
+    await settle(20);
+  }
+  expect(badge()).toBe("3");
+  expect(document.querySelector(".local-modal .row-title")?.textContent).toBe(channel.title);
+  expect(button(".lc-local").getAttribute("aria-pressed")).toBe("true");
 });
 
 it("refreshes local counters after closing a list with a removal still in flight", async () => {
@@ -279,6 +334,35 @@ it.each([false, true])("keeps a replacement subscription visible after a delayed
   reload.resolve([fresh, joinedLocal]);
   await settle(20);
   expect(badge()).toBe("7");
+});
+
+it.each([
+  { subscriptionId: "replacement", isLocal: false },
+  { subscriptionId: "replacement", isLocal: true },
+  { subscriptionId: channel.subscriptionId, isLocal: true },
+  { subscriptionId: channel.subscriptionId, isLocal: false },
+])("only drops the joined subscription after confirmed cleanup ($subscriptionId, isLocal=$isLocal)", async ({ subscriptionId, isLocal }) => {
+  stubCommand("history", []);
+  const join = deferredInvoke("join_channel");
+  render(Main, { props: { me, onstate: vi.fn() } });
+  await openList();
+  await selectChannel();
+  await fireEvent.click(button(".lc-join"));
+  expect(callsOf("join_channel")).toHaveLength(1);
+  const updated = { ...channel, subscriptionId, title: "Обновлённый канал", unreadCount: 7 };
+  stubCommand("list_local_channels", [updated]);
+  await openList(1);
+  expect(badge()).toBe("7");
+  const reload = deferredInvoke("list_local_channels");
+  join.resolve({ joined: true, isLocal, canPost: false, isPublic: true, username: channel.username });
+  await settle(20);
+  const kept = isLocal || subscriptionId !== channel.subscriptionId;
+  expect(document.querySelector(".local-modal .row-title")?.textContent).toBe(kept ? updated.title : undefined);
+  expect(document.querySelector(".local-modal .unread-badge")?.textContent).toBe(kept ? "7" : undefined);
+  expect(badge()).toBeUndefined(); // Joined channels are counted in regular dialogs.
+  reload.resolve(kept ? [updated] : []);
+  await settle(20);
+  expect(document.querySelector(".local-modal .row-title")?.textContent).toBe(kept ? updated.title : undefined);
 });
 
 it("serializes local removal and join, refreshes the badge and keeps the channel open", async () => {
