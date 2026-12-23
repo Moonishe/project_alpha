@@ -255,9 +255,13 @@ pub async fn remove_local_channel(
     tg: &Telegram,
     slot: Option<&str>,
     peer_id: i64,
-) -> Result<(), UiError> {
+    subscription_id: String,
+) -> Result<bool, UiError> {
     let handles = handles_for_action(tg, slot).await?;
-    chats::with_db_async(&handles.db, move |conn| cache::remove_local_channel(conn, peer_id)).await
+    chats::with_db_async(&handles.db, move |conn| {
+        cache::remove_local_channel_subscription(conn, peer_id, &subscription_id)
+    })
+    .await
 }
 
 pub async fn mark_local_channel_read(

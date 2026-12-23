@@ -432,7 +432,7 @@ describe("Uncovered runtime audit regressions", () => {
         },
       ])
       .mockResolvedValueOnce([]);
-    const removeSpy = vi.spyOn(api, "removeLocalChannel").mockResolvedValue(undefined);
+    const removeSpy = vi.spyOn(api, "removeLocalChannel").mockResolvedValue(true);
 
     const host = document.createElement("div");
     document.body.appendChild(host);
@@ -457,7 +457,7 @@ describe("Uncovered runtime audit regressions", () => {
     removeBtn!.click();
     await new Promise((r) => setTimeout(r, 0));
     flushSync();
-    expect(removeSpy).toHaveBeenCalledWith(500, "default");
+    expect(removeSpy).toHaveBeenCalledWith(500, "hellas", "default");
     expect(listSpy).toHaveBeenCalledTimes(2);
   });
 

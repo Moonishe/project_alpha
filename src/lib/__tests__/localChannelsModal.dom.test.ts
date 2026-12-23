@@ -40,6 +40,29 @@ it("keeps one remove in flight and blocks opening its row until it settles", asy
   expect(screen.getByRole("alert").textContent).not.toContain("[object Object]");
 });
 
+it.each([false, true])("reconciles a delayed removal without publishing an obsolete list (removed=%s)", async (removed) => {
+  const legacy = { ...channel, subscriptionId: "" };
+  const fresh = { ...channel, subscriptionId: "new", unreadCount: 7 };
+  stubCommand("list_local_channels", [legacy]);
+  const request = deferredInvoke("remove_local_channel");
+  const onchanged = vi.fn();
+  const onremoved = vi.fn();
+  render(LocalChannelsModal, { props: { ...props, onchanged, onremoved } });
+  await screen.findByText(channel.title);
+  await fireEvent.click(document.querySelector("button.del-btn")!);
+  expect(callsOf("remove_local_channel")[0].args[0]).toEqual({ slot: "42", peerId: channel.peerId, subscriptionId: "" });
+  const reload = deferredInvoke("list_local_channels");
+  request.resolve(removed);
+  await settle();
+  expect(onremoved.mock.calls).toEqual(removed ? [[legacy]] : []);
+  expect(onchanged).toHaveBeenCalledOnce();
+  if (!removed) expect(screen.getByText(channel.title)).toBeTruthy();
+  reload.resolve([fresh]);
+  await settle();
+  expect(onchanged.mock.calls).toEqual([[[legacy]], [[fresh]]]);
+  expect(document.querySelector(".unread-badge")?.textContent).toBe("7");
+});
+
 it("announces the initial channel list loading state", async () => {
   const request = deferredInvoke("list_local_channels");
   render(LocalChannelsModal, { props });

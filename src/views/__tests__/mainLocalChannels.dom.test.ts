@@ -227,7 +227,7 @@ it("refreshes local counters after closing a list with a removal still in flight
   await settle();
   expect(document.querySelector(".local-modal")).toBeNull();
   stubCommand("list_local_channels", []);
-  removal.resolve(undefined);
+  removal.resolve(true);
   await settle(20);
   expect(badge()).toBeUndefined();
 });
@@ -239,7 +239,7 @@ it("resets the local toggle when removing the open channel from the list", async
   await selectChannel();
   expect(document.querySelector(".lc-local.active")).not.toBeNull();
   await openList();
-  stubCommand("remove_local_channel", undefined);
+  stubCommand("remove_local_channel", true);
   stubCommand("list_local_channels", []);
   await fireEvent.click(button(".del-btn"));
   await settle(15);
@@ -255,6 +255,30 @@ it("resets the local toggle when removing the open channel from the list", async
   expect.soft(callsOf("add_local_channel")).toHaveLength(1);
   expect(document.querySelector(".lc-local.active")).not.toBeNull();
   expect(badge()).toBe("3");
+});
+
+it.each([false, true])("keeps a replacement subscription visible after a delayed chat removal (removed=%s)", async (removed) => {
+  stubCommand("history", []);
+  const request = deferredInvoke("remove_local_channel");
+  render(Main, { props: { me, onstate: vi.fn() } });
+  await openList();
+  await selectChannel();
+  await fireEvent.click(button(".lc-local"));
+  expect(callsOf("remove_local_channel")[0].args[0]).toEqual({ peerId, subscriptionId: channel.subscriptionId, slot: "42" });
+  const fresh = { ...channel, subscriptionId: "new", unreadCount: 7 };
+  stubCommand("list_local_channels", [fresh, joinedLocal]);
+  await openList();
+  await fireEvent.click(button(".local-modal .sheet-close-btn"));
+  await settle();
+  expect(badge()).toBe("7");
+  const reload = deferredInvoke("list_local_channels");
+  request.resolve(removed);
+  await settle(20);
+  expect(badge()).toBe("7");
+  expect(button(".lc-local.active").disabled).toBe(false);
+  reload.resolve([fresh, joinedLocal]);
+  await settle(20);
+  expect(badge()).toBe("7");
 });
 
 it("serializes local removal and join, refreshes the badge and keeps the channel open", async () => {
@@ -273,7 +297,7 @@ it("serializes local removal and join, refreshes the badge and keeps the channel
   expect.soft(callsOf("join_channel")).toHaveLength(0);
   expect.soft(join.disabled).toBe(true);
   stubCommand("list_local_channels", []);
-  request.resolve(undefined);
+  request.resolve(true);
   await settle();
   expect.soft(badge()).toBeUndefined();
   expect.soft(document.querySelector(".peer .title")?.textContent).toBe(channel.title);

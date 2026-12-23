@@ -2616,8 +2616,8 @@ export const api = {
     invoke<LocalChannelRow[]>("list_local_channels", { slot }),
   addLocalChannel: (usernameOrLink: string, slot = currentAccountSlot) =>
     invoke<AddLocalChannelResult>("add_local_channel", { slot, usernameOrLink }),
-  removeLocalChannel: (peerId: number, slot = currentAccountSlot) =>
-    invoke<void>("remove_local_channel", { slot, peerId }),
+  removeLocalChannel: (peerId: number, subscriptionId: string, slot = currentAccountSlot) =>
+    invoke<boolean>("remove_local_channel", { slot, peerId, subscriptionId }),
   markLocalChannelRead: (peerId: number, subscriptionId: string, maxId: number, slot = currentAccountSlot) =>
     invoke<boolean>("mark_local_channel_read", { slot, peerId, subscriptionId, maxId }),
   refreshLocalChannels: (slot = currentAccountSlot) =>

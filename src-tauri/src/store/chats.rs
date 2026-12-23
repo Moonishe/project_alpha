@@ -1894,36 +1894,25 @@ fn clear_local_channel_unread(conn: &Connection, peer_id: i64) -> rusqlite::Resu
     Ok(())
 }
 
-pub fn remove_local_channel(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
-    atomic_write(conn, |conn| {
-        clear_local_channel_unread(conn, peer_id)?;
-        conn.prepare_cached("DELETE FROM local_channels WHERE peer_id = ?1")?
-            .execute([peer_id])?;
-        Ok(())
-    })
-}
-
 pub(crate) fn local_channel_subscription_id(
     conn: &Connection,
     peer_id: i64,
-) -> rusqlite::Result<Option<Vec<u8>>> {
-    conn.prepare_cached("SELECT subscription_id FROM local_channels WHERE peer_id = ?1")?
+) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT lower(hex(subscription_id)) FROM local_channels WHERE peer_id = ?1")?
         .query_row([peer_id], |row| row.get(0))
         .optional()
 }
 
-/// Remove a locally followed channel only when it is still the subscription
-/// that was joined remotely. A remove-and-add during the network request must
-/// leave the new local subscription intact.
+/// A delayed UI removal or remote join must leave a replacement subscription intact.
 pub(crate) fn remove_local_channel_subscription(
     conn: &Connection,
     peer_id: i64,
-    subscription_id: &[u8],
+    subscription_id: &str,
 ) -> rusqlite::Result<bool> {
     atomic_write(conn, |conn| {
         let removed = conn
             .prepare_cached(
-                "DELETE FROM local_channels WHERE peer_id = ?1 AND subscription_id = ?2",
+                "DELETE FROM local_channels WHERE peer_id = ?1 AND lower(hex(subscription_id)) = ?2",
             )?
             .execute(params![peer_id, subscription_id])?
             > 0;
@@ -7164,7 +7153,7 @@ mod tests {
             };
             let pending = post();
             assert_eq!(pending.subscription_id.is_empty(), legacy);
-            remove_local_channel(&conn, peer_id).unwrap();
+            assert!(remove_local_channel_subscription(&conn, peer_id, &pending.subscription_id).unwrap());
             upsert_local_channel(&conn, &channel).unwrap();
             let current = post();
             assert_eq!(pending.last_msg_id, current.last_msg_id);
@@ -7188,14 +7177,11 @@ mod tests {
             .unwrap();
         conn.execute_batch(
             "CREATE TRIGGER block_read BEFORE DELETE ON local_channel_unread
-             BEGIN SELECT RAISE(ABORT, 'rollback'); END;
-             CREATE TRIGGER block_remove BEFORE DELETE ON local_channels
              BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
         )
         .unwrap();
         assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id, 11).is_err());
-        conn.execute_batch("DROP TRIGGER block_read").unwrap();
-        assert!(remove_local_channel(&conn, peer_id).is_err());
+        assert!(remove_local_channel_subscription(&conn, peer_id, &channel.subscription_id).is_err());
         assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 1);
         assert_eq!(
             conn.query_row(
@@ -7287,7 +7273,7 @@ mod tests {
             .unwrap();
         assert_eq!(partial(), 0, "same unread ID after a cache miss");
         assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 1);
-        remove_local_channel(&conn, peer_id).unwrap();
+        assert!(remove_local_channel_subscription(&conn, peer_id, &channel.subscription_id).unwrap());
         upsert_local_channel(&conn, &channel).unwrap();
         conn.execute("DELETE FROM messages WHERE peer_id = ?1", [peer_id])
             .unwrap();
@@ -11179,7 +11165,7 @@ mod tests {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();
         let mut row = local_channel_fixture(&conn);
-        remove_local_channel(&conn, row.peer_id).unwrap();
+        assert!(remove_local_channel_subscription(&conn, row.peer_id, &row.subscription_id).unwrap());
         row.last_msg_id = 0;
         row.last_date = 0;
         row.last_text.clear();
@@ -11198,7 +11184,7 @@ mod tests {
 
         // The first fetch is still pending. All visible fields, including
         // second-resolution added_at and the zero watermark, are identical.
-        remove_local_channel(&conn, row.peer_id).unwrap();
+        assert!(remove_local_channel_subscription(&conn, row.peer_id, &pending.subscription_id).unwrap());
         upsert_local_channel(&conn, &row).unwrap();
         let fresh = list_local_channels(&conn).unwrap().pop().unwrap();
         assert_ne!(fresh.subscription_id, pending.subscription_id);
@@ -11236,6 +11222,36 @@ mod tests {
     }
 
     #[test]
+    fn delayed_local_removal_preserves_readded_channel_and_unread_ids() {
+        for legacy in [false, true] {
+            let db = store::open(":memory:").unwrap();
+            let conn = db.lock().unwrap();
+            let channel = local_channel_fixture(&conn);
+            let peer_id = channel.peer_id;
+            if legacy {
+                conn.execute("UPDATE local_channels SET subscription_id = X''", []).unwrap();
+            }
+            let pending = list_local_channels(&conn).unwrap().pop().unwrap();
+            let remove = |row: &LocalChannelRow| {
+                remove_local_channel_subscription(&conn, row.peer_id, &row.subscription_id).unwrap()
+            };
+            assert!(remove(&pending));
+            upsert_local_channel(&conn, &channel).unwrap();
+            update_local_channel_sync_in_tx(&conn, peer_id, None, None, &[11], "post", 110, false)
+                .unwrap();
+            let fresh = list_local_channels(&conn).unwrap().pop().unwrap();
+            assert_ne!(pending.subscription_id, fresh.subscription_id);
+            assert!(!remove(&pending));
+            assert_eq!(list_local_channels(&conn).unwrap(), vec![fresh.clone()]);
+            assert_eq!(tracked_ids_before(&conn, peer_id, None).unwrap(), vec![11]);
+            assert!(remove(&fresh));
+            assert!(!remove(&fresh));
+            assert!(list_local_channels(&conn).unwrap().is_empty());
+            assert!(tracked_ids_before(&conn, peer_id, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn joined_channel_cleanup_preserves_a_readded_local_subscription() {
         let db = store::open(":memory:").unwrap();
         let conn = db.lock().unwrap();
@@ -11244,7 +11260,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        remove_local_channel(&conn, channel.peer_id).unwrap();
+        assert!(remove_local_channel_subscription(&conn, channel.peer_id, &channel.subscription_id).unwrap());
         upsert_local_channel(&conn, &channel).unwrap();
         update_local_channel_sync_in_tx(
             &conn,
@@ -11360,7 +11376,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(delta, 1);
-            remove_local_channel(&conn, peer_id).unwrap();
+            let current = list_local_channels(&conn).unwrap().pop().unwrap();
+            assert!(remove_local_channel_subscription(&conn, peer_id, &current.subscription_id).unwrap());
             assert_eq!(local_channel_snapshot(&conn, &channel).unwrap(), None);
         }
     }

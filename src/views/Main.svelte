@@ -1119,7 +1119,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   function savedLocally(dialog: Dialog) {
     if (dialog.kind !== "channel" || !localListLoaded) return undefined;
-    return localChannelRows.some((row) => row.peerId === dialog.id);
+    return localChannelRows.find((row) => row.peerId === dialog.id) ?? null;
   }
 
   // A local preview is not a subscription. Only a real dialog takes its place.
@@ -1179,8 +1179,14 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     return true;
   }
 
+  function applyLocalRemoval(snapshot: LocalChannelRow) {
+    const current = localChannelRows.find((row) => row.peerId === snapshot.peerId);
+    if (current?.subscriptionId !== snapshot.subscriptionId) return;
+    updateLocalChannels(localChannelRows.filter((row) => row !== current));
+  }
+
   function localChannelChanged(
-    dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "read", added?: LocalChannelRow,
+    dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "refresh" | "read", snapshot?: LocalChannelRow,
   ) {
     if (destroyed || slot !== activeSlot) return;
     // A mention can have created a temporary row before the channel was added.
@@ -1195,9 +1201,11 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         dialogs = insertUnpinnedByDate(dialogs, { ...dialog, unread: 0 });
       }
     }
-    if (action === "added" && added?.peerId === dialog.id) {
-      updateLocalChannels([added, ...localChannelRows.filter((row) => row.peerId !== dialog.id)]);
-    } else if (action === "joined" || action === "removed") {
+    if (action === "added" && snapshot?.peerId === dialog.id) {
+      updateLocalChannels([snapshot, ...localChannelRows.filter((row) => row.peerId !== dialog.id)]);
+    } else if (action === "removed" && snapshot?.peerId === dialog.id) {
+      applyLocalRemoval(snapshot);
+    } else if (action === "joined") {
       updateLocalChannels(localChannelRows.filter((row) => row.peerId !== dialog.id));
     } else if (action === "read") {
       if (dialog.localSubscriptionId === undefined ||
@@ -7401,6 +7409,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       open(findDialog(dialogs, peerId) ?? localChannelDialog(row));
     }}
     onchanged={updateLocalChannels}
+    onremoved={applyLocalRemoval}
     oninvalidated={() => void syncLocalChannels(false, true)}
     onclose={() => (localChannelsOpen = false)}
   />

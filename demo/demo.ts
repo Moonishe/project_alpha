@@ -522,9 +522,12 @@ mockIPC((cmd, args) => {
       demoLocalChannels = [channel, ...demoLocalChannels];
       return { channel, softWarning: demoLocalChannels.length > 30 };
     }
-    case "remove_local_channel":
-      demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);
-      return null;
+    case "remove_local_channel": {
+      const row = demoLocalChannels.find((c) => c.peerId === a.peerId && c.subscriptionId === a.subscriptionId);
+      if (!row) return false;
+      demoLocalChannels = demoLocalChannels.filter((c) => c !== row);
+      return true;
+    }
     case "mark_local_channel_read": {
       const row = demoLocalChannels.find((c) => c.peerId === a.peerId && c.subscriptionId === a.subscriptionId);
       if (!row || !(Number(a.maxId) >= Number(row.readThroughId))) return false;

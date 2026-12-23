@@ -12,6 +12,7 @@
     accountSlot,
     onopenchannel,
     onchanged,
+    onremoved,
     oninvalidated,
     onclose,
   }: {
@@ -19,6 +20,7 @@
     accountSlot: string | number;
     onopenchannel: (peerId: number, channel: LocalChannelRow) => void;
     onchanged?: (channels: LocalChannelRow[]) => void;
+    onremoved?: (channel: LocalChannelRow) => void;
     oninvalidated?: () => void;
     onclose: () => void;
   } = $props();
@@ -191,7 +193,8 @@
     onopenchannel(ch.peerId, ch);
   }
 
-  async function handleRemove(peerId: number) {
+  async function handleRemove(channel: LocalChannelRow) {
+    const { peerId, subscriptionId } = channel;
     const reqSlot = slotKey;
     if (!open || masked || busy || loadedForSlot !== reqSlot) return;
     const op = ++opSeq;
@@ -199,11 +202,12 @@
     removingPeer = peerId;
     errorText = noticeText = "";
     try {
-      await api.removeLocalChannel(peerId, reqSlot);
-      if (alive && slotKey === reqSlot && op === opSeq) {
-        channels = channels.filter((ch) => ch.peerId !== peerId);
+      const removed = await api.removeLocalChannel(peerId, subscriptionId, reqSlot);
+      if (removed && alive && slotKey === reqSlot && op === opSeq) {
+        channels = channels.filter((ch) => ch.peerId !== peerId || ch.subscriptionId !== subscriptionId);
         softWarning = channels.length > 30;
-        onchanged?.(channels);
+        // Main may already hold a newer list. Only report the exact removal.
+        onremoved?.(channel);
       }
       await refreshAfterWrite(reqSlot, account);
     } catch (err) {
@@ -345,7 +349,7 @@
                   class="del-btn"
                   use:squish={{ dragPull: true, scale: 0.94 }}
                   disabled={busy}
-                  onclick={() => void handleRemove(ch.peerId)}
+                  onclick={() => void handleRemove(ch)}
                   aria-label="Удалить канал"
                   aria-describedby={`${idPrefix}-title-${index}`}
                   title="Удалить из локальных каналов"

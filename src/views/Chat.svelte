@@ -402,9 +402,9 @@
     /** A device-local preview must never send a Telegram read receipt. */
     localChannel?: boolean;
     /** The local list can change while its channel is still open in this pane. */
-    savedLocalChannel?: boolean;
+    savedLocalChannel?: LocalChannelRow | null;
     onlocalchannelchange?: (
-      dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "read", added?: LocalChannelRow,
+      dialog: Dialog, slot: string, action: "joined" | "added" | "removed" | "refresh" | "read", snapshot?: LocalChannelRow,
     ) => void;
     paneKey?: string | null;
     /** Reports the highest message ID actually visible at the bottom of the viewport in Ghost Mode. */
@@ -1644,13 +1644,13 @@
   let channelJoinBusy = $state(false);
   let localChannelBusy = $state(false);
   const channelBusy = $derived(channelJoinBusy || localChannelBusy);
-  const isSavedLocally = $derived(savedLocalChannel ?? channelStatus?.isLocal ?? false);
+  const isSavedLocally = $derived(savedLocalChannel === undefined ? !!channelStatus?.isLocal : savedLocalChannel !== null);
 
   async function changeChannelSubscription(join: boolean) {
     const status = channelStatus;
     if (!status || status.joined || !status.isPublic || channelBusy || masked || !jobLive(mountJob)) return;
-    const wasSaved = isSavedLocally;
-    if (!join && !wasSaved && !status.username) return;
+    const saved = savedLocalChannel;
+    if (!join && (isSavedLocally ? !saved : !status.username)) return;
     const target = dialog;
     const job = mountJob;
     const notify = onlocalchannelchange;
@@ -1665,15 +1665,21 @@
         if (!current()) return;
         channelStatus = next;
         if (next.joined) showToast("Вы подписались на канал");
-      } else {
-        let added: LocalChannelRow | undefined;
-        if (wasSaved) await api.removeLocalChannel(target.id, job.slot);
-        else if (status.username) added = (await api.addLocalChannel(status.username, job.slot)).channel;
+      } else if (saved) {
+        const removed = await api.removeLocalChannel(target.id, saved.subscriptionId, job.slot);
         if (!accountJobIsCurrent(job)) return;
-        notify?.(target, job.slot, wasSaved ? "removed" : "added", added);
+        const stillShown = savedLocalChannel?.subscriptionId === saved.subscriptionId;
+        notify?.(target, job.slot, removed ? "removed" : "refresh", saved);
+        if (!removed || !stillShown || !current()) return;
+        channelStatus = { ...(channelStatus ?? status), isLocal: false };
+        showToast("Удалено из локальных каналов");
+      } else if (status.username) {
+        const { channel } = await api.addLocalChannel(status.username, job.slot);
+        if (!accountJobIsCurrent(job)) return;
+        notify?.(target, job.slot, "added", channel);
         if (!current()) return;
-        channelStatus = { ...(channelStatus ?? status), isLocal: !wasSaved };
-        showToast(wasSaved ? "Удалено из локальных каналов" : "Добавлено в локальные каналы");
+        channelStatus = { ...(channelStatus ?? status), isLocal: true };
+        showToast("Добавлено в локальные каналы");
       }
     } catch (err) {
       if (current() && !masked) error = describeError(err);
@@ -11336,7 +11342,7 @@
           type="button"
           class="lc-local"
           class:active={isSavedLocally}
-          disabled={channelBusy || (!isSavedLocally && !channelStatus.username)}
+          disabled={channelBusy || (isSavedLocally ? !savedLocalChannel : !channelStatus.username)}
           aria-pressed={isSavedLocally}
           aria-busy={localChannelBusy}
           title={isSavedLocally ? "Удалить из локальных каналов" : "Добавить в локальные каналы"}
