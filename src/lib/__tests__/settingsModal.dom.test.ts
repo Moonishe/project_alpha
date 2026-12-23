@@ -936,18 +936,79 @@ describe("SettingsModal", () => {
       }
     });
 
-    it("releases the final Saved Messages search cursor after paging", async () => {
+    it.each(["switch", "close", "manual"])("stops both Saved Messages searches on %s and releases late cursors for A", async action => {
       const view = await mountBackup();
-      const search = vi.spyOn(api, "searchChat")
-        .mockResolvedValueOnce({ messages: [makeMessage(320)], nextCursor: "s1", hasMore: true })
-        .mockResolvedValueOnce({ messages: [makeMessage(310)], nextCursor: "s2", hasMore: true })
-        .mockResolvedValueOnce({ messages: [], nextCursor: null, hasMore: false });
-      const release = vi.spyOn(api, "releaseSearchCursor");
+      let finish!: () => void;
+      const delayed = new Promise<void>(resolve => { finish = resolve; });
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag, _slot, cursor) => {
+        if (!cursor) return { messages: [], nextCursor: `${tag}:1`, hasMore: true };
+        if (cursor === `${tag}:1`) {
+          await delayed;
+          return { messages: [], nextCursor: `${tag}:2`, hasMore: true };
+        }
+        return { messages: [], nextCursor: null, hasMore: false };
+      });
+      const release = vi.spyOn(api, "releaseSearchCursor").mockImplementation(() => {});
       try {
         await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
         await settle();
         expect(search).toHaveBeenCalledTimes(4);
-        expect(release).toHaveBeenCalledWith("s2", "A", "#kyus_preset", expect.any(Number));
+        expect(release).not.toHaveBeenCalled();
+        if (action === "switch") await view.rerender({ accountSlot: "B" });
+        if (action === "close") view.unmount();
+        if (action === "manual") await fireEvent.input(view.draft, { target: { value: "new draft" } });
+        await settle();
+        expect(release).toHaveBeenCalledTimes(2);
+        finish();
+        await settle();
+        expect(search).toHaveBeenCalledTimes(4);
+        expect(release).toHaveBeenCalledTimes(4);
+        for (const tag of ["#project_alpha_preset", "#kyus_preset"]) {
+          expect(release).toHaveBeenCalledWith(`${tag}:1`, "A", tag, 1);
+          expect(release).toHaveBeenCalledWith(`${tag}:2`, "A", tag, 1);
+        }
+      } finally {
+        finish();
+        await settle();
+        search.mockRestore();
+        release.mockRestore();
+      }
+    });
+
+    it("releases only the last live Saved Messages cursor at the page limit", async () => {
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag, _slot, cursor) => {
+        if (tag === "#kyus_preset") return { messages: [], nextCursor: null, hasMore: false };
+        return { messages: [], nextCursor: String(Number(cursor) + 1), hasMore: true };
+      });
+      const release = vi.spyOn(api, "releaseSearchCursor").mockImplementation(() => {});
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(search).toHaveBeenCalledTimes(101));
+        await settle();
+        expect(release).toHaveBeenCalledTimes(1);
+        expect(release).toHaveBeenCalledWith("100", "A", "#project_alpha_preset", 1);
+      } finally {
+        search.mockRestore();
+        release.mockRestore();
+      }
+    });
+
+    it("releases the last live cursor from both searches when continuation fails", async () => {
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag, _slot, cursor) => {
+        if (!cursor) return { messages: [], nextCursor: `${tag}:live`, hasMore: true };
+        throw new Error("NETWORK");
+      });
+      const release = vi.spyOn(api, "releaseSearchCursor").mockImplementation(() => {});
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(view.container.textContent).toContain("NETWORK"));
+        expect(search).toHaveBeenCalledTimes(4);
+        expect(release).toHaveBeenCalledTimes(2);
+        expect(release).toHaveBeenCalledWith("#project_alpha_preset:live", "A", "#project_alpha_preset", 1);
+        expect(release).toHaveBeenCalledWith("#kyus_preset:live", "A", "#kyus_preset", 1);
+        expect(view.container.textContent).not.toContain("восстановлен");
       } finally {
         search.mockRestore();
         release.mockRestore();

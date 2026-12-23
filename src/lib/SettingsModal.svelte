@@ -2024,9 +2024,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   const backupSlot = $derived(accountSlot || String(me.id));
   let backupGeneration = 0;
   let savedRequest = 0;
+  let presetSearch: AbortController | undefined;
   let savedBackupBusy = $state<"save" | "load" | null>(null);
 
   function startBackupAction() {
+    presetSearch?.abort();
     backupStatus = "";
     if (savedBackupBusy === "load") savedBackupBusy = null;
     return ++backupGeneration;
@@ -2095,6 +2097,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     backupDraft = "";
     backupStatus = "";
     backupGeneration++;
+    presetSearch?.abort();
     savedRequest++;
     savedBackupBusy = null;
   });
@@ -2161,6 +2164,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let modalAlive = true;
   onDestroy(() => {
     modalAlive = false;
+    presetSearch?.abort();
     regexProbeGen += 1;
     heldDesc = null;
     if (regexCustomTimer !== null) {
@@ -2203,23 +2207,29 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const targetSlot = backupSlot;
     const targetMeId = me.id;
     savedBackupBusy = "load";
+    const search = new AbortController();
+    presetSearch = search;
     try {
       const found = (await Promise.all([SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map(async (tag) => {
         const messages = [];
         let cursor: string | null = null;
-        let ownedCursor: string | null = null;
+        const release = () => {
+          if (cursor) api.releaseSearchCursor(cursor, targetSlot, tag, targetMeId);
+          cursor = null;
+        };
+        search.signal.addEventListener("abort", release);
         try {
           for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-            const requestedCursor = cursor;
             const page = await api.searchChat(targetMeId, tag, targetSlot, cursor);
-            if (requestedCursor) api.releaseSearchCursor(requestedCursor, targetSlot, tag, targetMeId);
-            messages.push(...page.messages);
-            ownedCursor = page.nextCursor;
-            if (!page.hasMore || page.nextCursor === null) break;
+            // Rust consumes the old token on success, even if cancellation raced this reply.
             cursor = page.nextCursor;
+            if (search.signal.aborted) break;
+            messages.push(...page.messages);
+            if (!page.hasMore || !cursor) break;
           }
         } finally {
-          if (ownedCursor) api.releaseSearchCursor(ownedCursor, targetSlot, tag, targetMeId);
+          search.signal.removeEventListener("abort", release);
+          release();
         }
         return messages;
       }))).flat().sort((left, right) => right.id - left.id);
@@ -2246,6 +2256,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
       }
     } finally {
+      search.abort(); // Stop the sibling tag search if Promise.all rejected.
+      if (presetSearch === search) presetSearch = undefined;
       if (modalAlive && request === savedRequest) savedBackupBusy = null;
     }
   }
