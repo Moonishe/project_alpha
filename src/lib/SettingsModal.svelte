@@ -2207,11 +2207,19 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       const found = (await Promise.all([SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map(async (tag) => {
         const messages = [];
         let cursor: string | null = null;
-        for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-          const page = await api.searchChat(targetMeId, tag, targetSlot, cursor);
-          messages.push(...page.messages);
-          if (!page.hasMore || page.nextCursor === null) break;
-          cursor = page.nextCursor;
+        let ownedCursor: string | null = null;
+        try {
+          for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
+            const requestedCursor = cursor;
+            const page = await api.searchChat(targetMeId, tag, targetSlot, cursor);
+            if (requestedCursor) api.releaseSearchCursor(requestedCursor, targetSlot, tag, targetMeId);
+            messages.push(...page.messages);
+            ownedCursor = page.nextCursor;
+            if (!page.hasMore || page.nextCursor === null) break;
+            cursor = page.nextCursor;
+          }
+        } finally {
+          if (ownedCursor) api.releaseSearchCursor(ownedCursor, targetSlot, tag, targetMeId);
         }
         return messages;
       }))).flat().sort((left, right) => right.id - left.id);

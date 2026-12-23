@@ -935,6 +935,24 @@ describe("SettingsModal", () => {
         search.mockRestore();
       }
     });
+
+    it("releases the final Saved Messages search cursor after paging", async () => {
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat")
+        .mockResolvedValueOnce({ messages: [makeMessage(320)], nextCursor: "s1", hasMore: true })
+        .mockResolvedValueOnce({ messages: [makeMessage(310)], nextCursor: "s2", hasMore: true })
+        .mockResolvedValueOnce({ messages: [], nextCursor: null, hasMore: false });
+      const release = vi.spyOn(api, "releaseSearchCursor");
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await settle();
+        expect(search).toHaveBeenCalledTimes(4);
+        expect(release).toHaveBeenCalledWith("s2", "A", "#kyus_preset", expect.any(Number));
+      } finally {
+        search.mockRestore();
+        release.mockRestore();
+      }
+    });
   });
 
   it("shows only presets from the displayed account when switching slots", async () => {
