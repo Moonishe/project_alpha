@@ -2,6 +2,8 @@ import { isValidPrivacySlot } from './ghostModeState';
 import { evaluateDialogSwipe } from './gestures/recognizer';
 
 export interface ArchiveReceipt { slot: string; peerId: number; revision: number; before: boolean; archived: boolean }
+export type ArchiveResult = { status: 'applied'; receipt: ArchiveReceipt } | { status: 'unchanged' | 'skipped' };
+const skipped = { status: 'skipped' } as const;
 export interface ArchiveRequest {
   slot: string; peerId: number; archived: boolean;
   current: () => boolean;
@@ -21,64 +23,38 @@ export function createArchiveOperations() {
   const uncertain = new Set<string>();
   const key = (slot: string, peer: number) => JSON.stringify([slot, peer]);
   const revision = (slot: string, peer: number) => revisions.get(key(slot, peer)) ?? 0;
-  function set(request: ArchiveRequest): Promise<ArchiveReceipt | null> {
+  function set(request: ArchiveRequest): Promise<ArchiveResult> {
     const { slot, peerId, archived } = request;
-    if (!isValidPrivacySlot(slot) || !Number.isSafeInteger(peerId) || !peerId || !request.current()) return Promise.resolve(null);
+    if (!isValidPrivacySlot(slot) || !Number.isSafeInteger(peerId) || !peerId || !request.current()) return Promise.resolve(skipped);
     const id = key(slot, peerId);
-    if (request.expectedRevision !== undefined && revision(slot, peerId) !== request.expectedRevision) return Promise.resolve(null);
-    if (request.automatic && lanes.has(id)) return Promise.resolve(null);
+    if (request.expectedRevision !== undefined && revision(slot, peerId) !== request.expectedRevision) return Promise.resolve(skipped);
+    if (request.automatic && lanes.has(id)) return Promise.resolve(skipped);
     let rev = revision(slot, peerId) + (request.automatic ? 0 : 1);
     if (!request.automatic) revisions.set(id, rev);
-    const run = (lanes.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (!request.current() || revision(slot, peerId) !== rev || request.eligible?.() === false) return null;
+    const run = (lanes.get(id) ?? Promise.resolve()).catch(() => {}).then(async (): Promise<ArchiveResult> => {
+      if (!request.current() || revision(slot, peerId) !== rev || request.eligible?.() === false) return skipped;
       if (uncertain.has(id)) {
         if (!request.reconcile) throw new Error('Не удалось уточнить состояние архива. Обновите список и повторите.');
         const reconciled = await request.reconcile();
-        if (!request.current() || revision(slot, peerId) !== rev || request.eligible?.() === false) return null;
+        if (!request.current() || revision(slot, peerId) !== rev || request.eligible?.() === false) return skipped;
         if (!reconciled) throw new Error('Не удалось уточнить состояние архива. Обновите список и повторите.');
         uncertain.delete(id);
       }
-      if (!request.current() || revision(slot, peerId) !== rev || request.eligible?.() === false) return null;
+      if (!request.current() || revision(slot, peerId) !== rev || request.eligible?.() === false) return skipped;
       const before = request.read();
-      if (before === undefined || before === archived) return null;
+      if (before === undefined) return skipped;
+      if (before === archived) return { status: 'unchanged' };
       if (request.automatic) { rev += 1; revisions.set(id, rev); }
       try { await request.write(); } catch (error) { uncertain.add(id); throw error; }
-      if (!request.current()) return null;
+      if (!request.current()) return skipped;
       request.apply();
-      return revision(slot, peerId) === rev ? { slot, peerId, revision: rev, before, archived } : null;
+      return revision(slot, peerId) === rev ? { status: 'applied', receipt: { slot, peerId, revision: rev, before, archived } } : skipped;
     });
     lanes.set(id, run);
     void run.finally(() => { if (lanes.get(id) === run) lanes.delete(id); }).catch(() => {});
     return run;
   }
   return { set, revision, isLatest: (receipt: ArchiveReceipt) => revision(receipt.slot, receipt.peerId) === receipt.revision };
-}
-
-export async function findDialogAcrossPages<T extends { id: number }>(
-  loadPage: (reset: boolean) => Promise<{ dialogs: T[]; done: boolean; resync_id?: number }>,
-  peerId: number,
-  isCurrent: () => boolean,
-  maxPages = 20,
-): Promise<T | null> {
-  const seenIds = new Set<number>();
-  let resyncId: number | undefined;
-  for (let i = 0; i < maxPages; i++) {
-    if (!isCurrent()) return null;
-    const page = await loadPage(i === 0);
-    if (!isCurrent()) return null;
-    if (i === 0) {
-      resyncId = page.resync_id;
-    } else if (resyncId !== undefined && page.resync_id !== undefined && page.resync_id !== resyncId) {
-      return null;
-    }
-    const found = page.dialogs.find((dialog) => dialog.id === peerId);
-    if (found) return found;
-    if (page.done || page.dialogs.length === 0) return null;
-    const before = seenIds.size;
-    for (const dialog of page.dialogs) seenIds.add(dialog.id);
-    if (seenIds.size === before) return null;
-  }
-  return null;
 }
 
 export function archiveSwipeProgress(dx: number, width: number, wasReady = false) {

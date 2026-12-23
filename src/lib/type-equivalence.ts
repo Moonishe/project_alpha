@@ -24,6 +24,8 @@ type _CacheCategory = Assert<Eq<ipc.CacheCategory, gen.CacheCategory>>;
 // One assertion per IPC type. The manual name and the Rust name differ for the
 // two row types (Dialog/DialogRow, Message/MessageRow); the rest share a name.
 type _Dialog = Assert<Eq<ipc.Dialog, gen.DialogRow>>;
+type _CustomNotificationItem = Assert<Eq<ipc.CustomNotificationItem, gen.CustomNotificationItem>>;
+type _CustomNotificationSnapshot = Assert<Eq<ipc.CustomNotificationSnapshot, gen.CustomNotificationSnapshot>>;
 type _Message = Assert<Eq<ipc.Message, gen.MessageRow>>;
 type _ServiceAction = Assert<Eq<ipc.ServiceAction, gen.ServiceAction>>;
 type _InlineBotSwitch = Assert<Eq<ipc.InlineBotSwitch, gen.InlineBotSwitch>>;

@@ -48,6 +48,7 @@ async function settle(turns = 4): Promise<void> {
 function makeItem(overrides: Partial<CustomNotificationItem> = {}): CustomNotificationItem {
   return {
     id: "n-1",
+    replyKey: null,
     kind: "chat",
     title: "Алиса Иванова",
     body: "Привет! Как дела?",
@@ -122,6 +123,77 @@ afterEach(() => {
 });
 
 describe("CustomNotificationPopup", () => {
+  it("bootstraps on a stalled listener and resyncs after late registration", async () => {
+    let ready!: () => void;
+    registration = new Promise<void>(resolve => { ready = resolve; });
+    stubCommand("notify_popup_bootstrap", { items: [makeItem({ id: "fallback" })] });
+    const view = render(CustomNotificationPopup);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(view.container.querySelector('[data-notify-id="fallback"]')).not.toBeNull();
+    const sync = deferredInvoke<CustomNotificationSnapshot>("notify_popup_bootstrap");
+    ready();
+    await settle();
+    expect(callsOf("notify_popup_bootstrap")).toHaveLength(2);
+    emitTauriEvent("notify-popup:update", { items: [makeItem({ id: "fresh" })] });
+    sync.resolve({ items: [] });
+    await settle();
+    expect(view.container.querySelector('[data-notify-id="fresh"]')).not.toBeNull();
+  });
+
+  it("recovers after rejection and ignores a late fallback snapshot", async () => {
+    registration = Promise.reject(new Error("offline"));
+    const initial = deferredInvoke<CustomNotificationSnapshot>("notify_popup_bootstrap");
+    const view = render(CustomNotificationPopup);
+    await settle();
+    registration = undefined;
+    stubCommand("notify_popup_bootstrap", { items: [makeItem({ id: "recovered" })] });
+    await vi.advanceTimersByTimeAsync(1500);
+    initial.resolve({ items: [] });
+    await settle();
+    expect(eventListeners.get("notify-popup:update")).toHaveLength(1);
+    expect(view.container.querySelector('[data-notify-id="recovered"]')).not.toBeNull();
+    view.unmount();
+    expect(eventListeners.get("notify-popup:update")).toHaveLength(0);
+  });
+
+  it.each([true, false])("keeps editor B isolated from reply A (success=%s)", async success => {
+    stubCommand("notify_popup_bootstrap", { items: [makeItem({ id: "a" }), makeItem({ id: "b" })] });
+    const view = render(CustomNotificationPopup);
+    await settle();
+    await fireEvent.click(view.getAllByText("Ответить")[0]);
+    const input = view.getByPlaceholderText("Написать ответ…");
+    await fireEvent.input(input, { target: { value: "first" } });
+    const pending = deferredInvoke<void>("notify_popup_action");
+    await fireEvent.keyDown(input, { key: "Enter" });
+    await fireEvent.click(view.getByText("Ответить"));
+    const second = view.getByPlaceholderText("Написать ответ…") as HTMLInputElement;
+    await fireEvent.input(second, { target: { value: "other draft" } });
+    if (success) pending.resolve(undefined);
+    else pending.reject(new Error("first failed"));
+    await settle();
+    expect(second.isConnected).toBe(true);
+    expect(second.value).toBe("other draft");
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(lastCallOf("notify_popup_focus_reply")?.args[0]).toEqual({ active: true });
+  });
+
+  it("moves an unsent draft only across cards with the same reply key", async () => {
+    stubCommand("notify_popup_bootstrap", { items: [makeItem({ id: "a", replyKey: "group" })] });
+    const view = render(CustomNotificationPopup);
+    await settle();
+    await fireEvent.click(view.getByText("Ответить"));
+    await fireEvent.input(view.getByPlaceholderText("Написать ответ…"), { target: { value: "draft" } });
+    emitTauriEvent("notify-popup:update", { items: [makeItem({ id: "a2", replyKey: "group" })] });
+    await settle();
+    const field = view.getByPlaceholderText("Написать ответ…") as HTMLInputElement;
+    expect(field.value).toBe("draft");
+    expect(document.activeElement).toBe(field);
+    expect(callsOf("notify_popup_action")).toHaveLength(0);
+    emitTauriEvent("notify-popup:update", { items: [makeItem({ id: "b", replyKey: "other" })] });
+    await settle();
+    expect(view.queryByPlaceholderText("Написать ответ…")).toBeNull();
+  });
+
   it("subscribes before bootstrap and keeps live updates ahead of late snapshots", async () => {
     let ready!: () => void;
     registration = new Promise<void>((resolve) => { ready = resolve; });

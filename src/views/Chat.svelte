@@ -4808,6 +4808,7 @@
   let searchHasMore = $state(false);
   let searchLoadingMore = $state(false);
   let searchLoadError = $state("");
+  let searchCursorExpired = $state(false);
   let searchGen = 0;
   let searchHitIndex = $state(0);
   let searchResultsHidden = $state(false);
@@ -4861,6 +4862,7 @@
     searchHasMore = false;
     searchLoadingMore = false;
     searchLoadError = "";
+    searchCursorExpired = false;
     searchHitIndex = 0;
     searchResultsHidden = false;
     if (!searchOpen || needle.length < 1) return;
@@ -4886,7 +4888,10 @@
       };
       void request().then(
         (page) => {
-          if (!current()) return;
+          if (!current()) {
+            api.releaseSearchCursor(page.nextCursor, capturedSlot, needle, capturedPeer);
+            return;
+          }
           searchLoadError = "";
           searchRawResults = page.hits;
           searchTotal = Math.max(page.total, page.hits.length);
@@ -4901,6 +4906,7 @@
     return () => {
       live = false;
       clearTimeout(timer);
+      api.releaseSearchCursor(searchNextCursor, capturedSlot, needle, capturedPeer);
       searchBusy = false;
     };
   });
@@ -4933,8 +4939,11 @@
         searchNextBeforeId = page.nextBeforeId !== null && beforeId !== null && page.nextBeforeId < beforeId ? page.nextBeforeId : null;
         searchHasMore = searchNextBeforeId !== null;
       } else {
-        const page = await api.searchChat(capturedPeer, needle, accountSlot, cursor);
-        if (!current()) return;
+        const page = await api.searchChat(capturedPeer, needle, job.slot, cursor);
+        if (!current()) {
+          api.releaseSearchCursor(page.nextCursor, job.slot, needle, capturedPeer);
+          return;
+        }
         const incoming = page.messages.map((message) => ({ message, topicId: null as number | null }));
         searchRawResults = mergeChatSearchHits(searchRawResults, incoming, capturedPeer);
         searchTotal = searchRawResults.length;
@@ -4942,7 +4951,10 @@
         searchHasMore = page.hasMore && page.nextCursor !== null;
       }
     } catch (err) {
-      if (current()) searchLoadError = describeError(err);
+      if (current()) {
+        searchCursorExpired = errorCode(err) === "SEARCH_CURSOR_INVALID";
+        searchLoadError = searchCursorExpired ? "Срок действия поиска истёк." : describeError(err);
+      }
     } finally {
       if (current()) searchLoadingMore = false;
     }
@@ -6946,7 +6958,7 @@
     searchRawResults = [];
     searchTotal = 0;
     searchNextBeforeId = null;
-    searchNextCursor = null;
+    // The search effect releases the previous cursor using its original slot and peer.
     searchHasMore = false;
     searchLoadError = "";
     saves = {};
@@ -10159,9 +10171,12 @@
                     type="button"
                     class="cs-load-retry"
                     disabled={searchLoadingMore}
-                    onclick={() => void loadMoreSearchResults()}
+                    onclick={() => {
+                      if (searchCursorExpired || !searchHasMore) searchRestart++;
+                      else void loadMoreSearchResults();
+                    }}
                   >
-                    {searchLoadingMore ? "Загрузка…" : "Повторить"}
+                    {searchCursorExpired ? "Начать поиск заново" : "Повторить"}
                   </button>
                 </div>
               {:else if searchNextBeforeId !== null || searchHasMore}

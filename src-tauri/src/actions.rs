@@ -432,6 +432,26 @@ pub async fn mark_unread(tg: &Telegram, slot: Option<&str>, peer_id: i64, unread
     Ok(())
 }
 
+/// Resolve a write with an unknown outcome without advancing the dialog iterator.
+pub async fn dialog_archive_state(tg: &Telegram, slot: &str, peer_id: i64) -> Result<bool, UiError> {
+    let handles = handles_for_action(tg, Some(slot)).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetPeerDialogs { peers: vec![dialog_peer(&peer)] };
+    let tl::enums::messages::PeerDialogs::Dialogs(result) = handles.client.invoke(&request).await?;
+    let archived = result.dialogs.into_iter().find_map(|dialog| match dialog {
+        tl::enums::Dialog::Dialog(row) if chats::raw_peer_dialog_id(&row.peer) == peer_id => {
+            Some(row.folder_id == Some(ARCHIVE_FOLDER))
+        }
+        _ => None,
+    }).ok_or_else(|| UiError::new("PEER_UNKNOWN", "dialog archive state unavailable"))?;
+    if !tg.slot_is_current(&handles.slot, handles.generation) {
+        return Err(UiError::new("ACCOUNT_GONE", "account changed while checking archive"));
+    }
+    with_db_async(&handles.db, move |conn| cache::set_archived(conn, peer_id, archived)).await?;
+    tg.recompute_unread();
+    Ok(archived)
+}
+
 pub async fn archive(tg: &Telegram, slot: Option<&str>, peer_id: i64, archived: bool) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -5363,11 +5383,28 @@ fn search_owner(slot: &str, generation: u64, peer_id: Option<i64>, query: &str, 
     SearchOwner { slot: slot.to_owned(), generation, peer_id, query: query.to_owned(), filter: filter.to_owned() }
 }
 
-fn new_search_cursor(owner: SearchOwner, state: SearchCursorState) -> Result<(String, std::sync::Arc<SearchCursor>), UiError> {
-    let now = std::time::Instant::now();
-    let mut registry = search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    registry.insert(owner, tokio::sync::Mutex::new(state), now)
-        .ok_or_else(|| UiError::new("SEARCH_CURSOR_LIMIT", "too many active search cursors; close an earlier search and try again"))
+fn new_search_cursor(tg: &Telegram, owner: SearchOwner, state: SearchCursorState) -> Result<(String, std::sync::Arc<SearchCursor>), UiError> {
+    tg.slot_generation_guard(&owner.slot, owner.generation).run_if_current(|| {
+        let mut registry = search_cursors().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.insert(owner, tokio::sync::Mutex::new(state), std::time::Instant::now())
+            .ok_or_else(|| UiError::new("SEARCH_CURSOR_LIMIT", "too many active search cursors; close an earlier search and try again"))
+    }).ok_or_else(stale_search_account)?
+}
+
+/// Only a successful rotation publishes a token. Errors and cancelled futures
+/// must release the private first-page token while keeping continuations retryable.
+struct UnpublishedCursor(String, std::sync::Arc<SearchCursor>);
+
+impl Drop for UnpublishedCursor {
+    fn drop(&mut self) {
+        search_cursors().lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0, &self.1);
+    }
+}
+
+pub(crate) fn release_search_cursor(tg: &Telegram, slot: &str, peer_id: Option<i64>, query: &str, filter: Option<&str>, token: &str) {
+    let filter = if peer_id.is_some() { String::new() } else { filter.unwrap_or("all").trim().to_ascii_lowercase() };
+    let owner = search_owner(slot, tg.lifecycle_gen(slot), peer_id, query.trim(), &filter);
+    search_cursors().lock().unwrap_or_else(|p| p.into_inner()).release(token, &owner);
 }
 
 fn lookup_search_cursor(token: &str, owner: &SearchOwner) -> Option<std::sync::Arc<SearchCursor>> {
@@ -5455,9 +5492,10 @@ pub async fn search_chat_page(tg: &Telegram, slot: Option<&str>, peer_id: i64, q
         let peer = resolve_peer(&handles, peer_id).await?;
         if !tg.slot_is_current(&handles.slot, handles.generation) { return Err(stale_search_account()); }
         let state = SearchCursorState { peer_id: Some(peer_id), iter: SearchCursorIter::Chat(handles.client.search_messages(peer).query(&query)), buffer: PageBuffer::default() };
-        let (token, cursor_arc) = new_search_cursor(owner, state)?;
+        let (token, cursor_arc) = new_search_cursor(tg, owner, state)?;
         (cursor_arc, token)
     };
+    let _private = cursor.is_none().then(|| UnpublishedCursor(token.clone(), cursor_arc.clone()));
     fetch_search_chat_page(tg, handles, cursor_arc, token, page_limit).await
 }
 
@@ -5516,9 +5554,10 @@ pub async fn search_global_page(tg: &Telegram, slot: Option<&str>, query: &str, 
         (lookup_search_cursor(cursor_token, &owner).ok_or_else(invalid_search_cursor)?, cursor_token.to_owned())
     } else {
         let state = SearchCursorState { peer_id: None, iter: SearchCursorIter::Global(handles.client.search_all_messages().query(&query).filter(tl_filter)), buffer: PageBuffer::default() };
-        let (token, cursor_arc) = new_search_cursor(owner, state)?;
+        let (token, cursor_arc) = new_search_cursor(tg, owner, state)?;
         (cursor_arc, token)
     };
+    let _private = cursor.is_none().then(|| UnpublishedCursor(token.clone(), cursor_arc.clone()));
     fetch_search_global_page(tg, handles, cursor_arc, token, page_limit, peer_kind_filter).await
 }
 

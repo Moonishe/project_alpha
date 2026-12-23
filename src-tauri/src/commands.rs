@@ -1008,6 +1008,21 @@ pub async fn resolve_username(
 }
 
 #[tauri::command]
+pub fn release_search_cursor(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+    peer_id: Option<i64>,
+    query: String,
+    filter: Option<String>,
+    cursor: String,
+) -> Done {
+    ensure_main_window(&window)?;
+    actions::release_search_cursor(&tg, &slot, peer_id, &query, filter.as_deref(), &cursor);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn search_chat(
     window: tauri::Window,
     tg: State<'_, Telegram>,
@@ -1281,6 +1296,17 @@ pub async fn mark_unread(
 ) -> Done {
     ensure_main_window(&window)?;
     actions::mark_unread(&tg, slot.as_deref(), peer_id, unread).await
+}
+
+#[tauri::command]
+pub async fn dialog_archive_state(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: String,
+    peer_id: i64,
+) -> Result<bool, UiError> {
+    ensure_main_window(&window)?;
+    actions::dialog_archive_state(&tg, &slot, peer_id).await
 }
 
 #[tauri::command]

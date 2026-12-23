@@ -286,7 +286,31 @@ describe("Main folder undo & move safety (A2/C2)", () => {
     expect(undoCard(container)).not.toBeNull();
   });
 
-  it("reconciles an uncertain archive undo for an old chat located on page 2 of load_dialogs", async () => {
+  it("confirms a lost archive response from swipe Retry without a second write or undo", async () => {
+    stubCommand("archive_dialog", () => { throw new Error("timeout"); });
+    stubCommand("dialog_archive_state", true);
+    const { container } = await mountMain();
+    const row = container.querySelector<HTMLButtonElement>('[data-dialog-id="7"]')!;
+    row.getBoundingClientRect = () => new DOMRect(0, 0, 360, 66);
+    const pointer = (type: string, clientX: number) => new PointerEvent(type, {
+      pointerId: 1, button: 0, bubbles: true, cancelable: true, clientX, clientY: 20,
+    });
+    row.dispatchEvent(pointer("pointerdown", 100));
+    window.dispatchEvent(pointer("pointermove", 190));
+    window.dispatchEvent(pointer("pointerup", 190));
+    await settle(10);
+    const reads = callsOf("load_dialogs").length;
+    await fireEvent.click(container.querySelector<HTMLButtonElement>(".archive-failure-banner button")!);
+    await settle(10);
+    expect(callsOf("dialog_archive_state")[0]?.args[0]).toEqual({slot: "42", peerId: 7});
+    expect(callsOf("load_dialogs")).toHaveLength(reads);
+    expect(callsOf("archive_dialog")).toHaveLength(1);
+    expect(container.querySelector(".archive-failure-banner")).toBeNull();
+    expect(undoCard(container)).toBeNull();
+    expect(container.querySelector('[data-dialog-id="7"]')).toBeNull();
+  });
+
+  it("reconciles an old chat by peer without consuming any dialog pages", async () => {
     const oldDialog = makeDialog({ id: 77, title: "Very Old Chat", archived: false });
     const page1 = [makeDialog({ id: 7, title: "Chat Seven" })];
     stubCommand("cached_dialogs", () => [...page1, oldDialog]);
@@ -310,11 +334,13 @@ describe("Main folder undo & move safety (A2/C2)", () => {
     await settle(10);
     expect(archiveCalls).toBe(1);
 
-    // Retry must paginate past page 1 to find dialog 77 and reconcile before retrying.
+    const reads = callsOf("load_dialogs").length;
+    stubCommand("dialog_archive_state", false);
     await fireEvent.contextMenu(row!);
     await fireEvent.click(await screen.findByRole("menuitem", { name: "В архив" }));
     await settle(12);
-    expect(callsOf("load_dialogs").some((c) => (c.args[0] as { reset?: boolean } | undefined)?.reset === false)).toBe(true);
+    expect(callsOf("dialog_archive_state")[0]?.args[0]).toEqual({slot: "42", peerId: 77});
+    expect(callsOf("load_dialogs")).toHaveLength(reads);
     expect(archiveCalls).toBe(2);
     expect(undoCard(container)).not.toBeNull();
     expect(undoCard(container)!.querySelector("button")?.getAttribute("aria-label")).not.toBe("Закрыть уведомление о папке");
@@ -372,10 +398,13 @@ describe("Main folder undo & move safety (A2/C2)", () => {
     expect(undoCard(container)).not.toBeNull();
     expect(undoCard(container)!.querySelector("button")!.textContent).toBe("Повторить");
 
-    // Undo click 2 (call 3): reconciles across page 2 to find chat 77 and completes undo.
+    // The peer is outside the list and has no known page number.
+    const reads = callsOf("load_dialogs").length;
+    stubCommand("dialog_archive_state", true);
     await fireEvent.click(undoCard(container)!.querySelector("button")!);
     await settle(12);
-    expect(callsOf("load_dialogs").some((c) => (c.args[0] as { reset?: boolean } | undefined)?.reset === false)).toBe(true);
+    expect(callsOf("dialog_archive_state")[0]?.args[0]).toEqual({slot: "42", peerId: 77});
+    expect(callsOf("load_dialogs")).toHaveLength(reads);
     expect(archiveCalls).toHaveLength(3);
     expect(archiveCalls[2]).toEqual({ peerId: 77, archived: false });
     expect(undoCard(container)).toBeNull();

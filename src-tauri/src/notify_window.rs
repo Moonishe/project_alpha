@@ -39,10 +39,14 @@ pub const MAX_VISIBLE_ITEMS: usize = 4;
 pub const MAX_AVATAR_BYTES: usize = 256 * 1024;
 const IDLE_DESTROY_SECS: u64 = 15;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct CustomNotificationItem {
     pub id: String,
+    /// Opaque identity inherited only across consecutive replyable cards for this conversation.
+    pub reply_key: Option<String>,
+    #[ts(type = "\"chat\" | \"local\"")]
     pub kind: String,
     pub title: String,
     pub body: String,
@@ -55,8 +59,9 @@ pub struct CustomNotificationItem {
     pub created_at_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct CustomNotificationSnapshot {
     pub items: Vec<CustomNotificationItem>,
 }
@@ -116,7 +121,7 @@ impl NotificationQueue {
         self.entries.is_empty()
     }
 
-    fn push(&mut self, entry: QueueEntry) -> bool {
+    fn push(&mut self, mut entry: QueueEntry) -> bool {
         if entry.privacy_gen < self.min_privacy_gen {
             return false;
         }
@@ -125,10 +130,16 @@ impl NotificationQueue {
                 // Keep the latest message per chat/topic so rapid messages update
                 // smoothly instead of crowding out other conversations.
                 self.entries.retain(|existing| {
-                    !matches!(
+                    let same = matches!(
                         &existing.target,
                         EntryTarget::Chat { group_key: existing_key, .. } if existing_key == group_key
-                    )
+                    );
+                    if same && entry.privacy_gen == existing.privacy_gen && entry.item.can_reply {
+                        if let Some(key) = &existing.item.reply_key {
+                            entry.item.reply_key = Some(key.clone());
+                        }
+                    }
+                    !same
                 });
             }
             EntryTarget::Preview => {
@@ -142,6 +153,20 @@ impl NotificationQueue {
             self.entries.truncate(MAX_VISIBLE_ITEMS);
         }
         true
+    }
+
+    fn attach_avatar(&mut self, id: &str, avatar: String) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.item.id == id && !e.item.redacted) else {
+            return false;
+        };
+        entry.item.avatar_data_url = Some(avatar);
+        true
+    }
+
+    fn reply_target(&mut self, id: &str) -> Result<&mut QueueEntry, UiError> {
+        self.entries.iter_mut().find(|e| e.item.id == id).ok_or_else(|| {
+            UiError::new("NOTIFY_REPLY_STALE", "Уведомление устарело. Ответ не отправлен.")
+        })
     }
 
     fn remove_by_id(&mut self, id: &str) -> Option<QueueEntry> {
@@ -276,6 +301,7 @@ pub(crate) fn build_chat_item(
     let (title, body) = notif.display_text();
     let redacted = notif.redacted;
     CustomNotificationItem {
+        reply_key: (!redacted && notif.can_reply).then(|| id.clone()),
         id,
         kind: "chat".to_owned(),
         title: title.to_owned(),
@@ -303,6 +329,7 @@ pub(crate) fn build_local_item(
 ) -> CustomNotificationItem {
     CustomNotificationItem {
         id,
+        reply_key: None,
         kind: "local".to_owned(),
         title: notif.title.clone(),
         body: notif.body.clone(),
@@ -753,24 +780,31 @@ pub(crate) fn show_chat(
     {
         return;
     }
+    // Commit delivery in enqueue order. Slow avatar reads can only decorate this exact card.
+    let Some(notif) = windows_notify::normalize_chat_for_current_privacy(app, notif) else {
+        return;
+    };
+    let st = state();
+    let id = st.next_id("c");
+    let entry = QueueEntry {
+        item: build_chat_item(id.clone(), &notif, None, now_unix_ms()),
+        target: EntryTarget::Chat {
+            slot: notif.slot.clone(),
+            peer_id: notif.peer_id,
+            topic_id: notif.topic_id,
+            message_id: notif.message_id,
+            group_key: windows_notify::toast_group_key(&notif.slot, notif.peer_id, notif.topic_id),
+        },
+        privacy_gen,
+        reply_state: ReplyState::Idle,
+    };
+    if !st.lock_queue().push(entry) { return; }
+    schedule_window_sync(app);
+    if notif.redacted { return; }
+    let Some(path) = notif.avatar_path.clone() else { return; };
     let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let Some(notif) = windows_notify::normalize_chat_for_current_privacy(&app_handle, notif)
-        else {
-            return;
-        };
-        let avatar_data_url = if !notif.redacted {
-            if let Some(path) = notif.avatar_path.clone() {
-                tokio::task::spawn_blocking(move || read_avatar_data_url(&path))
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(avatar) = read_avatar_data_url(&path) else { return; };
         if windows_notify::current_privacy_gen() != privacy_gen
             || crate::tray::notification_epoch() != Some(alert_epoch)
         {
@@ -780,26 +814,7 @@ pub(crate) fn show_chat(
         else {
             return;
         };
-        let avatar_data_url = if notif.redacted { None } else { avatar_data_url };
-        let st = state();
-        let id = st.next_id("c");
-        let created_at_ms = now_unix_ms();
-        let item = build_chat_item(id, &notif, avatar_data_url, created_at_ms);
-        let group_key = windows_notify::toast_group_key(&notif.slot, notif.peer_id, notif.topic_id);
-        let entry = QueueEntry {
-            item,
-            target: EntryTarget::Chat {
-                slot: notif.slot,
-                peer_id: notif.peer_id,
-                topic_id: notif.topic_id,
-                message_id: notif.message_id,
-                group_key,
-            },
-            privacy_gen,
-            reply_state: ReplyState::Idle,
-        };
-        let pushed = st.lock_queue().push(entry);
-        if pushed {
+        if !notif.redacted && st.lock_queue().attach_avatar(&id, avatar) {
             schedule_window_sync(&app_handle);
         }
     });
@@ -875,6 +890,7 @@ pub fn show_preview(app: &AppHandle) -> Result<(), UiError> {
     let item = if passcode_locked {
         CustomNotificationItem {
             id,
+            reply_key: None,
             kind: "chat".to_owned(),
             title: "project_alpha".to_owned(),
             body: "Новое сообщение (приложение заблокировано)".to_owned(),
@@ -889,6 +905,7 @@ pub fn show_preview(app: &AppHandle) -> Result<(), UiError> {
     } else {
         CustomNotificationItem {
             id,
+            reply_key: None,
             kind: "chat".to_owned(),
             title: "Команда project_alpha".to_owned(),
             body: "Так выглядят новые уведомления с быстрым ответом и отметкой прочтения ✨"
@@ -1183,9 +1200,7 @@ pub async fn handle_action(
             // Check target and atomically claim ReplyState::InFlight to prevent duplicates.
             let entry = {
                 let mut q = st.lock_queue();
-                let Some(slot_entry) = q.entries.iter_mut().find(|e| e.item.id == id) else {
-                    return Ok(());
-                };
+                let slot_entry = q.reply_target(&id)?;
                 if matches!(slot_entry.target, EntryTarget::Preview) {
                     if slot_entry.item.redacted || !slot_entry.item.can_reply {
                         return Err(UiError::new(
@@ -1196,7 +1211,6 @@ pub async fn handle_action(
                     let removed = q.remove_by_id(&id);
                     drop(q);
                     if removed.is_some() {
-                        let _ = focus_reply(app, false);
                         schedule_window_sync(app);
                     }
                     return Ok(());
@@ -1284,7 +1298,6 @@ pub async fn handle_action(
             {
                 Ok(_) => {
                     reset_reply_state(&id, ReplyState::Done);
-                    let _ = focus_reply(app, false);
                     if st.lock_queue().remove_by_id(&id).is_some() {
                         schedule_window_sync(app);
                     }
@@ -1347,6 +1360,26 @@ mod tests {
             privacy_gen,
             reply_state: ReplyState::Idle,
         }
+    }
+
+    #[test]
+    fn replacement_inherits_only_the_draft_and_rejects_late_actions_and_avatars() {
+        let mut q = NotificationQueue::new();
+        let mut n = sample_chat("s1", 4, None, 1);
+        q.push(make_chat_entry("first", &n, None, 1));
+        n.message_id += 1;
+        q.push(make_chat_entry("next", &n, None, 1));
+        assert!(q.reply_target("first").is_err());
+        assert!(!q.attach_avatar("first", "stale".into()));
+        let card = &q.entries[0].item;
+        assert_eq!(card.id, "next");
+        assert_eq!(card.reply_key.as_deref(), Some("first"));
+        assert_eq!(card.avatar_data_url, None);
+        assert!(q.attach_avatar("next", "fresh".into()));
+        n.redacted = true;
+        q.push(make_chat_entry("private", &n, None, 1));
+        assert_eq!(q.entries[0].item.reply_key, None);
+        assert!(!q.attach_avatar("private", "hidden".into()));
     }
 
     #[test]

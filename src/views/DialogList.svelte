@@ -17,7 +17,7 @@
   import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
   import { beginGhostReadExceptions, canReadUnderGhost } from "../lib/ghostReadExceptions.svelte";
   import { computeGhostModeState } from "../lib/ghostModeState";
-  import { formatCount, formatListDate, formatShortDate, formatTime, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type GlobalSearchFilter, type PeerStoryGroup, type SecurityStatus, describeError } from "../lib/ipc";
+  import { formatCount, formatListDate, formatShortDate, formatTime, isOnline, previewText, typingText, type TypingState, api, kindLabel, type AppSettings, type FoundMessage, type FoundChat, type GlobalSearchFilter, type PeerStoryGroup, type SecurityStatus, describeError, errorCode, getCurrentAccountSlot } from "../lib/ipc";
   import { clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
@@ -692,6 +692,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   let searchLimitReached = $state(false);
   let searchLoadingMore = $state(false);
   let searchLoadMoreError = $state("");
+  let searchCursorExpired = $state(false);
   $effect(() => {
     const needle = query.trim();
     void searchRetry;
@@ -702,7 +703,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     searchLimitReached = false;
     searchLoadingMore = false;
     searchLoadMoreError = "";
-    const searchSlot = slot;
+    searchCursorExpired = false;
+    const searchSlot = slot ?? getCurrentAccountSlot();
     searchError = "";
     localResultsLimit = 30;
     const results = untrack(() => paneEl?.querySelector<HTMLElement>(".results"));
@@ -724,12 +726,16 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       const req = api.searchGlobal(needle, searchSlot, activeFilter, null);
       req.then(
         (page) => {
-          if (!live || sequence !== searchSequence) return;
+          if (!live || sequence !== searchSequence) {
+            api.releaseSearchCursor(page.nextCursor, searchSlot, needle, null, activeFilter);
+            return;
+          }
           const mergedHits = mergeGlobalSearchHits([], page.messages);
           searchLimitReached = mergedHits.length > GLOBAL_SEARCH_RESULT_LIMIT ||
             (mergedHits.length >= GLOBAL_SEARCH_RESULT_LIMIT && page.hasMore && page.nextCursor !== null);
           messageHits = mergedHits.slice(0, GLOBAL_SEARCH_RESULT_LIMIT);
           searchCursor = searchLimitReached ? null : page.nextCursor;
+          if (searchLimitReached) api.releaseSearchCursor(page.nextCursor, searchSlot, needle, null, activeFilter);
           searchHasMore = !searchLimitReached && page.hasMore && page.nextCursor !== null;
           remoteSearch = messageHits.length > 0 || searchHasMore ? "results" : "empty";
         },
@@ -743,6 +749,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     return () => {
       live = false;
       clearTimeout(timer);
+      api.releaseSearchCursor(searchCursor, searchSlot, needle, null, activeFilter);
     };
   });
 
@@ -750,26 +757,31 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     const cursor = searchCursor;
     if (cursor === null || !searchHasMore || searchLoadingMore || remoteSearch === "loading") return;
     const sequence = searchSequence;
-    const searchSlot = slot;
+    const searchSlot = slot ?? getCurrentAccountSlot();
     const needle = query.trim();
     const activeFilter = searchFilter;
     if (!needle) return;
-    const current = () => sequence === searchSequence && searchSlot === slot && needle === query.trim() && activeFilter === searchFilter;
+    const current = () => !listDestroyed && sequence === searchSequence && searchSlot === (slot ?? getCurrentAccountSlot()) && needle === query.trim() && activeFilter === searchFilter;
     searchLoadingMore = true;
     searchLoadMoreError = "";
     try {
       const page = await api.searchGlobal(needle, searchSlot, activeFilter, cursor);
-      if (!current()) return;
+      if (!current()) {
+        api.releaseSearchCursor(page.nextCursor, searchSlot, needle, null, activeFilter);
+        return;
+      }
       const mergedHits = mergeGlobalSearchHits(messageHits, page.messages);
       searchLimitReached = mergedHits.length > GLOBAL_SEARCH_RESULT_LIMIT ||
         (mergedHits.length >= GLOBAL_SEARCH_RESULT_LIMIT && page.hasMore && page.nextCursor !== null);
       messageHits = mergedHits.slice(0, GLOBAL_SEARCH_RESULT_LIMIT);
       searchCursor = searchLimitReached ? null : page.nextCursor;
+      if (searchLimitReached) api.releaseSearchCursor(page.nextCursor, searchSlot, needle, null, activeFilter);
       searchHasMore = !searchLimitReached && page.hasMore && page.nextCursor !== null;
       remoteSearch = messageHits.length > 0 || searchHasMore ? "results" : "empty";
     } catch (err) {
       if (current()) {
-        searchLoadMoreError = describeError(err);
+        searchCursorExpired = errorCode(err) === "SEARCH_CURSOR_INVALID";
+        searchLoadMoreError = searchCursorExpired ? "Срок действия поиска истёк." : describeError(err);
       }
     } finally {
       if (current()) searchLoadingMore = false;
@@ -1858,7 +1870,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   async function requestRowArchive(dialog: Dialog, archived: boolean) {
     if (archivePending.has(dialog.id)) return;
     const capturedSlot = slot, generation = rowGestureGeneration;
-    archiveFailure = null;
+    const retry = archiveFailure?.dialog.id === dialog.id ? archiveFailure : null;
+    if (!retry) archiveFailure = null;
     archivePending = new Set([...archivePending, dialog.id]);
     let failed = false;
     try {
@@ -1866,8 +1879,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     } catch {
       failed = true;
     } finally {
-      if (failed && !listDestroyed && slot === capturedSlot && generation === rowGestureGeneration) {
-        archiveFailure = { dialog, archived };
+      if (!listDestroyed && slot === capturedSlot && generation === rowGestureGeneration && archiveFailure === retry) {
+        archiveFailure = failed ? { dialog, archived } : null;
       }
       if (!listDestroyed && slot === capturedSlot) { const next = new Set(archivePending); next.delete(dialog.id); archivePending = next; }
     }
@@ -1916,7 +1929,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     return listStageEl?.querySelector<HTMLElement>(".viewport") ?? null;
   }
 
-  function updateDragPosition(clientY: number) {
+  function updateDragPosition(clientY: number, clientX = pendingDrag?.lastX) {
     if (!dragActive || !pendingDrag || !listStageEl) return;
     const stageRect = listStageEl.getBoundingClientRect();
     const viewport = getDragViewport();
@@ -1928,12 +1941,16 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       stageRect.height > rowHeight ? stageRect.height - rowHeight : Number.POSITIVE_INFINITY;
     dragGhostY = Math.max(0, Math.min(maxGhostY, rawGhostY));
 
-    const contentCenterY =
-      clientY - viewportRect.top + scrollTop - pendingDrag.grabOffsetY + rowHeight / 2;
-    dragTargetIndex = Math.max(
-      0,
-      Math.min(shown.length - 1, Math.floor(contentCenterY / rowHeight)),
-    );
+    const y = clientY - viewportRect.top + scrollTop;
+    const hit = clientX === undefined ? null : document.elementFromPoint(clientX, clientY);
+    if (!viewport || !hit || !viewport.contains(hit) || selectedPeerIds.length ||
+        clientX === undefined || clientX < viewportRect.left || clientX >= viewportRect.right ||
+        clientY < viewportRect.top || clientY >= viewportRect.bottom || y < 0 || y >= shown.length * rowHeight) {
+      dragTargetIndex = -1;
+      return;
+    }
+    const candidate = Math.floor((y - pendingDrag.grabOffsetY + rowHeight / 2) / rowHeight);
+    dragTargetIndex = Math.max(0, Math.min(shown.length - 1, candidate));
   }
 
   function onDragViewportScroll() {
@@ -2256,16 +2273,9 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       return;
     }
     if (action?.type !== 'drag-end' || !dragActive) { finishChatDrag(false); return; }
-    updateDragPosition(event.clientY);
+    updateDragPosition(event.clientY, event.clientX);
     updateFolderDropTarget(event.clientX, event.clientY);
     const folderTarget = dragFolderTargetId;
-    const viewport = listStageEl?.querySelector<HTMLElement>(".viewport");
-    const dropHit = document.elementFromPoint(event.clientX, event.clientY);
-    const dropRect = viewport?.getBoundingClientRect();
-    const insideList = Boolean(viewport && dropHit && viewport.contains(dropHit) && dropRect &&
-      event.clientX >= dropRect.left && event.clientX < dropRect.right &&
-      event.clientY >= dropRect.top && event.clientY < dropRect.bottom &&
-      event.clientY - dropRect.top + viewport.scrollTop < shown.length * rowHeight);
     const draggedPeers = [...dragPeerIds];
     const movedId = dragDialog?.id;
     const targetIdx = dragTargetIndex;
@@ -2276,7 +2286,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       return;
     }
     finishChatDrag(false);
-    if (insideList && selectedPeerIds.length === 0 && !showArchive && !query.trim() && movedId !== undefined && targetIdx >= 0 && currentFromIdx !== -1 && targetIdx !== currentFromIdx) {
+    if (selectedPeerIds.length === 0 && !showArchive && !query.trim() && movedId !== undefined && targetIdx >= 0 && currentFromIdx !== -1 && targetIdx !== currentFromIdx) {
       const nextOrder = moveChatInOrder(currentIds, movedId, targetIdx);
       manualOrder = nextOrder;
       saveChatOrder(slot, activeFolderId, nextOrder);
@@ -2361,7 +2371,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       const id = btn ? Number(btn.dataset.dialogId) : Number.NaN;
       const idx = indexById.get(id);
       let shift = 0;
-      if (idx !== undefined && idx !== fromIdx) {
+      if (targetIdx >= 0 && idx !== undefined && idx !== fromIdx) {
         if (targetIdx > fromIdx && idx > fromIdx && idx <= targetIdx) {
           shift = -height;
         } else if (targetIdx < fromIdx && idx >= targetIdx && idx < fromIdx) {
@@ -3464,7 +3474,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
               {failure.archived ? "Не удалось архивировать" : "Не удалось вернуть из архива"}:
               {masked ? mask.label(target.id) : sanitizeDisplayLabel(dialogTitle(target))}
             </span>
-            <button type="button" class="selection-action" onclick={() => void requestRowArchive(target, failure.archived)}>Повторить</button>
+            <button type="button" class="selection-action" aria-busy={archivePending.has(target.id)} aria-disabled={archivePending.has(target.id)} onclick={() => void requestRowArchive(target, failure.archived)}>{archivePending.has(target.id) ? "Проверяем…" : "Повторить"}</button>
             <button type="button" class="selection-action" aria-label="Закрыть уведомление об ошибке архива" onclick={() => { archiveFailure = null; }}>Закрыть</button>
           </div>
         {/if}
@@ -3559,8 +3569,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
             {#if searchLoadMoreError}
               <div class="search-error search-load-more-error" role="alert">
                 <p>{searchLoadMoreError}</p>
-                <button type="button" class="retry search-load-more" disabled={searchLoadingMore} onclick={() => void loadMoreGlobalMessages()}>
-                  {searchLoadingMore ? "Загрузка…" : "Повторить"}
+                <button type="button" class="retry search-load-more" disabled={searchLoadingMore} onclick={() => searchCursorExpired ? retrySearch() : void loadMoreGlobalMessages()}>
+                  {searchCursorExpired ? "Начать поиск заново" : "Повторить"}
                 </button>
               </div>
             {:else if searchHasMore}
@@ -3638,13 +3648,15 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
               <VirtualList items={shown} {rowHeight} key={(dialog) => dialog.id} {onend}>
                 {#snippet row(dialog)}{@render dialogRow(dialog)}{/snippet}
               </VirtualList>
-              {#if dragActive && dragDialog}
+              {#if dragActive && dragDialog && dragTargetIndex >= 0}
                 <div
                   class="drag-drop-indicator"
                   style:height="{rowHeight}px"
                   style:transform="translate3d(0, {dragTargetIndex * rowHeight - dragScrollTop}px, 0)"
                   aria-hidden="true"
                 ></div>
+              {/if}
+              {#if dragActive && dragDialog}
                 {@const hideDragPreview = masked || ghostModeActive}
                 <div
                   class="drag-ghost glass-surface"

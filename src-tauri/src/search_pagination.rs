@@ -94,6 +94,12 @@ impl<T> CursorRegistry<T> {
         }
     }
 
+    pub fn release(&mut self, token: &str, owner: &SearchOwner) {
+        if self.entries.get(token).is_some_and(|entry| &entry.owner == owner) {
+            self.entries.remove(token);
+        }
+    }
+
     pub fn cancel(&mut self, token: &str, slot: &str, generation: u64) -> bool {
         let owned = self.entries.get(token).is_some_and(|entry| {
             entry.owner.slot == slot && entry.owner.generation == generation
@@ -496,6 +502,14 @@ mod tests {
         // A request that obtained its handles before logout can resume late.
         registry.forget_old_generations("a", 1);
         assert!(registry.contains(&new_a, &new_arc));
+        registry.release(&new_a, &a);
+        let mut wrong_query = owner("a", 2, None);
+        wrong_query.query.push('x');
+        registry.release(&new_a, &wrong_query);
+        assert!(registry.contains(&new_a, &new_arc));
+        registry.release(&new_a, &owner("a", 2, None));
+        assert!(!registry.contains(&new_a, &new_arc));
+        let (new_a, new_arc) = registry.insert(owner("a", 2, None), 5, now).unwrap();
         registry.forget_slot("a");
         assert!(!registry.contains(&new_a, &new_arc));
         assert!(registry.contains(&other, &other_arc));

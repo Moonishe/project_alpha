@@ -196,6 +196,41 @@ it("resets the ordinary chat cursor and results when the media filter changes", 
   }
 });
 
+it.each([false, true])("starts again after a first-page failure or expired chat cursor (expired=%s)", async expired => {
+  vi.useFakeTimers();
+  try {
+    const view = renderChat();
+    const first = deferredInvoke<SearchChatPage>("search_chat");
+    await open();
+    await fireEvent.input(view.getByPlaceholderText("Поиск в чате"), { target: { value: "match" } });
+    await vi.advanceTimersByTimeAsync(350);
+    if (expired) {
+      first.resolve({ messages: [makeMessage(20, { peerId, text: "old match" })], nextCursor: "s1", hasMore: true });
+      await settle();
+      const more = deferredInvoke<SearchChatPage>("search_chat");
+      await fireEvent.click(view.getByText("Загрузить ещё"));
+      more.reject({ code: "SEARCH_CURSOR_INVALID", message: "expired", waitSeconds: null });
+    } else {
+      first.reject({ code: "NETWORK", message: "offline", waitSeconds: null });
+    }
+    await settle();
+    const fresh = deferredInvoke<SearchChatPage>("search_chat");
+    await fireEvent.click(view.getByText(expired ? "Начать поиск заново" : "Повторить"));
+    await vi.advanceTimersByTimeAsync(350);
+    expect(callsOf("search_chat")).toHaveLength(expired ? 3 : 2);
+    expect(callsOf("search_chat").at(-1)?.args[0]).toMatchObject({ query: "match", peerId, cursor: null });
+    fresh.resolve({ messages: [makeMessage(21, { peerId, text: "fresh match" })], nextCursor: "s2", hasMore: true });
+    await settle();
+    expect(view.getByText("fresh match")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("Нет связи с Telegram");
+    expect(view.container.querySelector(".cs-load-error")).toBeNull();
+    view.unmount();
+    expect(callsOf("release_search_cursor").at(-1)?.args[0]).toMatchObject({ cursor: "s2", query: "match", peerId });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("preserves chat search hits on next-page error and retries the same cursor", async () => {
   vi.useFakeTimers();
   try {

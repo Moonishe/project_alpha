@@ -662,6 +662,9 @@ describe("DialogList global search states", () => {
       expect(view.target.textContent).not.toContain("hit 510");
       expect(view.target.querySelector(".search-load-more")).toBeNull();
       expect(callsOf("search_global")).toHaveLength(17);
+      expect(callsOf("release_search_cursor")[0]?.args[0]).toMatchObject({
+        query: "needle", peerId: null, filter: "all", cursor: "s17",
+      });
       view.unmount();
     } finally {
       vi.useRealTimers();
@@ -691,6 +694,36 @@ describe("DialogList global search states", () => {
       expect(view.target.querySelectorAll(".dialog.hit")).toHaveLength(1);
       expect(view.target.textContent).toContain("rare hit");
       view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restarts an expired global search and releases the replacement cursor on close", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = deferredInvoke<SearchGlobalPage>("search_global");
+      const view = mountList();
+      search(view.target, "needle");
+      await vi.advanceTimersByTimeAsync(450);
+      first.resolve(globalPage([], "s1", true));
+      await settle();
+      const more = deferredInvoke<SearchGlobalPage>("search_global");
+      view.target.querySelector<HTMLButtonElement>(".search-load-more")!.click();
+      await settle();
+      more.reject({ code: "SEARCH_CURSOR_INVALID", message: "expired", waitSeconds: null });
+      await settle();
+      const restart = view.target.querySelector<HTMLButtonElement>(".search-load-more-error button")!;
+      expect(restart.textContent).toContain("Начать поиск заново");
+      const fresh = deferredInvoke<SearchGlobalPage>("search_global");
+      restart.click();
+      await settle();
+      await vi.advanceTimersByTimeAsync(450);
+      expect(callsOf("search_global")[2]?.args[0]).toMatchObject({ query: "needle", cursor: null });
+      fresh.resolve(globalPage([], "s2", true));
+      await settle();
+      view.unmount();
+      expect(callsOf("release_search_cursor").at(-1)?.args[0]).toMatchObject({ cursor: "s2", query: "needle" });
     } finally {
       vi.useRealTimers();
     }
@@ -2638,7 +2671,9 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
   });
 
   it("shows accessible retry banner on archive failure and retries cleanly", async () => {
-    const onarchive = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    let fail!: (result: boolean) => void;
+    const onarchive = vi.fn().mockResolvedValueOnce(false)
+      .mockReturnValueOnce(new Promise<boolean>(resolve => { fail = resolve; })).mockResolvedValueOnce(true);
     const view = mountWave2({ onarchive });
     try {
       const row = view.target.querySelector<HTMLButtonElement>('[data-dialog-id="1"]')!;
@@ -2657,11 +2692,20 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
       const retryBtn = [...alert!.querySelectorAll<HTMLButtonElement>("button")].find(
         (b) => b.textContent?.trim() === "Повторить",
       )!;
+      retryBtn.focus();
+      retryBtn.click();
+      await flush();
+      expect(retryBtn.getAttribute("aria-busy")).toBe("true");
+      retryBtn.click();
+      fail(false);
+      await settle();
+      expect(document.activeElement).toBe(retryBtn);
+      expect(retryBtn.textContent).toContain("Повторить");
       retryBtn.click();
       await flush();
       await new Promise((r) => setTimeout(r, 0));
       await flush();
-      expect(onarchive).toHaveBeenCalledTimes(2);
+      expect(onarchive).toHaveBeenCalledTimes(3);
       expect(view.target.querySelector(".archive-failure-banner")).toBeNull();
     } finally {
       view.cleanup();
@@ -2872,6 +2916,7 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
 
   it("ignores a drop below the last row inside a taller viewport", async () => {
     vi.useFakeTimers();
+    localStorage.removeItem(chatOrderKey("42", 0));
     const view = mountWave2();
     const viewport = view.target.querySelector<HTMLElement>(".viewport")!;
     const hit = vi.spyOn(document, "elementFromPoint").mockReturnValue(viewport);
@@ -2883,7 +2928,15 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
       vi.advanceTimersByTime(300);
       await flush();
       expect(view.target.querySelector(".drag-ghost")).not.toBeNull();
+      window.dispatchEvent(makePtr("pointermove", 100, 86));
+      await flush();
+      expect(view.target.querySelector(".drag-drop-indicator")).not.toBeNull();
+      const rows = [...view.target.querySelectorAll<HTMLElement>(".row")];
+      expect(rows.some(r => r.style.transform)).toBe(true);
       window.dispatchEvent(makePtr("pointermove", 100, 420));
+      await flush();
+      expect(view.target.querySelector(".drag-drop-indicator")).toBeNull();
+      expect(rows.every(r => !r.style.transform)).toBe(true);
       window.dispatchEvent(makePtr("pointerup", 100, 420));
       await flush();
       expect(localStorage.getItem(chatOrderKey("42", 0))).toBeNull();

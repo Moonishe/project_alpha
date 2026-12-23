@@ -42,7 +42,8 @@
   const seenIds = new Set<string>();
   const timers = new Map<string, CardTimer>();
   let destroyed = false;
-  let receivedLiveUpdate = false;
+  let editorGeneration = 0;
+  let snapshotRevision = 0;
   let focusReplyActive = false;
   let lastReportedHeight: number | null = null;
 
@@ -125,6 +126,7 @@
   }
 
   function clearReplyState(releaseFocus: boolean): void {
+    editorGeneration++;
     const prevId = replyingId;
     const wasOnReplyInput = Boolean(replyInputEl && document.activeElement === replyInputEl);
     replyingId = null;
@@ -253,8 +255,19 @@
     }
 
     const nextIds = new Set(nextItems.map((item) => item.id));
-    if (replyingId !== null && !nextIds.has(replyingId)) {
-      clearReplyState(true);
+    if (replyingId !== null) {
+      const key = items.find(item => item.id === replyingId)?.replyKey;
+      const replacement = nextItems.find(item => item.canReply && !item.redacted &&
+        (item.id === replyingId || (key && item.replyKey === key)));
+      if (!replacement) {
+        clearReplyState(true);
+      } else if (replacement.id !== replyingId) {
+        replyingId = replacement.id;
+        if (sendingReplyId !== null) sendingReplyId = replacement.id;
+        void tick().then(() => {
+          if (!destroyed && replyingId === replacement.id) replyInputEl?.focus();
+        });
+      }
     }
     if (hoveredId !== null && !nextIds.has(hoveredId)) {
       hoveredId = null;
@@ -284,6 +297,7 @@
   }
 
   function removeCardLocally(id: string): void {
+    snapshotRevision++;
     clearTimer(id);
     if (hoveredId === id) hoveredId = null;
     if (focusedId === id) focusedId = null;
@@ -357,6 +371,7 @@
 
   function dismissAll(event: MouseEvent): void {
     event.stopPropagation();
+    snapshotRevision++;
     if (replyingId !== null) clearReplyState(true);
     clearAllTimers();
     hoveredId = null;
@@ -369,6 +384,7 @@
 
   function openReply(event: MouseEvent, id: string): void {
     event.stopPropagation();
+    editorGeneration++;
     if (actionErrors[id]) {
       const nextErrors = { ...actionErrors };
       delete nextErrors[id];
@@ -387,7 +403,8 @@
   }
 
   async function submitReply(id: string): Promise<void> {
-    if (sendingReplyId === id) return;
+    if (replyingId !== id || sendingReplyId !== null) return;
+    const generation = editorGeneration;
     const trimmed = replyText.trim();
     if (!trimmed) return;
     sendingReplyId = id;
@@ -395,10 +412,10 @@
     try {
       await api.notifyPopupAction(id, "reply", trimmed);
       if (destroyed) return;
-      clearReplyState(true);
-      removeCardLocally(id);
+      if (generation === editorGeneration) clearReplyState(true);
+      if (replyingId !== id) removeCardLocally(id);
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || generation !== editorGeneration) return;
       sendingReplyId = null;
       replyError = describeError(err) || "Не удалось отправить ответ";
     }
@@ -486,26 +503,48 @@
     }
 
     let unlisten: (() => void) | null = null;
-    // Subscribe first so an update between the snapshot and registration isn't lost.
-    async function initializePopup() {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    function refresh() {
+      const revision = ++snapshotRevision;
+      void api.notifyPopupBootstrap().then(snap => {
+        if (!destroyed && revision === snapshotRevision) applySnapshot(snap);
+      }).catch(() => {});
+    }
+    // A stalled registration must not block the first frame. A late success
+    // requests a fresh snapshot to cover the interval without a listener.
+    let fallbackStarted = false;
+    function fallback() {
+      if (destroyed || fallbackStarted) return;
+      fallbackStarted = true;
+      refresh();
+    }
+    const deadline = setTimeout(fallback, 1000);
+    async function subscribe(attempt: number) {
+      let received = false;
       try {
         const stop = await listen<CustomNotificationSnapshot>("notify-popup:update", (event) => {
           if (destroyed) return;
-          receivedLiveUpdate = true;
+          received = true;
+          clearTimeout(deadline);
+          snapshotRevision++;
           applySnapshot(event.payload);
         });
         if (destroyed) return stop();
         unlisten = stop;
+        clearTimeout(deadline);
+        if (!received) refresh();
       } catch {
-        // The initial snapshot is still available if subscription fails.
+        if (destroyed) return;
+        clearTimeout(deadline);
+        if (!received) fallback();
+        if (attempt < 3) retry = setTimeout(() => void subscribe(attempt + 1), 500 * 2 ** attempt);
       }
-      if (destroyed) return;
-      const snap = await api.notifyPopupBootstrap();
-      if (!destroyed && !receivedLiveUpdate) applySnapshot(snap);
     }
-    void initializePopup().catch(() => {});
+    void subscribe(0);
 
     return () => {
+      clearTimeout(deadline);
+      clearTimeout(retry);
       observer?.disconnect();
       unlisten?.();
       window.removeEventListener("storage", onStorage);

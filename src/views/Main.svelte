@@ -131,7 +131,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   import { normalizeHexAccent } from "../lib/desktopAppearance";
   import Toast from "../lib/Toast.svelte";
   import ArchiveUndo from "../lib/ArchiveUndo.svelte";
-  import { createArchiveOperations, findDialogAcrossPages, type ArchiveReceipt } from "../lib/archiveOperations";
+  import { createArchiveOperations, type ArchiveReceipt } from "../lib/archiveOperations";
   import CurrencyPopover from "../lib/CurrencyPopover.svelte";
   import { clearToast, showToast } from "../lib/notify.svelte";
   import { createStreamerLabels, provideScreenMask } from "../lib/streamer";
@@ -3893,7 +3893,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           dialogs = pinOrder(all);
         }
       } else if (page.resync_id !== resyncId) {
-        if (page.done) {
+        if (page.start !== 0) {
+          // A foreign tail cannot establish a complete generation, even when done.
+          pendingResyncId = 0;
+          pendingResyncIds.clear();
+          dialogs = pinOrder(upsertPage(byId, merged));
+        } else if (page.done) {
           // Single-page complete resync: safe to replace the list atomically.
           const cutoff = Math.floor(Date.now() / 1000) - 5;
           resyncId = page.resync_id;
@@ -4625,19 +4630,15 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     const current = () => !destroyed && accountJobIsCurrent(job) && activeSlot === targetSlot;
     let reconciledArchived: boolean | undefined;
     return archiveOperations.set({ slot: targetSlot, peerId, archived, expectedRevision, eligible, current, automatic,
-      read: () => dialogs.find(d => d.id === peerId)?.archived ?? reconciledArchived ?? fallbackRead,
+      read: () => reconciledArchived ?? dialogs.find(d => d.id === peerId)?.archived ?? fallbackRead,
       write: () => api.archiveDialog(peerId, archived, targetSlot),
       apply: () => { patch(peerId, { archived }); pendingDialogFlags.delete(peerId); patchStoryMeta(peerId, { archived }); },
       reconcile: async () => {
-        const actual = await findDialogAcrossPages(
-          (reset) => api.loadDialogs(reset, targetSlot),
-          peerId,
-          current,
-        );
-        if (!actual || !current()) return false;
-        reconciledArchived = actual.archived;
-        patch(peerId, { archived: actual.archived });
-        patchStoryMeta(peerId, { archived: actual.archived });
+        const actual = await api.dialogArchiveState(peerId, targetSlot);
+        if (typeof actual !== "boolean" || !current()) return false;
+        reconciledArchived = actual;
+        patch(peerId, { archived: actual });
+        patchStoryMeta(peerId, { archived: actual });
         return true;
       },
     });
@@ -4649,8 +4650,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     archiveUndo = null;
     manualArchiveUntil.set(JSON.stringify([targetSlot, dialog.id]), Date.now() + 60_000);
     try {
-      const receipt = await archiveRequest(dialog.id, archived);
-      if (!receipt || destroyed || !accountJobIsCurrent(job)) return false;
+      const result = await archiveRequest(dialog.id, archived);
+      if (destroyed || !accountJobIsCurrent(job)) return false;
+      if (result.status !== "applied") return result.status === "unchanged";
+      const { receipt } = result;
       folderMembershipUndo = null;
       archiveUndo = { receipt, label: archived ? "Чат в архиве" : "Чат возвращён из архива" };
       return true;
@@ -4727,7 +4730,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           }
           const row = dialogs.find((dialog) => dialog.id === dialogId);
           if (!row || Date.now() < (manualArchiveUntil.get(JSON.stringify([targetSlot, dialogId])) ?? 0)) return;
-          const receipt = await archiveRequest(
+          const result = await archiveRequest(
             dialogId,
             true,
             sweepRevisions.get(dialogId),
@@ -4737,7 +4740,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
             },
             true,
           );
-          if (receipt) appliedIds.add(dialogId);        },
+          if (result.status === "applied") appliedIds.add(dialogId);
+        },
         {
           signal: controller.signal,
           getLiveState: () =>

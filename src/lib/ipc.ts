@@ -98,6 +98,7 @@ export type {
 
 export interface CustomNotificationItem {
   id: string;
+  replyKey: string | null;
   kind: "chat" | "local";
   title: string;
   body: string;
@@ -1996,6 +1997,8 @@ export const api = {
     invoke<void>("mark_unread", { slot, peerId, unread }),
   archiveDialog: (peerId: number, archived: boolean, slot: string) =>
     invoke<void>("archive_dialog", { slot, peerId, archived }),
+  dialogArchiveState: (peerId: number, slot: string) =>
+    invoke<boolean>("dialog_archive_state", { slot, peerId }),
   clearHistory: (peerId: number, slot: string) => invoke<void>("clear_history", { slot, peerId }),
   deleteChat: (peerId: number, slot: string, revoke?: boolean) =>
     invoke<void>("delete_chat", revoke !== undefined ? { slot, peerId, revoke } : { slot, peerId }),
@@ -2153,6 +2156,9 @@ export const api = {
     invoke<Folder[]>("delete_folder", { slot, selfId, folderId }),
   reorderFolders: (selfId: number, order: number[], slot = currentAccountSlot) =>
     invoke<Folder[]>("reorder_folders", { slot, selfId, order }),
+  releaseSearchCursor: (cursor: string | null, slot: string | undefined, query: string, peerId: number | null, filter?: GlobalSearchFilter) => {
+    if (cursor) void invoke<void>("release_search_cursor", { slot: slot ?? currentAccountSlot, query, peerId, filter, cursor }).catch(() => {});
+  },
   searchChat: (peerId: number, query: string, slot = currentAccountSlot, cursor: string | null = null) =>
     invoke<SearchChatPage>("search_chat", { slot, peerId, query, cursor }),
   searchForum: (

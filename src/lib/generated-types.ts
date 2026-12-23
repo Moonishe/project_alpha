@@ -266,6 +266,14 @@ phone: string | null,
  */
 username: string | null, };
 
+export type CustomNotificationItem = { id: string,
+/**
+ * Opaque identity inherited only across consecutive replyable cards for this conversation.
+ */
+replyKey: string | null, kind: "chat" | "local", title: string, body: string, attribution: string, avatarDataUrl: string | null, canReply: boolean, allowMarkRead: boolean, redacted: boolean, silent: boolean, createdAtMs: number, };
+
+export type CustomNotificationSnapshot = { items: Array<CustomNotificationItem>, };
+
 export type DialogPage = { dialogs: Array<DialogRow>,
 /**
  * No more dialogs on the server after this page.
