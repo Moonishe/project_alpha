@@ -215,6 +215,17 @@ it("does not resurrect a deleted folder on late pin confirmation", async () => {
   expect(ui.tab(2)).toBeNull();
 });
 
+it("opens the selected folder directly in its editor from the folder context menu", async () => {
+  const ui = await mountFolders();
+  await fireEvent.contextMenu(ui.tab(2));
+  await vi.dynamicImportSettled();
+  await settle(12);
+  const modal = document.querySelector<HTMLElement>(".fm-modal")!;
+  expect(modal).toBeTruthy();
+  expect(modal.getAttribute("aria-label")).toBe("Редактировать папку");
+  expect(modal.querySelector<HTMLInputElement>('input[placeholder="Название папки"]')?.value).toBe("Folder 2");
+});
+
 it("keeps manager actions pending until the older drag finishes, then uses its rollback", async () => {
   stubCommand("folders", () => [folder(2), folder(3), folder(4)]);
   const ui = await mountFolders();
