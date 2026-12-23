@@ -115,7 +115,7 @@ describe("profile navigation and activity", () => {
       const { container } = mountPanel(7, { summary });
       await settle();
       const button = container.querySelector<HTMLButtonElement>(".hero .profile-name .activity-peek")!;
-      expect(button.textContent).toContain("Набор текста");
+      expect(button.textContent).toContain("(~");
       expect(button.getAttribute("aria-expanded")).toBe("false");
       button.click();
       await settle();
@@ -125,13 +125,95 @@ describe("profile navigation and activity", () => {
       expect(rows[0].textContent).toContain("TheLooker · Личная переписка");
       expect(rows[1].textContent).toContain("Точный статус Telegram");
       expect(rows[1].querySelector("time")?.dateTime).toBe(new Date(at * 1000).toISOString());
+      button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       button.click();
       await settle();
+      expect(button.getAttribute("aria-expanded")).toBe("false");
       expect(container.querySelector(".presence-evidence")).toBeNull();
       settings.theLookerEnabled = false;
       await settle();
-      expect(button.textContent).toContain("Посещение");
+      expect(button.textContent).toContain("(~");
     } finally {
+      settings.theLookerEnabled = enabled;
+      clearLookerSlot("111");
+    }
+  });
+
+  it("opens details only after a deliberate hold and cancels a short press", async () => {
+    const enabled = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    const at = Math.floor(Date.now() / 1000) - 90;
+    stubCommand("peer_info", makePeerInfo(7, []));
+    recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "typing", at: at * 1000 });
+    vi.useFakeTimers();
+    try {
+      const { container } = mountPanel(7);
+      await settle();
+      const button = container.querySelector<HTMLButtonElement>(".activity-peek")!;
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }));
+      await vi.advanceTimersByTimeAsync(200);
+      button.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1 }));
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 3 }));
+      button.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 3 }));
+      await vi.advanceTimersByTimeAsync(600);
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 4, clientX: 20, clientY: 20 }));
+      button.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 4, clientX: 20, clientY: 40 }));
+      await vi.advanceTimersByTimeAsync(600);
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 5, clientX: 20, clientY: 20 }));
+      button.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 5, clientX: 25, clientY: 24 }));
+      await vi.advanceTimersByTimeAsync(480);
+      button.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 5 }));
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+
+      button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 2 }));
+      await vi.advanceTimersByTimeAsync(480);
+      button.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 2 }));
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(container.querySelector(".presence-evidence")).toBeNull();
+      // Keyboard/assistive activation remains available after a long press.
+      button.click();
+      await settle();
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      expect(container.querySelector(".presence-evidence")?.textContent).toContain("Набор текста");
+    } finally {
+      vi.useRealTimers();
+      settings.theLookerEnabled = enabled;
+      clearLookerSlot("111");
+    }
+  });
+
+  it("cancels a pending hold when the displayed profile changes", async () => {
+    vi.useFakeTimers();
+    const enabled = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    const at = Date.now() - 30_000;
+    for (const id of [7, 8]) {
+      recordLookerEvent("111", id, { peerId: id, chatTitle: `Peer ${id}`, direct: true, action: "typing", at });
+    }
+    stubCommand("peer_info", (args: unknown[]) => makePeerInfo((args[0] as { peerId: number }).peerId, []));
+    try {
+      const view = mountPanel(7);
+      await settle();
+      view.container.querySelector<HTMLButtonElement>(".activity-peek")!.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, pointerId: 1 }),
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      await view.rerender({ peerId: 8 });
+      await settle();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(view.container.querySelector(".hero h2")?.textContent).toBe("Peer 8");
+      expect(view.container.querySelector(".activity-peek")?.getAttribute("aria-expanded")).toBe("false");
+      expect(view.container.querySelector(".presence-evidence")).toBeNull();
+    } finally {
+      vi.useRealTimers();
       settings.theLookerEnabled = enabled;
       clearLookerSlot("111");
     }

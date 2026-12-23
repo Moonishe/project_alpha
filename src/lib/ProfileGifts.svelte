@@ -376,16 +376,18 @@
             </button>
           </div>
         {/if}
-        <div class="gallery" bind:this={gallery} class:expanded aria-busy={list.loading}>
-          {#each shown as gift (gift.key)}
-            <button type="button" class="gift-tile" title={name(gift) + tag(gift)}
-              aria-label={name(gift) + tag(gift) + (gift.pinned ? ", закреплён" : "")}
-              onpointerenter={(event) => { if (event.pointerType !== "touch") preview(gift.key); }} onpointerleave={() => preview(null)}
-              onfocus={(event) => { if (event.currentTarget.matches(":focus-visible")) preview(gift.key); }} onblur={() => preview(null)}
-              onclick={() => void inspect(gift)}>
-              <GiftPlate {peerId} {slot} current={valid} {loadArtwork} {gift} {allowMotion} play={hovered === gift.key} />
-            </button>
-          {/each}
+        <div class="gallery-shell" class:expanded aria-hidden={shown.length === 0 ? "true" : undefined}>
+          <div class="gallery" bind:this={gallery} class:expanded aria-busy={list.loading}>
+            {#each shown as gift (gift.key)}
+              <button type="button" class="gift-tile" title={name(gift) + tag(gift)}
+                aria-label={name(gift) + tag(gift) + (gift.pinned ? ", закреплён" : "")}
+                onpointerenter={(event) => { if (event.pointerType !== "touch") preview(gift.key); }} onpointerleave={() => preview(null)}
+                onfocus={(event) => { if (event.currentTarget.matches(":focus-visible")) preview(gift.key); }} onblur={() => preview(null)}
+                onclick={() => void inspect(gift)}>
+                <GiftPlate {peerId} {slot} current={valid} {loadArtwork} {gift} {allowMotion} play={hovered === gift.key} />
+              </button>
+            {/each}
+          </div>
         </div>
       </div>
       {#if list.failed}
@@ -439,6 +441,8 @@
   .albums-retry { min-height: 26px; padding: 0 6px; font-size: var(--fs-xs); }
   .sort { margin-left: auto; }
   .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(88px, 100%), 1fr)); gap: 10px; }
+  .gallery-shell { max-height: 150px; overflow: hidden; transition: max-height 240ms var(--ease-out-expo, ease-out); }
+  .gallery-shell.expanded { max-height: 1200px; }
   .gift-tile {
     display: block; width: 100%; max-width: 132px; justify-self: center; border-radius: 14px;
     outline: 1px solid transparent;
@@ -449,11 +453,14 @@
     .gift-tile:not(:disabled):hover { transform: translateY(-1px); outline-color: color-mix(in srgb, var(--accent) 54%, transparent); }
   }
   .gift-tile:not(:disabled):active { transform: scale(.96); transition-duration: var(--dur-press); }
+  .gift-tile:not(:disabled) { will-change: transform; }
   .preview { display: grid; gap: 10px; }
   .preview .heading { min-width: 0; gap: 8px; }
   .preview .gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 100%; }
   .preview .gift-tile { max-width: 120px; }
   .more { width: 100%; margin-top: 5px; }
+  .profile-gifts[data-detail="true"] .inspect { animation: gift-detail-in 220ms var(--ease-out-expo, ease-out) both; }
+  @keyframes gift-detail-in { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
   .gift-summary { display: grid; grid-template-columns: clamp(88px, 32cqi, 132px) minmax(0, 1fr); gap: 14px; align-items: center; margin: 12px 0; }
   .metadata { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
   .metadata h3 { display: block; font-size: var(--fs-lg); line-height: 1.2; }
@@ -511,4 +518,6 @@
     .gift-tile, .gift-tile:is(:hover, :focus-visible, :active) { transition: none; transform: none; }
   }
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .gift-tile { transition: none; transform: none; }
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .gallery-shell,
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .profile-gifts[data-detail="true"] .inspect { transition: none; animation: none; }
 </style>

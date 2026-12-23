@@ -1,6 +1,6 @@
 <script lang="ts">
   import InfoPanel from "./InfoPanel.svelte";
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { getUrlCleanerForOpen } from "../lib/urlCleanerLazy";
   import {
     accountJobIsCurrent,
@@ -228,6 +228,7 @@
     onresizewidth,
     onmuted,
     onopenchat,
+    ondeletechat,
     onopensender,
     onback,
     onpeermuted,
@@ -259,6 +260,7 @@
     /** Notifications for the chat were switched on or off here. */
     onmuted?: (muted: boolean) => void;
     onopenchat?: (target: { id: number; kind?: PeerInfo["kind"]; messageId?: number; topicId?: number; title?: string; photoId?: string | null }) => void;
+    ondeletechat?: () => void;
     /** Nested senders share the original panel's navigation, limiting live profiles to two. */
     onopensender?: (id: number) => void;
     onback?: () => void;
@@ -725,6 +727,7 @@
     info = null;
     seen = null;
     observedActivity = null;
+    clearActivityPress();
     activityExpanded = false;
     scamMatch = null;
     error = "";
@@ -888,6 +891,37 @@
     message: "Сообщение", read: "Прочтение", reaction: "Реакция",
   };
   let activityExpanded = $state(false);
+  let activityPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let activityPressOrigin: { x: number; y: number } | null = null;
+  function clearActivityPress() {
+    if (activityPressTimer) clearTimeout(activityPressTimer);
+    activityPressTimer = null;
+  }
+  function beginActivityPress(event: PointerEvent) {
+    if (event.button !== 0) return;
+    clearActivityPress();
+    activityPressOrigin = { x: event.clientX, y: event.clientY };
+    activityPressTimer = setTimeout(() => {
+      activityPressOrigin = null;
+      activityExpanded = !activityExpanded;
+      activityPressTimer = null;
+    }, 480);
+  }
+  function finishActivityPress(event?: PointerEvent) {
+    if (event?.type === "pointermove") {
+      if (activityPressOrigin && Math.hypot(event.clientX - activityPressOrigin.x, event.clientY - activityPressOrigin.y) > 10) {
+        clearActivityPress();
+        activityPressOrigin = null;
+      }
+      return;
+    }
+    clearActivityPress();
+    activityPressOrigin = null;
+  }
+  onDestroy(() => {
+    clearActivityPress();
+    activityPressOrigin = null;
+  });
   const activityRows = $derived.by(() => {
     const rows: { at: number; action: LookerAction; source: string }[] = [];
     if (!showPresence) return rows;
@@ -1665,7 +1699,7 @@
   {:else if !displayed}
     <p class="dim loading">Загрузка…</p>
   {:else}
-    <div class="profile-workspace" class:home class:person class:no-media={!tabs.length && !!(info || error)}
+    <div class="profile-workspace" class:home class:person class:activity={activityOpen} class:no-media={!tabs.length && !!(info || error)}
       style:--hero-tint={AVATAR_TINTS[Math.abs(displayed.id) % AVATAR_TINTS.length]}
       style:--collectible={settings.profileAccentBackground ? showcase?.accent : undefined}
       style:--collectible-dark={settings.profileAccentBackground ? showcase?.darkAccent : undefined}>
@@ -1708,16 +1742,20 @@
           <ClientBadges peerId={info.id} localProjectAlpha={profile || info.kind === "saved"} />
         {/if}
         </div>
-        <p class="dim" class:online>{info ? subtitle : error ? "Данные из списка чатов" : "Загружаем профиль…"}</p>
+        <p class="dim profile-presence" class:online>
+          {info ? subtitle : error ? "Данные из списка чатов" : "Загружаем профиль…"}
         {#if activityRows.length}
           {@const latest = activityRows[0]}
           <button type="button" class="activity-peek" aria-expanded={activityExpanded}
-            onclick={() => activityExpanded = !activityExpanded} title="Последняя активность и источники">
-            <Icon name="eye" size={15} />
-            <span>{actionNames[latest.action]} · {dayKey(latest.at) === dayKey(now) ? "" : formatShortDate(latest.at) + " "}{formatTime(latest.at)}</span>
-            <span class="activity-arrow" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
+            aria-label={`Подробности активности: ${actionNames[latest.action]}, ${formatDay(latest.at)} ${formatTime(latest.at)}. Нажмите клавишей или удерживайте`}
+            title="Удерживайте, чтобы открыть подробности" onpointerdown={beginActivityPress}
+            onpointermove={finishActivityPress} onpointerup={finishActivityPress}
+            onpointercancel={finishActivityPress} onpointerleave={finishActivityPress}
+            onclick={(event) => { if (event.detail === 0) activityExpanded = !activityExpanded; }}>
+            <span>(~{dayKey(latest.at) === dayKey(now) ? "" : formatShortDate(latest.at) + " "}{formatTime(latest.at)})</span>
           </button>
         {/if}
+        </p>
         {#if info && showcase?.music && accountSlot && !masked}
           {#key `${accountSlot}:${info.id}`}
             <ProfileMusic bind:this={musicPanel} first={showcase.music} peerId={info.id} slot={accountSlot} current={showcaseCurrent} />
@@ -1793,7 +1831,7 @@
     {/if}
     </div>
     {/snippet}
-    <div class="profile-scroll" class:shared={!home}>
+    <div class="profile-scroll" class:shared={!home} class:activity-navigation={activityOpen}>
     {#key peerId}
       <ProfileNavigation bind:this={navigation} {tabs} {active} {activityOpen} loading={!info && !error}
         kind={displayedKind} prefix={tabId} onselect={select} onactivity={openActivity}
@@ -2158,7 +2196,7 @@
       </div>
     {/if}
 
-    {#if canBlock && (blockReady || blockError)}
+      {#if canBlock && (blockReady || blockError)}
       {@const blockIcon = !blockReady ? "refresh" : blocked ? "user" : "ban"}
       <button type="button" class="tile block-action" onclick={() => void toggleBlocked()} disabled={blockBusy} aria-busy={blockBusy}>
         <Icon name={blockBusy ? "loading-ring" : blockIcon} size={17} />
@@ -2422,6 +2460,11 @@
             closeViewer();
             jumpToMessage(id, topicId ?? undefined);
           }}><Icon name="chat" size={17} tone="solid" />К сообщению</button>
+      {/if}
+      {#if !profile && ondeletechat && info && info.kind !== "saved"}
+        <button type="button" class="tile delete-chat-action" onclick={ondeletechat}>
+          <Icon name="delete" size={17} /><span>{info.kind === "group" || info.kind === "channel" ? "Покинуть чат" : "Удалить чат"}</span>
+        </button>
       {/if}
       {#if viewer.playable && canSave(viewer)}
         {@const message = viewer}
@@ -2688,6 +2731,7 @@
     min-width: 0;
     overflow: hidden;
   }
+  .profile-workspace.activity { flex-direction: column; }
   .profile-scroll, .content {
     flex: 1 1 0;
     min-width: 0;
@@ -2706,6 +2750,15 @@
   .profile-details { display: flex; flex-direction: column; }
   .profile-details > :global(*) { flex-shrink: 0; }
   .profile-scroll.shared { flex: 0 0 max(11em, min(32cqw, 190px)); }
+  .profile-scroll.activity-navigation {
+    flex: 0 0 auto;
+    align-self: stretch;
+    width: 100%;
+    max-height: 100%;
+    overflow: visible;
+    padding: 0;
+  }
+  .content.activity-scroll { flex: 1 1 0; min-height: 0; padding-bottom: max(var(--info-gutter), 12px); }
   .no-media .profile-scroll.shared { flex: none; max-height: 45%; }
   @container profile-panel (max-width: 479.98px) {
     .profile-scroll.shared { flex: none; max-height: 55%; }
@@ -3035,6 +3088,7 @@
   .tile span { min-width: 0; overflow-wrap: normal; }
   .tile :global(svg) { flex: none; }
   .block-action { flex: none; margin: 2px var(--info-gutter); background: transparent; color: var(--danger, #e7737d); }
+  .delete-chat-action { flex: none; margin: 0 var(--info-gutter) 8px; background: color-mix(in srgb, var(--danger, #e7737d) 10%, transparent); color: var(--danger, #e7737d); }
   .tile:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
   @container profile-panel (max-width: 330px) {
     .actions .tile { flex-basis: 108px; padding-inline: 6px; gap: 5px; }
@@ -3316,19 +3370,16 @@
   .hero-username { color: var(--accent); }
   .hero-username span { min-width: 0; overflow-wrap: anywhere; }
   .identity-label { opacity: .7; font-size: .9em; }
+  .profile-presence { min-width: 0; overflow-wrap: anywhere; }
   .activity-peek {
-    justify-self: start; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center; gap: 6px; min-height: 32px; max-width: 100%; padding: 5px 8px;
-    border: 0; border-radius: 10px; color: var(--accent); background: color-mix(in srgb, currentColor 9%, transparent);
-    font: inherit; font-size: var(--fs-sm); font-weight: 550; font-variant-numeric: tabular-nums;
-    text-align: start; overflow-wrap: anywhere; cursor: pointer;
+    display: inline; margin: 0 0 0 3px; padding: 0; border: 0; border-radius: 4px;
+    color: inherit; background: transparent; font: inherit; font-weight: 550;
+    font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer;
+    touch-action: pan-y; -webkit-touch-callout: none; user-select: none;
   }
-  .activity-peek:is(:hover, [aria-expanded="true"]) { background: color-mix(in srgb, currentColor 16%, transparent); }
+  .activity-peek:hover, .activity-peek[aria-expanded="true"] { color: var(--accent); }
   .activity-peek:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .activity-arrow { display: flex; }
-  .activity-peek[aria-expanded="true"] .activity-arrow { transform: rotate(90deg); }
-  @container profile-body (max-width: 320px) { .activity-peek { justify-self: center; } }
-  .presence-evidence { margin: 0 var(--info-gutter) 10px; padding: 4px 12px; background: var(--profile-card); border-radius: var(--radius-card); min-width: 0; }
+  .presence-evidence { margin: 0 var(--info-gutter) 10px; padding: 4px 12px; background: var(--profile-card); border-radius: var(--radius-card); min-width: 0; animation: activity-reveal 170ms cubic-bezier(.22,1,.36,1) both; transform-origin: top center; }
   .evidence-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; font-size: var(--fs-sm); text-align: start; }
   .evidence-row time { padding-block: 9px; font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
   .evidence-row > div { display: grid; gap: 2px; padding: 9px 0 9px 12px; border-inline-start: 1px solid var(--contour-edge); position: relative; overflow-wrap: anywhere; }
@@ -3336,8 +3387,9 @@
   .evidence-row:first-child > div::before { background: var(--accent); }
   .evidence-row span, .presence-evidence p { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; }
   .presence-evidence p { padding-block: 8px; border-top: 1px solid var(--contour-edge); }
-  @media (prefers-reduced-motion: no-preference) {
-  }
+  @keyframes activity-reveal { from { opacity: 0; transform: translateY(-5px) scaleY(.96); } to { opacity: 1; transform: none; } }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .presence-evidence { animation: none; }
+  @media (prefers-reduced-motion: reduce) { .presence-evidence { animation: none; } }
 
   .category-empty {
     display: grid;

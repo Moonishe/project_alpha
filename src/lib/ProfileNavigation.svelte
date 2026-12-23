@@ -71,7 +71,7 @@
 
 <svelte:window onresize={keepFocusOnResize} />
 
-<nav bind:this={library} class="library" class:standalone={!tabs.length && !loading} class:integrated={!!intro} aria-label="Разделы профиля">
+<nav bind:this={library} class="library" class:standalone={!tabs.length && !loading} class:integrated={!!intro} class:activity={activityOpen} aria-label="Разделы профиля">
   <div class="sections">
     <button type="button" class="profile-home" class:on={home} aria-label="Профиль" aria-current={home ? "page" : undefined}
       title={home ? "К началу профиля" : undefined} onclick={() => onselect(null)}>
@@ -139,6 +139,7 @@
     scrollbar-width: none;
     overscroll-behavior: contain;
     scroll-padding-block: var(--nav-gap);
+    container: nav / inline-size;
   }
   .sections, .attachments {
     display: grid;
@@ -162,6 +163,15 @@
     overflow-wrap: anywhere;
   }
   .integrated.library { order: 0; align-self: stretch; flex: none; max-height: none; overflow: visible; padding: 6px var(--info-gutter, 14px); }
+  .activity.library { order: 0; align-self: stretch; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 7px; width: 100%; flex: none; max-height: none; overflow: visible; padding: 5px 0 7px; }
+  .activity .sections { grid-template-columns: repeat(2, minmax(0, 1fr)); align-self: stretch; }
+  .activity .sections button { min-height: 48px; padding-inline: 6px; }
+  .activity .attachments { min-width: 0; margin: 0; }
+  .activity .section-title { display: none; }
+  .activity .tab-strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; }
+  .activity .tab-strip button { min-height: 48px; padding: 4px 2px; gap: 2px; font-size: var(--fs-2xs, 10px); }
+  .activity .tab-strip .section-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .activity .tab-strip .count { min-width: 0; padding: 1px 4px; }
   .integrated .sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .integrated .sections button { flex-direction: row; min-height: 36px; gap: 6px; justify-content: center; }
   .integrated .tab-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; }
@@ -171,6 +181,18 @@
   .integrated .section-name { overflow-wrap: normal; }
   .integrated .count { margin-inline-start: 0; }
   .integrated .section-title { text-align: start; padding: 6px; }
+  @container nav (max-width: 280px) {
+    .integrated .tab-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .integrated .tab-strip button { min-height: 42px; padding: 4px 5px; gap: 4px; }
+    .integrated .tab-strip .section-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .activity.library { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .activity .sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .activity .tab-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .activity .tab-strip button { min-height: 42px; font-size: var(--fs-2xs, 10px); }
+  }
+  @container nav (max-width: 190px) {
+    .activity .tab-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
   .tabs { display: contents; }
   .notify[aria-checked="false"] { --tone: var(--text-dim); --tint: var(--bg-input); }
   .notify:disabled { cursor: progress; }

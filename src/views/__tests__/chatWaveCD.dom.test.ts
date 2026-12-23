@@ -279,6 +279,30 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     ).toBe(true);
   });
 
+  it("collapses and expands todo cards from their compact header control", async () => {
+    mountChat({
+      slot: "111",
+      cached: [makeMessage(9, { kind: "todo", text: "", fileName: "First item\nSecond item\nThird item" })],
+    });
+    await settle();
+
+    const message = messageElement(9);
+    const toggle = message.querySelector<HTMLButtonElement>(".todo-toggle");
+    const card = message.querySelector<HTMLElement>(".todo-special");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(card?.classList.contains("todo-collapsed")).toBe(false);
+
+    toggle?.click();
+    await settle();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(card?.classList.contains("todo-collapsed")).toBe(true);
+
+    toggle?.click();
+    await settle();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(card?.classList.contains("todo-collapsed")).toBe(false);
+  });
+
   it("#14 opens channel comments, loads thread, sends reply with topMsgId, and closes on Escape", async () => {
     stubCommand("get_discussion_message", () => ({
       discussionPeerId: -2002,

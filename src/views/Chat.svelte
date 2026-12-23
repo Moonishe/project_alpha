@@ -1154,6 +1154,8 @@
   let viewerBytes = $state(0);
   /** Files being saved or saved to Downloads, by message ID. */
   let saves = $state<Record<number, { path: string; busy: boolean; error: string }>>({});
+  /** Keep long checklist cards compact until the person asks to expand them. */
+  const collapsedTodoIds = new SvelteSet<number>();
   /** Attachment kinds that are a file one can keep. */
   const SAVABLE = new Set(["photo", "video", "gif", "round", "voice", "audio", "document", "sticker"]);
   /** Special message kinds rendered as informative cards instead of broken file downloads. */
@@ -11030,7 +11032,25 @@
               {@const saving = saves[file.id]}
               {@const savable = SAVABLE.has(file.kind) && !file.exportProtected}
               {#if SPECIAL_MEDIA.has(file.kind)}
-                <div class="special-media">
+                <div class="special-media" class:todo-special={file.kind === "todo"} class:todo-collapsed={file.kind === "todo" && collapsedTodoIds.has(message.id)}>
+                  {#if file.kind === "todo"}
+                    <button
+                      type="button"
+                      class="todo-toggle"
+                      aria-expanded={!collapsedTodoIds.has(message.id)}
+                      aria-label={collapsedTodoIds.has(message.id) ? "Развернуть список дел" : "Свернуть список дел"}
+                      title={collapsedTodoIds.has(message.id) ? "Развернуть список дел" : "Свернуть список дел"}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        if (collapsedTodoIds.has(message.id)) collapsedTodoIds.delete(message.id);
+                        else collapsedTodoIds.add(message.id);
+                      }}
+                    >
+                      <Icon name="check-circle" size={15} tone="solid" />
+                      <span>{collapsedTodoIds.has(message.id) ? "Развернуть" : "Свернуть"}</span>
+                      <Icon name={collapsedTodoIds.has(message.id) ? "chevron-down" : "chevron-up"} size={13} tone="solid" />
+                    </button>
+                  {/if}
                   <span class="special-badge">{kindLabel(file.kind)}</span>
                   {#if file.fileName}
                     <span class="special-text">{file.fileName}</span>
@@ -16418,6 +16438,38 @@
     border-radius: 10px;
     background: rgb(255 255 255 / 7%);
     border: 1px solid var(--border);
+  }
+  .todo-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 28px;
+    padding: 3px 7px;
+    border-radius: 8px;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    font-size: calc(11px * var(--text-scale, var(--scale, 1)));
+    font-weight: 650;
+    transition: background-color 140ms ease, transform 160ms var(--ease-out-expo, ease-out);
+  }
+  .todo-toggle:hover { background: color-mix(in srgb, var(--accent) 19%, transparent); }
+  .todo-toggle:active { transform: scale(.96); }
+  .todo-special .special-text {
+    max-height: 420px;
+    overflow: hidden;
+    transition: max-height 220ms var(--ease-out-expo, ease-out), opacity 180ms ease;
+  }
+  .todo-special.todo-collapsed .special-text {
+    max-height: 1.5em;
+    opacity: .78;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+  }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-toggle,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-special .special-text {
+    transition: none;
   }
 
   :global(:root[data-theme="light"]) .special-media {

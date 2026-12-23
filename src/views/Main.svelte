@@ -6721,6 +6721,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           ontogglehorizontal={toggleInfoHorizontal}
           onresizewidth={resizeInfoOverlay}
           onclose={closeInfoPanel}
+          ondeletechat={() => {
+            const dialog = findDialog(dialogs, targetInfoId);
+            if (dialog) pendingDelete = { kind: "delete", dialog };
+          }}
           onpeermuted={(id, muted) => {
             patch(id, { muted });
             patchStoryMeta(id, { muted });
