@@ -257,12 +257,15 @@ export function parseSavedMessagesBackupPayload(text: string): { name: string; j
   if (parsed.schemaVersion !== 1 || !parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings)) {
     throw new Error("Неизвестный формат пресета project_alpha");
   }
-  // A legacy backup can be an empty delta. Plain JSON with no settings
-  // should never be mistaken for a request to reset the application.
-  const tagged = [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].some((tag) => text.trimStart().startsWith(tag + " "));
-  if (!tagged && !Object.keys(parsed.settings).length) {
+  const header = text.split(/\r?\n/, 1)[0] ?? "";
+  const tagged = [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].some((tag) =>
+    header.startsWith(`${tag} `) && header.slice(tag.length + 1).trim().length > 0,
+  );
+  if (!tagged) {
     throw new Error("В сообщении нет данных пресета project_alpha");
   }
+  // The exact first-line tag also allows a legacy backup with an empty delta;
+  // casual notes containing a tag later in the body never reach this point.
   const { photoPickerCustomFolders: _deviceFolders, chatWallpaperCustom: _deviceWallpaper, ...portable } = parsed.settings as Record<string, unknown>;
   const name =
     typeof parsed.name === "string" && parsed.name.trim()

@@ -88,6 +88,16 @@ describe("settingsPresets & Saved Messages backup", () => {
     expect(settings.stickerSizePx).not.toBe(300);
   });
 
+  it("rejects a casual note that mentions the backup tag around valid JSON", () => {
+    const note = `Please see ${SAVED_PRESET_TAG} in this example\n{"schemaVersion":1,"name":"Note","settings":{"stickerSizePx":999}}`;
+    expect(() => parseSavedMessagesBackupPayload(note)).toThrow(/нет данных пресета/i);
+  });
+
+  it("accepts only a named modern or legacy header", () => {
+    expect(() => parseSavedMessagesBackupPayload(`${SAVED_PRESET_TAG}\n{"schemaVersion":1,"settings":{}}`)).toThrow();
+    expect(() => parseSavedMessagesBackupPayload(`${SAVED_PRESET_TAG} Demo\n{"schemaVersion":1,"settings":{}}`)).not.toThrow();
+  });
+
   it("preserves all 20 named presets on overflow and permits updating an existing name", () => {
     for (let i = 0; i < 20; i++) saveSettingsPreset("Preset " + i, "dark", "A");
     const previous = listSettingsPresets("A");
