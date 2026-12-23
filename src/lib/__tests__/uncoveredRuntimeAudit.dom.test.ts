@@ -397,6 +397,12 @@ describe("Uncovered runtime audit regressions", () => {
     flushSync();
     expect(loadSpy).toHaveBeenCalledWith("slotA");
 
+    const search = host.querySelector<HTMLInputElement>(".bu-search")!;
+    search.value = "user_a";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(search.value).toBe("user_a");
+
     state.set("slot", "slotB");
     flushSync();
     await Promise.resolve();
@@ -408,6 +414,7 @@ describe("Uncovered runtime audit regressions", () => {
     await Promise.resolve();
     flushSync();
 
+    expect(search.value).toBe("");
     expect(host.textContent).toContain("Account B Blocked");
     expect(host.textContent).not.toContain("Account A Stale");
   });

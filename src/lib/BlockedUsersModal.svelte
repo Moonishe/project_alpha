@@ -70,6 +70,7 @@
   // can never remain visible or unblock users inside Account B.
   $effect(() => {
     const activeSlot = slot;
+    query = "";
     items = [];
     busyId = null;
     void loadList(activeSlot);
