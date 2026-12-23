@@ -379,6 +379,7 @@ let demoLocalChannels: Row[] = [
     title: "Rust по-русски",
     photoId: null,
     lastMsgId: Number(channelAdPost.id),
+    readThroughId: Number(channelAdPost.id),
     unreadCount: 2,
     lastText: String(channelPost.text),
     lastDate: now - 2 * hour,
@@ -512,6 +513,7 @@ mockIPC((cmd, args) => {
         title: raw ? `@${raw}` : "Локальный канал",
         photoId: null,
         lastMsgId: 1,
+        readThroughId: 1,
         unreadCount: 1,
         lastText: "Последний пост в локальном канале",
         lastDate: now - 10 * min,
@@ -525,7 +527,7 @@ mockIPC((cmd, args) => {
       return null;
     case "mark_local_channel_read": {
       const row = demoLocalChannels.find((c) => c.peerId === a.peerId && c.subscriptionId === a.subscriptionId);
-      if (!row) return false;
+      if (!row || !(Number(a.maxId) >= Number(row.readThroughId))) return false;
       demoLocalChannels = demoLocalChannels.map((c) => c === row ? { ...c, unreadCount: 0 } : c);
       return true;
     }

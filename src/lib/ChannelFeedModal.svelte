@@ -337,12 +337,13 @@
       for (const lc of locals) {
         if (!current()) return;
         try {
-          const applied = await api.markLocalChannelRead(lc.peerId, lc.subscriptionId, slot);
+          const applied = await api.markLocalChannelRead(lc.peerId, lc.subscriptionId, lc.readThroughId, slot);
           if (!current()) return;
           if (!applied) continue;
           ++localLoadSeq;
           localChannels = localChannels.map((item) =>
-            item.peerId === lc.peerId && item.subscriptionId === lc.subscriptionId && item.lastMsgId === lc.lastMsgId
+            item.peerId === lc.peerId && item.subscriptionId === lc.subscriptionId &&
+            item.readThroughId === lc.readThroughId && item.unreadCount === lc.unreadCount
               ? { ...item, unreadCount: 0 } : item,
           );
           // Main may already have a newer subscription. Send only the read snapshot.

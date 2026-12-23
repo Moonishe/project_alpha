@@ -428,6 +428,7 @@ describe("Uncovered runtime audit regressions", () => {
           lastText: "Hello",
           addedAt: 1700000000,
           subscriptionId: "hellas",
+          readThroughId: 10,
         },
       ])
       .mockResolvedValueOnce([]);

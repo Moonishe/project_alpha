@@ -230,6 +230,7 @@ pub async fn add_local_channel(
         last_date: 0,
         added_at: now_unix(),
         subscription_id: String::new(),
+        read_through_id: 0,
     };
 
     let (channel, count) = chats::with_db_async(&handles.db, move |conn| {
@@ -264,10 +265,11 @@ pub async fn mark_local_channel_read(
     slot: Option<&str>,
     peer_id: i64,
     subscription_id: String,
+    max_id: i32,
 ) -> Result<bool, UiError> {
     let handles = handles_for_action(tg, slot).await?;
     chats::with_db_async(&handles.db, move |conn| {
-        cache::mark_local_channel_read(conn, peer_id, &subscription_id)
+        cache::mark_local_channel_read(conn, peer_id, &subscription_id, max_id)
     })
     .await
 }
@@ -843,6 +845,7 @@ mod tests {
                     last_date: 100,
                     added_at: 1,
                     subscription_id: String::new(),
+                    read_through_id: 10,
                 },
             )
             .unwrap();
@@ -928,6 +931,7 @@ mod tests {
                 last_date: 100,
                 added_at: 100,
                 subscription_id: String::new(),
+                read_through_id: 1,
             },
         )
         .unwrap();

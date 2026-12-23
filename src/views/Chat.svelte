@@ -7146,8 +7146,7 @@
     }
   });
 
-  // The local store only has an all-or-nothing counter. A partial or failed
-  // history, a hidden pane and a jump to an older post cannot clear it.
+  // Capture the visible tail before starting IPC. A later delivery must stay unread.
   let localReadSent: { subscriptionId: string; latest: number } | null = null;
   $effect(() => {
     const subscriptionId = dialog.localSubscriptionId;
@@ -7164,7 +7163,7 @@
     const notify = onlocalchannelchange;
     const request = { subscriptionId, latest };
     localReadSent = request;
-    void api.markLocalChannelRead(current.id, subscriptionId, slot).then((marked) => {
+    void api.markLocalChannelRead(current.id, subscriptionId, latest, slot).then((marked) => {
       if (marked && accountJobIsCurrent(job)) notify?.(current, slot, "read");
     }, () => {
       if (jobLive(job) && localReadSent === request) localReadSent = null;

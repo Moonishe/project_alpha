@@ -2498,9 +2498,10 @@ pub async fn mark_local_channel_read(
     slot: Option<String>,
     peer_id: i64,
     subscription_id: String,
+    max_id: i32,
 ) -> Result<bool, UiError> {
     ensure_main_window(&window)?;
-    local_channels::mark_local_channel_read(&tg, slot.as_deref(), peer_id, subscription_id).await
+    local_channels::mark_local_channel_read(&tg, slot.as_deref(), peer_id, subscription_id, max_id).await
 }
 
 #[tauri::command]

@@ -7,4 +7,8 @@ export type LocalChannelRow = { peerId: number, accessHash: number, username: st
 /**
  * Hex identity assigned by SQLite on insert. Migrated rows have an empty ID.
  */
-subscriptionId: string, };
+subscriptionId: string,
+/**
+ * Snapshot boundary for bulk reads; partial pages can exceed the sync cursor.
+ */
+readThroughId: number, };

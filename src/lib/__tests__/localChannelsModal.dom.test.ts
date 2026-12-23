@@ -12,6 +12,7 @@ const channel = {
   peerId: -1000000000123, accessHash: 8, username: "private_publication", title: "Новости района",
   photoId: null, unreadCount: 3, lastMsgId: 234, lastDate: 1700000000, lastText: "Закрытая встреча", addedAt: 1600000000,
   subscriptionId: "local",
+  readThroughId: 234,
 };
 const props = { open: true, accountSlot: "42", onopenchannel: vi.fn(), onclose: vi.fn() };
 const originalMask = settings.streamerMode;

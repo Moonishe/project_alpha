@@ -1818,13 +1818,17 @@ pub struct LocalChannelRow {
     pub added_at: i64,
     /// Hex identity assigned by SQLite on insert. Migrated rows have an empty ID.
     pub subscription_id: String,
+    /// Snapshot boundary for bulk reads; partial pages can exceed the sync cursor.
+    pub read_through_id: i32,
 }
 
 pub fn list_local_channels(conn: &Connection) -> rusqlite::Result<Vec<LocalChannelRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT lc.peer_id, lc.access_hash, lc.username, lc.title, lc.photo_id, lc.last_msg_id,
                 lc.unread_count, lc.last_text, lc.last_date, lc.added_at,
-                lower(hex(lc.subscription_id))
+                lower(hex(lc.subscription_id)),
+                MAX(lc.last_msg_id, COALESCE((SELECT MAX(message_id) FROM local_channel_unread
+                                              WHERE peer_id = lc.peer_id), 0))
          FROM local_channels lc
          WHERE NOT EXISTS (
              SELECT 1 FROM dialogs d WHERE d.peer_id = lc.peer_id AND d.kind = 'channel'
@@ -1844,6 +1848,7 @@ pub fn list_local_channels(conn: &Connection) -> rusqlite::Result<Vec<LocalChann
             last_date: row.get(8)?,
             added_at: row.get(9)?,
             subscription_id: row.get(10)?,
+            read_through_id: row.get(11)?,
         })
     })?
     .collect()
@@ -1929,22 +1934,34 @@ pub(crate) fn remove_local_channel_subscription(
     })
 }
 
-/// A delayed read may only clear the unread IDs of the displayed subscription.
+/// Keep posts newer than the displayed boundary, even during partial refreshes.
 pub(crate) fn mark_local_channel_read(
     conn: &Connection,
     peer_id: i64,
     subscription_id: &str,
+    max_id: i32,
 ) -> rusqlite::Result<bool> {
+    if max_id <= 0 {
+        return Ok(false);
+    }
     atomic_write(conn, |conn| {
+        // Pre-v45 counts have no IDs and predate the displayed head. Only
+        // tracked IDs above it can survive a read, including evicted posts.
         let marked = conn
             .prepare_cached(
-                "UPDATE local_channels SET unread_count = 0
+                "UPDATE local_channels SET unread_count = (
+                     SELECT COUNT(*) FROM local_channel_unread
+                     WHERE peer_id = ?1 AND message_id > ?3
+                 )
                  WHERE peer_id = ?1 AND lower(hex(subscription_id)) = ?2",
             )?
-            .execute(params![peer_id, subscription_id])?
+            .execute(params![peer_id, subscription_id, max_id])?
             > 0;
         if marked {
-            clear_local_channel_unread(conn, peer_id)?;
+            conn.prepare_cached(
+                "DELETE FROM local_channel_unread WHERE peer_id = ?1 AND message_id <= ?2",
+            )?
+            .execute(params![peer_id, max_id])?;
         }
         Ok(marked)
     })
@@ -6633,6 +6650,7 @@ mod tests {
             last_date: 100,
             added_at: 1,
             subscription_id: String::new(),
+            read_through_id: 10,
         };
         upsert_local_channel(conn, &channel).unwrap();
         list_local_channels(conn).unwrap().pop().unwrap()
@@ -7097,6 +7115,38 @@ mod tests {
     }
 
     #[test]
+    fn delayed_local_read_keeps_posts_received_after_the_displayed_head() {
+        for advance in [true, false] {
+            let db = store::open(":memory:").unwrap();
+            let conn = db.lock().unwrap();
+            let channel = local_channel_fixture(&conn);
+            let peer_id = channel.peer_id;
+            let sync = |ids: &[i32]| {
+                update_local_channel_sync_in_tx(&conn, peer_id, None, None, ids, "post", 110, advance)
+                    .unwrap();
+            };
+            sync(&[11, 13]);
+            let pending = list_local_channels(&conn).unwrap().pop().unwrap();
+            assert_eq!(pending.read_through_id, 13);
+            assert_eq!(pending.last_msg_id, if advance { 13 } else { 10 });
+            sync(&[14, 17]);
+            let read = |max_id| {
+                mark_local_channel_read(&conn, peer_id, &pending.subscription_id, max_id).unwrap()
+            };
+            assert!(!read(0));
+            assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 4);
+            for boundary in [pending.read_through_id, 11] {
+                assert!(read(boundary));
+                assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 2);
+                assert_eq!(tracked_ids_before(&conn, peer_id, None).unwrap(), vec![14, 17]);
+            }
+            assert!(read(17));
+            assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 0);
+            assert!(tracked_ids_before(&conn, peer_id, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn delayed_local_channel_read_preserves_readded_subscription_unread_ids() {
         for legacy in [false, true] {
             let db = store::open(":memory:").unwrap();
@@ -7119,10 +7169,10 @@ mod tests {
             let current = post();
             assert_eq!(pending.last_msg_id, current.last_msg_id);
             assert_ne!(pending.subscription_id, current.subscription_id);
-            assert!(!mark_local_channel_read(&conn, peer_id, &pending.subscription_id).unwrap());
+            assert!(!mark_local_channel_read(&conn, peer_id, &pending.subscription_id, 11).unwrap());
             assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 1);
             assert_eq!(tracked_ids_before(&conn, peer_id, None).unwrap(), vec![11]);
-            assert!(mark_local_channel_read(&conn, peer_id, &current.subscription_id).unwrap());
+            assert!(mark_local_channel_read(&conn, peer_id, &current.subscription_id, 11).unwrap());
             assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 0);
             assert!(tracked_ids_before(&conn, peer_id, None).unwrap().is_empty());
         }
@@ -7143,7 +7193,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
         )
         .unwrap();
-        assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id).is_err());
+        assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id, 11).is_err());
         conn.execute_batch("DROP TRIGGER block_read").unwrap();
         assert!(remove_local_channel(&conn, peer_id).is_err());
         assert_eq!(list_local_channels(&conn).unwrap()[0].unread_count, 1);
@@ -7189,7 +7239,7 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(page(&[10, 16], false), 1);
-            assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id).unwrap());
+            assert!(mark_local_channel_read(&conn, peer_id, &channel.subscription_id, 16).unwrap());
             assert_eq!(page(&[12, 14, 16], true), 2);
             assert_eq!(unread(), 2);
             // The newer post was read before the missing page arrived.
@@ -7262,6 +7312,7 @@ mod tests {
                 last_date: 300,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 11,
             };
             upsert_local_channel(&conn, &channel).unwrap();
             let post = |id| MessageRow {
@@ -10818,6 +10869,7 @@ mod tests {
                 last_date: 0,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 0,
             },
         )
         .unwrap();
@@ -10910,6 +10962,7 @@ mod tests {
                 last_date: 100,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 10,
             },
         )
         .unwrap();
@@ -11023,6 +11076,7 @@ mod tests {
                 last_date: 0,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 0,
             },
         )
         .unwrap();
@@ -11069,6 +11123,7 @@ mod tests {
                 last_date: 1010,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 10,
             };
             upsert_local_channel(&conn, &channel).unwrap();
             let live = MessageRow {
@@ -11253,6 +11308,7 @@ mod tests {
                 last_date: 300,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 10,
             };
             upsert_local_channel(&conn, &channel).unwrap();
             save_messages_inner(
@@ -11328,6 +11384,7 @@ mod tests {
                 last_date: 300,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 12,
             },
         )
         .unwrap();
@@ -11432,6 +11489,7 @@ mod tests {
                 last_date: 100,
                 added_at: 1,
                 subscription_id: String::new(),
+                read_through_id: 10,
             },
         )
         .unwrap();
@@ -11449,6 +11507,7 @@ mod tests {
                 last_date: 200,
                 added_at: 2,
                 subscription_id: String::new(),
+                read_through_id: 10,
             },
         )
         .unwrap();
@@ -12553,6 +12612,7 @@ mod tests {
                 last_date: 1000,
                 added_at: 900,
                 subscription_id: String::new(),
+                read_through_id: 11,
             },
         )
         .unwrap();

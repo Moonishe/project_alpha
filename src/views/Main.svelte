@@ -1142,7 +1142,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     return {
       id: row.peerId, kind: "channel", title: row.title || `@${row.username}`,
       photoId: row.photoId === null ? null : String(row.photoId),
-      lastText: row.lastText, lastId: row.lastMsgId, lastDate: row.lastDate, lastOutgoing: false,
+      lastText: row.lastText, lastId: row.readThroughId, lastDate: row.lastDate, lastOutgoing: false,
       localSubscriptionId: row.subscriptionId,
       unread: Math.max(0, row.unreadCount), pinned: false, localPinOrder: 0, archived: false,
       readOutbox: 0, unreadReactions: 0, muted: false, contact: false, bot: false, presence: null,
@@ -1170,10 +1170,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     localChannelRows = rows;
   }
 
-  function applyLocalRead(peerId: number, subscriptionId: string, lastId: number) {
+  function applyLocalRead(peerId: number, subscriptionId: string, maxId: number, unread: number) {
     const read = localChannelRows.find((row) => row.peerId === peerId);
     if (!read || read.subscriptionId !== subscriptionId) return false;
-    if (read.lastMsgId === lastId) {
+    if (read.readThroughId === maxId && read.unreadCount === unread) {
       updateLocalChannels(localChannelRows.map((row) => row === read ? { ...row, unreadCount: 0 } : row));
     }
     return true;
@@ -1200,7 +1200,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     } else if (action === "joined" || action === "removed") {
       updateLocalChannels(localChannelRows.filter((row) => row.peerId !== dialog.id));
     } else if (action === "read") {
-      if (dialog.localSubscriptionId === undefined || !applyLocalRead(dialog.id, dialog.localSubscriptionId, dialog.lastId)) return;
+      if (dialog.localSubscriptionId === undefined ||
+          !applyLocalRead(dialog.id, dialog.localSubscriptionId, dialog.lastId, dialog.unread)) return;
     }
     void syncLocalChannels(false, true);
   }
@@ -7536,7 +7537,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     accountSlot={activeSlot}
     {dialogs}
     onlocalchannels={updateLocalChannels}
-    onlocalread={(row) => applyLocalRead(row.peerId, row.subscriptionId, row.lastMsgId)}
+    onlocalread={(row) => applyLocalRead(row.peerId, row.subscriptionId, row.readThroughId, row.unreadCount)}
     onmarkread={(pid, slot, snapshot) => {
       if (slot !== activeSlot) return;
       const current = findDialog(dialogs, pid);

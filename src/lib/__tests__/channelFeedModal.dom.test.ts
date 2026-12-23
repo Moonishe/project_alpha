@@ -172,7 +172,7 @@ describe("ChannelFeedModal", () => {
   });
 
   it.each([false, true])("publishes only applied bulk reads before reloading a replaced subscription (applied=%s)", async (applied) => {
-    const old = { peerId: -7, title: "Local", subscriptionId: "old", unreadCount: 3, lastMsgId: 50 };
+    const old = { peerId: -7, title: "Local", subscriptionId: "old", unreadCount: 3, lastMsgId: 50, readThroughId: 57 };
     const fresh = { ...old, subscriptionId: "new", unreadCount: 4 };
     stubCommand("list_local_channels", [old]);
     stubCommand("channel_feed", []);
@@ -181,7 +181,7 @@ describe("ChannelFeedModal", () => {
     const onlocalread = vi.fn();
     render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn(), onlocalchannels, onlocalread } });
     await fireEvent.click(await screen.findByText("Прочитать все"));
-    expect(callsOf("mark_local_channel_read")[0].args[0]).toEqual({ slot: "0", peerId: -7, subscriptionId: "old" });
+    expect(callsOf("mark_local_channel_read")[0].args[0]).toEqual({ slot: "0", peerId: -7, subscriptionId: "old", maxId: 57 });
     stubCommand("list_local_channels", [fresh]);
     read.resolve(applied);
     await waitFor(() => expect(document.querySelector(".feed-unread-pill")?.textContent?.trim()).toBe("4"));

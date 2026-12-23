@@ -1149,6 +1149,8 @@ export type LocalChannelRow = {
   lastDate: number;
   addedAt: number;
   subscriptionId: string;
+  /** Highest known post at list time, including incomplete catch-up pages. */
+  readThroughId: number;
 };
 
 export type AddLocalChannelResult = {
@@ -2616,8 +2618,8 @@ export const api = {
     invoke<AddLocalChannelResult>("add_local_channel", { slot, usernameOrLink }),
   removeLocalChannel: (peerId: number, slot = currentAccountSlot) =>
     invoke<void>("remove_local_channel", { slot, peerId }),
-  markLocalChannelRead: (peerId: number, subscriptionId: string, slot = currentAccountSlot) =>
-    invoke<boolean>("mark_local_channel_read", { slot, peerId, subscriptionId }),
+  markLocalChannelRead: (peerId: number, subscriptionId: string, maxId: number, slot = currentAccountSlot) =>
+    invoke<boolean>("mark_local_channel_read", { slot, peerId, subscriptionId, maxId }),
   refreshLocalChannels: (slot = currentAccountSlot) =>
     invoke<RefreshLocalChannelsResult>("refresh_local_channels", { slot }),
   channelStatus: (peerId: number, slot = currentAccountSlot) =>

@@ -13,6 +13,7 @@ import Main from "../Main.svelte";
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 const channel = {
   subscriptionId: "original",
+  readThroughId: 234,
   peerId: -1000000000123, accessHash: 8, username: "private_publication", title: "Новости района",
   photoId: null, unreadCount: 3, lastMsgId: 234, lastDate: 1700000000, lastText: "Закрытая встреча", addedAt: 1600000000,
 };
@@ -104,10 +105,31 @@ it("opens a local channel without a user lookup and marks it only at the visible
   request.resolve([post]);
   await settle(20);
   expect.soft(callsOf("mark_local_channel_read")).toHaveLength(1);
-  expect(callsOf("mark_local_channel_read")[0].args[0]).toMatchObject({ peerId, subscriptionId: channel.subscriptionId });
+  expect(callsOf("mark_local_channel_read")[0].args[0]).toMatchObject({ peerId, subscriptionId: channel.subscriptionId, maxId: 234 });
   expect.soft(callsOf("mark_read")).toHaveLength(0);
   expect.soft(badge()).toBeUndefined();
   expect(document.querySelector(".lc-local.active")).not.toBeNull();
+});
+
+it("keeps later posts unread while a delayed visible-tail read is being reconciled", async () => {
+  const read = deferredInvoke("mark_local_channel_read");
+  stubCommand("history", [{ ...post, id: 235 }]);
+  render(Main, { props: { me, onstate: vi.fn() } });
+  await openList();
+  await selectChannel();
+  expect(callsOf("mark_local_channel_read")[0].args[0]).toMatchObject({ maxId: 235 });
+  // Partial catch-up has not advanced lastMsgId yet.
+  const fresh = { ...channel, readThroughId: 236, unreadCount: 4 };
+  stubCommand("list_local_channels", [fresh, joinedLocal]);
+  await openList();
+  expect(badge()).toBe("4");
+  const reload = deferredInvoke("list_local_channels");
+  read.resolve(true);
+  await settle(20);
+  expect(badge()).toBe("4");
+  reload.resolve([{ ...fresh, unreadCount: 1 }, joinedLocal]);
+  await settle(20);
+  expect(badge()).toBe("1");
 });
 
 it("ignores a successful read response after the same channel was re-added", async () => {

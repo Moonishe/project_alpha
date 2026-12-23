@@ -94,7 +94,7 @@ it("allows a new local subscription to read the same tail after a legacy read wa
   const { view, receipt, peerId, onlocalchannelchange } = open("local", null);
   const old = deferredInvoke(receipt);
   await settle(18);
-  expect(callsOf(receipt)[0].args[0]).toEqual({ peerId, slot: "111", subscriptionId: "" });
+  expect(callsOf(receipt)[0].args[0]).toEqual({ peerId, slot: "111", subscriptionId: "", maxId: 90 });
   const preview = makeDialog({ id: peerId, kind: "channel", lastId: 90, unread: 1 });
   await view.rerender({ dialog: preview });
   old.resolve(false);
@@ -103,7 +103,7 @@ it("allows a new local subscription to read the same tail after a legacy read wa
   expect(callsOf(receipt)).toHaveLength(1);
   await view.rerender({ dialog: { ...preview, localSubscriptionId: "new" } });
   await settle();
-  expect(callsOf(receipt)[1].args[0]).toEqual({ peerId, slot: "111", subscriptionId: "new" });
+  expect(callsOf(receipt)[1].args[0]).toEqual({ peerId, slot: "111", subscriptionId: "new", maxId: 90 });
   expect(onlocalchannelchange).toHaveBeenCalledOnce();
 });
 
