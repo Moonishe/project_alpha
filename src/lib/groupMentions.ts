@@ -203,7 +203,7 @@ function mergeTextRanges(ranges: TextRange[]): TextRange[] {
  * group-mention keyword expansion: URLs, fenced/inline code, Markdown links,
  * and paired Markdown formatting spans.
  */
-function protectedMentionRanges(text: string): TextRange[] {
+export function protectedMentionRanges(text: string): TextRange[] {
   const ranges: TextRange[] = [];
   const len = text.length;
   let i = 0;
@@ -211,9 +211,10 @@ function protectedMentionRanges(text: string): TextRange[] {
   let noMoreCloseBrackets = false;
 
   while (i < len) {
-    // Fenced code blocks ```...``` (unclosed fence protects through EOF).
-    if (text.startsWith("```", i)) {
-      const close = text.indexOf("```", i + 3);
+    // Fenced code blocks ```...``` or ~~~...~~~ (unclosed fence protects through EOF).
+    if (text.startsWith("```", i) || text.startsWith("~~~", i)) {
+      const fence = text.slice(i, i + 3);
+      const close = text.indexOf(fence, i + 3);
       const end = close >= 0 ? close + 3 : len;
       ranges.push([i, end]);
       i = end;
@@ -287,8 +288,8 @@ function protectedMentionRanges(text: string): TextRange[] {
     i += 1;
   }
 
-  // Raw URLs (http/https/tg/project-alpha/www./t.me/telegram.me; legacy kyus:// accepted).
-  const urlRe = /(?:(?:https?|tg|project-alpha|kyus):\/\/|(?:www\.|t\.me\/|telegram\.me\/))[^\s<>"']+/gi;
+  // Raw URLs (http/https/ftp/tg/project-alpha/mailto/tel/www./t.me/telegram.me; legacy kyus:// accepted).
+  const urlRe = /(?:(?:https?|ftp|tg|project-alpha|kyus):\/\/|(?:mailto|tel):|(?:www\.|t\.me\/|telegram\.me\/))[^\s<>"']+/gi;
   for (const m of text.matchAll(urlRe)) {
     const start = m.index ?? 0;
     ranges.push([start, start + m[0].length]);
@@ -305,10 +306,109 @@ function overlapsProtected(start: number, end: number, ranges: TextRange[]): boo
   return false;
 }
 
+const MENTION_BOUNDARY_BEFORE = "(?<![\\p{L}\\p{M}\\p{N}_@/])";
+const MENTION_BOUNDARY_AFTER = "(?![\\p{L}\\p{M}\\p{N}_])";
+const ALL_MENTION_RE = new RegExp(
+  `${MENTION_BOUNDARY_BEFORE}@all${MENTION_BOUNDARY_AFTER}`,
+  "giu",
+);
+
+/** Returns true when `text` contains a standalone `@all` outside code, links, URLs, and formatted spans. */
+export function hasUnprotectedAllMention(text: string): boolean {
+  if (!text || !/@all/i.test(text)) return false;
+  const protectedRanges = protectedMentionRanges(text);
+  ALL_MENTION_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ALL_MENTION_RE.exec(text)) !== null) {
+    if (!overlapsProtected(m.index, m.index + m[0].length, protectedRanges)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Replaces the first unprotected `@all` with `replacement` and strips any remaining unprotected `@all` tokens. */
+export function replaceUnprotectedAllMentions(text: string, replacement: string): string {
+  if (!text) return text;
+  const protectedRanges = protectedMentionRanges(text);
+  let replacedFirst = false;
+  return text.replace(ALL_MENTION_RE, (match, offset: number) => {
+    if (overlapsProtected(offset, offset + match.length, protectedRanges)) {
+      return match;
+    }
+    if (!replacedFirst) {
+      replacedFirst = true;
+      return replacement;
+    }
+    return "";
+  });
+}
+
+/**
+ * Returns the maximum remaining cooldown (in whole seconds) for any eligible
+ * unprotected mention trigger found in `text`, or `0` if none are cooling down.
+ */
+export function findCooldownTriggerWait(
+  text: string,
+  chatKind: string,
+  config: GroupMentionsConfig,
+  nowMs: number = Date.now(),
+): number {
+  if (!config.enabled || !text) return 0;
+  if (config.groupsOnly && chatKind !== "group") return 0;
+  const protectedRanges = protectedMentionRanges(text);
+  let maxWait = 0;
+  for (const g of config.groups) {
+    if (!g.enabled || !g.trigger.trim() || g.usernames.length === 0) continue;
+    if (g.cooldownSec <= 0 || typeof g.lastUsedAt !== "number") continue;
+    const remainingMs = g.cooldownSec * 1000 - (nowMs - g.lastUsedAt);
+    if (remainingMs <= 0) continue;
+    const re = new RegExp(
+      `${MENTION_BOUNDARY_BEFORE}(${escapeRegExp(g.trigger.trim())})${MENTION_BOUNDARY_AFTER}`,
+      "giu",
+    );
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (!overlapsProtected(m.index, m.index + m[0].length, protectedRanges)) {
+        maxWait = Math.max(maxWait, Math.ceil(remainingMs / 1000));
+        break;
+      }
+    }
+  }
+  return maxWait;
+}
+
+/**
+ * Stamps `lastUsedAt` for `triggeredIds` onto the latest persisted config.
+ * Call ONLY after a message send has been accepted so failed sends never lock
+ * retries behind cooldown.
+ */
+export function commitGroupMentionCooldown(
+  triggeredIds: readonly string[],
+  nowMs: number = Date.now(),
+): GroupMentionsConfig | null {
+  if (triggeredIds.length === 0) return null;
+  const current = loadGroupMentions();
+  const ids = new Set(triggeredIds);
+  let changed = false;
+  const next: GroupMentionsConfig = {
+    ...current,
+    groups: current.groups.map((g) => {
+      if (!ids.has(g.id)) return g;
+      const stamped = typeof g.lastUsedAt === "number" ? Math.max(g.lastUsedAt, nowMs) : nowMs;
+      if (stamped === g.lastUsedAt) return g;
+      changed = true;
+      return { ...g, lastUsedAt: stamped };
+    }),
+  };
+  return changed ? saveGroupMentions(next) : current;
+}
+
 /**
  * Expands enabled group-mention triggers in `text` using Unicode Cyrillic + Latin
- * word boundaries while skipping URLs, formatted/code spans, triggers already
- * preceded by `@` or `/`, and enforcing per-group cooldowns.
+ * word boundaries (including combining marks `\p{M}`) while skipping URLs,
+ * formatted/code spans, triggers already preceded by `@` or `/`, and enforcing
+ * per-group cooldowns.
  */
 export function expandGroupMentions(
   text: string,
@@ -349,7 +449,7 @@ export function expandGroupMentions(
 
   const protectedRanges = protectedMentionRanges(text);
   const regex = new RegExp(
-    `(?<![\\p{L}\\p{N}_@/])(${patterns.join("|")})(?![\\p{L}\\p{N}_])`,
+    `${MENTION_BOUNDARY_BEFORE}(${patterns.join("|")})${MENTION_BOUNDARY_AFTER}`,
     "giu",
   );
 

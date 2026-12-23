@@ -164,7 +164,7 @@
   .motion.ready { visibility: visible; }
   .pin, .ribbon { position: absolute; display: grid; place-items: center; color: white; }
   .pin {
-    top: 5px; left: 5px; width: clamp(20px, 24cqi, 24px); aspect-ratio: 1; border-radius: 8px;
+    top: clamp(3px, 6cqi, 5px); left: clamp(3px, 6cqi, 5px); width: clamp(16px, 24cqi, 24px); aspect-ratio: 1; border-radius: 8px;
     background: color-mix(in srgb, var(--outside) 56%, rgb(0 0 0 / 56%));
     box-shadow: inset 0 0 0 1px rgb(255 255 255 / 24%);
   }

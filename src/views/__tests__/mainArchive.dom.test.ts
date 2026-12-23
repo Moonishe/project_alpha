@@ -6,14 +6,17 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.1.0" }));
 
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import Main from "../Main.svelte";
 import ContextMenu from "../../lib/ContextMenu.svelte";
 import { closeMenu } from "../../lib/menu.svelte";
 import { makeDialog, makeSettings } from "../../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 
-afterEach(() => closeMenu());
+afterEach(() => {
+  closeMenu();
+  cleanup();
+});
 
 describe("Main archive context-menu integration", () => {
   it.each([42, 777])("returns an archived dialog with archived:false and account slot %s", async (userId) => {

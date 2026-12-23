@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import bundledText from "./assets/adguard_url_tracking.txt?raw";
 
 const http = vi.hoisted(() => ({ fetch: vi.fn(), profiles: vi.fn() }));
@@ -20,6 +20,10 @@ beforeEach(() => {
     setItem: (key: string, value: string) => store.set(key, value),
     removeItem: (key: string) => store.delete(key),
   });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("balanced URL punctuation", () => {

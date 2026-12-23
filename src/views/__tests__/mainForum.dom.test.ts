@@ -1,5 +1,5 @@
-import { fireEvent, render, waitFor } from "@testing-library/svelte";
-import { expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
+import { afterEach, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => (await import("../../lib/test-setup/tauri")).tauriCoreMock());
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.1.0" }));
@@ -16,6 +16,11 @@ import "../InfoPanel.svelte";
 import { pendingShellActionsQueue, type PeerInfo } from "../../lib/ipc";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
+
+afterEach(() => {
+  cleanup();
+  localStorage.removeItem("project_alpha.drafts");
+});
 
 function topic(id: number, title: string): ForumTopic {
   return {

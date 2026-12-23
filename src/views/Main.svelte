@@ -50,6 +50,7 @@
   import { markLocallyViewedPeer } from "../lib/owedTracker";
   import type ChatComponent from "./Chat.svelte";
   import type InfoPanelComponent from "./InfoPanel.svelte";
+  import type FolderManagerModalComponent from "../lib/FolderManagerModal.svelte";
   import { accountMenuTransition, profileBackdropTransition, startSheetIntro, startSheetOutro, watchSheetMotion } from "./profileMotion";
   import { forumApi, forumDraftKey, GENERAL_TOPIC_ID, isPossibleForum, mergeForumPage, mergeForumTopics, type ForumCursor, type ForumTopic } from "../lib/forum";
   import PillStack from "../lib/PillStack.svelte";
@@ -68,6 +69,7 @@
   } from "../lib/plugins/dlp";
   import { applyFolderOrder, loadFolderOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
+  import { maskMessageSpoilers, safeSpoilerPreview } from "../lib/spoilerPreview";
   import { formatMaskedPhone, isPhoneBlurred, needsPhoneReveal } from "../lib/phoneMask";
   import { getCompiledKeywordRadar, matchKeywordRadar } from "../lib/keywordRadar";
   import { playCustomNotifySound } from "../lib/notifySound";
@@ -1832,6 +1834,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         return;
       }
       const known = findDialog(dialogs, id) ?? localDialogFor(id);
+      contactsOpen = false;
       if (known) {
         open(known, target.messageId, target.topicId);
         return;
@@ -1880,22 +1883,128 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   let scamRegistryCount = $state(0);
   let overlayInvoker: HTMLElement | null = null;
 
+  function loadOverlayOrReset(
+    loader: { readonly error: boolean; load: () => Promise<unknown | null> },
+    isOpen: () => boolean,
+    reset: () => void,
+    errorLabel: string,
+  ) {
+    void loader.load().then((mod) => {
+      if (!mod && loader.error && !destroyed && isOpen()) {
+        reset();
+        showToast(errorLabel, "error");
+      }
+    });
+  }
+
   $effect(() => {
-    if (active && activeForum?.mode === "ready" && forumSidebarOpen) void ForumSidebarLazy.load();
-    if (panelPeerId !== null) void InfoPanelLazy.load();
-    if (contactsOpen) void ContactsLazy.load();
-    if (settings || saver) void SettingsModalLazy.load();
-    if (groupMentionsOpen) void GroupMentionsModalLazy.load();
-    if (cleanerOpen) void MessageCleanerModalLazy.load();
-    if (localChannelsOpen) void LocalChannelsModalLazy.load();
-    if (mirrorOpen) void MirrorModalLazy.load();
+    if (active && activeForum?.mode === "ready" && forumSidebarOpen) {
+      loadOverlayOrReset(
+        ForumSidebarLazy,
+        () => Boolean(active && activeForum?.mode === "ready" && forumSidebarOpen),
+        () => { forumSidebarOpen = false; },
+        "Не удалось загрузить темы форума",
+      );
+    }
+    if (panelPeerId !== null) {
+      loadOverlayOrReset(
+        InfoPanelLazy,
+        () => panelPeerId !== null,
+        closeInfoPanel,
+        "Не удалось загрузить панель информации",
+      );
+    }
+    if (contactsOpen) {
+      loadOverlayOrReset(
+        ContactsLazy,
+        () => contactsOpen,
+        () => { contactsOpen = false; },
+        "Не удалось загрузить контакты",
+      );
+    }
+    if (settings || saver) {
+      loadOverlayOrReset(
+        SettingsModalLazy,
+        () => settings || saver,
+        () => { settings = false; saver = false; },
+        "Не удалось загрузить настройки",
+      );
+    }
+    if (groupMentionsOpen) {
+      loadOverlayOrReset(
+        GroupMentionsModalLazy,
+        () => groupMentionsOpen,
+        () => { groupMentionsOpen = false; },
+        "Не удалось загрузить группы упоминаний",
+      );
+    }
+    if (cleanerOpen) {
+      loadOverlayOrReset(
+        MessageCleanerModalLazy,
+        () => cleanerOpen,
+        () => { cleanerOpen = false; cleanerPeerId = null; cleanerOnlyPeerId = null; },
+        "Не удалось загрузить очистку сообщений",
+      );
+    }
+    if (localChannelsOpen) {
+      loadOverlayOrReset(
+        LocalChannelsModalLazy,
+        () => localChannelsOpen,
+        () => { localChannelsOpen = false; },
+        "Не удалось загрузить локальные каналы",
+      );
+    }
+    if (mirrorOpen) {
+      loadOverlayOrReset(
+        MirrorModalLazy,
+        () => mirrorOpen,
+        () => { mirrorOpen = false; },
+        "Не удалось загрузить зеркало чатов",
+      );
+    }
     if (quickSwitcherOpen) void QuickSwitcherModalLazy.load();
-    if (channelFeedOpen) void ChannelFeedModalLazy.load();
-    if (downloadCenterOpen) void DownloadCenterModalLazy.load();
-    if (pluginsOpen) void PluginsModalLazy.load();
+    if (channelFeedOpen) {
+      loadOverlayOrReset(
+        ChannelFeedModalLazy,
+        () => channelFeedOpen,
+        () => { channelFeedOpen = false; },
+        "Не удалось загрузить ленту каналов",
+      );
+    }
+    if (downloadCenterOpen) {
+      loadOverlayOrReset(
+        DownloadCenterModalLazy,
+        () => downloadCenterOpen,
+        () => { downloadCenterOpen = false; },
+        "Не удалось загрузить центр загрузок",
+      );
+    }
+    if (pluginsOpen) {
+      loadOverlayOrReset(
+        PluginsModalLazy,
+        () => pluginsOpen,
+        () => { pluginsOpen = false; },
+        "Не удалось загрузить плагины",
+      );
+    }
+    // PluginDlpModal is a security confirmation prompt: keep it failing closed.
     if (activeDlpPrompt) void PluginDlpModalLazy.load();
-    if (folderManagerOpen) void FolderManagerModalLazy.load();
-    if (forwarding) void ForwardPickerLazy.load();
+    if (folderManagerOpen) {
+      loadOverlayOrReset(
+        FolderManagerModalLazy,
+        () => folderManagerOpen,
+        () => { folderManagerOpen = false; folderManagerEditId = undefined; },
+        "Не удалось загрузить менеджер папок",
+      );
+    }
+    if (forwarding) {
+      loadOverlayOrReset(
+        ForwardPickerLazy,
+        () => forwarding !== null,
+        () => { forwarding = null; },
+        "Не удалось загрузить окно пересылки",
+      );
+    }
   });
 
   function openOverlay(kind: "drawer" | "saver" | "settings", tab: SettingsTab = "privacy") {
@@ -2916,6 +3025,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   let folders = $state.raw<Folder[]>([]);
   let folderManagerOpen = $state(false);
   let folderManagerEditId = $state<number | undefined>();
+  let folderManagerModal = $state<ReturnType<typeof FolderManagerModalComponent>>();
   let foldersGen = 0;
   let folderMembershipConfirmation = $state<{
     preview: FolderMembershipPreview;
@@ -4539,13 +4649,64 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   // Keep Rust's suppression filter aligned with the latest visible messages.
   // A selection alone can be loading, scrolled up, hidden or covered by a modal.
-  let lastView: { slot: string; primary: number | null; topic: number | null; split: number | null } | undefined;
+  type ActiveViewTarget = { slot: string; primary: number | null; topic: number | null; split: number | null };
+  const MAX_VIEW_RETRIES = 4;
+  let lastView: ActiveViewTarget | undefined;
+  let desiredView: ActiveViewTarget | undefined;
+  let viewPublishSeq = 0;
+  let viewRetryAttempt = 0;
+  let viewRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearViewRetry() {
+    if (viewRetryTimer !== null) {
+      clearTimeout(viewRetryTimer);
+      viewRetryTimer = null;
+    }
+  }
+
+  function sendView(target: ActiveViewTarget, isRetry = false) {
+    const seq = ++viewPublishSeq;
+    const view = lastView = { ...target };
+    if (!isRetry) viewRetryAttempt = 0;
+    api.setActiveChat(view.primary, view.slot, view.topic, view.split).then(
+      () => {
+        if (seq === viewPublishSeq) viewRetryAttempt = 0;
+      },
+      () => {
+        if (seq !== viewPublishSeq) return;
+        lastView = undefined;
+        if (destroyed || viewRetryAttempt >= MAX_VIEW_RETRIES || !desiredView) return;
+        const delayMs = 250 * 2 ** viewRetryAttempt;
+        viewRetryAttempt += 1;
+        clearViewRetry();
+        viewRetryTimer = setTimeout(() => {
+          viewRetryTimer = null;
+          if (!destroyed && desiredView) sendView(desiredView, true);
+        }, delayMs);
+      },
+    );
+  }
+
   function publishView(slot: string, primary: number | null, topic: number | null, split: number | null) {
-    if (lastView?.slot === slot && lastView.primary === primary && lastView.topic === topic && lastView.split === split) return;
-    const view = lastView = { slot, primary, topic, split };
-    api.setActiveChat(primary, slot, topic, split).catch(() => {
-      if (lastView === view) lastView = undefined;
-    });
+    const next: ActiveViewTarget = { slot, primary, topic, split };
+    const matchesDesired =
+      desiredView?.slot === slot &&
+      desiredView.primary === primary &&
+      desiredView.topic === topic &&
+      desiredView.split === split;
+    desiredView = next;
+    if (
+      lastView?.slot === slot &&
+      lastView.primary === primary &&
+      lastView.topic === topic &&
+      lastView.split === split &&
+      viewRetryTimer === null
+    ) {
+      return;
+    }
+    if (matchesDesired && viewRetryTimer !== null) return;
+    clearViewRetry();
+    sendView(next, false);
   }
   $effect(() => {
     const slot = activeSlot;
@@ -4560,8 +4721,15 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     });
   });
   onDestroy(() => {
+    clearViewRetry();
     clearHistoryFlights(activeSlot);
-    if (lastView) publishView(lastView.slot, null, null, null);
+    const closingSlot = lastView?.slot ?? desiredView?.slot;
+    if (closingSlot) {
+      lastView = undefined;
+      desiredView = undefined;
+      viewPublishSeq++;
+      api.setActiveChat(null, closingSlot, null, null).catch(() => {});
+    }
   });
   // Presence changes never affect the archive, folder matches or tray count.
   // A shared revision lets Svelte skip all three walks without retaining old lists.
@@ -4974,7 +5142,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
 
   function previewTextOf(message: Message): string {
-    return message.text || (message.kind === "text" ? "Сообщение" : (kindLabel(message.kind) ?? "Медиа"));
+    return (message.text ? maskMessageSpoilers(message) : "") || (message.kind === "text" ? "Сообщение" : (kindLabel(message.kind) ?? "Медиа"));
   }
 
   /** Keep the list, alert sound and radar in sync with the actual reading position. */
@@ -5125,9 +5293,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     let nextHiddenPreviews: Map<number, number> | null = null;
     for (const envelope of mine) {
       const event = currentOutboxEvent(envelope.event);
-      // Neither a message ID nor a channel ID identifies the reader.
-      // Keep these updates out of both mounted panes and their pending queues.
-      if (event.type === "mediaRead") continue;
       if (
         event.type !== "presence" &&
         event.type !== "typing" &&
@@ -5390,7 +5555,13 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       if (dialog && event.maxId > dialog.readOutbox) {
         batch.patch(event.peerId, { readOutbox: event.maxId });
       }
-      if (event.peerId > 0) notifyPeerActivitySignal(activeSlot, event.peerId);
+      if (
+        event.peerId > 0 &&
+        event.peerId !== me.id &&
+        (!dialog || (dialog.kind === "user" && !dialog.bot))
+      ) {
+        notifyPeerActivitySignal(activeSlot, event.peerId);
+      }
       // Forward both sources to Chat. A dialog opened from search can be a
       // stub outside this list, and Chat uses the source for its read time.
       chatEvents.push(event);
@@ -5582,7 +5753,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
               prefs.keywordRadarAutoSelf ? me.name : "",
               prefs.keywordRadarAutoSelf ? me.username : "",
             );
-            const matched = matchKeywordRadar(event.message.text, compiled);
+            const safeRadarText = maskMessageSpoilers(event.message);
+            const matched = matchKeywordRadar(safeRadarText, compiled);
             if (matched) {
               const chatRow = batch.get(event.message.peerId);
               const title = chatRow ? dialogTitle(chatRow) : sanitizeDisplayLabel(event.peer.title) || "Чат";
@@ -5590,7 +5762,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
                 const isMuted = mutedForDelivery(chatRow, event);
                 const isSpoilerChat = coveredPeers.has(event.message.peerId);
                 const baseTitle = isSpoilerChat ? `Радар · ${title}` : `Радар (${matched}) · ${title}`;
-                const baseBody = isSpoilerChat ? "Новое сообщение" : stripZalgo(event.message.text);
+                const baseBody = isSpoilerChat ? "Новое сообщение" : stripZalgo(safeSpoilerPreview(event.message));
                 if (pluginEngine.hasNotificationHooks) {
                   const eventSlot = activeSlot;
                   const eventPeerId = event.message.peerId;
@@ -5655,8 +5827,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     cancelDrawerHold();
     settings = false;
     saver = false;
+    contactsOpen = false;
     closeHiddenUnlockModal();
     folderManagerOpen = false;
+    folderManagerEditId = undefined;
     groupMentionsOpen = false;
     cleanerOpen = false;
     cleanerPeerId = null;
@@ -5685,10 +5859,18 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   }
 
   function openSaved() {
-    closeOverlays();
-    const saved = dialogs.find((dialog) => dialog.kind === "saved");
-    if (saved) open(saved);
-    else void openChat({ id: me.id, title: "Избранное", kind: "saved" });
+    const goSaved = () => {
+      closeOverlays();
+      const saved = dialogs.find((dialog) => dialog.kind === "saved");
+      if (saved) open(saved);
+      else void openChat({ id: me.id, title: "Избранное", kind: "saved" });
+    };
+    if (folderManagerOpen && folderManagerModal?.requestCloseWith?.(goSaved)) {
+      drawer = false;
+      quickSwitcherOpen = false;
+      return;
+    }
+    goSaved();
   }
 
   /**
@@ -7185,6 +7367,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
               onclick={() => {
                 drawer = false;
                 overlayInvoker = null;
+                folderManagerEditId = undefined;
                 folderManagerOpen = true;
               }}
             >
@@ -7622,7 +7805,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         // The light-weight local list may still be loading when a post is opened.
         rememberLocalPreview({
           id: post.peerId, kind: "channel", title: post.peerTitle, photoId: post.peerPhotoId,
-          lastText: post.message.text, lastId: post.message.id, lastDate: post.message.date, lastOutgoing: false,
+          lastText: maskMessageSpoilers(post.message), lastId: post.message.id, lastDate: post.message.date, lastOutgoing: false,
           unread: 0, pinned: false, localPinOrder: 0, archived: false, readOutbox: 0,
           unreadReactions: 0, muted: false, contact: false, bot: false, presence: null,
         });
@@ -7677,6 +7860,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 {#if folderManagerOpen && FolderManagerModalLazy.current}
   {@const FolderManagerModal = FolderManagerModalLazy.current}
   <FolderManagerModal
+    bind:this={folderManagerModal}
     {folders}
     initialFolderId={folderManagerEditId}
     waitingForWrite={folderWritePending}

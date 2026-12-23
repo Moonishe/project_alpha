@@ -1062,6 +1062,9 @@ describe("SettingsModal", () => {
         await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
         await waitFor(() => expect(search).toHaveBeenCalledTimes(101));
         await settle();
+        // Cursor 100 stays held while "Продолжить поиск" is offered, and is released on unmount.
+        expect(release).not.toHaveBeenCalled();
+        view.unmount();
         expect(release).toHaveBeenCalledTimes(1);
         expect(release).toHaveBeenCalledWith("100", "A", "#project_alpha_preset", 1);
       } finally {
@@ -1145,6 +1148,130 @@ describe("SettingsModal", () => {
         expect(release).toHaveBeenCalledWith("#project_alpha_preset:live", "A", "#project_alpha_preset", 1);
         expect(release).toHaveBeenCalledWith("#kyus_preset:live", "A", "#kyus_preset", 1);
         expect(view.container.textContent).not.toContain("восстановлен");
+      } finally {
+        search.mockRestore();
+        release.mockRestore();
+      }
+    });
+
+    it("does not overwrite fresh UI scale when includeBackupTheme is false (#3)", async () => {
+      const view = await mountBackup();
+      const themeCheckbox = view.container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      // Explicitly disable theme inclusion so appearance keys would have been omitted from the old snapshot check.
+      if (themeCheckbox && themeCheckbox.checked) {
+        await fireEvent.click(themeCheckbox);
+        await settle();
+      }
+      let resolveSearch!: (page: Awaited<ReturnType<typeof api.searchChat>>) => void;
+      const pending = new Promise<Awaited<ReturnType<typeof api.searchChat>>>((resolve) => { resolveSearch = resolve; });
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => {
+        if (tag === "#kyus_preset") return { messages: [], nextCursor: null, hasMore: false };
+        return pending;
+      });
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await settle();
+        // Change UI scale while the search is in flight.
+        settings.textScalePct = 135;
+        settings.textSize = "large";
+        resolveSearch({
+          messages: [
+            makeMessage(400, {
+              text: '#project_alpha_preset old\n{"schemaVersion":1,"themeIncluded":true,"name":"Old","settings":{"textScalePct":100}}',
+            }),
+          ],
+          nextCursor: null,
+          hasMore: false,
+        });
+        await waitFor(() => expect(view.container.textContent).toContain("Настройки изменились"));
+        expect(settings.textScalePct).toBe(135);
+      } finally {
+        search.mockRestore();
+      }
+    });
+
+    it("surfaces FLOOD_WAIT countdown on partial preset search and disables retry until expired (#17)", async () => {
+      vi.useFakeTimers();
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => {
+        if (tag === "#project_alpha_preset") {
+          return {
+            messages: [
+              makeMessage(200, {
+                date: 1735000000,
+                text: '#project_alpha_preset Partial\n{"schemaVersion":1,"name":"Partial","settings":{"textScalePct":125}}',
+              }),
+            ],
+            nextCursor: null,
+            hasMore: false,
+          };
+        }
+        throw { code: "FLOOD_WAIT", waitSeconds: 5, message: "FLOOD_WAIT_5" };
+      });
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await settle();
+        await waitFor(() => expect(view.container.querySelector('[data-testid="preset-flood-wait"]')).not.toBeNull());
+        expect(view.container.textContent).toContain("FLOOD_WAIT");
+        expect(view.container.textContent).toContain("5 с");
+        const retryBtn = [...view.container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+          b.textContent?.includes("Повторить через"),
+        )!;
+        expect(retryBtn.disabled).toBe(true);
+        await vi.advanceTimersByTimeAsync(2000);
+        await settle();
+        expect(view.container.querySelector('[data-testid="preset-flood-wait"]')?.textContent).toContain("3 с");
+        await vi.advanceTimersByTimeAsync(3500);
+        await settle();
+        expect(view.container.querySelector('[data-testid="preset-flood-wait"]')).toBeNull();
+        expect(view.getByText("Загрузить из «Избранного»").hasAttribute("disabled")).toBe(false);
+      } finally {
+        search.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("continues preset search from the held cursor past the 100-page cap and previews backup date/changes (#18)", async () => {
+      const view = await mountBackup();
+      const cursorsSeen: (string | null)[] = [];
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag, _slot, cursor) => {
+        if (tag === "#kyus_preset") return { messages: [], nextCursor: null, hasMore: false };
+        cursorsSeen.push(cursor ?? null);
+        const page = Number(cursor ?? 0) + 1;
+        if (page <= 100) {
+          return {
+            messages: page === 100
+              ? [makeMessage(120, { date: 1735000000, text: '#project_alpha_preset Older\n{"schemaVersion":1,"name":"Older","settings":{"atmosphere":"amber"}}' })]
+              : [],
+            nextCursor: String(page),
+            hasMore: true,
+          };
+        }
+        return {
+          messages: [
+            makeMessage(130, { date: 1735001000, text: '#project_alpha_preset Newer\n{"schemaVersion":1,"name":"Newer","settings":{"textScalePct":130}}' }),
+          ],
+          nextCursor: null,
+          hasMore: false,
+        };
+      });
+      const release = vi.spyOn(api, "releaseSearchCursor").mockImplementation(() => {});
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(view.getByText("Продолжить поиск")).toBeTruthy());
+        await settle();
+        // Cursor 100 must NOT have been released yet while continuation is available.
+        expect(release).not.toHaveBeenCalledWith("100", "A", "#project_alpha_preset", 1);
+        const preview = view.container.querySelector('[data-testid="preset-restore-preview"]')!;
+        expect(preview.textContent).toContain("Дата копии:");
+        expect(preview.textContent).toContain("atmosphere");
+
+        await fireEvent.click(view.getByText("Продолжить поиск"));
+        await waitFor(() => expect(cursorsSeen).toContain("100"));
+        await settle();
+        // Must have continued from cursor "100" without re-scanning page 1 (null only seen once).
+        expect(cursorsSeen.filter((c) => c === null)).toHaveLength(1);
+        expect(settings.textScalePct).toBe(130);
       } finally {
         search.mockRestore();
         release.mockRestore();

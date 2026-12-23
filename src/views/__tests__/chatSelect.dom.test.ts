@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../../lib/test-setup/tauri");
@@ -8,6 +8,10 @@ vi.mock("@tauri-apps/api/core", async () => {
 import { flushSync } from "svelte";
 import { click, messageMenuAction, mountChat, openContextMenu, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 /** Three rows so a drag has a range to cover. */
 function mountRows() {

@@ -15,11 +15,13 @@
     formatCount,
     formatDay,
     formatTime,
+    isOnline,
     kindLabel,
     type LastSeen,
     type Message,
     type MessageReactionEntry,
     type MessageTechnicalDetails,
+    type Presence,
     type ReadParticipant,
   } from "./ipc";
 
@@ -47,6 +49,8 @@
     slot = undefined,
     peerId,
     dialogKind,
+    presence = undefined,
+    now = undefined,
     readOutboxMax,
     deletedAtLabel,
     resolvePeerTitle,
@@ -60,6 +64,8 @@
     slot?: string;
     peerId: number;
     dialogKind: string;
+    presence?: Presence | null;
+    now?: number;
     readOutboxMax: number;
     deletedAtLabel: string;
     resolvePeerTitle: (id: number) => string;
@@ -102,6 +108,26 @@
   }
 
   const infoMsg = $derived(info.message);
+  const effectiveNow = $derived(now ?? Math.floor(Date.now() / 1000));
+  const liveOnline = $derived(
+    presence !== undefined
+      ? isOnline(presence, effectiveNow)
+      : info.lastSeen?.kind === "online" && info.lastSeen.at > effectiveNow,
+  );
+  const lastSeenAt = $derived.by(() => {
+    if (presence?.kind === "offline" && presence.at > 0) return presence.at;
+    if (
+      info.lastSeen &&
+      info.lastSeen.at > 0 &&
+      !(info.lastSeen.kind === "online" && info.lastSeen.at > effectiveNow)
+    ) {
+      return info.lastSeen.at;
+    }
+    if (presence && presence.kind !== "hidden" && presence.kind !== "online" && presence.at > 0) {
+      return presence.at;
+    }
+    return 0;
+  });
   const exactDateLabel = $derived(
     `${formatDay(infoMsg.date)} ${formatTime(infoMsg.date)} (${infoMsg.date})`,
   );
@@ -200,10 +226,10 @@
               Прочитано {formatDay(info.readAt)} · {formatTime(info.readAt)}
             {:else if infoMsg.id <= readOutboxMax}
               Прочитано
-            {:else if info.lastSeen?.kind === "online"}
+            {:else if liveOnline}
               Не прочитано (сейчас в сети)
-            {:else if info.lastSeen && info.lastSeen.at > infoMsg.date}
-              Не прочитано (хотя был(а) в сети в {formatTime(info.lastSeen.at)})
+            {:else if lastSeenAt > infoMsg.date}
+              Не прочитано (хотя был(а) в сети в {formatTime(lastSeenAt)})
             {:else}
               Не прочитано
             {/if}

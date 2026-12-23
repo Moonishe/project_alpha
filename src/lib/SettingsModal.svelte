@@ -20,7 +20,7 @@
   import WallpaperPattern from "./WallpaperPattern.svelte";
   import StorageRing from "./StorageRing.svelte";
   import type { CacheBreakdown, CacheCategory } from "./ipc";
-  import { autoArchiveSummaryText, type AutoArchiveResult } from "./autoArchiver";
+  import { autoArchiveSummaryText, parseFloodWaitSec, type AutoArchiveResult } from "./autoArchiver";
   import Icon, { type IconName } from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import PasswordEyeIcon from "./PasswordEyeIcon.svelte";
@@ -109,6 +109,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     editGroqKey,
     groqKeyVaultState,
     retryGroqKeyVaultSave,
+    getSettingsRevision,
     importSettingsJson,
     validateSettingsJson,
     SETTINGS_BACKUP_MAX_BYTES,
@@ -159,11 +160,16 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     applySettingsPreset,
     buildSavedMessagesBackupPayload,
     deleteSettingsPreset,
+    formatBackupDate,
     listSettingsPresets,
-    parseSavedMessagesBackupPayload,
     LEGACY_SAVED_PRESET_TAG,
+    previewSettingsChanges,
     SAVED_PRESET_TAG,
+    SAVED_SEARCH_MAX_PAGES,
+    SAVED_SEARCH_PAGE_CAP,
     saveSettingsPreset,
+    selectLatestBackupCandidate,
+    type SavedMessagesBackupCandidate,
     type SettingsPreset,
   } from "./settingsPresets";
 
@@ -2025,12 +2031,98 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   const backupSlot = $derived(accountSlot || String(me.id));
   let backupGeneration = 0;
   let savedRequest = 0;
+  type SavedTagScanState = {
+    tag: string;
+    cursor: string | null;
+    done: boolean;
+    candidate: SavedMessagesBackupCandidate | null;
+    pagesScanned: number;
+    error: string;
+    floodWaitSec: number | null;
+  };
+  type SavedSearchContinuation = {
+    slot: string;
+    meId: number;
+    fullSettingsAtStart: string;
+    revisionAtStart: number;
+    regexDraftAtStart: string;
+    regexDirtyAtStart: boolean;
+    tags: SavedTagScanState[];
+  };
+  type PendingSavedRestore = {
+    name: string;
+    json: string;
+    date: number;
+    partial?: boolean;
+    floodWait?: boolean;
+    canContinue?: boolean;
+  };
+
   let presetSearch: AbortController | undefined;
-  let pendingSavedRestore = $state<{ name: string; json: string; partial?: boolean } | null>(null);
+  let savedSearchContinuation = $state<SavedSearchContinuation | null>(null);
+  let pendingSavedRestore = $state<PendingSavedRestore | null>(null);
   let savedBackupBusy = $state<"save" | "load" | null>(null);
+  let presetFloodWaitUntilMs = $state<number | null>(null);
+  let presetFloodNowMs = $state(Date.now());
+  let presetFloodTimer: ReturnType<typeof setInterval> | null = null;
+  const presetFloodWaitSec = $derived(
+    presetFloodWaitUntilMs !== null
+      ? Math.max(0, Math.ceil((presetFloodWaitUntilMs - presetFloodNowMs) / 1000))
+      : 0,
+  );
+  const pendingSavedDate = $derived(pendingSavedRestore ? formatBackupDate(pendingSavedRestore.date) : "");
+  const pendingSavedPreview = $derived(
+    pendingSavedRestore
+      ? previewSettingsChanges(pendingSavedRestore.json, { theme, slot: backupSlot })
+      : null,
+  );
+  const canContinueSavedSearch = $derived(
+    Boolean(
+      savedSearchContinuation &&
+      savedSearchContinuation.slot === backupSlot &&
+      savedSearchContinuation.meId === me.id &&
+      savedSearchContinuation.tags.some((t) => !t.done && t.cursor && t.pagesScanned < SAVED_SEARCH_MAX_PAGES),
+    ),
+  );
+
+  function clearPresetFloodTimer() {
+    if (presetFloodTimer !== null) {
+      clearInterval(presetFloodTimer);
+      presetFloodTimer = null;
+    }
+  }
+
+  function startPresetFloodCooldown(waitSec: number) {
+    const safeSec = Math.max(1, Math.ceil(waitSec));
+    const until = Date.now() + safeSec * 1000;
+    presetFloodWaitUntilMs = presetFloodWaitUntilMs !== null ? Math.max(presetFloodWaitUntilMs, until) : until;
+    presetFloodNowMs = Date.now();
+    if (presetFloodTimer === null) {
+      presetFloodTimer = setInterval(() => {
+        presetFloodNowMs = Date.now();
+        if (presetFloodWaitUntilMs === null || presetFloodNowMs >= presetFloodWaitUntilMs) {
+          presetFloodWaitUntilMs = null;
+          clearPresetFloodTimer();
+        }
+      }, 1000);
+    }
+  }
+
+  function releaseSavedContinuation() {
+    const cont = savedSearchContinuation;
+    savedSearchContinuation = null;
+    if (!cont) return;
+    for (const tagState of cont.tags) {
+      if (tagState.cursor) {
+        api.releaseSearchCursor(tagState.cursor, cont.slot, tagState.tag, cont.meId);
+        tagState.cursor = null;
+      }
+    }
+  }
 
   function startBackupAction() {
     presetSearch?.abort();
+    releaseSavedContinuation();
     if (pendingSavedRestore) pendingSavedRestore = null;
     backupStatus = "";
     if (savedBackupBusy === "load") savedBackupBusy = null;
@@ -2045,6 +2137,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const pending = pendingSavedRestore;
     if (!pending) return;
     try {
+      releaseSavedContinuation();
       applyBackupTheme(importSettingsJson(pending.json, { slot: backupSlot }));
       backupStatus = settingsStorage.failed
         ? `Пресет «${pending.name}» применён, но не сохранён на диск`
@@ -2060,6 +2153,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   function keepCurrentSettings() {
+    releaseSavedContinuation();
     pendingSavedRestore = null;
     backupStatus = "Текущие изменения оставлены без изменений";
   }
@@ -2142,15 +2236,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let presetNameDraft = $state("");
   $effect(() => {
     void me.id;
-    presets = listSettingsPresets(backupSlot);
-    presetNameDraft = "";
-    backupDraft = "";
-    backupStatus = "";
-    backupGeneration++;
-    presetSearch?.abort();
-    pendingSavedRestore = null;
-    savedRequest++;
-    savedBackupBusy = null;
+    const slot = backupSlot;
+    untrack(() => {
+      presets = listSettingsPresets(slot);
+      presetNameDraft = "";
+      backupDraft = "";
+      backupStatus = "";
+      backupGeneration++;
+      presetSearch?.abort();
+      releaseSavedContinuation();
+      clearPresetFloodTimer();
+      presetFloodWaitUntilMs = null;
+      pendingSavedRestore = null;
+      savedRequest++;
+      savedBackupBusy = null;
+    });
   });
 
   const ROUND_SIZE_LABELS: Record<RoundVideoSize, string> = {
@@ -2216,6 +2316,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   onDestroy(() => {
     modalAlive = false;
     presetSearch?.abort();
+    releaseSavedContinuation();
+    clearPresetFloodTimer();
     regexProbeGen += 1;
     heldDesc = null;
     if (regexCustomTimer !== null) {
@@ -2251,80 +2353,213 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     }
   }
 
-  async function handleLoadPresetFromSavedMessages() {
-    if (savedBackupBusy) return;
-    const gen = startBackupAction();
+  async function handleLoadPresetFromSavedMessages(continueSearch = false) {
+    if (savedBackupBusy || presetFloodWaitSec > 0) return;
+    const prevContinuation =
+      continueSearch &&
+      savedSearchContinuation &&
+      savedSearchContinuation.slot === backupSlot &&
+      savedSearchContinuation.meId === me.id
+        ? savedSearchContinuation
+        : null;
+    if (!prevContinuation) {
+      releaseSavedContinuation();
+    } else {
+      // Keep the held cursors alive for this continuation pass.
+      savedSearchContinuation = null;
+      presetSearch?.abort();
+      if (pendingSavedRestore) pendingSavedRestore = null;
+      backupStatus = "";
+    }
+    const gen = prevContinuation ? ++backupGeneration : startBackupAction();
     const request = ++savedRequest;
-    const targetSlot = backupSlot;
-    const targetMeId = me.id;
-    prepareBackup();
+    const targetSlot = prevContinuation ? prevContinuation.slot : backupSlot;
+    const targetMeId = prevContinuation ? prevContinuation.meId : me.id;
+    if (!prevContinuation) prepareBackup();
     savedBackupBusy = "load";
     const search = new AbortController();
     presetSearch = search;
+    const initialTags: SavedTagScanState[] = prevContinuation
+      ? prevContinuation.tags.map((t) => ({ ...t, error: "", floodWaitSec: null }))
+      : [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map((tag) => ({
+          tag,
+          cursor: null,
+          done: false,
+          candidate: null,
+          pagesScanned: 0,
+          error: "",
+          floodWaitSec: null,
+        }));
+
     try {
-      const settingsAtStart = exportSettingsJson(includeBackupTheme, theme, targetSlot, true);
-      const scanTag = async (tag: string) => {
-        let cursor: string | null = null;
-        let candidate: { name: string; json: string; id: number } | null = null;
-        let incomplete = false;
+      const fullSettingsAtStart = prevContinuation
+        ? prevContinuation.fullSettingsAtStart
+        : exportSettingsJson(true, theme, targetSlot, true);
+      const revisionAtStart = prevContinuation ? prevContinuation.revisionAtStart : getSettingsRevision();
+      const regexDraftAtStart = prevContinuation ? prevContinuation.regexDraftAtStart : regexCustomText;
+      const regexDirtyAtStart = prevContinuation ? prevContinuation.regexDirtyAtStart : regexCustomTimer !== null;
+      const scanTag = async (state: SavedTagScanState): Promise<SavedTagScanState> => {
+        if (state.done || state.pagesScanned >= SAVED_SEARCH_MAX_PAGES) {
+          if (state.cursor) {
+            api.releaseSearchCursor(state.cursor, targetSlot, state.tag, targetMeId);
+            state.cursor = null;
+          }
+          return { ...state, done: true };
+        }
+        let cursor: string | null = state.cursor;
+        let candidate: SavedMessagesBackupCandidate | null = state.candidate;
+        let pagesScanned = state.pagesScanned;
+        let done = false;
+        let hitPassCap = false;
         const release = () => {
-          if (cursor) api.releaseSearchCursor(cursor, targetSlot, tag, targetMeId);
-          cursor = null;
+          if (cursor) {
+            api.releaseSearchCursor(cursor, targetSlot, state.tag, targetMeId);
+            cursor = null;
+          }
         };
-        search.signal.addEventListener("abort", release);
+        const onAbort = () => release();
+        search.signal.addEventListener("abort", onAbort);
         try {
-          for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-            const page = await searchSavedPage(tag, targetSlot, targetMeId, cursor);
+          for (let pageIndex = 0; pageIndex < SAVED_SEARCH_PAGE_CAP; pageIndex += 1) {
+            if (pagesScanned >= SAVED_SEARCH_MAX_PAGES) {
+              done = true;
+              break;
+            }
+            const page = await searchSavedPage(state.tag, targetSlot, targetMeId, cursor);
             // Rust consumes the old token on success, even if cancellation raced this reply.
             cursor = page.nextCursor;
+            pagesScanned += 1;
             if (search.signal.aborted) break;
-            for (const message of [...page.messages].sort((a, b) => b.id - a.id)) {
-              try {
-                const parsedCandidate = parseSavedMessagesBackupPayload(message.text);
-                validateSettingsJson(parsedCandidate.json);
-                if (!candidate || message.id > candidate.id) {
-                  candidate = { ...parsedCandidate, id: message.id };
-                }
-              } catch {
-                // Skip casual notes and incompatible candidates.
-              }
+            candidate = selectLatestBackupCandidate(page.messages, candidate, validateSettingsJson);
+            if (!page.hasMore || !cursor) {
+              done = true;
+              break;
             }
-            if (!page.hasMore || !cursor) break;
-            if (pageIndex === 99) incomplete = true;
+            if (pagesScanned >= SAVED_SEARCH_MAX_PAGES) {
+              done = true;
+              break;
+            }
+            if (pageIndex === SAVED_SEARCH_PAGE_CAP - 1) {
+              hitPassCap = true;
+              break;
+            }
           }
-          return { candidate, incomplete, error: "" };
+          if (done || search.signal.aborted || !hitPassCap) release();
+          return {
+            tag: state.tag,
+            cursor: hitPassCap && !search.signal.aborted && !done ? cursor : null,
+            done: done || (!hitPassCap && !search.signal.aborted),
+            candidate,
+            pagesScanned,
+            error: "",
+            floodWaitSec: null,
+          };
         } catch (error) {
-          return { candidate, incomplete: true, error: describeError(error) };
-        } finally {
-          search.signal.removeEventListener("abort", release);
           release();
+          const floodSec = parseFloodWaitSec(error);
+          return {
+            tag: state.tag,
+            cursor: null,
+            done: false,
+            candidate,
+            pagesScanned,
+            error: describeError(error),
+            floodWaitSec: floodSec,
+          };
+        } finally {
+          search.signal.removeEventListener("abort", onAbort);
         }
       };
-      const results = await Promise.all([SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map(scanTag));
-      const candidates = results.flatMap(result => result.candidate ? [result.candidate] : []);
-      const parsed = candidates.sort((a, b) => b.id - a.id)[0] ?? null;
-      const incomplete = results.some(result => result.incomplete);
-      const errors = results.map(result => result.error).filter(Boolean);
-      if (!currentBackup(gen)) return;
-      if (!parsed) {
-        backupStatus = errors.length
-          ? `Ошибка поиска в «Избранном»: ${errors.join("; ")}`
-          : incomplete
-            ? "Поиск пресетов завершился не полностью. Повторите попытку позже."
-            : "В «Избранном» не найдено совместимых пресетов project_alpha";
+
+      const results = await Promise.all(initialTags.map(scanTag));
+      if (!currentBackup(gen)) {
+        for (const r of results) {
+          if (r.cursor) api.releaseSearchCursor(r.cursor, targetSlot, r.tag, targetMeId);
+        }
         return;
       }
-      const selected = { name: parsed.name, json: parsed.json, partial: incomplete };
+
+      const maxFloodWaitSec = results.reduce<number | null>(
+        (max, r) => (r.floodWaitSec !== null ? (max === null ? r.floodWaitSec : Math.max(max, r.floodWaitSec)) : max),
+        null,
+      );
+      if (maxFloodWaitSec !== null) startPresetFloodCooldown(maxFloodWaitSec);
+
+      const resumable = results.some((r) => !r.done && r.cursor !== null && r.pagesScanned < SAVED_SEARCH_MAX_PAGES);
+      if (resumable && maxFloodWaitSec === null) {
+        savedSearchContinuation = {
+          slot: targetSlot,
+          meId: targetMeId,
+          fullSettingsAtStart,
+          revisionAtStart,
+          regexDraftAtStart,
+          regexDirtyAtStart,
+          tags: results,
+        };
+      } else {
+        for (const r of results) {
+          if (r.cursor) {
+            api.releaseSearchCursor(r.cursor, targetSlot, r.tag, targetMeId);
+            r.cursor = null;
+          }
+        }
+        savedSearchContinuation = null;
+      }
+
+      const candidates = results.flatMap((result) => (result.candidate ? [result.candidate] : []));
+      const parsed = candidates.sort((a, b) => b.id - a.id)[0] ?? null;
+      const incomplete = results.some((result) => !result.done);
+      const errors = results.map((result) => result.error).filter(Boolean);
+      const floodNote = maxFloodWaitSec !== null
+        ? `Ограничение Telegram (FLOOD_WAIT): повторите через ${maxFloodWaitSec} с`
+        : "";
+
+      if (!parsed) {
+        if (floodNote) {
+          backupStatus = floodNote;
+        } else if (errors.length) {
+          backupStatus = `Ошибка поиска в «Избранном»: ${errors.join("; ")}`;
+        } else if (resumable) {
+          backupStatus = `Проверено ${results.reduce((s, r) => s + r.pagesScanned, 0)} стр. — пресет не найден. Можно продолжить поиск.`;
+        } else if (incomplete) {
+          backupStatus = "Поиск пресетов завершился не полностью. Повторите попытку позже.";
+        } else {
+          backupStatus = "В «Избранном» не найдено совместимых пресетов project_alpha";
+        }
+        return;
+      }
+
+      const selected: PendingSavedRestore = {
+        name: parsed.name,
+        json: parsed.json,
+        date: parsed.date,
+        partial: incomplete,
+        floodWait: maxFloodWaitSec !== null,
+        canContinue: resumable && maxFloodWaitSec === null,
+      };
       if (incomplete) {
         pendingSavedRestore = selected;
-        backupStatus = `Поиск завершился не полностью. Найдена копия «${parsed.name}»; проверьте её перед применением`;
+        if (floodNote) {
+          backupStatus = `Поиск прерван. ${floodNote}. Найдена копия «${parsed.name}» — проверьте её перед применением`;
+        } else if (resumable) {
+          backupStatus = `Поиск завершился не полностью (достигнут лимит страниц). Найдена копия «${parsed.name}» — можно продолжить поиск или применить её`;
+        } else {
+          backupStatus = `Поиск завершился не полностью. Найдена копия «${parsed.name}»; проверьте её перед применением`;
+        }
         return;
       }
-      if (exportSettingsJson(includeBackupTheme, theme, targetSlot, true) !== settingsAtStart) {
+
+      const settingsChanged =
+        getSettingsRevision() !== revisionAtStart ||
+        exportSettingsJson(true, theme, targetSlot, true) !== fullSettingsAtStart ||
+        regexCustomText !== regexDraftAtStart ||
+        (regexCustomTimer !== null && !regexDirtyAtStart);
+      if (settingsChanged) {
         pendingSavedRestore = selected;
         backupStatus = `Настройки изменились во время поиска пресета «${parsed.name}»`;
         return;
       }
+
       applyBackupTheme(importSettingsJson(parsed.json, { slot: targetSlot }));
       backupStatus = settingsStorage.failed
         ? `Пресет «${parsed.name}» применён, но не сохранён на диск`
@@ -2332,7 +2567,13 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       if (!settingsStorage.failed) showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
     } catch (err) {
       if (currentBackup(gen)) {
-        backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
+        const floodSec = parseFloodWaitSec(err);
+        if (floodSec !== null) {
+          startPresetFloodCooldown(floodSec);
+          backupStatus = `Ограничение Telegram (FLOOD_WAIT): повторите через ${floodSec} с`;
+        } else {
+          backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
+        }
       }
     } finally {
       search.abort(); // Stop the sibling tag search if Promise.all rejected.
@@ -8087,7 +8328,30 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   {#if backupStatus}
                     <span class="pref-note" role="status">{backupStatus}</span>
                   {/if}
+                  {#if presetFloodWaitSec > 0}
+                    <span class="pref-note" data-testid="preset-flood-wait" role="alert">
+                      Ограничение Telegram (FLOOD_WAIT): повторная попытка через {presetFloodWaitSec} с
+                    </span>
+                  {/if}
                   {#if pendingSavedRestore}
+                    <div class="pref-stack" data-testid="preset-restore-preview">
+                      {#if pendingSavedDate}
+                        <span class="pref-note">Дата копии: {pendingSavedDate}</span>
+                      {/if}
+                      {#if pendingSavedPreview && (pendingSavedPreview.themeChange || pendingSavedPreview.changes.length > 0)}
+                        <span class="pref-note">
+                          Изменения ({pendingSavedPreview.changes.length + (pendingSavedPreview.themeChange ? 1 : 0)}):
+                          {[
+                            ...(pendingSavedPreview.themeChange
+                              ? [`тема: ${pendingSavedPreview.themeChange.from} → ${pendingSavedPreview.themeChange.to}`]
+                              : []),
+                            ...pendingSavedPreview.changes.slice(0, 5).map((c) => c.key),
+                          ].join(", ")}{pendingSavedPreview.changes.length > 5 ? ` и ещё ${pendingSavedPreview.changes.length - 5}` : ""}
+                        </span>
+                      {:else}
+                        <span class="pref-note">Отличий от текущих настроек нет</span>
+                      {/if}
+                    </div>
                     <div class="pref-actions">
                       <button type="button" class="ghost" onclick={applyPendingSavedRestore}>Применить найденную копию</button>
                       <button type="button" class="ghost" onclick={keepCurrentSettings}>Оставить изменения</button>
@@ -8109,12 +8373,27 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <button
                       type="button"
                       class="ghost"
-                      disabled={savedBackupBusy !== null}
+                      disabled={savedBackupBusy !== null || presetFloodWaitSec > 0}
                       use:squish={{ dragPull: true, scale: 0.94 }}
-                      onclick={() => void handleLoadPresetFromSavedMessages()}
+                      onclick={() => void handleLoadPresetFromSavedMessages(false)}
                     >
-                      {savedBackupBusy === "load" ? "Загружаем…" : "Загрузить из «Избранного»"}
+                      {savedBackupBusy === "load"
+                        ? "Загружаем…"
+                        : presetFloodWaitSec > 0
+                          ? `Повторить через ${presetFloodWaitSec} с`
+                          : "Загрузить из «Избранного»"}
                     </button>
+                    {#if canContinueSavedSearch}
+                      <button
+                        type="button"
+                        class="ghost"
+                        disabled={savedBackupBusy !== null || presetFloodWaitSec > 0}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => void handleLoadPresetFromSavedMessages(true)}
+                      >
+                        Продолжить поиск
+                      </button>
+                    {/if}
                   </div>
                 </div>
                 <div class="ghost-subhead">Локальные пресеты</div>

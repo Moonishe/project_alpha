@@ -754,4 +754,129 @@ describe("FolderManagerModal", () => {
     expect(onclose).not.toHaveBeenCalled();
     expect(document.querySelector(".folder-list")).not.toBeNull();
   });
+
+  it("preserves concurrently pinned chats when saving only a renamed folder title (#1)", async () => {
+    const baseFolder: Folder = {
+      id: 2,
+      title: "Старое",
+      emoticon: "📁",
+      contacts: true,
+      nonContacts: false,
+      groups: false,
+      channels: false,
+      bots: false,
+      excludeMuted: false,
+      excludeRead: false,
+      excludeArchived: false,
+      include: [7, 9],
+      pinnedPeers: [],
+      exclude: [],
+    };
+    const dialogs = [
+      makeDialog({ id: 7, title: "Alice" }),
+      makeDialog({ id: 9, title: "Bob" }),
+      makeDialog({ id: 15, title: "Carol" }),
+    ];
+    stubCommand("save_folder", [baseFolder]);
+
+    const view = render(FolderManagerModal, {
+      props: {
+        folders: [baseFolder],
+        dialogs,
+        selfId: 42,
+        slot: "42",
+        initialFolderId: 2,
+        onupdated: vi.fn(),
+        onclose: vi.fn(),
+      },
+    });
+    await settle();
+
+    // Simulate a pin save completing while the editor is open (Bob pinned).
+    await view.rerender({
+      folders: [{ ...baseFolder, include: [9, 7], pinnedPeers: [9] }],
+    });
+    await settle();
+
+    // User renames only the title and also includes Carol; Bob's pin must survive.
+    await fireEvent.input(view.getByPlaceholderText("Название папки"), { target: { value: "Новое" } });
+    await fireEvent.click(view.getByRole("button", { name: "Включить чат «Carol»" }));
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await settle();
+
+    expect(lastCallOf("save_folder")?.args[0]).toMatchObject({
+      slot: "42",
+      selfId: 42,
+      input: {
+        id: 2,
+        title: "Новое",
+        pinnedPeers: [9],
+        include: [9, 7, 15],
+      },
+    });
+  });
+
+  it("guards dirty edits via requestCloseWith and clears editor state when confirmed (#37)", async () => {
+    const folder: Folder = {
+      id: 2,
+      title: "Работа",
+      emoticon: "📁",
+      contacts: true,
+      nonContacts: false,
+      groups: false,
+      channels: false,
+      bots: false,
+      excludeMuted: false,
+      excludeRead: false,
+      excludeArchived: false,
+      include: [7],
+      pinnedPeers: [],
+      exclude: [],
+    };
+    const onclose = vi.fn();
+    const view = render(FolderManagerModal, {
+      props: {
+        folders: [folder],
+        dialogs: [makeDialog({ id: 7, title: "Alice" })],
+        selfId: 42,
+        slot: "42",
+        initialFolderId: 2,
+        onupdated: vi.fn(),
+        onclose,
+      },
+    });
+    await settle();
+
+    const proceedsClean = vi.fn();
+    expect(view.component.requestCloseWith(proceedsClean)).toBe(false);
+    expect(proceedsClean).not.toHaveBeenCalled();
+
+    // Dirty the draft.
+    await fireEvent.input(view.getByPlaceholderText("Название папки"), { target: { value: "Черновик" } });
+    await settle();
+
+    const proceedsDirty = vi.fn();
+    expect(view.component.requestCloseWith(proceedsDirty)).toBe(true);
+    await settle();
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(onclose).not.toHaveBeenCalled();
+
+    // Cancel keeps the editor and draft intact.
+    const alertDialog = document.querySelector<HTMLElement>('[role="alertdialog"]')!;
+    const cancelConfirm = [...alertDialog.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.trim() === "Отмена",
+    )!;
+    await fireEvent.click(cancelConfirm);
+    await settle();
+    expect(proceedsDirty).not.toHaveBeenCalled();
+    expect((view.getByPlaceholderText("Название папки") as HTMLInputElement).value).toBe("Черновик");
+
+    // Confirm closes the editor and invokes the continuation.
+    expect(view.component.requestCloseWith(proceedsDirty)).toBe(true);
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Не сохранять" }));
+    await settle();
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(proceedsDirty).toHaveBeenCalledTimes(1);
+  });
 });

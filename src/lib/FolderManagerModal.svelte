@@ -79,6 +79,8 @@
       if (view === "edit") cancelEdit();
       confirmDeleteId = null;
       confirmDiscard = null;
+      pendingDiscardAction = null;
+      initialEditFolder = null;
       extraDialogs = [];
       cachedSearchActive = false;
       orderAnnouncement = "";
@@ -112,8 +114,10 @@
     void tick().then(syncFolderScroll);
   });
   let editingFolderId = $state<number | null>(null);
+  let initialEditFolder = $state<Folder | null>(null);
   let confirmDeleteId = $state<number | null>(null);
-  let confirmDiscard = $state<"list" | "close" | null>(null);
+  let confirmDiscard = $state<"list" | "close" | "action" | null>(null);
+  let pendingDiscardAction: (() => void) | null = null;
   let initialDraftSnapshot = $state("");
   let writing = $state(false);
   let exiting = $state(false);
@@ -466,10 +470,26 @@
   function closeIfIdle() {
     if (writing || exiting || confirmDiscard !== null) return;
     if (view === "edit" && isDraftDirty) {
+      pendingDiscardAction = null;
       confirmDiscard = "close";
       return;
     }
+    editingFolderId = null;
+    initialEditFolder = null;
     onclose();
+  }
+
+  /**
+   * Guards external navigation (e.g. Saved Messages) when the folder editor has
+   * unsaved edits. Returns true when a discard confirmation is now pending.
+   */
+  export function requestCloseWith(next: () => void): boolean {
+    if (view === "edit" && isDraftDirty) {
+      pendingDiscardAction = next;
+      confirmDiscard = "action";
+      return true;
+    }
+    return false;
   }
 
   function requestCancelEdit() {
@@ -611,8 +631,10 @@
   async function startCreate() {
     stopDrag(false);
     editingFolderId = null;
+    initialEditFolder = null;
     confirmDeleteId = null;
     confirmDiscard = null;
+    pendingDiscardAction = null;
     resetDraft();
     initialDraftSnapshot = draftSnapshot();
     view = "edit";
@@ -623,8 +645,15 @@
   async function startEdit(folder: Folder) {
     stopDrag(false);
     editingFolderId = folder.id;
+    initialEditFolder = {
+      ...folder,
+      include: [...folder.include],
+      pinnedPeers: [...(folder.pinnedPeers ?? [])],
+      exclude: [...folder.exclude],
+    };
     confirmDeleteId = null;
     confirmDiscard = null;
+    pendingDiscardAction = null;
     draftTitle = sanitizeDisplayLabel(folder.title);
     draftEmoticon = folder.emoticon && folder.emoticon.trim() ? folder.emoticon : null;
     draftContacts = folder.contacts;
@@ -650,8 +679,10 @@
     const id = editingFolderId;
     view = "list";
     editingFolderId = null;
+    initialEditFolder = null;
     confirmDeleteId = null;
     confirmDiscard = null;
+    pendingDiscardAction = null;
     errorText = "";
     void tick().then(() => {
       if (modalDestroyed || overlayAboveDrawerOpen()) return;
@@ -999,6 +1030,54 @@
     }
   }
 
+  /**
+   * Patches only the fields changed since `startEdit` onto the latest live
+   * folder state so concurrent pin saves or remote renames are never clobbered.
+   */
+  function mergeFolderDraftWithLive(live: Folder, initial: Folder, draft: FolderEditInput): FolderEditInput {
+    const initialTitle = Array.from(sanitizeDisplayLabel(initial.title).trim()).slice(0, 12).join("");
+    const initialEmoticon = initial.emoticon && initial.emoticon.trim() ? initial.emoticon : null;
+    const initInc = new Set([...initial.include, ...(initial.pinnedPeers ?? [])]);
+    const draftInc = new Set([...draft.include, ...draft.pinnedPeers]);
+    const initExc = new Set(initial.exclude);
+    const draftExc = new Set(draft.exclude);
+    const addedInc = [...draftInc].filter((id) => !initInc.has(id));
+    const removedInc = [...initInc].filter((id) => !draftInc.has(id));
+    const addedExc = [...draftExc].filter((id) => !initExc.has(id));
+    const removedExc = [...initExc].filter((id) => !draftExc.has(id));
+
+    let nextPinned = [...(live.pinnedPeers ?? [])];
+    let nextInclude = [...live.include];
+    let nextExclude = [...live.exclude];
+    if (addedInc.length || removedInc.length || addedExc.length || removedExc.length) {
+      const dropFromInc = new Set([...removedInc, ...addedExc]);
+      const dropFromExc = new Set([...removedExc, ...addedInc]);
+      nextPinned = nextPinned.filter((id) => !dropFromInc.has(id));
+      const pinnedSet = new Set(nextPinned);
+      nextInclude = [...nextPinned, ...nextInclude.filter((id) => !dropFromInc.has(id) && !pinnedSet.has(id))];
+      for (const id of addedInc) if (!nextInclude.includes(id)) nextInclude.push(id);
+      nextExclude = nextExclude.filter((id) => !dropFromExc.has(id));
+      for (const id of addedExc) if (!nextExclude.includes(id)) nextExclude.push(id);
+    }
+
+    return {
+      id: live.id,
+      title: draft.title !== initialTitle ? draft.title : live.title,
+      emoticon: draft.emoticon !== initialEmoticon ? draft.emoticon : (live.emoticon ?? null),
+      contacts: draft.contacts !== initial.contacts ? draft.contacts : live.contacts,
+      nonContacts: draft.nonContacts !== initial.nonContacts ? draft.nonContacts : live.nonContacts,
+      groups: draft.groups !== initial.groups ? draft.groups : live.groups,
+      channels: draft.channels !== initial.channels ? draft.channels : live.channels,
+      bots: draft.bots !== initial.bots ? draft.bots : live.bots,
+      excludeMuted: draft.excludeMuted !== initial.excludeMuted ? draft.excludeMuted : live.excludeMuted,
+      excludeRead: draft.excludeRead !== initial.excludeRead ? draft.excludeRead : live.excludeRead,
+      excludeArchived: draft.excludeArchived !== initial.excludeArchived ? draft.excludeArchived : live.excludeArchived,
+      include: nextInclude,
+      pinnedPeers: nextPinned,
+      exclude: nextExclude,
+    };
+  }
+
   async function saveFolder(event: SubmitEvent) {
     event.preventDefault();
     if (busy || confirmDeleteId !== null || confirmDiscard !== null) return;
@@ -1008,7 +1087,7 @@
       return;
     }
 
-    const input: FolderEditInput = {
+    const draftInput: FolderEditInput = {
       id: editingFolderId,
       title: trimmed,
       emoticon: draftEmoticon,
@@ -1024,6 +1103,10 @@
       pinnedPeers: [...draftPinnedPeers],
       exclude: [...draftExclude],
     };
+    const liveFolder = editingFolderId !== null ? folders.find((f) => f.id === editingFolderId) : undefined;
+    const input = liveFolder && initialEditFolder && initialEditFolder.id === liveFolder.id
+      ? mergeFolderDraftWithLive(liveFolder, initialEditFolder, draftInput)
+      : draftInput;
 
     const reqSlot = slot;
     const reqGen = slotGen;
@@ -1037,6 +1120,7 @@
       onupdated(next);
       view = "list";
       editingFolderId = null;
+      initialEditFolder = null;
     } catch (err) {
       if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) {
         errorText = describeError(err);
@@ -1582,11 +1666,27 @@
     confirmLabel="Не сохранять"
     onconfirm={() => {
       const scope = confirmDiscard;
+      const nextAction = pendingDiscardAction;
       confirmDiscard = null;
-      if (scope === "close") onclose();
-      else cancelEdit();
+      pendingDiscardAction = null;
+      if (scope === "action") {
+        editingFolderId = null;
+        initialEditFolder = null;
+        view = "list";
+        onclose();
+        nextAction?.();
+      } else if (scope === "close") {
+        editingFolderId = null;
+        initialEditFolder = null;
+        onclose();
+      } else {
+        cancelEdit();
+      }
     }}
-    oncancel={() => (confirmDiscard = null)}
+    oncancel={() => {
+      confirmDiscard = null;
+      pendingDiscardAction = null;
+    }}
   />
 {/if}
 

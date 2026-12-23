@@ -51,6 +51,9 @@ function fire(rootMargin: string, isIntersecting: boolean) {
   }
 }
 
+const origVideoPlay = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, "play");
+const origVideoPause = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, "pause");
+
 beforeEach(() => {
   ios.length = 0;
   vi.stubGlobal("IntersectionObserver", TestIO);
@@ -62,6 +65,17 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  if (origVideoPlay) {
+    Object.defineProperty(HTMLVideoElement.prototype, "play", origVideoPlay);
+  } else {
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).play;
+  }
+  if (origVideoPause) {
+    Object.defineProperty(HTMLVideoElement.prototype, "pause", origVideoPause);
+  } else {
+    delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).pause;
+  }
+  vi.unstubAllGlobals();
 });
 
 describe("MessageImage loop memory", () => {

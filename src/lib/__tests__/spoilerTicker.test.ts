@@ -28,7 +28,7 @@ vi.mock("../liquidGlass/motionPolicy", () => ({
   },
 }));
 
-import { getSpoilerTickerStats, registerSpoilerCanvas, SPOILER_FPS } from "../spoilerTicker";
+let { getSpoilerTickerStats, registerSpoilerCanvas, SPOILER_FPS } = await import("../spoilerTicker");
 
 const clearRect = vi.fn();
 const beginPath = vi.fn();
@@ -62,7 +62,9 @@ function setPolicy(patch: Partial<typeof policy.value>): void {
 }
 
 describe("shared spoiler ticker", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.resetModules();
+    listeners.clear();
     rafs = new Map();
     nextRaf = 1;
     resizeCallback = undefined;
@@ -94,6 +96,7 @@ describe("shared spoiler ticker", () => {
       unobserve() {}
       disconnect() {}
     });
+    ({ getSpoilerTickerStats, registerSpoilerCanvas, SPOILER_FPS } = await import("../spoilerTicker"));
   });
 
   afterEach(() => {

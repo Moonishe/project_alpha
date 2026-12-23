@@ -1833,13 +1833,24 @@ function persistSettingsNow(): PersistStatus {
   }
 }
 
+let settingsRevision = 0;
+
+/** Monotonic counter incremented whenever settings are mutated/scheduled/saved. */
+export function getSettingsRevision(): number {
+  return settingsRevision;
+}
+
 /** Schedules settings persistence without blocking continuous slider drags. */
 export function saveSettingsDebounced(delayMs?: number) {
+  settingsRevision += 1;
   persistTimer.schedule(delayMs);
 }
 
 export function flushSettings() {
-  if (persistTimer.pending || settingsStorage.failed) persistSettingsNow();
+  if (persistTimer.pending || settingsStorage.failed) {
+    settingsRevision += 1;
+    persistSettingsNow();
+  }
 }
 
 if (typeof window !== "undefined") {
@@ -1847,6 +1858,7 @@ if (typeof window !== "undefined") {
 }
 
 export function saveSettingsOnly() {
+  settingsRevision += 1;
   persistSettingsNow();
 }
 
@@ -1860,6 +1872,7 @@ export function saveCommandOverrides(next: Overrides): void {
   const previousMigrated = settings.commandOverridesMigrated;
   settings.commandOverrides = decoded;
   settings.commandOverridesMigrated = true;
+  settingsRevision += 1;
   const status = persistSettingsNow();
   if (status === "deferred") {
     try {
@@ -1892,12 +1905,14 @@ export function clearQuickChatsBarSlot(slot: string): boolean {
 }
 
 export function saveSettings() {
+  settingsRevision += 1;
   applyTextSize();
   applyVisualSettings();
   persistSettingsNow();
 }
 
 function saveSettingsWithTheme(themeOverride?: "dark" | "light") {
+  settingsRevision += 1;
   applyTextSize();
   applyVisualSettings(themeOverride);
   persistSettingsNow();

@@ -144,27 +144,22 @@ return {
 };
 `.trim();
 
-// Preserve the exact previous factory for matching persisted built-ins. Custom
-// plugins with the same id keep their own source, settings and grants.
-function textToolsSource(legacy: boolean): string {
-  return `
-// @id text-tools
-// @name Текстовые команды и каомодзи
-// @version ${legacy ? "1.0.0" : "1.1.0"}
-// @author project_alpha
-// @description Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и копирование текста ${legacy ? "без разметки" : "в одну строку"}.
-// @permissions ui, messages.send, menus
+type TextToolsVariant = "legacy-1.0.0" | "legacy-1.1.0-naive" | "legacy-1.1.0-joinnext" | "current";
 
-sdk.registerMenu({
-  id: "copy-plain",
-  location: "message",
-  ${legacy ? 'label: "Копировать без пробелов",' : 'label: "Копировать в одну строку", hostAction: "copySingleLine",'}
-  icon: "copy",
-});${legacy ? "" : `
-if (sdk.hasPermission("messages.send")) {
-  sdk.registerMenu({ id: "help", location: "chat_header", label: "Текстовые команды", icon: "info" });
-}
-function graphemes(text) {
+// Preserve exact previous factory versions for matching persisted built-ins.
+// Custom or user-modified plugins with the same id keep their own source,
+// settings and grants.
+function textToolsSource(variant: TextToolsVariant): string {
+  const legacy = variant === "legacy-1.0.0";
+  const version = legacy ? "1.0.0" : variant === "current" ? "1.1.1" : "1.1.0";
+  const graphemeHelper =
+    variant === "legacy-1.1.0-naive"
+      ? `function graphemes(text) {
+  if (typeof Intl.Segmenter !== "function") return [...text];
+  return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
+}`
+      : variant === "legacy-1.1.0-joinnext"
+        ? `function graphemes(text) {
   if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") {
     const parts = [...text]; const out = []; let regional = 0; let joinNext = false;
     for (const part of parts) {
@@ -178,7 +173,45 @@ function graphemes(text) {
     return out;
   }
   return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
-}`}
+}`
+        : `function graphemes(text) {
+  if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") {
+    const parts = [...text]; const out = []; let regional = 0; let extPicState = 0; let prevCp = -1;
+    for (const part of parts) {
+      const cp = part.codePointAt(0); const ri = cp >= 0x1f1e6 && cp <= 0x1f1ff;
+      const tag = cp >= 0xe0020 && cp <= 0xe007f;
+      const extend = /\\p{M}/u.test(part) || (cp >= 0x1f3fb && cp <= 0x1f3ff) || tag || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || cp === 0x20e3 || cp === 0x200c;
+      const zwj = cp === 0x200d;
+      const extPic = /\\p{Extended_Pictographic}/u.test(part);
+      const crlf = prevCp === 0x0d && cp === 0x0a;
+      if (out.length && (crlf || extend || zwj || (extPicState === 2 && extPic) || (ri && regional % 2 === 1))) out[out.length - 1] += part;
+      else out.push(part);
+      if (extPic) extPicState = 1; else if (extend) extPicState = extPicState === 1 ? 1 : 0; else if (zwj) extPicState = extPicState === 1 ? 2 : 0; else extPicState = 0;
+      if (ri) regional++; else regional = 0;
+      prevCp = cp;
+    }
+    return out;
+  }
+  return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
+}`;
+  return `
+// @id text-tools
+// @name Текстовые команды и каомодзи
+// @version ${version}
+// @author project_alpha
+// @description Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и копирование текста ${legacy ? "без разметки" : "в одну строку"}.
+// @permissions ui, messages.send, menus
+
+sdk.registerMenu({
+  id: "copy-plain",
+  location: "message",
+  ${legacy ? 'label: "Копировать без пробелов",' : 'label: "Копировать в одну строку", hostAction: "copySingleLine",'}
+  icon: "copy",
+});${legacy ? "" : `
+if (sdk.hasPermission("messages.send")) {
+  sdk.registerMenu({ id: "help", location: "chat_header", label: "Текстовые команды", icon: "info" });
+}
+${graphemeHelper}`}
 
 return {
   createSettings() {
@@ -336,11 +369,15 @@ return {
 
 }
 
-const LEGACY_TEXT_TOOLS = textToolsSource(true);
+const LEGACY_TEXT_TOOLS_SOURCES = new Set([
+  textToolsSource("legacy-1.0.0"),
+  textToolsSource("legacy-1.1.0-naive"),
+  textToolsSource("legacy-1.1.0-joinnext"),
+]);
 const LEGACY_MSG_STATS = messageStatsSource(true);
 
 export function isLegacyBuiltin(plugin: { id: string; source: string }): boolean {
-  return (plugin.id === "text-tools" && plugin.source === LEGACY_TEXT_TOOLS) ||
+  return (plugin.id === "text-tools" && LEGACY_TEXT_TOOLS_SOURCES.has(plugin.source)) ||
     (plugin.id === "msg-stats" && plugin.source === LEGACY_MSG_STATS);
 }
 
@@ -357,11 +394,11 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
   {
     id: "text-tools",
     name: "Текстовые команды и каомодзи",
-    version: "1.1.0",
+    version: "1.1.1",
     author: "project_alpha",
     description: "Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и пункт меню очистки текста.",
     permissions: ["ui", "messages.send", "menus"],
-    source: textToolsSource(false),
+    source: textToolsSource("current"),
   },
   {
     id: "regex-filter",

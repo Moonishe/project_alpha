@@ -16,6 +16,7 @@ import { settle } from "../../lib/test-setup/chat";
 import { callsOf, deferredInvoke, stubCommand, type MockChannel } from "../../lib/test-setup/tauri";
 import { settings } from "../../lib/settings.svelte";
 import { loadFolderOrder, saveFolderOrder } from "../../lib/folderOrder";
+import { getPeerActivitySignal, clearLookerSlot } from "../../lib/theLooker.svelte";
 
 function folder(id: number): Folder {
   return {
@@ -37,6 +38,7 @@ beforeEach(() => {
   stubCommand("load_dialogs", () => ({ dialogs, done: true, start: 0, resync_id: 1 }));
   stubCommand("folders", () => [folder(2), folder(3)]);
   stubCommand("accounts_list", () => []);
+  stubCommand("contacts", () => []);
   stubCommand("set_active_chat", () => undefined);
   stubCommand("set_unread", () => undefined);
 });
@@ -44,6 +46,8 @@ beforeEach(() => {
 afterEach(() => {
   closeMenu();
   cleanup();
+  clearLookerSlot("42");
+  vi.useRealTimers();
   settings.folderPosition = originalPosition;
 });
 
@@ -246,4 +250,153 @@ it("keeps manager actions pending until the older drag finishes, then uses its r
   expect(callsOf("reorder_folders")[1].args[0]).toMatchObject({ order: [2, 4, 3] });
   expect(loadFolderOrder("42")).toEqual([2, 4, 3]);
   expect(ui.order()).toEqual([2, 4, 3]);
+});
+
+it("guards dirty folder edits on Saved Messages navigation and clears stale editor ID (#37)", async () => {
+  const ui = await mountFolders();
+  await fireEvent.contextMenu(ui.tab(2));
+  await vi.dynamicImportSettled();
+  await settle(12);
+  const modal = document.querySelector<HTMLElement>(".fm-modal")!;
+  expect(modal.getAttribute("aria-label")).toBe("Редактировать папку");
+
+  await fireEvent.input(modal.querySelector<HTMLInputElement>('input[placeholder="Название папки"]')!, {
+    target: { value: "Dirty" },
+  });
+  await settle();
+
+  // Navigate to Saved Messages via the drawer button.
+  await fireEvent.click(document.querySelector<HTMLButtonElement>('button[aria-label="Меню"]')!);
+  await settle();
+  const savedBtn = [...document.querySelectorAll<HTMLButtonElement>(".drawer-nav-item")].find((b) =>
+    b.textContent?.includes("Избранное"),
+  )!;
+  await fireEvent.click(savedBtn);
+  await settle();
+
+  // Confirmation dialog blocks silent discard.
+  expect(document.querySelector('[role="alertdialog"]')).not.toBeNull();
+  const discardBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((b) =>
+    b.textContent?.includes("Не сохранять"),
+  )!;
+  await fireEvent.click(discardBtn);
+  await settle(8);
+  expect(document.querySelector(".fm-modal")).toBeNull();
+
+  // Reopening Folder Manager from the drawer must open the list, NOT stale Folder 2!
+  await fireEvent.click(document.querySelector<HTMLButtonElement>('button[aria-label="Меню"]')!);
+  await settle();
+  const moreBtn = document.querySelector<HTMLButtonElement>(".drawer-more-toggle");
+  if (moreBtn && moreBtn.getAttribute("aria-expanded") !== "true") {
+    await fireEvent.click(moreBtn);
+    await settle();
+  }
+  const foldersBtn = [...document.querySelectorAll<HTMLButtonElement>(".drawer-nav-item")].find((b) =>
+    b.textContent?.trim() === "Папки",
+  )!;
+  await fireEvent.click(foldersBtn);
+  await vi.dynamicImportSettled();
+  await settle(12);
+  expect(document.querySelector<HTMLElement>(".fm-modal")?.getAttribute("aria-label")).toBe("Папки чатов");
+});
+
+it("closes Contacts when navigating to Saved Messages (#38)", async () => {
+  await mountFolders();
+  await fireEvent.click(document.querySelector<HTMLButtonElement>('button[aria-label="Меню"]')!);
+  await settle();
+  const contactsBtn = [...document.querySelectorAll<HTMLButtonElement>(".drawer-nav-item")].find((b) =>
+    b.textContent?.includes("Контакты"),
+  )!;
+  await fireEvent.click(contactsBtn);
+  await vi.dynamicImportSettled();
+  await settle(8);
+  expect(document.querySelector(".contacts-panel, [aria-label='Контакты']")).not.toBeNull();
+
+  // Navigate to Saved Messages via the shortcut in the rail or drawer.
+  await fireEvent.click(document.querySelector<HTMLButtonElement>('button[aria-label="Меню"]')!);
+  await settle();
+  const savedBtn = [...document.querySelectorAll<HTMLButtonElement>(".drawer-nav-item")].find((b) =>
+    b.textContent?.includes("Избранное"),
+  )!;
+  await fireEvent.click(savedBtn);
+  await settle(8);
+  expect(document.querySelector(".contacts-panel, [aria-label='Контакты']")).toBeNull();
+});
+
+it("retries set_active_chat on IPC failure with bounded backoff (#15) and clears on destroy during pending retry", async () => {
+  let failOnce = true;
+  stubCommand("set_active_chat", () => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("IPC busy");
+    }
+    return undefined;
+  });
+  const view = render(Main, { props: { me, onstate: vi.fn() } });
+  await settle(12);
+  const initialCalls = callsOf("set_active_chat").length;
+  expect(initialCalls).toBe(1);
+  await vi.advanceTimersByTimeAsync(300);
+  await settle(4);
+  expect(callsOf("set_active_chat").length).toBe(2);
+
+  // Also ensure unmount while a retry is pending (lastView === undefined) still clears Rust.
+  stubCommand("set_active_chat", () => {
+    throw new Error("IPC down");
+  });
+  await fireEvent.click(view.container.querySelector<HTMLButtonElement>('[data-dialog-id="7"]')!);
+  await settle(6);
+  const beforeUnmount = callsOf("set_active_chat").length;
+  expect(beforeUnmount).toBeGreaterThan(2);
+  view.unmount();
+  await settle(2);
+  const afterUnmount = callsOf("set_active_chat");
+  expect(afterUnmount.length).toBe(beforeUnmount + 1);
+  expect(afterUnmount.at(-1)?.args[0]).toMatchObject({ expectedSlot: "42", peerId: null });
+});
+
+it("filters readOutbox activity signals to non-self non-bot users (Swarm P3e) and masks spoiler previews (#10)", async () => {
+  const dialogs = [
+    makeDialog({ id: 7, kind: "user", bot: false, title: "Alice", readOutbox: 1, lastId: 1 }),
+    makeDialog({ id: 8, kind: "user", bot: true, title: "HelperBot", readOutbox: 1, lastId: 1 }),
+    makeDialog({ id: 42, kind: "saved", title: "Избранное", readOutbox: 1, lastId: 1 }),
+    makeDialog({ id: -1001, kind: "group", title: "Group", readOutbox: 1, lastId: 1 }),
+  ];
+  stubCommand("cached_dialogs", () => dialogs);
+  stubCommand("load_dialogs", () => ({ dialogs, done: true, start: 0, resync_id: 1 }));
+  const { container } = render(Main, { props: { me, onstate: vi.fn() } });
+  await settle(12);
+  const channel = (callsOf("subscribe")[0].args[0] as { onEvent: MockChannel }).onEvent;
+  channel.onmessage?.([
+    { account: "42", event: { type: "readOutbox", peerId: 7, maxId: 5 } },
+    { account: "42", event: { type: "readOutbox", peerId: 8, maxId: 5 } },
+    { account: "42", event: { type: "readOutbox", peerId: 42, maxId: 5 } },
+    { account: "42", event: { type: "readOutbox", peerId: -1001, maxId: 5 } },
+    { account: "42", event: { type: "readOutbox", peerId: 999, maxId: 5 } }, // uncached stub user
+    {
+      account: "42",
+      event: {
+        type: "message",
+        peer: { kind: "user", title: "Alice", photoId: null },
+        message: {
+          id: 10,
+          peerId: 7,
+          text: "Hello SECRET!",
+          date: 1700000100,
+          outgoing: false,
+          kind: "text",
+          entities: [{ kind: "spoiler", offset: 6, length: 6 }],
+        },
+      },
+    },
+  ]);
+  await settle(4);
+  expect(getPeerActivitySignal("42", 7)).toBeGreaterThan(0);
+  expect(getPeerActivitySignal("42", 999)).toBeGreaterThan(getPeerActivitySignal("42", 7));
+  expect(getPeerActivitySignal("42", 8)).toBe(0);
+  expect(getPeerActivitySignal("42", 42)).toBe(0);
+  expect(getPeerActivitySignal("42", -1001)).toBe(0);
+  const aliceRow = container.querySelector<HTMLElement>('[data-dialog-id="7"]');
+  expect(aliceRow?.textContent).toContain("Hello ••••••!");
+  expect(aliceRow?.textContent).not.toContain("SECRET");
 });

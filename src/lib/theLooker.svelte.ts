@@ -45,11 +45,16 @@ const ACTIVE_ACTION_LABELS: Record<Exclude<LookerAction, "message" | "read" | "r
 };
 
 const slotUsers = new Map<string, Map<number, LookerEntry[]>>();
+/** Separate per-slot LRU store for Telegram presence/status entries so presence
+ *  never evicts or hides real group/channel activity. */
+const slotStatuses = new Map<string, Map<number, LookerEntry>>();
 const slotActivitySignals = new Map<string, Map<number, number>>();
 /** Active-expiry index keyed by `${slotKey}:${userId}:${peerId}` -> expiry timestamp (ms). */
 const activeExpiries = new Map<string, number>();
 let lookerVersion = $state(0);
 let activitySignalVersion = $state(0);
+/** Monotonic module-level signal counter so clearLookerSlot/LRU eviction never regresses counters. */
+let nextActivitySignal = 0;
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 let expiryTargetMs = 0;
 let expiryBatchPending = false;
@@ -124,6 +129,39 @@ export function recordLookerEvent(
   const chatTitle = entry.chatTitle?.trim();
   if (!chatTitle) return;
 
+  const status = entry.action === "status";
+  if (status) {
+    if (!entry.direct) return;
+    let statuses = slotStatuses.get(slotKey);
+    if (!statuses) {
+      statuses = new Map<number, LookerEntry>();
+      slotStatuses.set(slotKey, statuses);
+    }
+    const previousStatus = statuses.get(userId);
+    if (previousStatus && previousStatus.at >= entry.at) return;
+    const nextStatus: LookerEntry = {
+      peerId: entry.peerId,
+      chatTitle,
+      action: "status",
+      at: entry.at,
+      direct: true,
+      ...(entry.source ? { source: entry.source } : {}),
+      ...(Number.isFinite(entry.statusAt) && entry.statusAt! > 0 ? { statusAt: entry.statusAt } : {}),
+    };
+    if (statuses.has(userId)) {
+      statuses.delete(userId);
+    } else {
+      while (statuses.size >= MAX_USERS_PER_SLOT) {
+        const oldest = statuses.keys().next().value;
+        if (oldest === undefined) break;
+        statuses.delete(oldest);
+      }
+    }
+    statuses.set(userId, nextStatus);
+    lookerVersion += 1;
+    return;
+  }
+
   let users = slotUsers.get(slotKey);
   if (!users) {
     users = new Map<number, LookerEntry[]>();
@@ -131,15 +169,25 @@ export function recordLookerEvent(
   }
 
   const existing = users.get(userId) ?? [];
-  // A server status and a DM action share a peer but advance independently.
-  const status = entry.action === "status";
-  if (status && !entry.direct) return;
-  const sameRecord = (item: LookerEntry) =>
-    item.peerId === entry.peerId && (item.action === "status") === status;
+  const sameRecord = (item: LookerEntry) => item.peerId === entry.peerId;
   const previous = existing.find(sameRecord);
-  if (previous && (previous.at > entry.at || (status && previous.at === entry.at))) return;
+  if (previous && previous.at > entry.at) return;
   // A replay of the same action must not undo a later cancellation.
   if (previous?.ended && previous.at === entry.at && previous.action === entry.action) return;
+
+  const nextMessageId = entry.messageId || undefined;
+  const nextEmoji = entry.emoji || undefined;
+  // Deduplicate repeated old/identical reactions before updating LRU order or inserting.
+  if (
+    previous &&
+    entry.action === "reaction" &&
+    previous.action === "reaction" &&
+    previous.at === entry.at &&
+    previous.messageId === nextMessageId &&
+    previous.emoji === nextEmoji
+  ) {
+    return;
+  }
 
   const nextEntry: LookerEntry = {
     peerId: entry.peerId,
@@ -149,17 +197,15 @@ export function recordLookerEvent(
     ...(entry.direct ? { direct: true } : {}),
     ...(entry.source ? { source: entry.source } : {}),
     ...(Number.isFinite(entry.statusAt) && entry.statusAt! > 0 ? { statusAt: entry.statusAt } : {}),
-    ...(entry.messageId ? { messageId: entry.messageId } : {}),
-    ...(entry.emoji ? { emoji: entry.emoji } : {}),
+    ...(nextMessageId ? { messageId: nextMessageId } : {}),
+    ...(nextEmoji ? { emoji: nextEmoji } : {}),
   };
   const sorted = [nextEntry, ...existing.filter((item) => !sameRecord(item))]
-    .sort((a, b) => b.at - a.at || Number(b.action === "status") - Number(a.action === "status"));
-  // Keep one last-seen timestamp alongside the bounded chat history.
-  let chats = 0;
-  const updated = sorted.filter((item) => item.action === "status" || ++chats <= MAX_CHATS_PER_USER);
+    .sort((a, b) => b.at - a.at);
+  const updated = sorted.slice(0, MAX_CHATS_PER_USER);
   if (!updated.includes(nextEntry)) return;
-  for (const item of sorted) {
-    if (!updated.includes(item) && activeExpiries.delete(expiryKey(slotKey, userId, item.peerId))) requestExpiryRecompute();
+  for (let i = MAX_CHATS_PER_USER; i < sorted.length; i += 1) {
+    if (activeExpiries.delete(expiryKey(slotKey, userId, sorted[i].peerId))) requestExpiryRecompute();
   }
 
   // Re-insert so the user moves to the tail (most recently used) for LRU trimming.
@@ -180,7 +226,6 @@ export function recordLookerEvent(
   }
   users.set(userId, updated);
   lookerVersion += 1;
-  if (status) return;
   const key = expiryKey(slotKey, userId, nextEntry.peerId);
   if (isActiveAction(nextEntry.action)) {
     activeExpiries.set(key, nextEntry.at + ACTIVE_WINDOW_MS);
@@ -225,26 +270,56 @@ export function retractLookerEvent(
 }
 
 /**
- * Return the most recent shared-chat activity entry for `userId` in `slot`, or `null`.
+ * Return the most recent shared-chat activity entry for `userId` in `slot`,
+ * falling back to the cached Telegram status only when no real activity exists.
  */
 export function getLookerEntry(slot: string | undefined, userId: number): LookerEntry | null {
   void lookerVersion;
   const slotKey = normalizeSlot(slot);
   if (!slotKey || !Number.isFinite(userId) || userId <= 0) return null;
   const list = slotUsers.get(slotKey)?.get(userId);
-  if (!list || list.length === 0) return null;
-  return list[0];
+  if (list && list.length > 0) return list[0];
+  return slotStatuses.get(slotKey)?.get(userId) ?? null;
 }
 
 /**
- * Return a shallow copy of up to 5 recent shared-chat activity entries for `userId` in `slot`.
+ * Return a shallow copy of up to 5 recent shared-chat activity entries merged
+ * with the separately stored Telegram status (if any) for `userId` in `slot`.
  */
 export function getLookerHistory(slot: string | undefined, userId: number): LookerEntry[] {
   void lookerVersion;
   const slotKey = normalizeSlot(slot);
   if (!slotKey || !Number.isFinite(userId) || userId <= 0) return [];
   const list = slotUsers.get(slotKey)?.get(userId);
-  return list ? list.slice() : [];
+  const status = slotStatuses.get(slotKey)?.get(userId);
+  if (!list || list.length === 0) return status ? [status] : [];
+  if (!status) return list.slice();
+  return [...list, status].sort(
+    (a, b) => b.at - a.at || Number(b.action === "status") - Number(a.action === "status"),
+  );
+}
+
+/**
+ * Convert raw reaction identifiers (`custom:12345`, `paid`) into user-friendly
+ * Russian labels while keeping regular Unicode emojis intact.
+ */
+export function formatLookerReaction(emoji?: string): string {
+  const trimmed = typeof emoji === "string" ? emoji.trim() : "";
+  if (!trimmed) return "";
+  if (trimmed === "paid") return "платная реакция (Stars)";
+  if (trimmed.startsWith("custom:")) return "кастомная реакция";
+  return trimmed;
+}
+
+/**
+ * Format a reaction action label for activity timelines/rows.
+ */
+export function formatLookerReactionLabel(emoji?: string): string {
+  const trimmed = typeof emoji === "string" ? emoji.trim() : "";
+  if (!trimmed) return "Реакция";
+  if (trimmed === "paid") return "Платная реакция (Stars)";
+  if (trimmed.startsWith("custom:")) return "Кастомная реакция";
+  return `Реакция ${trimmed}`;
 }
 
 /**
@@ -275,7 +350,9 @@ export function formatLookerStatus(entry: LookerEntry, nowMs = Date.now()): stri
     }
   }
 
-  if (entry.action === "reaction") return `Реакция ${entry.emoji || ""} в «${entry.chatTitle}»`;
+  if (entry.action === "reaction") {
+    return `${formatLookerReactionLabel(entry.emoji)} в «${entry.chatTitle}»`;
+  }
   const age = delta;
   if (age < 60_000) {
     return `был(а) активен в «${entry.chatTitle}» · только что`;
@@ -296,10 +373,16 @@ export function clearLookerSlot(slot?: string): void {
   if (slot === undefined) {
     activeExpiries.clear();
     expiryBatchPending = false;
+    let changed = false;
     if (slotUsers.size > 0) {
       slotUsers.clear();
-      lookerVersion += 1;
+      changed = true;
     }
+    if (slotStatuses.size > 0) {
+      slotStatuses.clear();
+      changed = true;
+    }
+    if (changed) lookerVersion += 1;
     if (slotActivitySignals.size > 0) {
       slotActivitySignals.clear();
       activitySignalVersion += 1;
@@ -311,13 +394,19 @@ export function clearLookerSlot(slot?: string): void {
   if (slotKey && slotActivitySignals.delete(slotKey)) {
     activitySignalVersion += 1;
   }
-  if (slotKey && slotUsers.delete(slotKey)) {
-    const prefix = `${slotKey}:`;
-    for (const key of activeExpiries.keys()) {
-      if (key.startsWith(prefix)) activeExpiries.delete(key);
+  if (slotKey) {
+    const deletedUsers = slotUsers.delete(slotKey);
+    const deletedStatuses = slotStatuses.delete(slotKey);
+    if (deletedUsers || deletedStatuses) {
+      if (deletedUsers) {
+        const prefix = `${slotKey}:`;
+        for (const key of activeExpiries.keys()) {
+          if (key.startsWith(prefix)) activeExpiries.delete(key);
+        }
+        requestExpiryRecompute();
+      }
+      lookerVersion += 1;
     }
-    lookerVersion += 1;
-    requestExpiryRecompute();
   }
 }
 
@@ -334,7 +423,7 @@ export function notifyPeerActivitySignal(slot: string | undefined, peerId: numbe
     peers = new Map<number, number>();
     slotActivitySignals.set(slotKey, peers);
   }
-  const next = (peers.get(peerId) ?? 0) + 1;
+  const next = ++nextActivitySignal;
   if (peers.has(peerId)) {
     peers.delete(peerId);
   } else {

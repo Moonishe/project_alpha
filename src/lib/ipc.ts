@@ -1064,6 +1064,21 @@ export type PollData = {
   solution: string;
 };
 
+/** One item of a Telegram checklist (`messageMediaToDo`). */
+export type TodoItemData = {
+  id: number;
+  text: string;
+  entities: Entity[];
+  completed: boolean;
+};
+
+/** Structured Telegram checklist payload (`messageMediaToDo`). */
+export type TodoData = {
+  title: string;
+  titleEntities: Entity[];
+  items: TodoItemData[];
+};
+
 /** Mirrors `MessageRow` in src-tauri/src/store/chats.rs. */
 export type Message = {
   id: number;
@@ -1117,6 +1132,8 @@ export type Message = {
   topicId?: number | null;
   service?: ServiceAction | null;
   mediaSpoiler?: boolean;
+  /** Structured checklist payload when kind is "todo". */
+  todo?: TodoData | null;
 };
 
 export type ServiceAction =
@@ -1473,7 +1490,6 @@ export type UiEvent =
   | { type: "outgoingQueue"; peerId: number; messages: Message[]; topicId: number | null }
   | { type: "readOutbox"; peerId: number; maxId: number; source: ReadOutboxSource }
   | { type: "readInbox"; peerId: number; stillUnread: number }
-  | { type: "mediaRead"; messageIds: number[]; date?: number; channelId?: number }
   | { type: "presence"; peerId: number; presence: Presence }
   | { type: "reactions"; peerId: number; id: number; reactions: Reaction[] }
   | { type: "upload"; token: string; bytes: number }

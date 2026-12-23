@@ -51,10 +51,31 @@
   let section = $state<HTMLElement>();
   let focusKey = "";
   let generation = 0;
+  const VIRTUALIZE_THRESHOLD = 60;
+  const OVERSCAN_ROWS = 2;
+  let vCols = $state(3);
+  let vGap = $state(10);
+  let vRowHeight = $state(110);
+  let vStart = $state(0);
+  let vEnd = $state(0);
+  let vScroller: HTMLElement | null = null;
+  let vGalleryOffset = 0;
+  let vLastWidth = 0;
+  let savedScrollTop = 0;
+  let vRaf: number | null = null;
+
   const valid = () => alive && current();
   const hasMore = $derived(list.gifts.length > 3 || !!list.offset || (list.total ?? count) > 3);
   const canExpand = $derived(expanded || list.gifts.length > 0 || hasMore);
-  const shown = $derived(expanded ? list.gifts : list.gifts.slice(0, 3));
+  const virtualized = $derived(expanded && !selected && list.gifts.length > VIRTUALIZE_THRESHOLD);
+  const vTotalRows = $derived(Math.ceil(list.gifts.length / Math.max(1, vCols)));
+  const vSafeStart = $derived(virtualized ? Math.max(0, Math.min(vStart, list.gifts.length)) : 0);
+  const vSafeEnd = $derived(virtualized ? Math.max(vSafeStart, Math.min(vEnd || VIRTUALIZE_THRESHOLD, list.gifts.length)) : list.gifts.length);
+  const vStartRow = $derived(virtualized ? Math.floor(vSafeStart / Math.max(1, vCols)) : 0);
+  const vEndRow = $derived(virtualized ? Math.ceil(vSafeEnd / Math.max(1, vCols)) : vTotalRows);
+  const vPadTop = $derived(virtualized ? vStartRow * vRowHeight : 0);
+  const vPadBottom = $derived(virtualized ? Math.max(0, (vTotalRows - vEndRow) * vRowHeight) : 0);
+  const shown = $derived(!expanded ? list.gifts.slice(0, 3) : virtualized ? list.gifts.slice(vSafeStart, vSafeEnd) : list.gifts);
   const selectedIndex = $derived(selected ? list.gifts.findIndex(g => g.key === selected?.key) : -1);
   const endOfPage = $derived(selectedIndex === list.gifts.length - 1);
   const date = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", year: "numeric" });
@@ -109,9 +130,126 @@
     update(getMotionPolicySnapshot());
     return subscribeMotionPolicy(update);
   });
-  onDestroy(() => { alive = false; clearTimeout(hoverTimer); listings.clear(); artwork.clear(); });
+  function findScroller(node: HTMLElement | undefined): HTMLElement | null {
+    let cur = node?.parentElement ?? null;
+    while (cur) {
+      if (cur.classList.contains("profile-scroll") || cur.classList.contains("content")) return cur;
+      const overflowY = typeof getComputedStyle === "function" ? getComputedStyle(cur).overflowY : "";
+      if (overflowY === "auto" || overflowY === "scroll") return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function updateVirtualWindow(forceMetrics = false) {
+    if (!gallery || !expanded || selected || list.gifts.length <= VIRTUALIZE_THRESHOLD) return;
+    const measured = gallery.clientWidth || gallery.getBoundingClientRect().width;
+    if (measured > 0) vLastWidth = measured;
+    const width = measured || vLastWidth || 300;
+    const narrow = width <= 240;
+    const gap = narrow ? 4 : 10;
+    const cols = narrow ? 3 : Math.max(1, Math.floor((width + gap) / 98));
+    const colW = (width - gap * (cols - 1)) / cols;
+    const rowHeight = Math.min(132, Math.max(48, Math.round(colW))) + gap;
+    if (forceMetrics || cols !== vCols) vCols = cols;
+    if (forceMetrics || gap !== vGap) vGap = gap;
+    if (forceMetrics || rowHeight !== vRowHeight) vRowHeight = rowHeight;
+
+    const scroller = vScroller ?? findScroller(gallery);
+    const viewH = Math.max(240, scroller ? (scroller.clientHeight || scroller.getBoundingClientRect().height || 720) : (window.innerHeight || 720));
+    const scrollerTop = scroller ? scroller.getBoundingClientRect().top : 0;
+    const galleryTop = gallery.getBoundingClientRect().top;
+    const scrollTop = scroller ? scroller.scrollTop : (window.scrollY || 0);
+    const relTop = galleryTop - scrollerTop;
+    if (relTop !== 0) {
+      vGalleryOffset = Math.max(0, relTop + scrollTop);
+    }
+    const visibleTop = relTop !== 0 ? Math.max(0, -relTop) : Math.max(0, scrollTop - vGalleryOffset);
+    const totalRows = Math.ceil(list.gifts.length / cols);
+    const startRow = Math.max(0, Math.floor(visibleTop / rowHeight) - OVERSCAN_ROWS);
+    const endRow = Math.min(totalRows, Math.ceil((visibleTop + viewH) / rowHeight) + OVERSCAN_ROWS);
+    vStart = startRow * cols;
+    vEnd = Math.min(list.gifts.length, endRow * cols);
+  }
+
+  function ensureIndexVisible(index: number) {
+    if (index < 0 || index >= list.gifts.length || list.gifts.length <= VIRTUALIZE_THRESHOLD) return;
+    const cols = Math.max(1, vCols);
+    const row = Math.floor(index / cols);
+    const totalRows = Math.ceil(list.gifts.length / cols);
+    const scroller = vScroller ?? findScroller(gallery);
+    const viewH = Math.max(240, scroller ? (scroller.clientHeight || scroller.getBoundingClientRect().height || 720) : (window.innerHeight || 720));
+    const visibleRows = Math.max(1, Math.ceil(viewH / vRowHeight));
+    const startRow = Math.max(0, Math.min(row - OVERSCAN_ROWS, totalRows - visibleRows));
+    const endRow = Math.min(totalRows, startRow + visibleRows + OVERSCAN_ROWS * 2);
+    vStart = startRow * cols;
+    vEnd = Math.min(list.gifts.length, endRow * cols);
+    if (scroller) {
+      const targetTop = vGalleryOffset + row * vRowHeight;
+      const targetBottom = targetTop + vRowHeight;
+      const currentTop = scroller.scrollTop;
+      if (targetTop < currentTop) scroller.scrollTop = targetTop;
+      else if (targetBottom > currentTop + viewH) scroller.scrollTop = Math.max(0, targetBottom - viewH);
+    }
+  }
+
+  function focusGiftByKey(key: string, fallbackIndex = 0) {
+    const tiles = [...(gallery?.querySelectorAll<HTMLButtonElement>(".gift-tile") ?? [])];
+    const match = tiles.find(el => el.dataset.giftKey === key) ?? tiles[Math.max(0, Math.min(fallbackIndex, tiles.length - 1))];
+    match?.focus({ preventScroll: true });
+  }
+
+  onDestroy(() => {
+    alive = false;
+    clearTimeout(hoverTimer);
+    if (vRaf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(vRaf);
+    listings.clear();
+    artwork.clear();
+  });
   $effect(() => {
     if (pageVisible()) untrack(() => { if (list.offset === "" && !list.failed) void loadPage(); });
+  });
+  $effect(() => {
+    const node = gallery;
+    const isVirt = virtualized;
+    void list.gifts.length;
+    if (!node || !isVirt) {
+      vScroller = null;
+      return;
+    }
+    const scroller = findScroller(node);
+    vScroller = scroller;
+    untrack(() => updateVirtualWindow(true));
+    const schedule = () => {
+      if (vRaf !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        vRaf = requestAnimationFrame(() => {
+          vRaf = null;
+          updateVirtualWindow();
+        });
+      } else {
+        updateVirtualWindow();
+      }
+    };
+    const onScroll = () => schedule();
+    const target: EventTarget = scroller ?? window;
+    target.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll, { passive: true });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => updateVirtualWindow(true));
+      ro.observe(node);
+      if (scroller) ro.observe(scroller);
+    }
+    return () => {
+      target.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      ro?.disconnect();
+      if (vRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(vRaf);
+        vRaf = null;
+      }
+    };
   });
 
   async function loadPage() {
@@ -177,6 +315,9 @@
     generation++;
     album = nextAlbum;
     byValue = nextOrder;
+    vStart = 0;
+    vEnd = 0;
+    savedScrollTop = 0;
     preview(null);
     list = listings.get(key(album, byValue)) ?? fresh();
     if (list.offset === "") void loadPage();
@@ -184,7 +325,10 @@
 
   async function inspect(item: ProfileGift | null) {
     if (!valid()) return;
-    if (item) focusKey = item.key;
+    if (item) {
+      savedScrollTop = (vScroller ?? findScroller(gallery))?.scrollTop ?? 0;
+      focusKey = item.key;
+    }
     selected = item;
     preview(null);
     await tick();
@@ -193,8 +337,18 @@
       backButton?.focus({ preventScroll: true });
       section?.scrollIntoView?.({ block: "nearest" });
     } else {
-      const index = shown.findIndex(g => g.key === focusKey);
-      gallery?.querySelectorAll("button")[Math.max(index, 0)]?.focus();
+      const scroller = findScroller(gallery);
+      if (scroller && expanded && savedScrollTop > 0) scroller.scrollTop = savedScrollTop;
+      if (virtualized) {
+        const index = list.gifts.findIndex(g => g.key === focusKey);
+        ensureIndexVisible(Math.max(index, 0));
+        await tick();
+        if (!valid() || selected !== null) return;
+        focusGiftByKey(focusKey, Math.max(index, 0));
+      } else {
+        const index = shown.findIndex(g => g.key === focusKey);
+        gallery?.querySelectorAll("button")[Math.max(index, 0)]?.focus();
+      }
     }
   }
   export function closeDetail() {
@@ -239,11 +393,27 @@
     function navigate(event: KeyboardEvent) {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !valid()) return;
       const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-      if (!delta || !(event.target instanceof HTMLButtonElement)) return;
+      const target = event.target;
+      if (!delta || !(target instanceof HTMLButtonElement)) return;
       if (selected) void step(delta);
-      else if (event.target.closest(".albums, .gallery")) {
-        const next = delta > 0 ? event.target.nextElementSibling : event.target.previousElementSibling;
+      else if (target.closest(".albums")) {
+        const next = delta > 0 ? target.nextElementSibling : target.previousElementSibling;
         if (next instanceof HTMLButtonElement) next.focus();
+      } else if (target.closest(".gallery")) {
+        const giftKey = target.dataset.giftKey;
+        if (virtualized && giftKey) {
+          const idx = list.gifts.findIndex(g => g.key === giftKey);
+          const nextGift = idx >= 0 ? list.gifts[idx + delta] : undefined;
+          if (nextGift) {
+            ensureIndexVisible(idx + delta);
+            void tick().then(() => {
+              if (valid() && !selected) focusGiftByKey(nextGift.key, idx + delta);
+            });
+          }
+        } else {
+          const next = delta > 0 ? target.nextElementSibling : target.previousElementSibling;
+          if (next instanceof HTMLButtonElement) next.focus();
+        }
       } else return;
       event.stopPropagation();
       event.preventDefault();
@@ -377,9 +547,13 @@
           </div>
         {/if}
         <div class="gallery-shell" class:expanded aria-hidden={shown.length === 0 ? "true" : undefined}>
-          <div class="gallery" bind:this={gallery} class:expanded aria-busy={list.loading}>
+          <div class="gallery" bind:this={gallery} class:expanded class:virtualized aria-busy={list.loading}
+            style:grid-template-columns={virtualized ? `repeat(${vCols}, minmax(0, 1fr))` : undefined}
+            style:gap={virtualized ? `${vGap}px` : undefined}
+            style:padding-top={virtualized && vPadTop > 0 ? `${vPadTop}px` : undefined}
+            style:padding-bottom={virtualized && vPadBottom > 0 ? `${vPadBottom}px` : undefined}>
             {#each shown as gift (gift.key)}
-              <button type="button" class="gift-tile" title={name(gift) + tag(gift)}
+              <button type="button" class="gift-tile" data-gift-key={gift.key} title={name(gift) + tag(gift)}
                 aria-label={name(gift) + tag(gift) + (gift.pinned ? ", закреплён" : "")}
                 onpointerenter={(event) => { if (event.pointerType !== "touch") preview(gift.key); }} onpointerleave={() => preview(null)}
                 onfocus={(event) => { if (event.currentTarget.matches(":focus-visible")) preview(gift.key); }} onblur={() => preview(null)}
@@ -518,6 +692,7 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .gift-tile, .gift-tile:is(:hover, :focus-visible, :active) { transition: none; transform: none; }
+    .gallery-shell, .profile-gifts[data-detail="true"] .inspect { transition: none; animation: none; }
   }
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .gift-tile { transition: none; transform: none; }
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .gallery-shell,

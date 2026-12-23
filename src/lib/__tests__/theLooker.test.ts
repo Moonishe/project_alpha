@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearLookerSlot,
+  formatLookerReaction,
+  formatLookerReactionLabel,
   formatLookerStatus,
   getLookerActiveExpiryCount,
   getLookerEntry,
   getLookerHistory,
+  getPeerActivitySignal,
+  notifyPeerActivitySignal,
   recordLookerEvent,
   recordLookerReactions,
   retractLookerEvent,
@@ -411,17 +415,21 @@ describe("theLooker store", () => {
       expect(getLookerActiveExpiryCount()).toBe(0);
 
       const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-      recordLookerEvent("slot1", 1, { peerId: 201, chatTitle: "RoundRoom", action: "round", at: start });
-      for (let u = 2; u <= 20; u += 1) {
-        recordLookerEvent("slot1", u, { peerId: 202, chatTitle: "TypingRoom", action: "typing", at: start + u });
+      try {
+        recordLookerEvent("slot1", 1, { peerId: 201, chatTitle: "RoundRoom", action: "round", at: start });
+        for (let u = 2; u <= 20; u += 1) {
+          recordLookerEvent("slot1", u, { peerId: 202, chatTitle: "TypingRoom", action: "typing", at: start + u });
+        }
+
+        // Burst updates in the same turn coalesce into one batched timer recompute.
+        expect(setTimeoutSpy).not.toHaveBeenCalled();
+        expect(getLookerActiveExpiryCount()).toBe(20);
+
+        await Promise.resolve();
+        expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        setTimeoutSpy.mockRestore();
       }
-
-      // Burst updates in the same turn coalesce into one batched timer recompute.
-      expect(setTimeoutSpy).not.toHaveBeenCalled();
-      expect(getLookerActiveExpiryCount()).toBe(20);
-
-      await Promise.resolve();
-      expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
       expect(formatLookerStatus(getLookerEntry("slot1", 1)!, Date.now())).toBe(
         "записывает кружок в «RoundRoom»",
       );
@@ -439,5 +447,118 @@ describe("theLooker store", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("deduplicates repeated old reactions before updating LRU order", () => {
+    for (let userId = 1; userId <= 500; userId += 1) {
+      recordLookerEvent("slot1", userId, {
+        peerId: -100,
+        chatTitle: "Main Group",
+        action: "reaction",
+        at: userId * 1_000,
+        messageId: 10,
+        emoji: "👍",
+      });
+    }
+
+    // Replaying the oldest user's exact reaction must NOT bump them to MRU.
+    recordLookerEvent("slot1", 1, {
+      peerId: -100,
+      chatTitle: "Main Group",
+      action: "reaction",
+      at: 1_000,
+      messageId: 10,
+      emoji: "👍",
+    });
+
+    // Adding a 501st user must still evict userId=1 (LRU), preserving fresh userId=2.
+    recordLookerEvent("slot1", 501, {
+      peerId: -100,
+      chatTitle: "Main Group",
+      action: "message",
+      at: 600_000,
+    });
+
+    expect(getLookerEntry("slot1", 1)).toBeNull();
+    expect(getLookerEntry("slot1", 2)).not.toBeNull();
+    expect(getLookerEntry("slot1", 501)?.action).toBe("message");
+  });
+
+  it("formats raw internal reaction IDs into human-readable labels", () => {
+    expect(formatLookerReaction("custom:12345")).toBe("кастомная реакция");
+    expect(formatLookerReaction("paid")).toBe("платная реакция (Stars)");
+    expect(formatLookerReaction("🔥")).toBe("🔥");
+    expect(formatLookerReaction("")).toBe("");
+
+    expect(formatLookerReactionLabel("custom:12345")).toBe("Кастомная реакция");
+    expect(formatLookerReactionLabel("paid")).toBe("Платная реакция (Stars)");
+    expect(formatLookerReactionLabel("❤️")).toBe("Реакция ❤️");
+    expect(formatLookerReactionLabel(undefined)).toBe("Реакция");
+
+    expect(
+      formatLookerStatus({ peerId: -10, chatTitle: "Dev", action: "reaction", at: 1_000, emoji: "custom:98765" }, 5_000),
+    ).toBe("Кастомная реакция в «Dev»");
+    expect(
+      formatLookerStatus({ peerId: -10, chatTitle: "Dev", action: "reaction", at: 1_000, emoji: "paid" }, 5_000),
+    ).toBe("Платная реакция (Stars) в «Dev»");
+    expect(
+      formatLookerStatus({ peerId: -10, chatTitle: "Dev", action: "reaction", at: 1_000 }, 5_000),
+    ).toBe("Реакция в «Dev»");
+  });
+
+  it("separates presence storage from real group activity so late status never hides or evicts it", () => {
+    recordLookerEvent("slot1", 42, {
+      peerId: -200,
+      chatTitle: "Work Chat",
+      action: "message",
+      at: 10_000,
+    });
+    // A newer Telegram status must NOT hide the real group activity in getLookerEntry.
+    recordLookerEvent("slot1", 42, {
+      peerId: 42,
+      chatTitle: "Alice",
+      action: "status",
+      source: "telegram-status",
+      at: 50_000,
+      statusAt: 50_000,
+      direct: true,
+    });
+    expect(getLookerEntry("slot1", 42)).toMatchObject({ peerId: -200, action: "message", at: 10_000 });
+    expect(getLookerHistory("slot1", 42).map((item) => item.action)).toEqual(["status", "message"]);
+
+    // Flooding 500 other users with presence updates must NOT evict user 42's real group activity.
+    for (let userId = 1000; userId < 1500; userId += 1) {
+      recordLookerEvent("slot1", userId, {
+        peerId: userId,
+        chatTitle: `User ${userId}`,
+        action: "status",
+        source: "telegram-status",
+        at: 60_000 + userId,
+        statusAt: 60_000 + userId,
+        direct: true,
+      });
+    }
+    expect(getLookerEntry("slot1", 42)).toMatchObject({ peerId: -200, action: "message", at: 10_000 });
+  });
+
+  it("uses a monotonic module counter for activity signals across clearLookerSlot and LRU eviction", () => {
+    notifyPeerActivitySignal("slot1", 7);
+    const first = getPeerActivitySignal("slot1", 7);
+    expect(first).toBeGreaterThan(0);
+
+    clearLookerSlot("slot1");
+    expect(getPeerActivitySignal("slot1", 7)).toBe(0);
+
+    notifyPeerActivitySignal("slot1", 7);
+    const afterClear = getPeerActivitySignal("slot1", 7);
+    expect(afterClear).toBeGreaterThan(first);
+
+    // Evict peer 7 via 500 other peers and confirm its next signal is strictly higher.
+    for (let peerId = 100; peerId < 600; peerId += 1) {
+      notifyPeerActivitySignal("slot1", peerId);
+    }
+    expect(getPeerActivitySignal("slot1", 7)).toBe(0);
+    notifyPeerActivitySignal("slot1", 7);
+    expect(getPeerActivitySignal("slot1", 7)).toBeGreaterThan(afterClear);
   });
 });

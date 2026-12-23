@@ -43,7 +43,7 @@
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { allowedLinkHref } from "../lib/richText";
   import { fallbackPeerTint } from "../lib/peerTint";
-  import { getLookerHistory, getPeerActivitySignal, type LookerAction } from "../lib/theLooker.svelte";
+  import { formatLookerReactionLabel, getLookerHistory, getPeerActivitySignal, type LookerAction } from "../lib/theLooker.svelte";
   import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
   import CustomEmoji from "../lib/CustomEmoji.svelte";
@@ -728,6 +728,7 @@
     info = null;
     seen = null;
     observedActivity = null;
+    activityReq += 1;
     clearActivityPress();
     activityExpanded = false;
     scamMatch = null;
@@ -800,8 +801,9 @@
       if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
       requested = true;
       seenActivitySignal = untrack(() => getPeerActivitySignal(accountSlot, id));
+      const req = ++activityReq;
       api.userApproxActivity(id, accountSlot).then(result => {
-        if (profileCurrent()) observedActivity = result;
+        if (profileCurrent() && req === activityReq) observedActivity = result;
       }, () => {});
       api.contactLastSeen(id, accountSlot).then(
         (result) => {
@@ -834,13 +836,20 @@
   });
 
   let seenActivitySignal = 0;
+  let activityReq = 0;
+  const isUserPeer = $derived(info?.id === peerId && info?.kind === "user");
 
   $effect(() => {
     const id = peerId;
     const currentSlot = slot;
-    const isUser = info?.id === id && info.kind === "user";
+    const isUser = isUserPeer;
     const signal = getPeerActivitySignal(currentSlot, id);
-    if (masked || !isUser || signal <= seenActivitySignal) return;
+    if (masked || !isUser) return;
+    if (signal < seenActivitySignal) {
+      seenActivitySignal = signal;
+      return;
+    }
+    if (signal === seenActivitySignal) return;
     let current = true;
     const gen = generation;
     const job = startAccountJob(currentSlot);
@@ -855,9 +864,10 @@
       timer = null;
       if (!valid() || document.visibilityState !== "visible") return;
       seenActivitySignal = signal;
+      const req = ++activityReq;
       api.userApproxActivity(id, currentSlot).then(
         (result) => {
-          if (valid()) observedActivity = result;
+          if (valid() && req === activityReq) observedActivity = result;
         },
         () => {},
       );
@@ -926,6 +936,7 @@
   const showcase = $derived(person ? info?.showcase : undefined);
   const activeEmojiStatus = $derived.by(() => {
     if (masked || !info || info.id !== peerId) return null;
+    if (info.kind === "saved" && !profile) return null;
     const status = info.emojiStatus;
     if (!status || !status.documentId) return null;
     if (status.until !== undefined && status.until <= now) return null;
@@ -974,31 +985,62 @@
     clearActivityPress();
     activityPressOrigin = null;
   });
+  type ActivityEvidenceRow = {
+    at: number;
+    action: LookerAction;
+    source: string;
+    peerId?: number;
+    chatTitle?: string;
+    messageId?: number;
+    emoji?: string;
+    slot?: string;
+  };
+  function activityActionText(row: ActivityEvidenceRow): string {
+    return row.action === "reaction" ? formatLookerReactionLabel(row.emoji) : actionNames[row.action];
+  }
+  function openActivitySource(row: ActivityEvidenceRow) {
+    if (masked || !profileIsCurrent() || row.slot !== accountSlot || !row.peerId || !onopenchat) return;
+    const target: { id: number; messageId?: number; title?: string } = { id: row.peerId };
+    if (row.messageId && Number.isSafeInteger(row.messageId) && row.messageId > 0) target.messageId = row.messageId;
+    if (row.chatTitle) target.title = row.chatTitle;
+    onopenchat(target);
+  }
   const activityRows = $derived.by(() => {
-    const rows: { at: number; action: LookerAction; source: string }[] = [];
+    const rows: ActivityEvidenceRow[] = [];
     if (!showPresence) return rows;
     // `now` is a coarse display clock. Live observations can legitimately be
     // newer than its last tick; reject future evidence against wall time.
     const observedNow = Math.max(now, Math.floor(Date.now() / 1000));
-    function add(at: number, action: LookerAction, source: string) {
-      if (Number.isSafeInteger(at) && at > 0 && at <= observedNow) rows.push({ at, action, source });
+    function add(row: ActivityEvidenceRow) {
+      if (Number.isSafeInteger(row.at) && row.at > 0 && row.at <= observedNow) rows.push(row);
     }
     // Only offline carries a last-visit timestamp. Never reuse an online expiry.
     for (const p of [livePresence, seen]) {
-      if (p?.kind === "offline") add(p.at, "status", "Точный статус Telegram");
+      if (p?.kind === "offline") add({ at: p.at, action: "status", source: "Точный статус Telegram" });
     }
     if (settings.theLookerEnabled) {
       for (const item of getLookerHistory(accountSlot, peerId)) {
-        const chat = item.direct ? "Личная переписка" : `«${sanitizeDisplayLabel(item.chatTitle)}»`;
-        add(Math.floor((item.statusAt ?? item.at) / 1000), item.action,
-          item.action === "status" ? "Точный статус Telegram" : `TheLooker · ${chat}`);
+        const cleanTitle = sanitizeDisplayLabel(item.chatTitle);
+        const chat = item.direct ? "Личная переписка" : `«${cleanTitle}»`;
+        add({
+          at: Math.floor((item.statusAt ?? item.at) / 1000),
+          action: item.action,
+          source: item.action === "status" ? "Точный статус Telegram" : `TheLooker · ${chat}`,
+          ...(item.action !== "status" ? {
+            peerId: item.peerId,
+            chatTitle: cleanTitle,
+            messageId: item.messageId,
+            emoji: item.emoji,
+            slot: accountSlot,
+          } : {}),
+        });
       }
     }
     const event = observedActivity;
     if (event?.source === "group" || event?.source === "dm") {
       const chat = event.source === "dm" ? "Личная переписка" : event.chatTitle ? `«${sanitizeDisplayLabel(event.chatTitle)}»` : "Общая группа";
-      if (!rows.some(r => r.action === "message" && r.at === event.at && r.source.endsWith(`· ${chat}`))) add(event.at, "message", chat);
-    } else if (event?.source === "read") add(event.at, "read", "Отметка о прочтении в личном чате");
+      if (!rows.some(r => r.action === "message" && r.at === event.at && r.source.endsWith(`· ${chat}`))) add({ at: event.at, action: "message", source: chat });
+    } else if (event?.source === "read") add({ at: event.at, action: "read", source: "Отметка о прочтении в личном чате" });
     rows.sort((a, b) => b.at - a.at);
     return rows.filter((row, i) => row.action !== "status" || i === rows.findIndex(r => r.action === "status"));
   });
@@ -1045,7 +1087,12 @@
       if (info.technical?.flags.includes("bot")) return "Бот";
       if (online) return "Сейчас в сети";
       if (livePresence) return presenceText(livePresence, now);
-      if (seen?.kind === "offline" && seen.at > 0) return presenceText({ kind: "offline", at: seen.at }, now);
+      if (seen) {
+        if (seen.kind === "offline" && seen.at > 0) return presenceText({ kind: "offline", at: seen.at }, now);
+        if (seen.kind === "recently" || seen.kind === "week" || seen.kind === "month" || seen.kind === "hidden") {
+          return presenceText({ kind: seen.kind, at: seen.at }, now);
+        }
+      }
       return "Статус недоступен";
     }
     if (info.kind === "saved") return "Избранное";
@@ -1118,7 +1165,9 @@
     const entering = !activityOpen;
     select(null, true);
     if (entering && event.detail === 0) void tick().then(() => {
-      if (activityOpen && displayedIsCurrent()) panelEl?.querySelector<HTMLElement>('.activity [aria-pressed="true"]')?.focus();
+      if (activityOpen && displayedIsCurrent()) {
+        panelEl?.querySelector<HTMLElement>('.content.activity-scroll .activity .sources button[aria-pressed="true"]')?.focus();
+      }
     });
   }
 
@@ -1816,7 +1865,7 @@
         {#if activityRows.length}
           {@const latest = activityRows[0]}
           <button type="button" class="activity-peek" aria-expanded={activityExpanded}
-            aria-label={`Подробности активности: ${actionNames[latest.action]}, ${formatDay(latest.at)} ${formatTime(latest.at)}. Нажмите клавишей или удерживайте`}
+            aria-label={`Подробности активности: ${activityActionText(latest)}, ${formatDay(latest.at)} ${formatTime(latest.at)}. Нажмите клавишей или удерживайте`}
             title="Удерживайте, чтобы открыть подробности" onpointerdown={beginActivityPress}
             onpointermove={finishActivityPress} onpointerup={finishActivityPress}
             onpointercancel={finishActivityPress} onpointerleave={finishActivityPress}
@@ -1853,10 +1902,22 @@
 
     {#if activityExpanded && activityRows.length}
       <section class="presence-evidence" aria-label="Последняя активность">
-        {#each activityRows as row}
+        {#each activityRows as row, idx (`${row.action}:${row.peerId ?? "none"}:${row.at}:${row.source}:${idx}`)}
           <div class="evidence-row">
             <time datetime={new Date(row.at * 1000).toISOString()}>{formatTime(row.at)}</time>
-            <div><strong>{actionNames[row.action]}</strong><span>{formatDay(row.at)} · {row.source}</span></div>
+            <div>
+              <strong>{activityActionText(row)}</strong>
+              {#if onopenchat && row.peerId && row.action !== "status"}
+                <button
+                  type="button"
+                  class="link evidence-jump"
+                  aria-label={`Открыть источник активности: ${row.chatTitle || row.source}`}
+                  onclick={() => openActivitySource(row)}
+                >{formatDay(row.at)} · {row.source}</button>
+              {:else}
+                <span>{formatDay(row.at)} · {row.source}</span>
+              {/if}
+            </div>
           </div>
         {/each}
         {#if activityRows.some(row => row.action !== "status")}
@@ -1865,6 +1926,34 @@
       </section>
     {/if}
     {#if info}
+    {#if telegramWarnings?.scam || telegramWarnings?.fake || scamMatch}
+      <div class="warnings" role="status">
+        {#if telegramWarnings?.scam}
+          <div class="warning-badge telegram">Метка Telegram: Мошенничество (Scam)</div>
+        {/if}
+        {#if telegramWarnings?.fake}
+          <div class="warning-badge telegram">Метка Telegram: Фейк (Fake)</div>
+        {/if}
+        {#if scamMatch}
+          <div class="warning-badge registry">
+            <span class="warning-text">Есть запись в {scamMatch.sourceId}</span>
+            {#if scamMatch.evidenceUrl}
+              <button
+                type="button"
+                class="link warning-link"
+                onclick={() =>
+                  void openExternalLink({
+                    href: scamMatch!.evidenceUrl,
+                    label: scamMatch!.evidenceUrl,
+                  })}
+              >
+                {scamMatch.evidenceUrl}
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
     {@const canDiscuss = info.kind === "channel" && info.linkedDiscussion && onopenchat}
     {@const canSendGift = Boolean(accountSlot) && !profile && info.kind === "user" && !info.technical?.flags.includes("bot")}
     {@const canMessage = !profile && onopenchat && info.kind !== "saved"}
@@ -1908,35 +1997,6 @@
     {/key}
     <div class="profile-details" hidden={!home} inert={!home}>
     {#if info}
-    {#if telegramWarnings?.scam || telegramWarnings?.fake || scamMatch}
-      <div class="warnings" role="status">
-        {#if telegramWarnings?.scam}
-          <div class="warning-badge telegram">Метка Telegram: Мошенничество (Scam)</div>
-        {/if}
-        {#if telegramWarnings?.fake}
-          <div class="warning-badge telegram">Метка Telegram: Фейк (Fake)</div>
-        {/if}
-        {#if scamMatch}
-          <div class="warning-badge registry">
-            <span class="warning-text">Есть запись в {scamMatch.sourceId}</span>
-            {#if scamMatch.evidenceUrl}
-              <button
-                type="button"
-                class="link warning-link"
-                onclick={() =>
-                  void openExternalLink({
-                    href: scamMatch!.evidenceUrl,
-                    label: scamMatch!.evidenceUrl,
-                  })}
-              >
-                {scamMatch.evidenceUrl}
-              </button>
-            {/if}
-          </div>
-        {/if}
-      </div>
-    {/if}
-
     {#if showcase && accountSlot && !masked}
       {#key `${accountSlot}:${info.id}`}
         {#if showcase.giftCount > 0}
@@ -3481,7 +3541,9 @@
   .evidence-row > div { display: grid; gap: 2px; padding: 9px 0 9px 12px; border-inline-start: 1px solid var(--contour-edge); position: relative; overflow-wrap: anywhere; }
   .evidence-row > div::before { content: ""; position: absolute; left: -4px; top: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
   .evidence-row:first-child > div::before { background: var(--accent); }
-  .evidence-row span, .presence-evidence p { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; }
+  .evidence-row span, .evidence-jump, .presence-evidence p { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; }
+  .evidence-jump { justify-self: start; padding: 0; border: 0; background: none; cursor: pointer; text-align: start; overflow-wrap: anywhere; }
+  .evidence-jump:hover, .evidence-jump:focus-visible { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
   .presence-evidence p { padding-block: 8px; border-top: 1px solid var(--contour-edge); }
   @keyframes activity-reveal { from { opacity: 0; transform: translateY(-5px) scaleY(.96); } to { opacity: 1; transform: none; } }
   :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .presence-evidence { animation: none; }

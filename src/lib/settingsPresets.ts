@@ -1,5 +1,11 @@
 import { getCurrentAccountSlot } from "./ipc";
-import { exportSettingsJson, getSettingsDefaultsSnapshot, importSettingsJson } from "./settings.svelte";
+import {
+  exportSettingsJson,
+  getSettingsDefaultsSnapshot,
+  importSettingsJson,
+  settings as liveSettings,
+  validateSettingsJson,
+} from "./settings.svelte";
 import type { Theme } from "./theme";
 
 const PRESETS_KEY = "project_alpha.settings.presets";
@@ -8,6 +14,21 @@ const MAX_PRESETS = 20;
 const SECRET_SETTING_KEYS = new Set(["groqApiKey", "llmApiKeys", "translationDeeplKey"]);
 export const SAVED_PRESET_TAG = "#project_alpha_preset";
 export const LEGACY_SAVED_PRESET_TAG = "#kyus_preset";
+export const SAVED_SEARCH_PAGE_CAP = 100;
+export const SAVED_SEARCH_MAX_PAGES = 500;
+
+export interface SavedMessagesBackupCandidate {
+  id: number;
+  date: number;
+  name: string;
+  json: string;
+}
+
+export interface BackupSettingChange {
+  key: string;
+  from: unknown;
+  to: unknown;
+}
 
 function presetsStorageKey(slot = getCurrentAccountSlot()): string {
   return slot ? `${PRESETS_KEY}:${slot}` : PRESETS_KEY;
@@ -283,4 +304,104 @@ export function parseSavedMessagesBackupPayload(text: string): { name: string; j
       settings: portable,
     }),
   };
+}
+
+/**
+ * Selects the newest valid Saved Messages backup candidate from a page of
+ * messages. Compares message IDs BEFORE parsing or running full schema
+ * validation so older records never incur redundant validations.
+ */
+export function selectLatestBackupCandidate(
+  messages: readonly { id: number; date?: number; text: string }[],
+  currentBest: SavedMessagesBackupCandidate | null,
+  validate: (json: string) => void = validateSettingsJson,
+): SavedMessagesBackupCandidate | null {
+  let best = currentBest;
+  const sorted = [...messages].sort((a, b) => b.id - a.id);
+  for (const message of sorted) {
+    if (best && message.id <= best.id) break;
+    try {
+      const parsed = parseSavedMessagesBackupPayload(message.text);
+      validate(parsed.json);
+      best = {
+        id: message.id,
+        date: typeof message.date === "number" && Number.isFinite(message.date) ? message.date : 0,
+        name: parsed.name,
+        json: parsed.json,
+      };
+      // Sorted descending by ID: no remaining message on this page can beat best.id.
+      break;
+    } catch {
+      // Skip casual notes and incompatible candidates.
+    }
+  }
+  return best;
+}
+
+/** Formats a Unix timestamp (seconds) for display in the preset restore UI. */
+export function formatBackupDate(unixSeconds: number | undefined): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
+  try {
+    return new Date(unixSeconds * 1000).toLocaleString("ru-RU", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+const PREVIEW_SKIP_KEYS = new Set(["groqApiKey", "photoPickerCustomFolders", "chatWallpaperCustom"]);
+
+/**
+ * Computes a read-only preview of settings that would change if `rawJson` were
+ * restored right now (without mutating settings, storage, or theme).
+ */
+export function previewSettingsChanges(
+  rawJson: string,
+  options?: { theme?: Theme; slot?: string },
+): { themeChange: { from: Theme; to: Theme } | null; changes: BackupSettingChange[] } {
+  let parsed: { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown };
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { themeChange: null, changes: [] };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { themeChange: null, changes: [] };
+  }
+  const payload =
+    parsed.schemaVersion === 1 && parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)
+      ? (parsed.settings as Record<string, unknown>)
+      : (parsed as Record<string, unknown>);
+  const themeIncluded = parsed.schemaVersion === 1 ? parsed.themeIncluded !== false : false;
+  const targetTheme: Theme | undefined =
+    themeIncluded && (parsed.theme === "dark" || parsed.theme === "light")
+      ? parsed.theme
+      : undefined;
+  const themeChange =
+    options?.theme && targetTheme && targetTheme !== options.theme
+      ? { from: options.theme, to: targetTheme }
+      : null;
+
+  const current = liveSettings as unknown as Record<string, unknown>;
+  const changes: BackupSettingChange[] = [];
+  for (const [key, nextVal] of Object.entries(payload)) {
+    if (PREVIEW_SKIP_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(current, key)) continue;
+    const prevVal = current[key];
+    if (key === "quickChatsBarPeersBySlot" && options?.slot) {
+      const nextSlotPeers = (nextVal as Record<string, unknown> | null)?.[options.slot];
+      const prevSlotPeers = (prevVal as Record<string, unknown> | null)?.[options.slot];
+      if (!Array.isArray(nextSlotPeers)) continue;
+      if (JSON.stringify(prevSlotPeers ?? []) === JSON.stringify(nextSlotPeers)) continue;
+      changes.push({ key, from: prevSlotPeers ?? [], to: nextSlotPeers });
+      continue;
+    }
+    if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue;
+    changes.push({ key, from: prevVal, to: nextVal });
+  }
+  return { themeChange, changes };
 }

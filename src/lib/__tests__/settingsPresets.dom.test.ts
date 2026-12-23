@@ -3,10 +3,13 @@ import {
   applySettingsPreset,
   buildSavedMessagesBackupPayload,
   deleteSettingsPreset,
+  formatBackupDate,
   listSettingsPresets,
   parseSavedMessagesBackupPayload,
+  previewSettingsChanges,
   SAVED_PRESET_TAG,
   saveSettingsPreset,
+  selectLatestBackupCandidate,
 } from "../settingsPresets";
 import { importSettingsJson, settings } from "../settings.svelte";
 
@@ -19,6 +22,10 @@ describe("settingsPresets & Saved Messages backup", () => {
     settings.groqApiKey = "gsk_super_secret_12345";
     settings.atmosphere = "aurora";
     settings.stickerSizePx = 168;
+    settings.pluginBlockedHashes = [];
+    settings.quickChatsBarPeersBySlot = {};
+    settings.photoPickerCustomFolders = [];
+    settings.doubleTapIncoming = "reply";
   });
 
   it("localizes malformed JSON and rejects array payloads", () => {
@@ -240,5 +247,62 @@ describe("settingsPresets & Saved Messages backup", () => {
     expect(listSettingsPresets("slot-a").map((p) => p.name)).toEqual(["Старый"]);
     expect(localStorage.getItem("kyus.settings.presets")).toBeNull();
     expect(listSettingsPresets("slot-b")).toEqual([]);
+  });
+
+  it("compares message IDs before running validation so 5000 older records cause only 2 validations (#39)", () => {
+    const validPayload = `${SAVED_PRESET_TAG} Good\n{"schemaVersion":1,"name":"Good","settings":{"textScalePct":125}}`;
+    const invalidPayload = `${SAVED_PRESET_TAG} Broken\n{"schemaVersion":1,"name":"Broken","settings":{"textScalePct":125}}`;
+    const messages = [
+      { id: 5000, date: 1700005000, text: invalidPayload },
+      { id: 4999, date: 1700004999, text: validPayload },
+      ...Array.from({ length: 4998 }, (_, i) => ({
+        id: 4998 - i,
+        date: 1700000000 + (4998 - i),
+        text: validPayload,
+      })),
+    ];
+    let validations = 0;
+    const validate = (json: string) => {
+      validations += 1;
+      if (messages[0].text.includes("Broken") && validations === 1) {
+        throw new Error("corrupt newest");
+      }
+      expect(JSON.parse(json).schemaVersion).toBe(1);
+    };
+
+    const best = selectLatestBackupCandidate(messages, null, validate);
+    expect(best?.id).toBe(4999);
+    expect(best?.date).toBe(1700004999);
+    expect(validations).toBe(2);
+
+    // Next older page: must run 0 additional validations.
+    const olderPage = Array.from({ length: 50 }, (_, i) => ({
+      id: 4000 - i,
+      date: 1699990000 - i,
+      text: validPayload,
+    }));
+    const stillBest = selectLatestBackupCandidate(olderPage, best, validate);
+    expect(stillBest).toBe(best);
+    expect(validations).toBe(2);
+  });
+
+  it("formats backup dates and produces a read-only diff preview without mutating settings (#18)", () => {
+    expect(formatBackupDate(0)).toBe("");
+    expect(formatBackupDate(1735000000).length).toBeGreaterThan(0);
+
+    settings.atmosphere = "aurora";
+    settings.stickerSizePx = 168;
+    const preview = previewSettingsChanges(
+      JSON.stringify({
+        schemaVersion: 1,
+        themeIncluded: true,
+        theme: "dark",
+        settings: { atmosphere: "amber", stickerSizePx: 168, groqApiKey: "ignore" },
+      }),
+      { theme: "light", slot: "A" },
+    );
+    expect(preview.themeChange).toEqual({ from: "light", to: "dark" });
+    expect(preview.changes).toEqual([{ key: "atmosphere", from: "aurora", to: "amber" }]);
+    expect(settings.atmosphere).toBe("aurora");
   });
 });

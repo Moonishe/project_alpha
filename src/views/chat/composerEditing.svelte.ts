@@ -22,7 +22,7 @@ export function createComposerEditing(context: {
   // first keystroke types the address, not into the hidden composer.
   let linkUrlInput = $state<HTMLInputElement>();
   let composerHasSelection = $state(false);
-  let composerSnapshot = $state<ComposerSelectionSnapshot | null>(null);
+  let composerSnapshot = $state<(ComposerSelectionSnapshot & { rawStart: number; rawEnd: number }) | null>(null);
   let composerComposing = $state(false);
   let formatBarEl = $state<HTMLDivElement>();
 
@@ -43,7 +43,7 @@ export function createComposerEditing(context: {
     const { start, end } = selection;
     const markers = { bold: "**", italic: "__", underline: "++", strike: "~~", code: "`", spoiler: "||" };
     if (action === "quote") quoteSelection(start, end);
-    else if (action === "link") { openLinkModal(start, end); composerHasSelection = false; }
+    else if (action === "link") { openLinkModal(selection.rawStart, selection.rawEnd); composerHasSelection = false; }
     else wrapSelection(markers[action], start, end);
   }
 

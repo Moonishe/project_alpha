@@ -205,7 +205,7 @@ where
     .map_err(crate::error::UiError::internal)?
 }
 
-const SCHEMA_VERSION: i64 = 51;
+const SCHEMA_VERSION: i64 = 52;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -1402,6 +1402,16 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             )?;
         }
     }
+    if version < 52 {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'todo_json')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch("ALTER TABLE messages ADD COLUMN todo_json TEXT;")?;
+        }
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1652,6 +1662,41 @@ mod tests {
             .unwrap();
         assert_eq!(username, "test");
         assert!(subscription_id.is_empty());
+    }
+
+    #[test]
+    fn v51_migration_adds_todo_json_column_without_dropping_rows() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages
+                (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                 image_w, image_h, file_name, file_size, playable, reactions,
+                 entities, duration)
+             VALUES (7, 42, 'Ann', 1, '', 'todo', 0, 0,
+                     0, 0, 'Plan\n☐ A', 0, 0, '[]', '[]', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE messages DROP COLUMN todo_json;
+             PRAGMA user_version = 51;",
+        )
+        .unwrap();
+        ensure_migrated(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let (file_name, todo_json): (String, Option<String>) = conn
+            .query_row(
+                "SELECT file_name, todo_json FROM messages WHERE peer_id = 7 AND id = 42",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(file_name, "Plan\n☐ A");
+        assert!(todo_json.is_none());
     }
 
     #[test]

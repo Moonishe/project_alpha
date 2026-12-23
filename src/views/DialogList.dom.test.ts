@@ -48,6 +48,7 @@ function mountList(
     folders?: Folder[];
     dialogs?: Dialog[];
     onmanagefolders?: () => void;
+    oneditfolder?: (id: number) => void;
     onreorderfolders?: (order: number[]) => void;
     onvisiblechange?: (rows: Dialog[]) => void;
     unlimitedPins?: boolean;
@@ -92,6 +93,7 @@ function mountList(
       onclear: vi.fn(),
       ondelete: vi.fn(),
       onmanagefolders: options.onmanagefolders,
+      oneditfolder: options.oneditfolder,
       onreorderfolders: options.onreorderfolders,
       onvisiblechange: options.onvisiblechange,
       unlimitedPins: options.unlimitedPins ?? false,
@@ -1926,6 +1928,53 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     expect(JSON.parse(localStorage.getItem(folderOrderKey("acc1")) ?? "[]")).toEqual([34, 12]);
 
     hitTest.mockRestore();
+    await vi.advanceTimersByTimeAsync(1);
+    view.unmount();
+  });
+
+  it("ignores middle-click on folder tabs and lets long-touch reorder instead of opening context menu (#28)", async () => {
+    vi.useFakeTimers();
+    const folders: Folder[] = [
+      { id: 12, title: "Folder 12", emoticon: null, contacts: true, nonContacts: false, groups: false, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: false, include: [], pinnedPeers: [], exclude: [] },
+      { id: 34, title: "Folder 34", emoticon: null, contacts: false, nonContacts: false, groups: true, channels: false, bots: false, excludeMuted: false, excludeRead: false, excludeArchived: false, include: [], pinnedPeers: [], exclude: [] },
+    ];
+    const oneditfolder = vi.fn();
+    const onreorderfolders = vi.fn();
+    const view = mountList({
+      folders,
+      slot: "acc1",
+      oneditfolder,
+      onreorderfolders,
+    });
+    const tab12 = view.target.querySelector<HTMLButtonElement>('.tab[data-folder-id="12"]')!;
+    expect(tab12).not.toBeNull();
+
+    // 1. Middle-click must NOT show hold/charge indicator or start reorder drag.
+    tab12.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 21, pointerType: "mouse", button: 1, clientX: 20, clientY: 20 }));
+    await vi.advanceTimersByTimeAsync(600);
+    flushSync();
+    expect(tab12.classList.contains("folder-hold-charging")).toBe(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    flushSync();
+    expect(tab12.classList.contains("folder-dragging")).toBe(false);
+    window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 21, button: 1 }));
+
+    // 2. Long-touch synthetic contextmenu must NOT cancel reorder or call oneditfolder.
+    tab12.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 22, pointerType: "touch", button: 0, clientX: 20, clientY: 20 }));
+    await vi.advanceTimersByTimeAsync(500);
+    const touchCtx = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    tab12.dispatchEvent(touchCtx);
+    expect(touchCtx.defaultPrevented).toBe(true);
+    expect(oneditfolder).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2600);
+    flushSync();
+    expect(tab12.classList.contains("folder-dragging")).toBe(true);
+    window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 22, button: 0 }));
+
+    // 3. Mouse right-click contextmenu still opens the folder editor normally.
+    tab12.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    expect(oneditfolder).toHaveBeenCalledWith(12);
+
     await vi.advanceTimersByTimeAsync(1);
     view.unmount();
   });

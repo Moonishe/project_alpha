@@ -4,10 +4,28 @@ import { splitGraphemes } from "./textSanitize";
 export type TextRange = { start: number; end: number };
 export type ComposerEdit = TextRange & { text: string; selectStart: number; selectEnd: number };
 
+const NATIVE_GRAPHEMES =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
 /** Extend a selection to grapheme boundaries. A caret inside a cluster moves
  * past it so insertion never overwrites the character under the cursor. */
 export function wholeCharacters(source: string, start: number, end: number): TextRange {
   if (!source.length) return { start: 0, end: 0 };
+  if (NATIVE_GRAPHEMES) {
+    const segments = NATIVE_GRAPHEMES.segment(source);
+    const first = segments.containing(start);
+    if (start === end) {
+      const caret = first && first.index < start ? first.index + first.segment.length : start;
+      return { start: caret, end: caret };
+    }
+    const last = segments.containing(end - 1);
+    return {
+      start: first?.index ?? start,
+      end: last ? last.index + last.segment.length : end,
+    };
+  }
   const segments = splitGraphemes(source);
   let offset = 0;
   let first: { index: number; segment: string } | undefined;

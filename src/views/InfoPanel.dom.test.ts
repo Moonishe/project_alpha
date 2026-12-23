@@ -117,6 +117,17 @@ describe("profile navigation and activity", () => {
     expect(container.querySelector(".activity-navigation")).not.toBeNull();
     expect(nav.querySelectorAll(".tab-strip button")).toHaveLength(6);
 
+    // Profile details (including delete/block actions) are hidden and inert on Activity.
+    const details = container.querySelector<HTMLElement>(".profile-details")!;
+    expect(details.hidden).toBe(true);
+    expect(details.hasAttribute("inert")).toBe(true);
+
+    // Return to Profile via the accessible navigation button before clicking delete.
+    buttonContaining(nav, "Профиль").click();
+    await settle();
+    expect(details.hidden).toBe(false);
+    expect(details.hasAttribute("inert")).toBe(false);
+
     const actions = container.querySelector<HTMLElement>(".chat-actions")!;
     const remove = buttonContaining(actions, "Удалить чат");
     expect(actions.contains(buttonContaining(actions, "Заблокировать"))).toBe(true);
@@ -267,6 +278,207 @@ describe("profile navigation and activity", () => {
     await view.rerender({ peerId: 7, slot: "111", now: now + 60, onclose: () => {}, onmuted: () => {} });
     await settle();
     expect(view.container.querySelector(".profile-emoji-status")).toBeNull();
+  });
+
+  it("hides emoji status on Saved Messages when profile is false", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    stubCommand(
+      "peer_info",
+      makePeerInfo(7, [], {
+        kind: "saved",
+        emojiStatus: {
+          documentId: "9007199254740993",
+          kind: "custom",
+          until: now + 60,
+        },
+      }),
+    );
+    const savedView = render(InfoPanel, {
+      props: { peerId: 7, slot: "111", profile: false, now, onclose: () => {}, onmuted: () => {} },
+    });
+    onTestCleanup(savedView.unmount);
+    await settle();
+    expect(savedView.container.querySelector(".hero h2")?.textContent).toBe("Избранное");
+    expect(savedView.container.querySelector(".profile-emoji-status")).toBeNull();
+  });
+
+  it("restores jump-to-source-chat in activity history with slot guard and human-readable reaction labels", async () => {
+    const prevLooker = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    const at = Math.floor(Date.now() / 1000) - 30;
+    const onopenchat = vi.fn();
+    stubCommand("peer_info", makePeerInfo(7, []));
+    try {
+      recordLookerEvent("111", 7, {
+        peerId: -10042,
+        chatTitle: "Дизайн-чат",
+        action: "reaction",
+        at: at * 1000,
+        messageId: 731,
+        emoji: "custom:12345",
+      });
+      recordLookerEvent("111", 7, {
+        peerId: -10043,
+        chatTitle: "Звёздный чат",
+        action: "reaction",
+        at: (at - 10) * 1000,
+        messageId: 732,
+        emoji: "paid",
+      });
+      const { container } = mountPanel(7, { onopenchat });
+      await settle();
+
+      container.querySelector<HTMLButtonElement>(".activity-peek")!.click();
+      await settle();
+      const rows = [...container.querySelectorAll(".evidence-row")];
+      expect(rows).toHaveLength(2);
+      expect(rows[0].textContent).toContain("Кастомная реакция");
+      expect(rows[0].textContent).not.toContain("custom:12345");
+      expect(rows[1].textContent).toContain("Платная реакция (Stars)");
+      expect(rows[1].textContent).not.toContain("paid");
+
+      const jump = rows[0].querySelector<HTMLButtonElement>(".evidence-jump")!;
+      expect(jump).not.toBeNull();
+      jump.click();
+      expect(onopenchat).toHaveBeenCalledExactlyOnceWith({
+        id: -10042,
+        messageId: 731,
+        title: "Дизайн-чат",
+      });
+
+      // After switching account, stale panel button must not jump.
+      onopenchat.mockClear();
+      activateAccount("222");
+      jump.click();
+      expect(onopenchat).not.toHaveBeenCalled();
+    } finally {
+      settings.theLookerEnabled = prevLooker;
+      clearLookerSlot();
+    }
+  });
+
+  it("preserves cached approximate contact statuses when live presence is absent", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const [kind, expected] of [
+        ["recently", "был(а) недавно"],
+        ["week", "был(а) на этой неделе"],
+        ["month", "был(а) в этом месяце"],
+        ["hidden", "был(а) давно"],
+      ] as const) {
+        stubCommand("peer_info", makePeerInfo(7, []));
+        stubCommand("contact_last_seen", { kind, at: 0 });
+        const view = mountPanel(7);
+        await settle();
+        await vi.advanceTimersByTimeAsync(10);
+        await settle();
+        expect(view.container.querySelector(".profile-presence")?.textContent).toContain(expected);
+        view.unmount();
+      }
+      // Cached "online" must never resurrect a stale online indicator.
+      stubCommand("peer_info", makePeerInfo(7, []));
+      stubCommand("contact_last_seen", { kind: "online", at: Math.floor(Date.now() / 1000) + 600 });
+      const onlineView = mountPanel(7);
+      await settle();
+      await vi.advanceTimersByTimeAsync(10);
+      await settle();
+      expect(onlineView.container.querySelector(".profile-presence")?.textContent).toContain("Статус недоступен");
+      expect(onlineView.container.querySelector(".hero.online")).toBeNull();
+      onlineView.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("focuses the active Activity tab source button instead of a hidden gift filter", async () => {
+    stubCommand("peer_info", makePeerInfo(7, [], {
+      showcase: { music: null, giftCount: 4, channel: null, accent: null, darkAccent: null },
+    }));
+    const mkGift = (key: string) => ({
+      key, title: key, number: null, artwork: null, animation: null, pattern: null,
+      patternAnimation: null, patternColor: null, textColor: null, modelRarity: null,
+      symbolRarity: null, backdropRarity: null, issued: null, supply: null, date: 0,
+      pinned: false, model: null, symbol: null, backdrop: null, center: null,
+      edge: null, sender: null, senderId: null, anonymous: false, stars: null, slug: null,
+    });
+    stubCommand("profile_gifts", {
+      gifts: [mkGift("A"), mkGift("B"), mkGift("C"), mkGift("D")],
+      nextOffset: null,
+      total: 4,
+    });
+    stubCommand("profile_gift_collections", [{ id: 1, title: "День", count: 2, icon: null, animation: null }]);
+    stubCommand("chat_activity", []);
+    const { container } = mountPanel(7);
+    await settle();
+
+    // Expand gifts so hidden gift filter buttons with aria-pressed="true" exist inside .profile-details.
+    const expandGifts = buttonContaining(container, "Все");
+    expandGifts.click();
+    await settle();
+    const hiddenPressed = container.querySelector<HTMLButtonElement>('.profile-details [aria-pressed="true"]')!;
+    expect(hiddenPressed).not.toBeNull();
+
+    // Keyboard activation (detail === 0) of Activity must focus the visible Activity source button.
+    const activityBtn = buttonContaining(container.querySelector("nav.library")!, "Активность");
+    activityBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+    await settle();
+    expect(document.activeElement).not.toBe(hiddenPressed);
+    expect(document.activeElement).toBe(container.querySelector('.content.activity-scroll .activity .sources button[aria-pressed="true"]'));
+  });
+
+  it("does not lose an in-flight activity refresh on mute toggle, prevents stale overwrite, and survives clearLookerSlot", async () => {
+    vi.useFakeTimers();
+    const at = Math.floor(Date.now() / 1000);
+    vi.setSystemTime(at * 1000);
+    const pendingCalls: Array<{ resolve: (v: unknown) => void }> = [];
+    stubCommand("peer_info", makePeerInfo(7, []));
+    stubCommand("set_muted", undefined);
+    stubCommand("user_approx_activity", () => new Promise((resolve) => {
+      pendingCalls.push({ resolve });
+    }));
+    const { container, getByRole, unmount } = mountPanel(7);
+    try {
+      await settle();
+      vi.advanceTimersByTime(10);
+      await settle();
+      expect(pendingCalls).toHaveLength(1); // initial loadSeen call
+
+      // Trigger signal refresh before loadSeen finishes, then toggle mute while refresh is in flight.
+      notifyPeerActivitySignal("111", 7);
+      await settle();
+      vi.advanceTimersByTime(200);
+      await settle();
+      expect(pendingCalls).toHaveLength(2); // signal refresh call
+
+      getByRole("switch", { name: "Уведомления" }).click();
+      await settle();
+
+      // Newer signal refresh resolves first, older loadSeen resolves second -> newer value wins!
+      pendingCalls[1].resolve({ at: at - 5, source: "read", chatTitle: null });
+      await settle();
+      pendingCalls[0].resolve({ at: at - 600, source: "dm", chatTitle: null });
+      await settle();
+
+      container.querySelector<HTMLButtonElement>(".activity-peek")!.click();
+      await settle();
+      expect(container.querySelector(".evidence-row time")?.getAttribute("datetime")).toBe(new Date((at - 5) * 1000).toISOString());
+
+      // Clearing the slot mid-session must NOT suppress the next refresh signal.
+      clearLookerSlot("111");
+      await settle();
+      notifyPeerActivitySignal("111", 7);
+      await settle();
+      vi.advanceTimersByTime(200);
+      await settle();
+      expect(pendingCalls).toHaveLength(3);
+      pendingCalls[2].resolve({ at: at - 1, source: "dm", chatTitle: null });
+      await settle();
+      expect(container.querySelector(".evidence-row time")?.getAttribute("datetime")).toBe(new Date((at - 1) * 1000).toISOString());
+    } finally {
+      unmount();
+      clearLookerSlot();
+      vi.useRealTimers();
+    }
   });
 
   it("opens details only after a deliberate hold and cancels a short press", async () => {
@@ -1500,11 +1712,16 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
       "peer_info",
       makePeerInfo(7, [], { telegramWarnings: { scam: true, fake: true } }),
     );
-    const view = mountPanel(7);
+    const view = mountPanel(7, { onopenchat: vi.fn() });
     await settle();
 
     expect(view.container.textContent).toContain("Метка Telegram: Мошенничество (Scam)");
     expect(view.container.textContent).toContain("Метка Telegram: Фейк (Fake)");
+
+    // Scam/fake warnings must appear above the Message/Gift action buttons.
+    const warnings = view.container.querySelector(".warnings")!;
+    const actions = view.container.querySelector(".actions")!;
+    expect(warnings.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("looks up local Scam Registry only when enabled and routes evidenceUrl via Link Guard", async () => {

@@ -158,13 +158,16 @@ describe("clearSlotWebData", () => {
   it.each(["project_alpha.recentChatVisits:slot-a", "project_alpha.settings.presets:slot-a"])("reports failed cleanup of %s", (failedKey) => {
     localStorage.setItem(failedKey, "[]");
     const remove = localStorage.removeItem.bind(localStorage);
-    vi.spyOn(localStorage, "removeItem").mockImplementation((key) => {
+    const rmSpy = vi.spyOn(localStorage, "removeItem").mockImplementation((key) => {
       if (key === failedKey) throw new Error("storage locked");
       remove(key);
     });
-
-    expect(clearSlotWebData("slot-a")).toBe(false);
-    expect(localStorage.getItem(failedKey)).toBe("[]");
+    try {
+      expect(clearSlotWebData("slot-a")).toBe(false);
+      expect(localStorage.getItem(failedKey)).toBe("[]");
+    } finally {
+      rmSpy.mockRestore();
+    }
   });
 
   it("preserves other slots' drafts on QuotaExceededError, returns false, and still runs remaining cleanups", () => {

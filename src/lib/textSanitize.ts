@@ -4,6 +4,7 @@ const TAB_NEWLINE_RE = /[\u0009\u000A\u000D\u2028\u2029]+/g;
 const BRAILLE_BLANK_RUN_RE = /\u2800+/g;
 const NON_BASE_CHAR_RE = /^[\p{Mn}\p{Me}\p{Mc}\p{Z}\p{C}]$/u;
 const COMBINING_MARK_RE = /^[\p{Mn}\p{Me}\p{Mc}]$/u;
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 
 let unicodeShieldEnabled = true;
 
@@ -292,21 +293,44 @@ export function splitGraphemes(text: string): string[] {
   const points = Array.from(text);
   const graphemes: string[] = [];
   let regionalIndicators = 0;
-  let joinNext = false;
+  // GB11 state: 0 = none, 1 = Extended_Pictographic Extend*, 2 = Extended_Pictographic Extend* ZWJ
+  let extPicState = 0;
+  let prevCp = -1;
   for (const point of points) {
     const cp = point.codePointAt(0)!;
     const isRegionalIndicator = cp >= 0x1f1e6 && cp <= 0x1f1ff;
     const isEmojiModifier = cp >= 0x1f3fb && cp <= 0x1f3ff;
-    const isExtend = COMBINING_MARK_RE.test(point) || isEmojiModifier || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || cp === 0x20e3;
-    if (graphemes.length > 0 && (isExtend || joinNext || cp === 0x200d || (isRegionalIndicator && regionalIndicators % 2 === 1))) {
+    const isTag = cp >= 0xe0020 && cp <= 0xe007f;
+    const isExtend =
+      COMBINING_MARK_RE.test(point) ||
+      isEmojiModifier ||
+      isTag ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      (cp >= 0xe0100 && cp <= 0xe01ef) ||
+      cp === 0x20e3 ||
+      cp === 0x200c;
+    const isZwj = cp === 0x200d;
+    const isExtPic = EXTENDED_PICTOGRAPHIC_RE.test(point);
+    const isCrlf = prevCp === 0x0d && cp === 0x0a;
+    if (
+      graphemes.length > 0 &&
+      (isCrlf ||
+        isExtend ||
+        isZwj ||
+        (extPicState === 2 && isExtPic) ||
+        (isRegionalIndicator && regionalIndicators % 2 === 1))
+    ) {
       graphemes[graphemes.length - 1] += point;
     } else {
       graphemes.push(point);
     }
-    if (cp === 0x200d) joinNext = true;
-    else if (joinNext) joinNext = false;
+    if (isExtPic) extPicState = 1;
+    else if (isExtend) extPicState = extPicState === 1 ? 1 : 0;
+    else if (isZwj) extPicState = extPicState === 1 ? 2 : 0;
+    else extPicState = 0;
     if (isRegionalIndicator) regionalIndicators += 1;
-    else if (!isExtend) regionalIndicators = 0;
+    else regionalIndicators = 0;
+    prevCp = cp;
   }
   return graphemes;
 }

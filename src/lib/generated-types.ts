@@ -607,7 +607,11 @@ poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?:
 /**
  * Inline bot keyboard rows attached to the message, stored as reply_markup_json.
  */
-inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, service?: ServiceAction | null, mediaSpoiler?: boolean, };
+inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, service?: ServiceAction | null, mediaSpoiler?: boolean,
+/**
+ * Structured checklist payload when `kind` is "todo"; stored as todo_json.
+ */
+todo?: TodoData | null, };
 
 export type MessageTechnicalDetails = { peerId: string, messageId: number, serverEditedAt: number | null, views: number | null, forwards: number | null, mimeType: string | null, dcId: number | null, stickerSetId: string | null, width: number | null, height: number | null, durationSeconds: number | null, sizeBytes: number | null, codec: string | null, bitrate: number | null, encoder: string | null, mediaKind: string, pollSummary: string | null, serviceDetail: string | null, cachedFileAvailable: boolean, };
 
@@ -916,6 +920,17 @@ lastRoute?: string,
  */
 probeSummary?: string, };
 
+/**
+ * Structured Telegram checklist payload (`messageMediaToDo`), preserving
+ * formatting and spoiler entities in title and items without text parsing.
+ */
+export type TodoData = { title: string, titleEntities: Array<Entity>, items: Array<TodoItemData>, };
+
+/**
+ * One item of a Telegram checklist (`messageMediaToDo`).
+ */
+export type TodoItemData = { id: number, text: string, entities: Array<Entity>, completed: boolean, };
+
 export type TranslatedMessage = { text: string, entities: Array<Entity>, provider: string, targetLang: string, fromCache: boolean, };
 
 export type TranslatedPoll = { question: string, answers: Array<string>, solution: string, provider: string, targetLang: string, };
@@ -944,7 +959,7 @@ hiddenByBlockList?: boolean,
 /**
  * True when Telegram marked the incoming message as silent (#042).
  */
-silent?: boolean, archived?: boolean, muted?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, keepLocally?: boolean, } | { "type": "connection", online: boolean, } | { "type": "proxyHealth", proxyId: string, latencyMs: number | null, status: ProxyHealthStatus, checkedAt: number, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "mediaRead", messageIds: Array<number>, date?: number, channelId?: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, } | { "type": "resyncRequired" } | { "type": "unreadMark", peerId: number, unreadMark: boolean, } | { "type": "dialogArchived", peerId: number, archived: boolean, } | { "type": "dialogMuted", peerId: number, muted: boolean, } | { "type": "foldersChanged" } | { "type": "draft", peerId: number, topicId?: number, text: string, date: number, replyToId?: number, };
+silent?: boolean, archived?: boolean, muted?: boolean, } | { "type": "edited", message: MessageRow, } | { "type": "blockedPeers", peers: Array<number>, revision: number, ready: boolean, } | { "type": "ephemeralMessage", message: EphemeralChatMessage, edited: boolean, } | { "type": "ephemeralMessagesDeleted", peerId: number, ids: Array<number>, } | { "type": "forumTopicsChanged", peerId: number, topicIds: Array<number>, } | { "type": "deleted", peerId: number | null, ids: Array<number>, keepLocally?: boolean, } | { "type": "connection", online: boolean, } | { "type": "proxyHealth", proxyId: string, latencyMs: number | null, status: ProxyHealthStatus, checkedAt: number, } | { "type": "outgoingQueue", peerId: number, messages: Array<MessageRow>, topicId: number | null, } | { "type": "readOutbox", peerId: number, maxId: number, source: ReadOutboxSource, } | { "type": "readInbox", peerId: number, stillUnread: number, } | { "type": "reactions", peerId: number, id: number, reactions: Array<Reaction>, } | { "type": "typing", peerId: number, userId: number, topicId?: number, action: "typing" | "cancel" | "voice" | "round" | "video" | "photo" | "file" | "sticker", } | { "type": "pinned", peerId: number, } | { "type": "dialogPinned", peerId: number, pinned: boolean, } | { "type": "pinnedDialogs", order: Array<number>, } | { "type": "upload", token: string, bytes: number, } | { "type": "presence", peerId: number, presence: Presence, } | { "type": "mediaPreserved", peerId: number, id: number, path: string, } | { "type": "forwards", peerId: number, id: number, forwards: number, } | { "type": "resyncRequired" } | { "type": "unreadMark", peerId: number, unreadMark: boolean, } | { "type": "dialogArchived", peerId: number, archived: boolean, } | { "type": "dialogMuted", peerId: number, muted: boolean, } | { "type": "foldersChanged" } | { "type": "draft", peerId: number, topicId?: number, text: string, date: number, replyToId?: number, };
 
 /**
  * One live event, tagged with the account (slot) it belongs to. The window

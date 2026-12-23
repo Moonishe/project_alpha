@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import Main from "../Main.svelte";
 import { closeMenu } from "../../lib/menu.svelte";
 import { clearToast } from "../../lib/notify.svelte";
-import { saveCommandOverrides, settings } from "../../lib/settings.svelte";
+import { loadSettings, saveCommandOverrides, settings } from "../../lib/settings.svelte";
 import { makeDialog, makeSettings } from "../../lib/test-setup/fixtures";
 import { settle } from "../../lib/test-setup/chat";
 import { stubCommand } from "../../lib/test-setup/tauri";
@@ -225,19 +225,19 @@ describe("Main command overrides wiring & persistence (A4)", () => {
     ]);
     expect(settings.commandOverrides["quick-switcher.toggle"]).toBeNull();
 
-    // Simulate app restart by re-importing settings module with persisted localStorage.
-    vi.resetModules();
-    const restarted = await import("../../lib/settings.svelte");
-    expect(restarted.settings.commandOverrides["privacy.toggle"]).toEqual([
+    // Simulate app restart by re-parsing persisted localStorage via loadSettings()
+    // without calling vi.resetModules(), which would split the Svelte runtime across
+    // statically imported Main and lazily imported SettingsModal.
+    const restarted = loadSettings();
+    expect(restarted.commandOverrides["privacy.toggle"]).toEqual([
       { kind: "key", code: "KeyP", alt: true, shift: true },
     ]);
-    expect(restarted.settings.commandOverrides["quick-switcher.toggle"]).toBeNull();
+    expect(restarted.commandOverrides["quick-switcher.toggle"]).toBeNull();
 
     // Corrupt commandOverrides fails safely to {}.
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ commandOverrides: { "unknown.cmd": "bad" } }));
-    vi.resetModules();
-    const recovered = await import("../../lib/settings.svelte");
-    expect(recovered.settings.commandOverrides).toEqual({});
+    const recovered = loadSettings();
+    expect(recovered.commandOverrides).toEqual({});
   });
 
   it("dispatches rebound shortcuts, ignores disabled defaults, and yields during command capture", async () => {

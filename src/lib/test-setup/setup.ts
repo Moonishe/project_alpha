@@ -1,3 +1,4 @@
+import { cleanup } from "@testing-library/svelte";
 import { afterEach, beforeEach, vi } from "vitest";
 import { closeMenu } from "../menu.svelte";
 import { runTestCleanup } from "./cleanup";
@@ -187,7 +188,11 @@ beforeEach(async () => {
 afterEach(() => {
   closeMenu();
   runTestCleanup();
+  cleanup();
   document.body.innerHTML = "";
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  localStorage.clear();
+  sessionStorage.clear();
   vi.useRealTimers();
 });

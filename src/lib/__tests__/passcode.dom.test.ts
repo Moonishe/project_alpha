@@ -1,16 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
+let {
   clearPanicCode,
   clearPasscode,
   getPasscodeState,
   setPasscode,
   setPasscodeAutoLock,
   verifyPasscode,
-} from "../passcode";
+} = await import("../passcode");
 
 describe("local PBKDF2 passcode and panic code", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.resetModules();
     localStorage.clear();
+    ({
+      clearPanicCode,
+      clearPasscode,
+      getPasscodeState,
+      setPasscode,
+      setPasscodeAutoLock,
+      verifyPasscode,
+    } = await import("../passcode"));
   });
 
   it("stores salted PBKDF2 hashes rather than plaintext and verifies PIN vs panic PIN", async () => {

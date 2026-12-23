@@ -202,6 +202,10 @@ pub struct MessageRow {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub media_spoiler: bool,
+    /// Structured checklist payload when `kind` is "todo"; stored as todo_json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub todo: Option<TodoData>,
 }
 
 /// One inline keyboard button under a bot message.
@@ -260,6 +264,30 @@ pub struct PollAnswer {
     pub correct: bool,
 }
 
+/// One item of a Telegram checklist (`messageMediaToDo`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TodoItemData {
+    pub id: i32,
+    pub text: String,
+    #[serde(default)]
+    pub entities: Vec<Entity>,
+    pub completed: bool,
+}
+
+/// Structured Telegram checklist payload (`messageMediaToDo`), preserving
+/// formatting and spoiler entities in title and items without text parsing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TodoData {
+    pub title: String,
+    #[serde(default)]
+    pub title_entities: Vec<Entity>,
+    pub items: Vec<TodoItemData>,
+}
+
 /// A poll or quiz and its current results, as the window renders it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -299,6 +327,39 @@ pub struct Entity {
     // Skipped (not null) when absent, so the wire type is `string`, optional.
     #[ts(optional)]
     pub target: Option<String>,
+}
+
+/// Masks non-whitespace characters covered by `"spoiler"` entities (UTF-16
+/// offsets, overflow-safe `i64` intervals) with `'•'` so previews and desktop
+/// notifications never leak spoiler text.
+pub(crate) fn mask_spoiler_text(text: &str, entities: &[Entity]) -> String {
+    let ranges: Vec<(i64, i64)> = entities
+        .iter()
+        .filter(|e| e.kind == "spoiler" && e.length > 0)
+        .map(|e| {
+            let start = i64::from(e.offset);
+            let end = start.saturating_add(i64::from(e.length));
+            (start, end)
+        })
+        .collect();
+    if ranges.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut utf16_pos: i64 = 0;
+    for ch in text.chars() {
+        let next_pos = utf16_pos.saturating_add(ch.len_utf16() as i64);
+        let in_spoiler = ranges
+            .iter()
+            .any(|&(start, end)| utf16_pos < end && next_pos > start);
+        if in_spoiler && !ch.is_whitespace() {
+            out.push('•');
+        } else {
+            out.push(ch);
+        }
+        utf16_pos = next_pos;
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -403,6 +464,7 @@ pub const SCHEMA: &str = "
         edit_date INTEGER,
         local_rev INTEGER NOT NULL DEFAULT 0,
         media_identity TEXT,
+        todo_json TEXT,
         PRIMARY KEY (peer_id, id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS message_tombstones (
         peer_id INTEGER NOT NULL,
@@ -1665,7 +1727,7 @@ pub fn overlay_local_pins(conn: &Connection, rows: &mut [DialogRow]) -> rusqlite
     Ok(())
 }
 
-// Keep the 40 column positions used by map_message_row identical for every
+// Keep the 41 column positions used by map_message_row identical for every
 // cached query. concat! builds each SQL string at compile time.
 macro_rules! message_columns {
     () => {
@@ -1674,7 +1736,7 @@ macro_rules! message_columns {
          m.reply_to_id, m.entities, m.web, m.duration, m.ephemeral, m.deleted, m.deleted_at,
          m.media_path, m.stripped, m.fwd_name, m.fwd_date, m.poll_json, m.comments, m.replies_count,
          m.invert_media, m.forwards, m.reply_markup_json, m.rich_content_json, m.export_protected,
-         m.topic_id, m.edit_date, m.service_json, m.media_spoiler, m.media_identity"
+         m.topic_id, m.edit_date, m.service_json, m.media_spoiler, m.media_identity, m.todo_json"
     };
 }
 
@@ -2506,12 +2568,36 @@ pub fn set_muted(conn: &Connection, peer_id: i64, muted: bool) -> rusqlite::Resu
     Ok(())
 }
 
+/// Highest logged `read_receipts.max_id` for `peer_id`, used as the outbox
+/// deduplication floor when a peer has no cached `dialogs` row yet.
+pub(crate) fn latest_receipt_max_id(
+    conn: &Connection,
+    peer_id: i64,
+) -> rusqlite::Result<Option<i32>> {
+    let max_id: Option<i64> = conn
+        .prepare_cached("SELECT MAX(max_id) FROM read_receipts WHERE peer_id = ?1")?
+        .query_row([peer_id], |row| row.get(0))?;
+    Ok(max_id.map(|v| v.clamp(0, i64::from(i32::MAX)) as i32))
+}
+
+/// Records that the other side read own messages up to `max_id`.
+/// Returns `true` only when the stored watermark strictly advanced.
+pub(crate) fn set_read_outbox_checked(
+    conn: &Connection,
+    peer_id: i64,
+    max_id: i32,
+) -> rusqlite::Result<bool> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE dialogs SET read_outbox = ?2, live_rev = live_rev + 1 WHERE peer_id = ?1 AND read_outbox < ?2",
+        )?
+        .execute(params![peer_id, max_id])?;
+    Ok(changed > 0)
+}
+
 /// Records that the other side read own messages up to `max_id`.
 pub fn set_read_outbox(conn: &Connection, peer_id: i64, max_id: i32) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "UPDATE dialogs SET read_outbox = MAX(read_outbox, ?2), live_rev = live_rev + 1 WHERE peer_id = ?1",
-    )?
-    .execute(params![peer_id, max_id])?;
+    let _ = set_read_outbox_checked(conn, peer_id, max_id)?;
     Ok(())
 }
 
@@ -3405,9 +3491,9 @@ fn save_messages_impl(
                 image_w, image_h, file_name, file_size, playable, grouped_id, reactions,
                 reply_to_id, entities, web, duration, ephemeral, deleted, deleted_at, media_path, stripped,
                 fwd_name, fwd_date, poll_json, poll_id, comments, replies_count, invert_media, forwards,
-                reply_markup_json, rich_content_json, export_protected, topic_id, edit_date, local_rev, service_json, media_spoiler, media_identity)
+                reply_markup_json, rich_content_json, export_protected, topic_id, edit_date, local_rev, service_json, media_spoiler, media_identity, todo_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)
              ON CONFLICT(peer_id, id) DO UPDATE SET
                 sender_id = excluded.sender_id,
                 sender_name = excluded.sender_name,
@@ -3483,7 +3569,8 @@ fn save_messages_impl(
                 export_protected = COALESCE(excluded.export_protected, messages.export_protected),
                 topic_id = COALESCE(excluded.topic_id, messages.topic_id),
                 service_json = COALESCE(excluded.service_json, messages.service_json),
-                media_spoiler = excluded.media_spoiler
+                media_spoiler = excluded.media_spoiler,
+                todo_json = excluded.todo_json
              WHERE messages.sender_id IS NOT excluded.sender_id
                 OR messages.sender_name IS NOT excluded.sender_name
                 OR messages.date IS NOT excluded.date
@@ -3520,7 +3607,8 @@ fn save_messages_impl(
                 OR messages.topic_id IS NOT COALESCE(excluded.topic_id, messages.topic_id)
                 OR messages.service_json IS NOT COALESCE(excluded.service_json, messages.service_json)
                 OR messages.media_spoiler IS NOT excluded.media_spoiler
-                OR messages.media_identity IS NOT excluded.media_identity",
+                OR messages.media_identity IS NOT excluded.media_identity
+                OR messages.todo_json IS NOT excluded.todo_json",
         )?;
     // A trimmed source leaves no baseline against which a refetched edit can
     // be compared. Only reuse translations when the old source still matches.
@@ -3687,6 +3775,9 @@ fn save_messages_impl(
                 .map(|service| serde_json::to_string(service).unwrap_or_default()),
             row.media_spoiler,
             row.media_identity,
+            row.todo
+                .as_ref()
+                .map(|todo| serde_json::to_string(todo).unwrap_or_default()),
         ])?;
         if marker.is_some() {
             // The row now carries the choice. Consume the wildcard too, so
@@ -4603,7 +4694,7 @@ pub(crate) fn refresh_deleted_previews(
         return Ok(());
     }
     let mut latest = conn.prepare_cached(
-        "SELECT id, text, kind, file_name, date, outgoing, sender_id, reply_to_id FROM messages
+        "SELECT id, text, kind, file_name, date, outgoing, sender_id, reply_to_id, entities FROM messages
          WHERE peer_id = ?1 AND deleted = 0 ORDER BY id DESC LIMIT 1",
     )?;
     let mut update = conn.prepare_cached(
@@ -4615,9 +4706,12 @@ pub(crate) fn refresh_deleted_previews(
         let (id, text, date, outgoing, sender, reply) = latest
             .query_row([peer_id], |row| {
                 let kind: String = row.get(2)?;
+                let raw_text: String = row.get(1)?;
+                let entities = decode_entities(row_str(row, 8)?);
+                let masked = mask_spoiler_text(&raw_text, &entities);
                 Ok((
                     row.get::<_, i32>(0)?,
-                    fallback_deleted_preview_text(row.get(1)?, &kind, row.get(3)?),
+                    fallback_deleted_preview_text(masked, &kind, row.get(3)?),
                     row.get::<_, i64>(4)?,
                     row.get::<_, bool>(5)?,
                     row.get::<_, Option<i64>>(6)?,
@@ -5103,6 +5197,7 @@ fn map_message_row_at(row: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<M
         service: decode_optional_json(row, off + 37)?,
         media_spoiler: row.get(off + 38)?,
         media_identity: row.get(off + 39)?,
+        todo: decode_optional_json(row, off + 40)?,
     })
 }
 
@@ -5401,8 +5496,9 @@ pub(crate) fn apply_own_media_edit(
             "UPDATE messages SET media_path = NULL, stripped = ?3 WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
             params![row.peer_id, row.id, row.stripped],
         )?;
+        let preview_text = mask_spoiler_text(&row.text, &row.entities);
         conn.execute("UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, live_rev = live_rev + 1 WHERE peer_id = ?1 AND last_id = ?4",
-            params![row.peer_id, row.text, row.date, row.id])?;
+            params![row.peer_id, preview_text, row.date, row.id])?;
         Ok(())
     })
 }
@@ -5511,11 +5607,12 @@ pub(crate) fn apply_own_edit(
         // `update_dialog_previews`): the same `last_id <=` guard, and an edit
         // changes neither the send date (reused from the snapshot) nor the
         // outgoing flag (an own edit is always outgoing).
+        let preview_text = mask_spoiler_text(new_text, new_entities);
         conn.prepare_cached(
             "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, last_id = ?4, live_rev = live_rev + 1
              WHERE peer_id = ?1 AND last_id <= ?4",
         )?
-        .execute(params![peer_id, new_text, old_date, message_id])?;
+        .execute(params![peer_id, preview_text, old_date, message_id])?;
         Ok(())
     })
 }
@@ -6253,6 +6350,7 @@ mod tests {
             rich_content: None,
             service: None,
             media_spoiler: false,
+            todo: None,
             export_protected: None,
             topic_id: None,
         }
@@ -9631,6 +9729,103 @@ mod tests {
             None,
             "another peer is unaffected"
         );
+    }
+
+    #[test]
+    fn set_read_outbox_only_bumps_live_rev_when_watermark_advances() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(1, "One")], false).unwrap();
+        let rev = |c: &Connection| -> i64 {
+            c.query_row("SELECT live_rev FROM dialogs WHERE peer_id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let rev0 = rev(&conn);
+        assert!(set_read_outbox_checked(&conn, 1, 5).unwrap());
+        assert_eq!(rev(&conn), rev0 + 1);
+        assert!(!set_read_outbox_checked(&conn, 1, 5).unwrap());
+        assert_eq!(rev(&conn), rev0 + 1, "repeated watermark must not bump live_rev");
+        assert!(!set_read_outbox_checked(&conn, 1, 3).unwrap());
+        assert_eq!(rev(&conn), rev0 + 1, "older watermark must not bump live_rev");
+        assert!(set_read_outbox_checked(&conn, 1, 6).unwrap());
+        assert_eq!(rev(&conn), rev0 + 2);
+    }
+
+    #[test]
+    fn todo_json_roundtrips_with_entities_and_clears_on_plain_edit() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let mut row = MessageRow {
+            kind: "todo".into(),
+            file_name: "Plan\n☑ Secret".into(),
+            todo: Some(TodoData {
+                title: "Plan".into(),
+                title_entities: vec![Entity {
+                    kind: "bold".into(),
+                    offset: 0,
+                    length: 4,
+                    target: None,
+                }],
+                items: vec![TodoItemData {
+                    id: 7,
+                    text: "Secret".into(),
+                    entities: vec![Entity {
+                        kind: "spoiler".into(),
+                        offset: 0,
+                        length: 6,
+                        target: None,
+                    }],
+                    completed: true,
+                }],
+            }),
+            ..message(992)
+        };
+        save_messages(&mut conn, std::slice::from_ref(&row)).unwrap();
+        let cached = get_message(&conn, 7, 992).unwrap();
+        assert_eq!(cached.todo, row.todo);
+        assert_eq!(load_messages(&conn, 7, None, 10).unwrap()[0].todo, row.todo);
+        row.kind = "text".into();
+        row.todo = None;
+        save_messages(&mut conn, std::slice::from_ref(&row)).unwrap();
+        assert!(get_message(&conn, 7, 992).unwrap().todo.is_none());
+    }
+
+    #[test]
+    fn apply_own_edit_and_deleted_fallback_mask_spoiler_entities_in_dialog_preview() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        save_dialogs(&mut conn, 0, &[dialog(7, "One")], false).unwrap();
+        let spoiler = Entity {
+            kind: "spoiler".into(),
+            offset: 4,
+            length: 6,
+            target: None,
+        };
+        let older = MessageRow {
+            id: 1,
+            text: "Old secret".into(),
+            entities: vec![spoiler.clone()],
+            ..message(1)
+        };
+        let latest = MessageRow {
+            id: 2,
+            text: "New secret".into(),
+            entities: vec![spoiler.clone()],
+            ..message(2)
+        };
+        save_messages(&mut conn, &[older, latest]).unwrap();
+        apply_own_edit(&mut conn, 7, 2, "Top secret", std::slice::from_ref(&spoiler)).unwrap();
+        let last_text: String = conn
+            .query_row("SELECT last_text FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last_text, "Top ••••••");
+        let _ = apply_deletion_inner(&mut conn, false, Some(7), &[2]).unwrap();
+        let fallback_text: String = conn
+            .query_row("SELECT last_text FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fallback_text, "Old ••••••");
     }
 
     #[test]

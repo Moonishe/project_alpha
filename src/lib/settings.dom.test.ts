@@ -14,6 +14,12 @@ afterEach(() => {
   delete ds.folders;
   delete ds.accent;
   delete ds.density;
+  delete ds.glassTransparency;
+  delete ds.iconGradientBacking;
+  delete ds.theme;
+  document.documentElement.style.removeProperty("--accent");
+  document.documentElement.style.removeProperty("--bubble-inner-radius");
+  document.documentElement.style.removeProperty("--glass-transparency");
   document.documentElement.style.removeProperty("--scale");
   document.documentElement.style.removeProperty("--text-scale");
   document.documentElement.style.removeProperty("--ui-scale");

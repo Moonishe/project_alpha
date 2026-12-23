@@ -21,6 +21,7 @@
   import { clearChatOrder, loadChatOrder, moveChatInOrder, saveChatOrder } from "../lib/chatOrder";
   import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "../lib/folderOrder";
   import { sanitizeDisplayLabel } from "../lib/textSanitize";
+  import { maskMessageSpoilers } from "../lib/spoilerPreview";
   import { summarizeDialogs } from "../lib/dialogUpdates";
   import { archivedSearchPeers, cachedSearchRow, canSearchMessages, mergeGlobalSearchHits, visibleSearchMessages } from "../lib/listSearch";
   import { blockedPeersFor, blockedPeersReady } from "../lib/moderation.svelte";
@@ -954,6 +955,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
 
   let folderHoldId: number | null = null;
   let folderHoldPointerId: number | null = null;
+  let folderHoldPointerType: string | null = null;
   let folderHoldStartX = 0;
   let folderHoldStartY = 0;
   let folderHoldTimer: ReturnType<typeof setTimeout> | null = null;
@@ -992,6 +994,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     cleanupFolderReorderListeners();
     folderHoldId = null;
     folderHoldPointerId = null;
+    folderHoldPointerType = null;
     folderHoldChargingId = null;
     folderReorderActive = false;
     folderDragId = null;
@@ -1123,20 +1126,16 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   function handleFolderTabPointerDown(event: PointerEvent, id: number) {
     if (id === 0) return;
     cancelFolderReorder();
+    if (event.button !== 0 && event.button !== 2) return;
     folderHoldId = id;
     folderHoldPointerId = event.pointerId;
+    folderHoldPointerType = event.pointerType;
     folderHoldStartX = event.clientX;
     folderHoldStartY = event.clientY;
     window.addEventListener("pointermove", onFolderPointerMove);
     window.addEventListener("pointerup", onFolderPointerUp);
     window.addEventListener("pointercancel", onFolderPointerCancel);
     window.addEventListener("blur", onFolderWindowBlur);
-    folderChargeTimer = setTimeout(() => {
-      folderChargeTimer = null;
-      if (folderHoldId === id && !folderReorderActive) {
-        folderHoldChargingId = id;
-      }
-    }, FOLDER_REORDER_CHARGE_MS);
     if (event.button === 2) {
       folderHoldTimer = setTimeout(() => {
         const folder = orderedFolders.find(item => item.id === id);
@@ -1145,7 +1144,12 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
       }, FOLDER_REORDER_HOLD_MS);
       return;
     }
-    if (event.button !== 0) return;
+    folderChargeTimer = setTimeout(() => {
+      folderChargeTimer = null;
+      if (folderHoldId === id && !folderReorderActive) {
+        folderHoldChargingId = id;
+      }
+    }, FOLDER_REORDER_CHARGE_MS);
     folderHoldTimer = setTimeout(activateFolderReorder, FOLDER_REORDER_HOLD_MS);
   }
 
@@ -2909,6 +2913,10 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
         use:glassShine
         onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
         oncontextmenu={(event) => {
+          if (folderReorderActive || (folderHoldId === f.id && folderHoldPointerType === "touch")) {
+            event.preventDefault();
+            return;
+          }
           if (!oneditfolder) return;
           event.preventDefault();
           cancelFolderReorder();
@@ -3575,7 +3583,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
                       class="preview"
                       class:spoiler-blur={spoilerChatIds.has(hit.message.peerId)}
                       aria-hidden={spoilerChatIds.has(hit.message.peerId) ? "true" : undefined}
-                    >{masked || redact ? "Сообщение скрыто" : previewText(hit.message.text || kindLabel(hit.message.kind) || "")}</span>
+                    >{masked || redact ? "Сообщение скрыто" : previewText(maskMessageSpoilers(hit.message) || kindLabel(hit.message.kind) || "")}</span>
                   </span>
                 </span>
               </button>

@@ -21,6 +21,7 @@ export default defineConfig({
           environment: "node",
           include: ["src/**/*.test.ts"],
           exclude: ["src/**/*.dom.test.ts", "**/node_modules/**"],
+          setupFiles: ["src/lib/test-setup/logicSetup.ts"],
         },
       },
       {

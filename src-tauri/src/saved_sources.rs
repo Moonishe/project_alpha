@@ -511,7 +511,14 @@ pub async fn saved_sources_page(
         for m in messages {
             if let tl::enums::Message::Message(msg) = m {
                 let tags = extract_message_tags(msg.reactions.as_ref(), &key_to_label);
-                top_messages.insert(msg.id, (msg.date, msg.message, tags));
+                let preview = match msg.entities.as_deref() {
+                    Some(raw_entities) => {
+                        let ents = crate::chats::entities(raw_entities);
+                        crate::store::chats::mask_spoiler_text(&msg.message, &ents)
+                    }
+                    None => msg.message,
+                };
+                top_messages.insert(msg.id, (msg.date, preview, tags));
             }
         }
 

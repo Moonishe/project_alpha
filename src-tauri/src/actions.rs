@@ -263,6 +263,7 @@ pub(crate) fn accepted_pending_row(
         rich_content: None,
         service: None,
         media_spoiler: false,
+        todo: None,
         export_protected: None,
         topic_id: None,
     }

@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  commitGroupMentionCooldown,
   expandGroupMentions,
+  findCooldownTriggerWait,
+  hasUnprotectedAllMention,
   loadGroupMentions,
   parseUsernames,
+  replaceUnprotectedAllMentions,
   saveGroupMentions,
   type GroupMentionsConfig,
 } from "./groupMentions";
@@ -93,5 +97,58 @@ describe("groupMentions", () => {
     const dm = expandGroupMentions("всем привет", "user", config, 200_000);
     expect(dm.expanded).toBe(false);
     expect(dm.text).toBe("всем привет");
+  });
+
+  it("ignores @all inside fenced code, tilde fences, inline code, links, and URLs (#12)", () => {
+    expect(hasUnprotectedAllMention("`ping @all`")).toBe(false);
+    expect(hasUnprotectedAllMention("```\n@all\n```")).toBe(false);
+    expect(hasUnprotectedAllMention("~~~\n@all\n~~~")).toBe(false);
+    expect(hasUnprotectedAllMention("https://example.com/@all")).toBe(false);
+    expect(hasUnprotectedAllMention("mailto:a@all.com")).toBe(false);
+    expect(hasUnprotectedAllMention("[docs](https://example.com/a?x=@all)")).toBe(false);
+    expect(hasUnprotectedAllMention("[@all](https://example.com)")).toBe(false);
+    expect(hasUnprotectedAllMention("Привет `@all`, реально @all!")).toBe(true);
+    expect(replaceUnprotectedAllMentions("`code @all` и @all и ещё @all", "@ivan @olga")).toBe(
+      "`code @all` и @ivan @olga и ещё ",
+    );
+  });
+
+  it("respects Unicode combining marks as word characters (#14)", () => {
+    const config: GroupMentionsConfig = {
+      enabled: true,
+      groupsOnly: true,
+      groups: [
+        { id: "cafe", trigger: "cafe", usernames: ["alice"], cooldownSec: 0, enabled: true },
+        { id: "ru", trigger: "все", usernames: ["ivan"], cooldownSec: 0, enabled: true },
+      ],
+    };
+    expect(expandGroupMentions("cafe\u0301 is open", "group", config, 1000).expanded).toBe(false);
+    expect(expandGroupMentions("a\u0301cafe is open", "group", config, 1000).expanded).toBe(false);
+    expect(expandGroupMentions("все\u0308 и все\u0301м", "group", config, 1000).expanded).toBe(false);
+    expect(expandGroupMentions("cafe and все!", "group", config, 1000).text).toBe("@alice and @ivan!");
+    expect(hasUnprotectedAllMention("@all\u0301")).toBe(false);
+    expect(hasUnprotectedAllMention("a\u0301@all")).toBe(false);
+  });
+
+  it("commits cooldown separately only when accepted and respects protected ranges (#13)", () => {
+    saveGroupMentions({
+      enabled: true,
+      groupsOnly: true,
+      groups: [
+        { id: "g1", trigger: "team", usernames: ["alice"], cooldownSec: 30, enabled: true },
+      ],
+    });
+    const config = loadGroupMentions();
+    const res = expandGroupMentions("hi team", "group", config, 100_000);
+    expect(res.expanded).toBe(true);
+    // Before commit, storage still has no cooldown so retries keep expanding.
+    expect(loadGroupMentions().groups[0].lastUsedAt).toBeUndefined();
+    expect(findCooldownTriggerWait("hi team", "group", loadGroupMentions(), 105_000)).toBe(0);
+
+    commitGroupMentionCooldown(res.triggeredIds, 100_000);
+    const after = loadGroupMentions();
+    expect(after.groups[0].lastUsedAt).toBe(100_000);
+    expect(findCooldownTriggerWait("`team`", "group", after, 105_000)).toBe(0);
+    expect(findCooldownTriggerWait("hi team", "group", after, 105_000)).toBe(25);
   });
 });

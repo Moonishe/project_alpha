@@ -5548,6 +5548,7 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
             tl::enums::Message::Message(raw) => media::media_spoiler(raw.media.as_ref()),
             _ => false,
         },
+        todo: info.todo,
         export_protected: raw_message_export_protection(&message.raw),
         topic_id: crate::forum::message_topic_id(&message.raw),
     }
@@ -5683,7 +5684,19 @@ pub fn dialog_id(id: PeerId) -> i64 {
 /// One-line text for the dialog list; "[kind]" when only the kind describes it.
 pub fn preview(message: &Message) -> String {
     const MAX_CHARS: usize = 120;
-    let text = service::text(message).unwrap_or_else(|| message.text().to_owned());
+    let text = match service::text(message) {
+        Some(service_text) => service_text,
+        None => {
+            let raw = message.text();
+            match message.fmt_entities() {
+                Some(raw_entities) => {
+                    let ents = entities(raw_entities);
+                    cache::mask_spoiler_text(raw, &ents)
+                }
+                None => raw.to_owned(),
+            }
+        }
+    };
     let mut line: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -6600,6 +6613,7 @@ pub(crate) fn raw_message_row(
                 rich_content: None,
                 service: service::action_data(&s.action),
                 media_spoiler: false,
+                todo: None,
                 export_protected: None,
                 topic_id: crate::forum::message_topic_id(raw_msg),
             });
@@ -6657,6 +6671,7 @@ pub(crate) fn raw_message_row(
     let mut duration = 0;
     let mut ephemeral = false;
     let mut stripped = None;
+    let mut todo = None;
     let kind = match m.media.as_ref() {
         None | Some(tl::enums::MessageMedia::Empty) => "text".to_owned(),
         Some(tl::enums::MessageMedia::WebPage(_)) => {
@@ -6701,6 +6716,7 @@ pub(crate) fn raw_message_row(
         Some(other) => {
             let info = media::describe_raw_media(other);
             file_name = info.file_name;
+            todo = info.todo;
             info.kind.to_owned()
         }
     };
@@ -6743,6 +6759,7 @@ pub(crate) fn raw_message_row(
         rich_content: m.rich_message.as_ref().map(crate::rich_message::decode),
         service: None,
         media_spoiler: media::media_spoiler(m.media.as_ref()),
+        todo,
         export_protected: Some(m.noforwards),
         topic_id: crate::forum::message_topic_id(raw_msg),
     })
@@ -9837,6 +9854,7 @@ mod read_outbox_tests {
             rich_content: None,
             service: None,
             media_spoiler: false,
+            todo: None,
             export_protected: None,
             topic_id: None,
         }
@@ -11006,6 +11024,7 @@ mod dialog_cursor_tests {
                     rich_content: None,
                     service: None,
                     media_spoiler: false,
+                    todo: None,
                     export_protected: None,
                     topic_id: None,
                 }],

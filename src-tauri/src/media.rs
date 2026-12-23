@@ -96,6 +96,8 @@ pub struct MediaInfo {
     pub file_size: i64,
     /// Seconds of audio or video; 0 when not known.
     pub duration: i32,
+    /// Structured checklist payload when `kind` is "todo".
+    pub todo: Option<crate::store::chats::TodoData>,
 }
 
 impl MediaInfo {
@@ -107,6 +109,7 @@ impl MediaInfo {
             file_name: String::new(),
             file_size: 0,
             duration: 0,
+            todo: None,
         }
     }
 }
@@ -284,6 +287,92 @@ fn format_invoice_amount(amount: i64, currency: &str) -> String {
     }
 }
 
+fn normalize_todo_text_and_entities(
+    raw: &str,
+    raw_entities: &[tl::enums::MessageEntity],
+) -> (String, Vec<crate::store::chats::Entity>) {
+    let trimmed_start = raw.trim_start();
+    let lead_utf16: i32 = raw[..raw.len() - trimmed_start.len()]
+        .encode_utf16()
+        .count() as i32;
+    let trimmed = trimmed_start.trim_end();
+    if trimmed.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let clean = trimmed.replace(['\r', '\n'], " ");
+    let max_utf16 = clean.encode_utf16().count() as i32;
+    let entities = crate::chats::entities(raw_entities)
+        .into_iter()
+        .filter_map(|mut entity| {
+            if entity.length <= 0 {
+                return None;
+            }
+            let lead = i64::from(lead_utf16);
+            let max = i64::from(max_utf16);
+            let offset = i64::from(entity.offset);
+            let length = i64::from(entity.length);
+            let start = offset.saturating_sub(lead).clamp(0, max);
+            let end = offset.saturating_add(length).saturating_sub(lead).clamp(0, max);
+            if end <= start {
+                return None;
+            }
+            entity.offset = start as i32;
+            entity.length = (end - start) as i32;
+            Some(entity)
+        })
+        .collect();
+    (clean, entities)
+}
+
+fn describe_todo_media(todo: &tl::types::MessageMediaToDo) -> MediaInfo {
+    let tl::enums::TodoList::List(list) = &todo.todo;
+    let tl::enums::TextWithEntities::Entities(title) = &list.title;
+    let completed_ids: std::collections::HashSet<i32> = todo
+        .completions
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|tl::enums::TodoCompletion::Completion(c)| c.id)
+        .collect();
+    let (clean_title, title_entities) =
+        normalize_todo_text_and_entities(&title.text, &title.entities);
+    let mut lines = Vec::with_capacity(usize::from(!clean_title.is_empty()) + list.list.len());
+    if !clean_title.is_empty() {
+        if clean_title.starts_with(['☑', '☐', '\u{2060}']) {
+            lines.push(format!("\u{2060}{clean_title}"));
+        } else {
+            lines.push(clean_title.clone());
+        }
+    }
+    let mut items = Vec::with_capacity(list.list.len());
+    for tl::enums::TodoItem::Item(item) in &list.list {
+        let tl::enums::TextWithEntities::Entities(item_title) = &item.title;
+        let (item_text, item_entities) =
+            normalize_todo_text_and_entities(&item_title.text, &item_title.entities);
+        if item_text.is_empty() {
+            continue;
+        }
+        let completed = completed_ids.contains(&item.id);
+        let mark = if completed { "☑" } else { "☐" };
+        lines.push(format!("{mark} {item_text}"));
+        items.push(crate::store::chats::TodoItemData {
+            id: item.id,
+            text: item_text,
+            entities: item_entities,
+            completed,
+        });
+    }
+    MediaInfo {
+        file_name: lines.join("\n"),
+        todo: Some(crate::store::chats::TodoData {
+            title: clean_title,
+            title_entities,
+            items,
+        }),
+        ..MediaInfo::plain("todo")
+    }
+}
+
 pub(crate) fn describe_raw_media(media: &tl::enums::MessageMedia) -> MediaInfo {
     match media {
         tl::enums::MessageMedia::PaidMedia(paid) => MediaInfo {
@@ -327,37 +416,7 @@ pub(crate) fn describe_raw_media(media: &tl::enums::MessageMedia) -> MediaInfo {
             file_name: format!("Итоги розыгрыша · {} победителей", gr.winners_count),
             ..MediaInfo::plain("giveaway_results")
         },
-        tl::enums::MessageMedia::ToDo(todo) => {
-            let tl::enums::TodoList::List(list) = &todo.todo;
-            let tl::enums::TextWithEntities::Entities(title) = &list.title;
-            let completed_ids: std::collections::HashSet<i32> = todo
-                .completions
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|tl::enums::TodoCompletion::Completion(c)| c.id)
-                .collect();
-            let clean_line = |raw: &str| raw.replace(['\r', '\n'], " ");
-            let clean_title = clean_line(&title.text);
-            let mut lines =
-                Vec::with_capacity(usize::from(!clean_title.is_empty()) + list.list.len());
-            if !clean_title.is_empty() {
-                if clean_title.starts_with(['☑', '☐', '\u{2060}']) {
-                    lines.push(format!("\u{2060}{clean_title}"));
-                } else {
-                    lines.push(clean_title);
-                }
-            }
-            for tl::enums::TodoItem::Item(item) in &list.list {
-                let tl::enums::TextWithEntities::Entities(item_title) = &item.title;
-                let mark = if completed_ids.contains(&item.id) { "☑" } else { "☐" };
-                lines.push(format!("{mark} {}", clean_line(&item_title.text)));
-            }
-            MediaInfo {
-                file_name: lines.join("\n"),
-                ..MediaInfo::plain("todo")
-            }
-        }
+        tl::enums::MessageMedia::ToDo(todo) => describe_todo_media(todo),
         tl::enums::MessageMedia::Game(g) => {
             let tl::enums::Game::Game(game) = &g.game;
             MediaInfo {
@@ -1218,6 +1277,7 @@ pub(crate) fn document_info_with(
         file_name,
         file_size: document.size,
         duration,
+        todo: None,
     }
 }
 
@@ -2206,5 +2266,181 @@ mod tests {
         ));
         assert_eq!(info.kind, "todo");
         assert_eq!(info.file_name, "\u{2060}☐ Release Checklist\n☐ Line 1 Line 2");
+        let todo = info.todo.expect("structured todo payload");
+        assert_eq!(todo.title, "☐ Release Checklist");
+        assert_eq!(todo.items.len(), 1);
+        assert_eq!(todo.items[0].id, 1);
+        assert_eq!(todo.items[0].text, "Line 1 Line 2");
+        assert!(!todo.items[0].completed);
+    }
+
+    #[test]
+    fn todo_preserves_spoiler_and_formatting_entities_and_ignores_whitespace_only_entries() {
+        let info = describe_raw_media(&tl::enums::MessageMedia::ToDo(
+            tl::types::MessageMediaToDo {
+                todo: tl::types::TodoList {
+                    others_can_append: false,
+                    others_can_complete: true,
+                    title: tl::types::TextWithEntities {
+                        text: "  🎉 Secret plan  ".into(),
+                        entities: vec![tl::types::MessageEntitySpoiler {
+                            offset: 5,
+                            length: 6,
+                        }
+                        .into()],
+                    }
+                    .into(),
+                    list: vec![
+                        tl::enums::TodoItem::Item(tl::types::TodoItem {
+                            id: 10,
+                            title: tl::types::TextWithEntities {
+                                text: "   \t\n  ".into(),
+                                entities: vec![tl::types::MessageEntitySpoiler {
+                                    offset: 0,
+                                    length: 3,
+                                }
+                                .into()],
+                            }
+                            .into(),
+                        }),
+                        tl::enums::TodoItem::Item(tl::types::TodoItem {
+                            id: 20,
+                            title: tl::types::TextWithEntities {
+                                text: "  ☐ Buy code  ".into(),
+                                entities: vec![
+                                    tl::types::MessageEntityBold {
+                                        offset: 4,
+                                        length: 3,
+                                    }
+                                    .into(),
+                                    tl::types::MessageEntitySpoiler {
+                                        offset: 8,
+                                        length: 4,
+                                    }
+                                    .into(),
+                                ],
+                            }
+                            .into(),
+                        }),
+                    ],
+                }
+                .into(),
+                completions: Some(vec![tl::types::TodoCompletion {
+                    id: 20,
+                    completed_by: tl::types::PeerUser { user_id: 7 }.into(),
+                    date: 100,
+                }
+                .into()]),
+            },
+        ));
+        assert_eq!(info.kind, "todo");
+        let todo = info.todo.expect("structured todo payload");
+        // Leading "  " (2 UTF-16 units) trimmed -> offset 5 becomes 3 ("Secret" after "🎉 ").
+        assert_eq!(todo.title, "🎉 Secret plan");
+        assert_eq!(todo.title_entities.len(), 1);
+        assert_eq!(todo.title_entities[0].kind, "spoiler");
+        assert_eq!(todo.title_entities[0].offset, 3);
+        assert_eq!(todo.title_entities[0].length, 6);
+        assert_eq!(todo.items.len(), 1, "whitespace-only item must be ignored");
+        let item = &todo.items[0];
+        assert_eq!(item.id, 20);
+        assert_eq!(item.text, "☐ Buy code");
+        assert!(item.completed);
+        assert_eq!(item.entities.len(), 2);
+        assert_eq!(item.entities[0].kind, "bold");
+        assert_eq!(item.entities[0].offset, 2);
+        assert_eq!(item.entities[0].length, 3);
+        assert_eq!(item.entities[1].kind, "spoiler");
+        assert_eq!(item.entities[1].offset, 6);
+        assert_eq!(item.entities[1].length, 4);
+    }
+
+    #[test]
+    fn todo_ignores_whitespace_only_title_and_keeps_valid_items() {
+        let info = describe_raw_media(&tl::enums::MessageMedia::ToDo(
+            tl::types::MessageMediaToDo {
+                todo: tl::types::TodoList {
+                    others_can_append: false,
+                    others_can_complete: true,
+                    title: tl::types::TextWithEntities {
+                        text: "   \n\t ".into(),
+                        entities: vec![tl::types::MessageEntityBold {
+                            offset: 0,
+                            length: 2,
+                        }
+                        .into()],
+                    }
+                    .into(),
+                    list: vec![tl::enums::TodoItem::Item(tl::types::TodoItem {
+                        id: 1,
+                        title: tl::types::TextWithEntities {
+                            text: "Keep me".into(),
+                            entities: vec![],
+                        }
+                        .into(),
+                    })],
+                }
+                .into(),
+                completions: None,
+            },
+        ));
+        let todo = info.todo.expect("structured todo payload");
+        assert_eq!(todo.title, "");
+        assert!(todo.title_entities.is_empty());
+        assert_eq!(todo.items.len(), 1);
+        assert_eq!(todo.items[0].text, "Keep me");
+        assert_eq!(info.file_name, "☐ Keep me");
+    }
+
+    #[test]
+    fn todo_entity_normalization_handles_extreme_offsets_without_overflow() {
+        let info = describe_raw_media(&tl::enums::MessageMedia::ToDo(
+            tl::types::MessageMediaToDo {
+                todo: tl::types::TodoList {
+                    others_can_append: false,
+                    others_can_complete: true,
+                    title: tl::types::TextWithEntities {
+                        text: "  Safe title  ".into(),
+                        entities: vec![
+                            tl::types::MessageEntitySpoiler {
+                                offset: i32::MIN,
+                                length: 10,
+                            }
+                            .into(),
+                            tl::types::MessageEntitySpoiler {
+                                offset: i32::MAX,
+                                length: i32::MAX,
+                            }
+                            .into(),
+                            tl::types::MessageEntityBold {
+                                offset: 2,
+                                length: 0,
+                            }
+                            .into(),
+                            tl::types::MessageEntityBold {
+                                offset: 2,
+                                length: -5,
+                            }
+                            .into(),
+                            tl::types::MessageEntitySpoiler {
+                                offset: 2,
+                                length: i32::MAX,
+                            }
+                            .into(),
+                        ],
+                    }
+                    .into(),
+                    list: vec![],
+                }
+                .into(),
+                completions: None,
+            },
+        ));
+        let todo = info.todo.expect("structured todo payload");
+        assert_eq!(todo.title, "Safe title");
+        assert_eq!(todo.title_entities.len(), 1);
+        assert_eq!(todo.title_entities[0].kind, "spoiler");
+        assert_eq!(todo.title_entities[0].offset, 0);
+        assert_eq!(todo.title_entities[0].length, 10);
     }
 }

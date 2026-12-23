@@ -5,6 +5,7 @@ import type { PollData } from "./PollData";
 import type { Reaction } from "./Reaction";
 import type { RichMessage } from "./RichMessage";
 import type { ServiceAction } from "./ServiceAction";
+import type { TodoData } from "./TodoData";
 import type { WebPreview } from "./WebPreview";
 
 export type MessageRow = { id: number, peerId: number, senderId: number | null, senderName: string, date: number, text: string, 
@@ -79,4 +80,8 @@ poll?: PollData | null, comments?: boolean, repliesCount?: number, invertMedia?:
 /**
  * Inline bot keyboard rows attached to the message, stored as reply_markup_json.
  */
-inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, service?: ServiceAction | null, mediaSpoiler?: boolean, };
+inlineKeyboard?: Array<Array<InlineButton>> | null, richContent?: RichMessage | null, exportProtected?: boolean | null, topicId?: number | null, service?: ServiceAction | null, mediaSpoiler?: boolean, 
+/**
+ * Structured checklist payload when `kind` is "todo"; stored as todo_json.
+ */
+todo?: TodoData | null, };

@@ -7,7 +7,7 @@ import {
   foreignLayerOpen, layerAboveBirthdaysOpen, layerAboveCompactSearchOpen,
   layerOpen, modalOpen, overlayAboveDrawerOpen,
 } from "../overlay";
-import {
+let {
   CHANGELOG,
   LAST_SEEN_VERSION_KEY,
   buildPreviewChangelogEntry,
@@ -18,10 +18,23 @@ import {
   isUnstableVersion,
   markVersionSeen,
   shouldShowWhatsNew,
-} from "../changelog";
+} = await import("../changelog");
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.resetModules();
   localStorage.clear();
+  ({
+    CHANGELOG,
+    LAST_SEEN_VERSION_KEY,
+    buildPreviewChangelogEntry,
+    compareDisplayVersions,
+    getBundledChangelog,
+    formatDisplayVersion,
+    formatVersionBadge,
+    isUnstableVersion,
+    markVersionSeen,
+    shouldShowWhatsNew,
+  } = await import("../changelog"));
 });
 
 describe("0.001 / 0.010 changelog & WhatsNewModal", () => {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
+let {
   _getGlassCacheSize,
   trimGlassCaches,
   bakeDisplacementMap,
@@ -17,7 +17,7 @@ import {
   sdRoundedRect,
   snellShift,
   supportsSvgBackdrop,
-} from "../optics";
+} = await import("../optics");
 
 type FakeElement = {
   tagName: string;
@@ -128,11 +128,32 @@ describe("liquidGlass optics math & engine", () => {
   let roCallback: ((entries: Array<{ target: FakeElement }>) => void) | null;
   let roDisconnected: boolean;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.resetModules();
     vi.useFakeTimers();
     canvasHistory = [];
     roCallback = null;
     roDisconnected = false;
+    ({
+      _getGlassCacheSize,
+      trimGlassCaches,
+      bakeDisplacementMap,
+      bakeRimMap,
+      bevelSlope,
+      circleMap,
+      computeMapScale,
+      evictAllGlass,
+      gradSdRoundedRect,
+      highlightAt,
+      liquidGlass,
+      measuredOpacity,
+      quantizeDim,
+      restSource,
+      sdRoundedRect,
+      snellShift,
+      supportsSvgBackdrop,
+    } = await import("../optics"));
+    trimGlassCaches();
 
     docRoot = makeFakeElement("html");
     docRoot.dataset = { theme: "dark", glass: "realistic", hq: "true", eco: "false" };

@@ -88,7 +88,8 @@ describe("ProfileGifts gallery", () => {
     await mountGifts();
     expect(button(".gift-tile").querySelector(".pin .ox-icon")?.getAttribute("width")).toBe("16");
     expect(giftPlateSource).toContain('size={16} pack="default"');
-    expect(giftPlateSource).toContain("width: clamp(20px, 24cqi, 24px)");
+    expect(giftPlateSource).toContain("width: clamp(16px, 24cqi, 24px)");
+    expect(giftPlateSource).toContain("top: clamp(3px, 6cqi, 5px); left: clamp(3px, 6cqi, 5px);");
     expect(profileGiftsSource).toContain("outline-offset: -2px;");
     expect(profileGiftsSource).toContain("scale: none;");
     expect(profileGiftsSource).toContain(".gift-tile:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }");
@@ -197,6 +198,16 @@ describe("ProfileGifts gallery", () => {
     expect(callsOf("profile_gifts")).toHaveLength(3);
   });
 
+  it("disables gallery and gift detail animations under prefers-reduced-motion: reduce", () => {
+    const match = profileGiftsSource.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n  \}/);
+    expect(match).not.toBeNull();
+    const block = match![1];
+    expect(block).toContain(".gallery-shell");
+    expect(block).toContain('.profile-gifts[data-detail="true"] .inspect');
+    expect(block).toContain("animation: none");
+    expect(block).toContain("transition: none");
+  });
+
   it("does not clip an expanded gallery with more than 1200px of content", async () => {
     const manyGifts = Array.from({ length: 200 }, (_, index) => gift(`Подарок ${index + 1}`));
     stubCommand("profile_gifts", page(manyGifts, null, manyGifts.length));
@@ -205,7 +216,154 @@ describe("ProfileGifts gallery", () => {
     const shell = document.querySelector<HTMLElement>(".gallery-shell.expanded")!;
     expect(shell).not.toBeNull();
     expect(profileGiftsSource).toMatch(/\.gallery-shell\.expanded\s*\{[^}]*max-height:\s*none;[^}]*overflow:\s*visible;/s);
-    expect(shell.querySelectorAll(".gift-tile")).toHaveLength(200);
+    const mounted = shell.querySelectorAll(".gift-tile").length;
+    expect(mounted).toBeGreaterThan(0);
+    expect(mounted).toBeLessThan(manyGifts.length);
+  });
+
+  it("virtualizes a 480-gift gallery with bounded DOM nodes and preserves scroll, keyboard nav, pin, and focus", async () => {
+    const gifts480 = Array.from({ length: 480 }, (_, index) =>
+      gift(`Подарок ${index + 1}`, { pinned: index === 0 }),
+    );
+    stubCommand("profile_gifts", page(gifts480, null, gifts480.length));
+
+    const scroller = document.createElement("div");
+    scroller.className = "profile-scroll";
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 600 });
+    Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 320 });
+    document.body.append(scroller);
+    onTestCleanup(() => scroller.remove());
+
+    const job = startAccountJob("111");
+    const view = render(ProfileGifts, {
+      target: scroller,
+      props: {
+        slot: job.slot,
+        peerId: 7,
+        current: () => accountJobIsCurrent(job),
+        count: gifts480.length,
+        oncopy: vi.fn(),
+        onopensender: vi.fn(),
+        copied: null,
+      },
+    });
+    onTestCleanup(view.unmount);
+    await settle();
+
+    await click(toggle);
+    const galleryEl = scroller.querySelector<HTMLElement>(".gallery.expanded")!;
+    Object.defineProperty(galleryEl, "clientWidth", { configurable: true, value: 320 });
+    expect(galleryEl.classList.contains("virtualized")).toBe(true);
+
+    // Bounded DOM node count far below 480 tiles (~3840 elements).
+    const initialTiles = galleryEl.querySelectorAll(".gift-tile");
+    expect(initialTiles.length).toBeGreaterThan(0);
+    expect(initialTiles.length).toBeLessThan(60);
+    expect(galleryEl.querySelectorAll("*").length).toBeLessThan(600);
+    expect(initialTiles[0].getAttribute("aria-label")).toContain("закреплён");
+
+    // Keyboard navigation moves across tiles inside the virtualized gallery.
+    const firstTile = initialTiles[0] as HTMLButtonElement;
+    firstTile.focus();
+    firstTile.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    await settle();
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe("Подарок 2");
+
+    // Scroll deep into the gallery and confirm window shifts with bounded node count.
+    scroller.scrollTop = 6000;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await settle();
+    const scrolledTiles = galleryEl.querySelectorAll<HTMLButtonElement>(".gift-tile");
+    expect(scrolledTiles.length).toBeGreaterThan(0);
+    expect(scrolledTiles.length).toBeLessThan(60);
+    expect(Number(galleryEl.style.paddingTop.replace("px", ""))).toBeGreaterThan(0);
+    // Choose a tile inside the visible viewport (not in the leading overscan rows).
+    const rowHeightEst = Math.round((320 - 20) / 3) + 10;
+    const midTile = [...scrolledTiles].find((el) => {
+      const idx = Number(el.dataset.giftKey!.replace(/\D/g, "")) - 1;
+      const top = Math.floor(idx / 3) * rowHeightEst;
+      return top >= scroller.scrollTop + 40 && top + rowHeightEst <= scroller.scrollTop + 560;
+    }) ?? scrolledTiles[scrolledTiles.length - 1];
+    const midKey = midTile.dataset.giftKey!;
+    expect(midKey).not.toBe("Подарок 1");
+
+    // Inspect a scrolled gift and return: scroll position and focus are restored.
+    midTile.click();
+    await settle();
+    expect(document.querySelector(".inspect .metadata h3")?.textContent).toBe(midKey);
+    await click(".back");
+    expect(scroller.scrollTop).toBe(6000);
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe(midKey);
+  });
+
+  it("accounts for non-zero gallery offset inside the scroller when restoring scroll and focus", async () => {
+    const headerOffset = 240;
+    const gifts240 = Array.from({ length: 240 }, (_, index) => gift(`Лот ${index + 1}`));
+    stubCommand("profile_gifts", page(gifts240, null, gifts240.length));
+
+    const scroller = document.createElement("div");
+    scroller.className = "profile-scroll";
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 600 });
+    Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 320 });
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 600, left: 0, right: 320, width: 320, height: 600, x: 0, y: 0, toJSON: () => ({}) });
+    document.body.append(scroller);
+    onTestCleanup(() => scroller.remove());
+
+    const job = startAccountJob("111");
+    const view = render(ProfileGifts, {
+      target: scroller,
+      props: {
+        slot: job.slot,
+        peerId: 7,
+        current: () => accountJobIsCurrent(job),
+        count: gifts240.length,
+        oncopy: vi.fn(),
+        onopensender: vi.fn(),
+        copied: null,
+      },
+    });
+    onTestCleanup(view.unmount);
+    await settle();
+
+    // Patch gallery rects so gallery sits `headerOffset` px below scroller top.
+    const patchGalleryRect = () => {
+      const g = scroller.querySelector<HTMLElement>(".gallery.expanded");
+      if (!g) return null;
+      Object.defineProperty(g, "clientWidth", { configurable: true, value: 320 });
+      g.getBoundingClientRect = () => {
+        const top = headerOffset - scroller.scrollTop;
+        return { top, bottom: top + 8000, left: 0, right: 320, width: 320, height: 8000, x: 0, y: top, toJSON: () => ({}) };
+      };
+      return g;
+    };
+
+    await click(toggle);
+    const galleryEl = patchGalleryRect()!;
+    expect(galleryEl).not.toBeNull();
+    // Scroll down to row ~20 (inside gallery, accounting for headerOffset = 240).
+    scroller.scrollTop = 2400;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await settle();
+
+    const rowHeight = Math.round((320 - 20) / 3) + 10;
+    const tiles = [...galleryEl.querySelectorAll<HTMLButtonElement>(".gift-tile")];
+    const targetTile = tiles.find((el) => {
+      const idx = Number(el.dataset.giftKey!.replace(/\D/g, "")) - 1;
+      const top = headerOffset + Math.floor(idx / 3) * rowHeight;
+      return top >= scroller.scrollTop + 20 && top + rowHeight <= scroller.scrollTop + 580;
+    })!;
+    expect(targetTile).toBeDefined();
+    const targetKey = targetTile.dataset.giftKey!;
+
+    targetTile.click();
+    await settle();
+    await click(".back");
+    // ScrollTop must NOT be clobbered upward by headerOffset.
+    expect(scroller.scrollTop).toBe(2400);
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe(targetKey);
   });
 
   it("keeps long collection names discoverable and full serial numbers readable", async () => {

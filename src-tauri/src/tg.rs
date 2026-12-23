@@ -12831,6 +12831,7 @@ mod tests {
             topic_id: None,
             service: None,
             media_spoiler: false,
+            todo: None,
         }
     }
 

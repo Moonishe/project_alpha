@@ -21,6 +21,11 @@ describe("composer ranges", () => {
         }
         expect(fallbackWholeCharacters(text, 2, 3)).toEqual({ start: 1, end: cluster.length + 1 });
       }
+      // Non-emoji ZWJ must NOT swallow the following base letter (#5).
+      expect(fallbackWholeCharacters("a\u200Db", 2, 2)).toEqual({ start: 2, end: 2 });
+      expect(fallbackWholeCharacters("a\u200Db", 1, 2)).toEqual({ start: 0, end: 2 });
+      expect(fallbackWholeCharacters("👨\u200Db", 3, 3)).toEqual({ start: 3, end: 3 });
+      expect(fallbackWholeCharacters("👨\u200Db", 1, 3)).toEqual({ start: 0, end: 3 });
     } finally {
       vi.unstubAllGlobals();
       vi.resetModules();
@@ -40,6 +45,19 @@ describe("composer ranges", () => {
         expect(formatted.slice(edit.selectStart, edit.selectEnd)).toBe(cluster);
         expect(apply(formatted, toggleMarker(formatted, edit.selectStart, edit.selectEnd, "**"))).toBe(text);
       }
+    }
+  });
+
+  it("uses native Intl.Segmenter.containing without walking the full draft (#19)", () => {
+    const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    const containingSpy = vi.spyOn(Intl.Segmenter.prototype, "segment");
+    try {
+      const range = wholeCharacters("привет мир " + "x".repeat(500), 1, 4);
+      expect(range).toEqual({ start: 1, end: 4 });
+      expect(containingSpy).toHaveBeenCalledTimes(1);
+      expect(seg).toBeTruthy();
+    } finally {
+      containingSpy.mockRestore();
     }
   });
 

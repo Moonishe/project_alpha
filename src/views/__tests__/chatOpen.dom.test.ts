@@ -869,79 +869,83 @@ describe("Chat open() with unread messages", () => {
       disconnect() {}
     }
     vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+    try {
+      const history = deferredInvoke<Message[]>("history");
+      const cached = Array.from({ length: 50 }, (_, i) => makeMessage(i + 1, { outgoing: true }));
+      const view = mountChat({ cached, dialog: { unread: 20 } });
+      const scroller = view.target.querySelector<HTMLElement>(".messages")!;
+      const content = scroller.querySelector<HTMLElement>(".content")!;
+      installHistoryLayout(scroller, 0);
+      await settle();
 
-    const history = deferredInvoke<Message[]>("history");
-    const cached = Array.from({ length: 50 }, (_, i) => makeMessage(i + 1, { outgoing: true }));
-    const view = mountChat({ cached, dialog: { unread: 20 } });
-    const scroller = view.target.querySelector<HTMLElement>(".messages")!;
-    const content = scroller.querySelector<HTMLElement>(".content")!;
-    installHistoryLayout(scroller, 0);
-    await settle();
+      // Cached phase had no incoming unread rows -> scrollToBottom() pinned to bottom.
+      expect(scroller.scrollTop).toBeGreaterThan(1800);
+      // Arm bottomPinTimer (140ms) and pendingBottomPin via scroll + content ResizeObserver.
+      scroller.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersToNextFrame();
+      const contentObserver = observers.get(content);
+      expect(contentObserver).toBeDefined();
+      contentObserver!(
+        [{ target: content } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
 
-    // Cached phase had no incoming unread rows -> scrollToBottom() pinned to bottom.
-    expect(scroller.scrollTop).toBeGreaterThan(1800);
-    // Arm bottomPinTimer (140ms) and pendingBottomPin via scroll + content ResizeObserver.
-    scroller.dispatchEvent(new Event("scroll"));
-    vi.advanceTimersToNextFrame();
-    const contentObserver = observers.get(content);
-    expect(contentObserver).toBeDefined();
-    contentObserver!(
-      [{ target: content } as unknown as ResizeObserverEntry],
-      {} as ResizeObserver,
-    );
+      const writes = trackScrollTop(scroller);
+      // Fresh history brings 20 unread incoming rows -> loadFresh() calls
+      // resetBottomPin() and switches to scrollToUnread(), pausing at await tick().
+      history.resolve(Array.from({ length: 50 }, (_, i) => makeMessage(70 - i, { outgoing: i >= 20 })));
+      // Advance past invoke -> historyPage -> revocablePromise -> loadHistoryPage -> revocablePromise
+      // so loadFresh().then() has run, while stopping before scrollToUnread()'s await tick() resumes.
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(scroller.querySelector(".unread-divider")).toBeNull();
+      expect(writes).toEqual([]);
 
-    const writes = trackScrollTop(scroller);
-    // Fresh history brings 20 unread incoming rows -> loadFresh() calls
-    // resetBottomPin() and switches to scrollToUnread(), pausing at await tick().
-    history.resolve(Array.from({ length: 50 }, (_, i) => makeMessage(70 - i, { outgoing: i >= 20 })));
-    // Advance past invoke -> historyPage -> revocablePromise -> loadHistoryPage -> revocablePromise
-    // so loadFresh().then() has run, while stopping before scrollToUnread()'s await tick() resumes.
-    for (let i = 0; i < 6; i += 1) {
-      await Promise.resolve();
+      // Fire content ResizeObserver, row ResizeObserver + flushRowMeasurements rAF,
+      // and advance past the 140ms bottomPinTimer during scrollToUnread()'s tick() gap.
+      contentObserver!(
+        [{ target: content } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      const mountedRow = scroller.querySelector<HTMLElement>("[data-row-key]")!;
+      const rowObserver = observers.get(mountedRow);
+      expect(rowObserver).toBeDefined();
+      const grown = [{ blockSize: EST_ROW_H + 40, inlineSize: 600 }];
+      rowObserver!(
+        [{
+          target: mountedRow,
+          borderBoxSize: grown,
+          contentBoxSize: grown,
+          devicePixelContentBoxSize: grown,
+          contentRect: new DOMRect(0, 0, 600, EST_ROW_H + 40),
+        }],
+        {} as ResizeObserver,
+      );
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersByTime(200);
+
+      // None of the bottom-pin callbacks may snap scrollTop to scrollHeight during the gap.
+      expect(writes).toEqual([]);
+
+      await settle();
+      const divider = scroller.querySelector<HTMLElement>(".unread-divider");
+      expect(divider).not.toBeNull();
+      expect(divider!.getBoundingClientRect().top - scroller.getBoundingClientRect().top).toBe(12);
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toBeLessThan(3000);
+
+      // Subsequent content ResizeObserver / timer ticks must also leave the divider alone.
+      contentObserver!(
+        [{ target: content } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersByTime(200);
+      expect(divider!.getBoundingClientRect().top - scroller.getBoundingClientRect().top).toBe(12);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
     }
-    expect(scroller.querySelector(".unread-divider")).toBeNull();
-    expect(writes).toEqual([]);
-
-    // Fire content ResizeObserver, row ResizeObserver + flushRowMeasurements rAF,
-    // and advance past the 140ms bottomPinTimer during scrollToUnread()'s tick() gap.
-    contentObserver!(
-      [{ target: content } as unknown as ResizeObserverEntry],
-      {} as ResizeObserver,
-    );
-    const mountedRow = scroller.querySelector<HTMLElement>("[data-row-key]")!;
-    const rowObserver = observers.get(mountedRow);
-    expect(rowObserver).toBeDefined();
-    const grown = [{ blockSize: EST_ROW_H + 40, inlineSize: 600 }];
-    rowObserver!(
-      [{
-        target: mountedRow,
-        borderBoxSize: grown,
-        contentBoxSize: grown,
-        devicePixelContentBoxSize: grown,
-        contentRect: new DOMRect(0, 0, 600, EST_ROW_H + 40),
-      }],
-      {} as ResizeObserver,
-    );
-    vi.advanceTimersToNextFrame();
-    vi.advanceTimersByTime(200);
-
-    // None of the bottom-pin callbacks may snap scrollTop to scrollHeight during the gap.
-    expect(writes).toEqual([]);
-
-    await settle();
-    const divider = scroller.querySelector<HTMLElement>(".unread-divider");
-    expect(divider).not.toBeNull();
-    expect(divider!.getBoundingClientRect().top - scroller.getBoundingClientRect().top).toBe(12);
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toBeLessThan(3000);
-
-    // Subsequent content ResizeObserver / timer ticks must also leave the divider alone.
-    contentObserver!(
-      [{ target: content } as unknown as ResizeObserverEntry],
-      {} as ResizeObserver,
-    );
-    vi.advanceTimersToNextFrame();
-    vi.advanceTimersByTime(200);
-    expect(divider!.getBoundingClientRect().top - scroller.getBoundingClientRect().top).toBe(12);
   });
 });

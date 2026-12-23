@@ -150,17 +150,6 @@ pub enum UiEvent {
         peer_id: i64,
         still_unread: i32,
     },
-    /// Telegram marked media contents as read. `date` is the server timestamp
-    /// when supplied by MTProto; it is absent for channel updates.
-    MediaRead {
-        message_ids: Vec<i32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        date: Option<i32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        channel_id: Option<i64>,
-    },
     /// The reactions under a message changed.
     Reactions {
         peer_id: i64,
@@ -1911,6 +1900,41 @@ fn commit_batch_with_media_edits(
         }
     };
     let mut ctx = ReplayContext::default();
+    let mut touched_outbox: HashSet<i64> = HashSet::new();
+    for op in &merged {
+        match op {
+            CacheOp::ReadOutbox { peer_id, .. } | CacheOp::Receipt { peer_id, .. } => {
+                touched_outbox.insert(*peer_id);
+            }
+            _ => {}
+        }
+    }
+    for ev in events.iter() {
+        if let UiEvent::ReadOutbox { peer_id, .. } = ev {
+            touched_outbox.insert(*peer_id);
+        }
+    }
+    for peer_id in touched_outbox {
+        match cache::dialog_read_outbox(&tx, peer_id) {
+            Ok(Some(prev)) => {
+                ctx.outbox_floor.insert(peer_id, prev);
+            }
+            Ok(None) => match cache::latest_receipt_max_id(&tx, peer_id) {
+                Ok(Some(prev)) => {
+                    ctx.outbox_floor.insert(peer_id, prev);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("read_receipts floor lookup failed; batch rolled back: {err}");
+                    return (false, Vec::new());
+                }
+            },
+            Err(err) => {
+                tracing::warn!("read_outbox lookup failed; batch rolled back: {err}");
+                return (false, Vec::new());
+            }
+        }
+    }
     for op in merged {
         // Poll updates produce their refresh HERE, after the merge is written:
         // the event is the re-read row.
@@ -1921,6 +1945,26 @@ fn commit_batch_with_media_edits(
                 return (false, Vec::new());
             }
         }
+    }
+    // Deduplicate repeated / non-advancing read-outbox events per peer so
+    // the UI never bumps last-read timestamps without a genuinely new read.
+    if !events.is_empty() {
+        let mut emitted_outbox_max: HashMap<i64, i32> = HashMap::new();
+        events.retain(|ev| {
+            let UiEvent::ReadOutbox {
+                peer_id, max_id, ..
+            } = ev
+            else {
+                return true;
+            };
+            let floor = ctx.outbox_floor.get(peer_id).copied().unwrap_or(0);
+            let emitted = emitted_outbox_max.get(peer_id).copied().unwrap_or(floor);
+            if *max_id <= emitted {
+                return false;
+            }
+            emitted_outbox_max.insert(*peer_id, *max_id);
+            true
+        });
     }
     // Incoming receipts are generated one-to-one with ReadInbox ops, before
     // replay. Skip only the obsolete ones and keep all accepted event positions.
@@ -2643,12 +2687,25 @@ pub(crate) fn sanitize_notification_text(raw: &str) -> String {
     out
 }
 
-/// The body of a notification: the text, or what kind of message it is.
+pub(crate) use crate::store::chats::mask_spoiler_text;
+
+/// The body of a notification: the text (with spoilers masked), or what kind of message it is.
 fn notification_text(message: &MessageRow) -> String {
     const MAX_CHARS: usize = 160;
-    let text: String = message.text.chars().take(MAX_CHARS).collect();
+    let masked = mask_spoiler_text(&message.text, &message.entities);
+    let text: String = masked.chars().take(MAX_CHARS).collect();
     if !text.trim().is_empty() {
         return text;
+    }
+    if message.kind == "todo" {
+        if let Some(todo) = message.todo.as_ref() {
+            let masked_title = mask_spoiler_text(&todo.title, &todo.title_entities);
+            let title: String = masked_title.chars().take(MAX_CHARS).collect();
+            if !title.trim().is_empty() {
+                return title;
+            }
+        }
+        return "Список дел".to_owned();
     }
     match message.kind.as_str() {
         "photo" => "Фотография",
@@ -2668,7 +2725,8 @@ fn notification_text(message: &MessageRow) -> String {
 }
 
 /// Difference batches are isolated from socket updates. Keep read watermarks
-/// and server-dated offline statuses, without assigning replay time to them.
+/// and server-dated offline statuses, without assigning replay time to them or
+/// reviving transient `"online"` indicators from stale snapshots.
 fn filter_difference_activity(ops: &mut Vec<CacheOp>, events: &mut Vec<UiEvent>) {
     ops.retain(|op| match op {
         CacheOp::Receipt { .. } => false,
@@ -2677,6 +2735,7 @@ fn filter_difference_activity(ops: &mut Vec<CacheOp>, events: &mut Vec<UiEvent>)
     });
     events.retain_mut(|event| match event {
         UiEvent::Typing { .. } => false,
+        UiEvent::Presence { presence, .. } => presence.kind != "online",
         UiEvent::ReadOutbox { source, .. } => {
             *source = ReadOutboxSource::Snapshot;
             true
@@ -2945,16 +3004,7 @@ fn raw_event(
                 still_unread,
             })
         }
-        U::ReadMessagesContents(read) => Some(UiEvent::MediaRead {
-            message_ids: read.messages,
-            date: read.date,
-            channel_id: None,
-        }),
-        U::ChannelReadMessagesContents(read) => Some(UiEvent::MediaRead {
-            message_ids: read.messages,
-            date: None,
-            channel_id: Some(read.channel_id),
-        }),
+        U::ReadMessagesContents(_) | U::ChannelReadMessagesContents(_) => None,
         U::ReadChannelInbox(read) => {
             // Same for channels read on another device.
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
@@ -3433,6 +3483,11 @@ struct ReplayContext {
     media_edits: Vec<(i64, i32)>,
     inbox_count: usize,
     stale_inbox: HashSet<usize>,
+    /// Pre-batch `dialogs.read_outbox` baseline per peer, used to suppress
+    /// repeated/non-advancing watermarks and receipts.
+    outbox_floor: HashMap<i64, i32>,
+    /// Highest receipt `max_id` already accepted per peer in this batch.
+    outbox_receipt_max: HashMap<i64, i64>,
 }
 
 /// Replays one buffered operation inside the batch transaction. Any error
@@ -3873,7 +3928,10 @@ fn replay_cache_op(
             id,
             forwards,
         } => cache::update_message_forwards(conn, peer_id, id, forwards),
-        CacheOp::ReadOutbox { peer_id, max_id } => cache::set_read_outbox(conn, peer_id, max_id),
+        CacheOp::ReadOutbox { peer_id, max_id } => {
+            let _ = cache::set_read_outbox_checked(conn, peer_id, max_id)?;
+            Ok(())
+        }
         CacheOp::BumpUnread {
             peer_id,
             delta,
@@ -3940,7 +3998,20 @@ fn replay_cache_op(
             peer_id,
             max_id,
             at,
-        } => cache::log_read_receipt(conn, peer_id, max_id, at),
+        } => {
+            let floor = i64::from(ctx.outbox_floor.get(&peer_id).copied().unwrap_or(0));
+            let prev = ctx
+                .outbox_receipt_max
+                .get(&peer_id)
+                .copied()
+                .unwrap_or(floor);
+            if max_id <= prev {
+                return Ok(());
+            }
+            cache::log_read_receipt(conn, peer_id, max_id, at)?;
+            ctx.outbox_receipt_max.insert(peer_id, max_id);
+            Ok(())
+        }
         CacheOp::LastSeen { peer_id, kind, at } => cache::note_last_seen(conn, peer_id, &kind, at),
     }
 }
@@ -3986,9 +4057,10 @@ fn update_dialog_previews(
         let row = &rows[index];
         let key = (row.peer_id, row.id);
         ctx.rejected.remove(&key);
+        let preview_text = mask_spoiler_text(&row.text, &row.entities);
         let params = rusqlite::params![
             row.peer_id,
-            row.text,
+            preview_text,
             row.date,
             row.outgoing,
             row.id,
@@ -4340,6 +4412,58 @@ mod tests {
     }
 
     #[test]
+    fn notification_text_masks_spoiler_entities_with_utf16_offsets() {
+        let mut message = row(1, "🎉 Secret word and hidden code");
+        message.entities = vec![
+            cache::Entity {
+                kind: "spoiler".into(),
+                offset: 3, // after "🎉 " (2 UTF-16 units + space)
+                length: 11,
+                target: None,
+            },
+            cache::Entity {
+                kind: "spoiler".into(),
+                offset: 19,
+                length: 11,
+                target: None,
+            },
+        ];
+        assert_eq!(notification_text(&message), "🎉 •••••• •••• and •••••• ••••");
+
+        // Todo message with spoiler in title uses masked title when text is empty.
+        let mut todo_msg = row(2, "");
+        todo_msg.kind = "todo".into();
+        todo_msg.todo = Some(cache::TodoData {
+            title: "Plan: OTP".into(),
+            title_entities: vec![cache::Entity {
+                kind: "spoiler".into(),
+                offset: 6,
+                length: 3,
+                target: None,
+            }],
+            items: Vec::new(),
+        });
+        assert_eq!(notification_text(&todo_msg), "Plan: •••");
+
+        todo_msg.todo = None;
+        assert_eq!(notification_text(&todo_msg), "Список дел");
+
+        // Spoiler crossing the 160-char truncation boundary stays completely masked.
+        let prefix = "A".repeat(155);
+        let mut long_msg = row(3, &format!("{prefix}SUPERSECRET"));
+        long_msg.entities = vec![cache::Entity {
+            kind: "spoiler".into(),
+            offset: 155,
+            length: 11,
+            target: None,
+        }];
+        let preview = notification_text(&long_msg);
+        assert_eq!(preview.chars().count(), 160);
+        assert_eq!(preview, format!("{prefix}•••••"));
+        assert!(!preview.contains("SUPER"));
+    }
+
+    #[test]
     fn difference_keeps_watermarks_and_server_dates_without_fresh_activity() {
         let mut ops = vec![
             CacheOp::ReadOutbox { peer_id: 7, max_id: 12 },
@@ -4349,11 +4473,137 @@ mod tests {
         ];
         let mut events = vec![
             UiEvent::Typing { peer_id: 7, user_id: 7, topic_id: None, action: "typing" },
+            UiEvent::Presence {
+                peer_id: 7,
+                presence: Presence { kind: "online", at: 550 },
+            },
+            UiEvent::Presence {
+                peer_id: 8,
+                presence: Presence { kind: "offline", at: 400 },
+            },
             UiEvent::ReadOutbox { peer_id: 7, max_id: 12, source: ReadOutboxSource::Live },
         ];
         filter_difference_activity(&mut ops, &mut events);
         assert!(matches!(ops.as_slice(), [CacheOp::ReadOutbox { max_id: 12, .. }, CacheOp::LastSeen { at: 400, .. }]));
-        assert!(matches!(events.as_slice(), [UiEvent::ReadOutbox { max_id: 12, source: ReadOutboxSource::Snapshot, .. }]));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                UiEvent::Presence { peer_id: 8, presence: Presence { kind: "offline", at: 400 } },
+                UiEvent::ReadOutbox { max_id: 12, source: ReadOutboxSource::Snapshot, .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn read_outbox_deduplicates_non_advancing_watermarks_in_same_and_later_batches() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog(7, 0), dialog(8, 0)], false).unwrap();
+        let rev = |c: &rusqlite::Connection, peer_id: i64| -> i64 {
+            c.query_row(
+                "SELECT live_rev FROM dialogs WHERE peer_id = ?1",
+                [peer_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let rev7 = rev(&conn, 7);
+
+        // Same-batch duplicate (7, 5) produces 1 receipt, 1 event, and 1 live_rev bump.
+        let mut events1 = vec![
+            UiEvent::ReadOutbox { peer_id: 7, max_id: 5, source: ReadOutboxSource::Live },
+            UiEvent::ReadOutbox { peer_id: 7, max_id: 5, source: ReadOutboxSource::Live },
+        ];
+        let ops1 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 5 },
+            CacheOp::Receipt { peer_id: 7, max_id: 5, at: 100 },
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 5 },
+            CacheOp::Receipt { peer_id: 7, max_id: 5, at: 101 },
+        ]);
+        assert!(commit_batch(&mut conn, ops1, &[], &mut events1));
+        assert_eq!(rev(&conn, 7), rev7 + 1);
+        assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 1);
+        assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap()[0].at, 100);
+        assert_eq!(events1.len(), 1);
+
+        // Repeated (7, 5) and older (7, 3) in a later batch produce zero receipts/events/rev bumps.
+        let mut events2 = vec![
+            UiEvent::ReadOutbox { peer_id: 7, max_id: 5, source: ReadOutboxSource::Live },
+            UiEvent::ReadOutbox { peer_id: 7, max_id: 3, source: ReadOutboxSource::Live },
+            UiEvent::ReadOutbox { peer_id: 8, max_id: 5, source: ReadOutboxSource::Live },
+        ];
+        let ops2 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 5 },
+            CacheOp::Receipt { peer_id: 7, max_id: 5, at: 200 },
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 3 },
+            CacheOp::Receipt { peer_id: 7, max_id: 3, at: 201 },
+            CacheOp::ReadOutbox { peer_id: 8, max_id: 5 },
+            CacheOp::Receipt { peer_id: 8, max_id: 5, at: 202 },
+        ]);
+        assert!(commit_batch(&mut conn, ops2, &[], &mut events2));
+        assert_eq!(rev(&conn, 7), rev7 + 1);
+        assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 1);
+        assert_eq!(cache::read_receipts(&conn, 8, 10).unwrap().len(), 1);
+        assert!(matches!(events2.as_slice(), [UiEvent::ReadOutbox { peer_id: 8, max_id: 5, .. }]));
+
+        // Advancing (7, 6) emits and logs normally.
+        let mut events3 = vec![UiEvent::ReadOutbox { peer_id: 7, max_id: 6, source: ReadOutboxSource::Live }];
+        let ops3 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 6 },
+            CacheOp::Receipt { peer_id: 7, max_id: 6, at: 300 },
+        ]);
+        assert!(commit_batch(&mut conn, ops3, &[], &mut events3));
+        assert_eq!(rev(&conn, 7), rev7 + 2);
+        assert_eq!(cache::read_receipts(&conn, 7, 10).unwrap().len(), 2);
+        assert_eq!(events3.len(), 1);
+
+        // Stub dialog (no row in `dialogs`): falls back to MAX(read_receipts.max_id).
+        let mut stub_events1 = vec![UiEvent::ReadOutbox { peer_id: 99, max_id: 5, source: ReadOutboxSource::Live }];
+        let stub_ops1 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 99, max_id: 5 },
+            CacheOp::Receipt { peer_id: 99, max_id: 5, at: 400 },
+        ]);
+        assert!(commit_batch(&mut conn, stub_ops1, &[], &mut stub_events1));
+        assert_eq!(cache::read_receipts(&conn, 99, 10).unwrap().len(), 1);
+        assert_eq!(stub_events1.len(), 1);
+
+        let mut stub_events2 = vec![UiEvent::ReadOutbox { peer_id: 99, max_id: 5, source: ReadOutboxSource::Live }];
+        let stub_ops2 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 99, max_id: 5 },
+            CacheOp::Receipt { peer_id: 99, max_id: 5, at: 401 },
+        ]);
+        assert!(commit_batch(&mut conn, stub_ops2, &[], &mut stub_events2));
+        assert_eq!(cache::read_receipts(&conn, 99, 10).unwrap().len(), 1);
+        assert!(stub_events2.is_empty());
+
+        let mut stub_events3 = vec![UiEvent::ReadOutbox { peer_id: 99, max_id: 6, source: ReadOutboxSource::Live }];
+        let stub_ops3 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id: 99, max_id: 6 },
+            CacheOp::Receipt { peer_id: 99, max_id: 6, at: 402 },
+        ]);
+        assert!(commit_batch(&mut conn, stub_ops3, &[], &mut stub_events3));
+        assert_eq!(cache::read_receipts(&conn, 99, 10).unwrap().len(), 2);
+        assert_eq!(stub_events3.len(), 1);
+    }
+
+    #[test]
+    fn update_dialog_previews_masks_spoiler_entities() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        cache::save_dialogs(&mut conn, 0, &[dialog(7, 0)], false).unwrap();
+        let mut msg = row(10, "Code: 123456");
+        msg.entities = vec![cache::Entity {
+            kind: "spoiler".into(),
+            offset: 6,
+            length: 6,
+            target: None,
+        }];
+        let mut events = Vec::new();
+        assert!(commit_batch(&mut conn, vec![CacheOp::Save(vec![msg])], &[], &mut events));
+        let last_text: String = conn
+            .query_row("SELECT last_text FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last_text, "Code: ••••••");
     }
 
     #[test]
@@ -4387,7 +4637,7 @@ mod tests {
     }
 
     #[test]
-    fn media_read_update_preserves_server_date_and_channel_scope() {
+    fn media_read_updates_are_not_forwarded_over_ipc() {
         let settings = Settings::new(std::env::temp_dir());
         let mut ops = Vec::new();
         let mut blocks = Vec::new();
@@ -4402,14 +4652,11 @@ mod tests {
         );
         super::raw_event(&mut ops, &mut blocks, &mut events, update, &settings, "42", 99);
         assert!(ops.is_empty());
-        assert!(matches!(events.as_slice(), [UiEvent::MediaRead {
-            message_ids, date: Some(1_700_000_123), channel_id: None
-        }] if message_ids == &[4, 8]));
+        assert!(events.is_empty());
 
-        let mut events = Vec::new();
         super::raw_event(
-            &mut Vec::new(),
-            &mut Vec::new(),
+            &mut ops,
+            &mut blocks,
             &mut events,
             tl::enums::Update::ChannelReadMessagesContents(
                 tl::types::UpdateChannelReadMessagesContents {
@@ -4423,9 +4670,8 @@ mod tests {
             "42",
             99,
         );
-        assert!(matches!(events.as_slice(), [UiEvent::MediaRead {
-            message_ids, date: None, channel_id: Some(77)
-        }] if message_ids == &[12]));
+        assert!(ops.is_empty());
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -4564,6 +4810,7 @@ mod tests {
             rich_content: None,
             service: None,
             media_spoiler: false,
+            todo: None,
             export_protected: None,
             topic_id: None,
         }

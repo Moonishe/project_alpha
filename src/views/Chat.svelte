@@ -271,7 +271,15 @@
   import { isTextPreviewableFile } from "../lib/textPreview";
   import { extractTrailingInlineMath } from "../lib/inlineMath";
   import { getCompiledKeywordRadar, matchKeywordRadar } from "../lib/keywordRadar";
-  import { expandGroupMentions, loadGroupMentions, saveGroupMentions } from "../lib/groupMentions";
+  import { maskMessageSpoilers as maskTextSpoilers, safeSpoilerPreview } from "../lib/spoilerPreview";
+  import {
+    commitGroupMentionCooldown,
+    expandGroupMentions,
+    findCooldownTriggerWait,
+    hasUnprotectedAllMention,
+    loadGroupMentions,
+    replaceUnprotectedAllMentions,
+  } from "../lib/groupMentions";
   import { detectRoundClientFromFilename, formatRoundReport, roundClientFromReport, type RoundClientTag } from "../lib/roundDetector";
   import { isAdMessage, isChatFilterExcluded } from "../lib/adBlock";
   import { parseSettingsDeeplink } from "../lib/settingsDeeplink";
@@ -1707,6 +1715,7 @@
     source: string;
     sentIds: number[];
     linkPreview?: LinkPreviewOptions;
+    onaccepted?: () => void;
     remainingMs: number;
     totalMs: number;
   } | null>(null);
@@ -2022,16 +2031,7 @@
     if (item.out || !radarCompiled) return null;
     for (const part of item.parts) {
       if (!part.text) continue;
-      let safeText = part.text;
-      const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
-      if (spoilerRanges.length > 0) {
-        const chars = part.text.split("");
-        for (const sp of spoilerRanges) {
-          const end = Math.min(chars.length, sp.offset + sp.length);
-          for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = " ";
-        }
-        safeText = chars.join("");
-      }
+      const safeText = maskTextSpoilers(part, " ");
       const hit = matchKeywordRadar(safeText, radarCompiled);
       if (hit) return hit;
     }
@@ -2957,16 +2957,25 @@
             })
             .catch(() => {}),
         );
-      } else if (dialog.presence?.kind === "online") {
-        lastSeen = { kind: "online", at: dialog.presence.at };
-      } else if (dialog.presence && dialog.presence.at > 0 && dialog.presence.kind !== "hidden") {
+      } else if (isOnline(dialog.presence, Math.floor(Date.now() / 1000))) {
+        lastSeen = { kind: "online", at: dialog.presence!.at };
+      } else if (
+        dialog.presence &&
+        dialog.presence.at > 0 &&
+        dialog.presence.kind !== "hidden" &&
+        dialog.presence.kind !== "online"
+      ) {
         lastSeen = { kind: dialog.presence.kind, at: dialog.presence.at };
       } else {
         tasks.push(
           api
             .contactLastSeen(capturedPeer, capturedSlot)
             .then((seen) => {
-              lastSeen = seen;
+              const nowSecs = Math.floor(Date.now() / 1000);
+              lastSeen =
+                seen && seen.kind === "online" && seen.at <= nowSecs
+                  ? { ...seen, kind: "offline" }
+                  : seen;
             })
             .catch(() => {}),
         );
@@ -4157,9 +4166,26 @@
     return message.outgoing ? "Вы" : sanitizeDisplayLabel(message.senderName) || dialogTitle(dialog);
   }
 
-  /** One line describing a message, for quotes and the reply bar. */
-  function snippet(message: Pick<QuotePreview, "text" | "kind">): string {
-    const rawLine = (message.text || kindLabel(message.kind) || "Сообщение").split("\n")[0];
+  /** One line describing a message, for quotes, pins, search hits, and the reply bar. */
+  function snippet(
+    message: Pick<QuotePreview, "text" | "kind"> & {
+      id?: number;
+      entities?: readonly { kind: string; offset: number; length: number }[];
+      todo?: Message["todo"];
+    },
+  ): string {
+    const fallback = typeof message.id === "number" ? messageById(message.id) : undefined;
+    const entities = message.entities
+      ? message.entities
+      : fallback && fallback.text === message.text
+        ? fallback.entities
+        : undefined;
+    const todo = message.kind === "todo" ? (message.todo ?? fallback?.todo) : null;
+    const rawLine = message.text
+      ? safeSpoilerPreview({ text: message.text, entities })
+      : todo?.title.trim()
+        ? safeSpoilerPreview({ text: todo.title, entities: todo.titleEntities })
+        : kindLabel(message.kind) || "Сообщение";
     return previewText(rawLine);
   }
 
@@ -5140,7 +5166,7 @@
     // inside that handler could not have prevented the toggle.
     if (
       (event.target as Element | null)?.closest(
-        ".edited-btn, .spam-badge, .spam-collapse, .transcript-btn, .transcript-copy, .msg-avatar-btn, .client-badge",
+        ".edited-btn, .spam-badge, .spam-collapse, .todo-toggle, .transcript-btn, .transcript-copy, .msg-avatar-btn, .client-badge",
       )
     ) {
       return;
@@ -5353,14 +5379,7 @@
   }
 
   function maskMessageSpoilers(part: { text: string; entities: readonly { kind: string; offset: number; length: number }[] }): string {
-    const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
-    if (spoilerRanges.length === 0) return part.text;
-    const chars = part.text.split("");
-    for (const sp of spoilerRanges) {
-      const end = Math.min(chars.length, sp.offset + sp.length);
-      for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = "•";
-    }
-    return chars.join("");
+    return maskTextSpoilers(part);
   }
 
   function maskItemSpoilers(item: Item): string {
@@ -5982,6 +6001,10 @@
     return !dialog.archived && !forumTopic?.closed && (dialog.kind !== "channel" || Boolean(channelStatus?.canPost));
   }
 
+  function canRepeatItemAsCopy(item: Item) {
+    return canCopyItem(item) && canRepeatHere() && !item.parts.some((part) => part.kind === "todo");
+  }
+
   function messageMenu(event: MouseEvent, item: Item) {
     const first = item.first;
     // #043: Resolve the specific album item under cursor via data-cache-message-id
@@ -6023,7 +6046,7 @@
       });
     }
     const canExportItem = canCopyItem(item);
-    if (canExportItem && canRepeatHere()) {
+    if (canRepeatItemAsCopy(item)) {
       coreGroup.push({
         label: "Отправить копию",
         icon: "copy",
@@ -6218,22 +6241,15 @@
     for (const part of item.parts) {
       const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
       const hasConcealedSpoiler = spoilerRanges.length > 0;
-      let safeText = part.text;
-      let safeEntities = part.entities;
-      if (hasConcealedSpoiler) {
-        const chars = part.text.split("");
-        for (const sp of spoilerRanges) {
-          const end = Math.min(chars.length, sp.offset + sp.length);
-          for (let idx = Math.max(0, sp.offset); idx < end; idx++) chars[idx] = " ";
-        }
-        safeText = chars.join("");
-        safeEntities = part.entities.filter(
-          (e) =>
-            !spoilerRanges.some(
-              (sp) => e.offset < sp.offset + sp.length && sp.offset < e.offset + e.length,
-            ),
-        );
-      }
+      const safeText = hasConcealedSpoiler ? maskTextSpoilers(part, " ") : part.text;
+      const safeEntities = hasConcealedSpoiler
+        ? part.entities.filter(
+            (e) =>
+              !spoilerRanges.some(
+                (sp) => e.offset < sp.offset + sp.length && sp.offset < e.offset + e.length,
+              ),
+          )
+        : part.entities;
       for (const req of extractUrlsFromTextAndEntities(safeText, safeEntities)) {
         const key = `${req.href}\0${req.label ?? ""}`;
         if (!seenMessageLinks.has(key)) {
@@ -8046,33 +8062,27 @@
     picked = picked ? [...picked, ...list] : list;
   }
 
-  function expandMentionsForSend(raw: string): string {
-    if (!raw) return raw;
+  function expandMentionsForSend(raw: string): { text: string; commitCooldown: () => void } {
+    if (!raw) return { text: raw, commitCooldown: () => {} };
     const config = loadGroupMentions();
     const nowMs = Date.now();
     const res = expandGroupMentions(raw, dialog.kind, config, nowMs);
     if (res.expanded) {
-      saveGroupMentions(res.config);
-      return res.text;
+      let committed = false;
+      return {
+        text: res.text,
+        commitCooldown: () => {
+          if (committed) return;
+          committed = true;
+          commitGroupMentionCooldown(res.triggeredIds, nowMs);
+        },
+      };
     }
-    if (config.enabled && (!config.groupsOnly || dialog.kind === "group")) {
-      let maxWait = 0;
-      for (const g of config.groups) {
-        if (!g.enabled || !g.trigger.trim() || g.usernames.length === 0) continue;
-        if (g.cooldownSec <= 0 || typeof g.lastUsedAt !== "number") continue;
-        const remainingMs = g.cooldownSec * 1000 - (nowMs - g.lastUsedAt);
-        if (remainingMs <= 0) continue;
-        const escaped = g.trigger.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const re = new RegExp(`(?<![\\p{L}\\p{N}_@/])(${escaped})(?![\\p{L}\\p{N}_])`, "iu");
-        if (re.test(raw)) {
-          maxWait = Math.max(maxWait, Math.ceil(remainingMs / 1000));
-        }
-      }
-      if (maxWait > 0) {
-        showToast(`Кулдаун упоминания: подождите ${maxWait} сек.`);
-      }
+    const maxWait = findCooldownTriggerWait(raw, dialog.kind, config, nowMs);
+    if (maxWait > 0) {
+      showToast(`Кулдаун упоминания: подождите ${maxWait} сек.`);
     }
-    return raw;
+    return { text: raw, commitCooldown: () => {} };
   }
 
   async function handleSendFiles(
@@ -8115,11 +8125,17 @@
     pickedSpoilers = [];
     const scope = outgoingScope();
     const job = startAccountJob(scope.slot);
-    let expandedCaption = cleanOutgoingText(expandMentionsForSend(caption));
+    const mentionExpansion = expandMentionsForSend(caption);
+    let expandedCaption = cleanOutgoingText(mentionExpansion.text);
     try {
       if (typeof expandedCaption !== "string") expandedCaption = await expandedCaption;
       if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
-      await sendFilePayload({ kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null, itemSpoilers }, undefined, scope);
+      await sendFilePayload(
+        { kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null, itemSpoilers },
+        undefined,
+        scope,
+        mentionExpansion.commitCooldown,
+      );
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
     }
@@ -8222,6 +8238,7 @@
     payload: Extract<OutgoingPayload, { kind: "files" }>,
     failedId?: number,
     scopeOverride?: OutgoingScope,
+    onaccepted?: () => void,
   ) {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
@@ -8289,6 +8306,7 @@
     try {
       const receipt = await outboxApi.files(scope, effectiveReplyToId, groups, text);
       accepted = true;
+      onaccepted?.();
       if (failedId !== undefined) removeFailedOutgoing(failedId);
       if (!jobLive(job)) return;
       if (scopeMatchesCurrent(scope)) {
@@ -8737,7 +8755,8 @@
     if (!job || job.mode !== "delayed") return;
     clearUndoSendTimer();
     undoSendJob = null;
-    await sendTextPayload(job.text, job.reply, null, undefined, { linkPreview: job.linkPreview });
+    const sent = await sendTextPayload(job.text, job.reply, null, undefined, { linkPreview: job.linkPreview });
+    if (sent) job.onaccepted?.();
   }
 
   async function cancelUndoSend() {
@@ -8776,7 +8795,7 @@
 
   function startUndoSendCountdown(
     mode: "delayed" | "revoke",
-    payload: { text: string; reply: Message | null; source: string; sentIds: number[]; linkPreview?: LinkPreviewOptions },
+    payload: { text: string; reply: Message | null; source: string; sentIds: number[]; linkPreview?: LinkPreviewOptions; onaccepted?: () => void },
   ) {
     clearUndoSendTimer();
     const totalMs = Math.max(1, Math.min(60, prefs.undoSendSeconds || 5)) * 1000;
@@ -8976,7 +8995,6 @@
     }
   }
 
-  const ALL_MENTION_TOKEN_RE = /(^|\s)@all(?=$|[\s.,!?:;])/i;
   const showAllMentionSuggest = $derived(
     dialog.kind === "group" && !editing && /(?:^|\s)@al{1,2}$/i.test(draft),
   );
@@ -8992,6 +9010,7 @@
     clearDraft: DraftSnapshot | null,
     scopeOverride?: ReturnType<typeof outgoingScope>,
     sendOpts?: { silent?: boolean; scheduleDate?: number | null; linkPreview?: LinkPreviewOptions },
+    onaccepted?: () => void,
   ): Promise<Message | "queued" | null> {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
@@ -9020,19 +9039,10 @@
       batches.push(mentions.slice(i, i + 35));
     }
     const firstBatch = batches[0].join(" ");
-    let replacedFirst = false;
-    const firstText = rawText.replace(
-      new RegExp(ALL_MENTION_TOKEN_RE.source, "gi"),
-      (_m, lead: string) => {
-        if (!replacedFirst) {
-          replacedFirst = true;
-          return `${lead}${firstBatch}`;
-        }
-        return lead;
-      },
-    );
+    const firstText = replaceUnprotectedAllMentions(rawText, firstBatch);
     const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, sendOpts, scope);
     if (!firstSent) return null;
+    onaccepted?.();
     let accepted = 1;
     let queued = firstSent === "queued";
     for (let i = 1; i < batches.length; i++) {
@@ -9145,7 +9155,8 @@
       const scope = outgoingScope();
       const capturedReply = replyTo;
       const capturedRevision = draftRevision;
-      let baseText = cleanOutgoingText(expandMentionsForSend(text));
+      const mentionExpansion = expandMentionsForSend(text);
+      let baseText = cleanOutgoingText(mentionExpansion.text);
       if (typeof baseText !== "string") {
         const cleanJob = startAccountJob(scope.slot);
         sending = true;
@@ -9190,18 +9201,19 @@
           if (jobLive(pluginJob)) sending = false;
         }
       }
-      if (dialog.kind === "group" && ALL_MENTION_TOKEN_RE.test(expandedText)) {
+      if (dialog.kind === "group" && hasUnprotectedAllMention(expandedText)) {
         const allJob = startAccountJob(scope.slot);
         sending = true;
         try {
-          await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope, sendOpts);
+          await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope, sendOpts, mentionExpansion.commitCooldown);
         } finally {
           if (jobLive(allJob)) sending = false;
         }
         return;
       }
       if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
-        await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
+        const sent = await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
+        if (sent) mentionExpansion.commitCooldown();
         return;
       }
       if (prefs.undoSendEnabled) {
@@ -9223,10 +9235,12 @@
             source,
             sentIds: [],
             linkPreview: previewForText(expandedText, capturedPreview ?? null),
+            onaccepted: mentionExpansion.commitCooldown,
           });
           return;
         }
         const sent = await sendTextPayload(expandedText, reply, { source, revision }, undefined, sendOpts, scope, startedInComposer);
+        if (sent) mentionExpansion.commitCooldown();
         if (sent && sent !== "queued" && sent.id > 0 && jobLive(job)) {
           startUndoSendCountdown("revoke", {
             text: expandedText,
@@ -9237,7 +9251,8 @@
         }
         return;
       }
-      await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
+      const sent = await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
+      if (sent) mentionExpansion.commitCooldown();
       return;
     }
 
@@ -9441,7 +9456,7 @@
         }
       })();
     } else if (action === "repeat") {
-      if (item.text && canCopyItem(item) && canRepeatHere()) {
+      if (item.text && canRepeatItemAsCopy(item)) {
         const scope = outgoingScope();
         const job = startAccountJob(scope.slot);
         void (async () => {
@@ -11034,13 +11049,27 @@
               {#if SPECIAL_MEDIA.has(file.kind)}
                 <div class="special-media" class:todo-special={file.kind === "todo"} class:todo-collapsed={file.kind === "todo" && collapsedTodoIds.has(message.id)}>
                   {#if file.kind === "todo"}
-                    {@const todoLines = (file.fileName ?? "").split("\n")}
-                    {@const explicitTitle = Boolean(todoLines[0]?.startsWith("\u2060"))}
-                    {@const hasTitle = explicitTitle || Boolean(todoLines[0] && !/^[☑☐]\s*/.test(todoLines[0]))}
-                    {@const todoTitle = hasTitle ? todoLines[0].replace(/^\u2060/, "") : kindLabel(file.kind)}
-                    {@const todoItems = hasTitle ? todoLines.slice(1).filter(Boolean) : todoLines.filter(Boolean)}
+                    {@const structuredTodo = file.todo}
+                    {@const legacyLines = structuredTodo ? [] : (file.fileName ?? "").split("\n")}
+                    {@const explicitTitle = !structuredTodo && Boolean(legacyLines[0]?.startsWith("\u2060"))}
+                    {@const rawLegacyTitle = legacyLines[0]?.replace(/^\u2060/, "") ?? ""}
+                    {@const hasLegacyTitle = Boolean(rawLegacyTitle.trim()) && (explicitTitle || !/^[☑☐]\s*/.test(legacyLines[0]))}
+                    {@const todoTitleText = structuredTodo
+                      ? (structuredTodo.title.trim() ? structuredTodo.title : (kindLabel(file.kind) ?? "Список дел"))
+                      : (hasLegacyTitle ? rawLegacyTitle : (kindLabel(file.kind) ?? "Список дел"))}
+                    {@const todoTitleEntities = structuredTodo && structuredTodo.title.trim() ? structuredTodo.titleEntities : []}
+                    {@const todoItems = structuredTodo
+                      ? structuredTodo.items.filter((it) => it.text.trim().length > 0)
+                      : (explicitTitle || hasLegacyTitle ? legacyLines.slice(1) : legacyLines)
+                          .map((line, index) => ({
+                            id: index,
+                            completed: line.startsWith("☑"),
+                            text: line.replace(/^[☑☐]\s*/, ""),
+                            entities: [] as Message["entities"],
+                          }))
+                          .filter((entry) => entry.text.trim().length > 0)}
                     <div class="todo-heading">
-                      <span class="todo-title"><Icon name="check-circle" size={16} tone="solid" />{todoTitle}</span>
+                      <span class="todo-title"><Icon name="check-circle" size={16} tone="solid" />{#if todoTitleEntities.length}<RichText text={todoTitleText} entities={todoTitleEntities} onlink={openLink} oncopyurl={copyLink} onmention={(username) => onopenchat({ username })} onmentionid={(id) => onopenchat({ id })} />{:else}{todoTitleText}{/if}</span>
                       {#if todoItems.length}
                       <button
                         type="button"
@@ -11061,9 +11090,8 @@
                     {#if todoItems.length}
                     <div class="todo-body" aria-hidden={collapsedTodoIds.has(message.id)}>
                       <div class="todo-items">
-                        {#each todoItems as line, index (index)}
-                          {@const completed = line.startsWith("☑")}
-                          <div class="todo-item"><span class:todo-done={completed} aria-hidden="true">{completed ? "✓" : "·"}</span><span class="todo-sr-status">{completed ? "Выполнено: " : "Не выполнено: "}</span><span class="todo-item-text">{line.replace(/^[☑☐]\s*/, "")}</span></div>
+                        {#each todoItems as entry, index (`${entry.id}:${index}`)}
+                          <div class="todo-item"><span class:todo-done={entry.completed} aria-hidden="true">{entry.completed ? "✓" : "·"}</span><span class="todo-sr-status">{entry.completed ? "Выполнено: " : "Не выполнено: "}</span><span class="todo-item-text">{#if entry.entities.length}<RichText text={entry.text} entities={entry.entities} onlink={openLink} oncopyurl={copyLink} onmention={(username) => onopenchat({ username })} onmentionid={(id) => onopenchat({ id })} />{:else}{entry.text}{/if}</span></div>
                         {/each}
                       </div>
                     </div>
@@ -12081,6 +12109,8 @@
     slot={accountSlot}
     {peerId}
     dialogKind={dialog.kind}
+    presence={dialog.kind === "user" ? dialog.presence : undefined}
+    {now}
     readOutboxMax={Math.max(dialog.readOutbox, readBox)}
     deletedAtLabel={DELETED_AT_LABEL}
     resolvePeerTitle={(id) => peerProfile(id).title}
@@ -16524,9 +16554,6 @@
   .todo-item > span:first-child { color: var(--text-dim); font-weight: 700; text-align: center; }
   .todo-item > span.todo-done { color: var(--ok, #4caf50); }
   .todo-special.todo-collapsed .todo-heading { min-height: 32px; }
-  :global(:root[data-theme="light"]) .todo-special {
-    background: color-mix(in srgb, var(--bg-raised) 92%, var(--accent) 8%);
-  }
   :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-toggle,
   :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .todo-body {
     transition: none;
@@ -16535,6 +16562,9 @@
   :global(:root[data-theme="light"]) .special-media {
     background: rgb(15 23 42 / 5%);
     border-color: rgb(15 23 42 / 10%);
+  }
+  :global(:root[data-theme="light"]) .special-media.todo-special {
+    background: color-mix(in srgb, var(--bg-raised) 92%, var(--accent) 8%);
   }
   .special-badge {
     align-self: flex-start;
