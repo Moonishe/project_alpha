@@ -381,19 +381,29 @@ class UpdaterController {
     let current: BackendUpdaterSnapshot | null = initialSnap;
     let acquiredInstallBarriers = false;
     let installConfirmedEnded = false;
-    let consecutivePollErrors = 0;
-    const deadline = Date.now() + 310_000;
+    let retryDelay = 400;
+    const deadline = performance.now() + 310_000;
     try {
-      while (acquiredInstallBarriers || Date.now() < deadline) {
+      while (true) {
         if (myGen !== this.opGeneration || this.channel !== requestedChannel) return true;
+        // Process a final snapshot even at the deadline: it may confirm readiness
+        // or an installation that must keep editing and recording paused.
+        if (!acquiredInstallBarriers && performance.now() >= deadline &&
+            (!current || (isBackendBusy(current) && current.phase !== "installing"))) {
+          this.state = {
+            kind: "error", stage: "check", attemptId, release: null, retryable: true,
+            message: "Не удалось дождаться завершения обновления. Повторите проверку состояния.",
+          };
+          return true;
+        }
         if (!current) {
-          consecutivePollErrors += 1;
-          if (!acquiredInstallBarriers && consecutivePollErrors >= 5) return false;
-          await new Promise((resolve) => setTimeout(resolve, 400));
+          // A failed status request doesn't mean the backend operation ended.
+          await new Promise((resolve) => setTimeout(resolve, retryDelay));
+          retryDelay = Math.min(retryDelay * 2, 4_000);
           current = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
           continue;
         }
-        consecutivePollErrors = 0;
+        retryDelay = 400;
         // Follow any active operation after a reload, but only offer a package
         // from the selected channel when the operation is finished.
         if (current.active_channel !== requestedChannel && !isBackendBusy(current)) {
@@ -455,7 +465,6 @@ class UpdaterController {
         await new Promise((resolve) => setTimeout(resolve, 400));
         current = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
       }
-      return false;
     } finally {
       if (acquiredInstallBarriers && installConfirmedEnded) {
         this.recordingBlockedForInstall = false;

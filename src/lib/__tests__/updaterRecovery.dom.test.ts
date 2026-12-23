@@ -11,6 +11,51 @@ afterEach(() => {
 });
 
 describe("restored updater operations", () => {
+  it("keeps a restored download cancellable across five failed status polls", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    const release = { update_id: "abc", version: "1.2.3", active_channel: updater.channel };
+    let cancelled = false;
+    let polls = 0;
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "updater_cancel_download") {
+        cancelled = true;
+        return;
+      }
+      if (name !== "updater_status") throw { code: "busy" };
+      if (++polls > 1 && polls <= 6) throw new Error("IPC offline");
+      return { ...release, phase: cancelled ? "available" : "downloading", downloaded_bytes: 42 };
+    });
+    const check = updater.check(true);
+    await vi.advanceTimersByTimeAsync(6_400);
+    expect(polls).toBe(6);
+    expect(updater.state).toMatchObject({ kind: "downloading", receivedBytes: 42 });
+    await updater.cancelDownload();
+    expect(cancelled).toBe(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await check;
+    expect(updater.state.kind).toBe("available");
+    expect(invoke.mock.calls.map(([name]) => name)).not.toContain("updater_check");
+  });
+
+  it("offers a retry after prolonged status loss without starting a conflicting check", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    const release = { update_id: "abc", version: "1.2.3", active_channel: updater.channel };
+    invoke.mockResolvedValueOnce({ ...release, phase: "verifying" }).mockRejectedValue(new Error("IPC offline"));
+    const check = updater.check(true);
+    await vi.advanceTimersByTimeAsync(315_000);
+    await check;
+    expect(updater.state).toMatchObject({ kind: "error", stage: "check", retryable: true });
+    expect(updater.isBusy).toBe(false);
+    expect(invoke.mock.calls.map(([name]) => name)).not.toContain("updater_check");
+    invoke.mockResolvedValueOnce({ ...release, phase: "ready" });
+    await updater.retry();
+    expect(updater.state.kind).toBe("ready_to_install");
+  });
+
   it("requires confirmation after resuming an interrupted download and signature check", async () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {});
     vi.useFakeTimers();
