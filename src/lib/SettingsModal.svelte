@@ -110,6 +110,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     groqKeyVaultState,
     retryGroqKeyVaultSave,
     importSettingsJson,
+    validateSettingsJson,
     SETTINGS_BACKUP_MAX_BYTES,
     BACKUP_SIZE_ERROR,
     listDensityPctToMetrics,
@@ -2025,10 +2026,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let backupGeneration = 0;
   let savedRequest = 0;
   let presetSearch: AbortController | undefined;
+  let pendingSavedRestore = $state<{ name: string; json: string; partial?: boolean } | null>(null);
   let savedBackupBusy = $state<"save" | "load" | null>(null);
 
   function startBackupAction() {
     presetSearch?.abort();
+    if (pendingSavedRestore) pendingSavedRestore = null;
     backupStatus = "";
     if (savedBackupBusy === "load") savedBackupBusy = null;
     return ++backupGeneration;
@@ -2036,6 +2039,53 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   function currentBackup(gen: number) {
     return modalAlive && gen === backupGeneration;
+  }
+
+  function applyPendingSavedRestore() {
+    const pending = pendingSavedRestore;
+    if (!pending) return;
+    try {
+      applyBackupTheme(importSettingsJson(pending.json, { slot: backupSlot }));
+      backupStatus = settingsStorage.failed
+        ? `Пресет «${pending.name}» применён, но не сохранён на диск`
+        : pending.partial
+          ? `Применена найденная копия «${pending.name}» из неполного поиска`
+          : `Загружен пресет «${pending.name}» из «Избранного»`;
+      if (!settingsStorage.failed) showToast(`Пресет «${pending.name}» восстановлен`, "ok");
+    } catch (err) {
+      backupStatus = err instanceof Error ? err.message : "Не удалось применить найденный пресет";
+    } finally {
+      pendingSavedRestore = null;
+    }
+  }
+
+  function keepCurrentSettings() {
+    pendingSavedRestore = null;
+    backupStatus = "Текущие изменения оставлены без изменений";
+  }
+
+  async function searchSavedPage(tag: string, targetSlot: string, targetMeId: number, cursor: string | null) {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const request = api.searchChat(targetMeId, tag, targetSlot, cursor);
+    void request.then(page => {
+      if (timedOut && page.nextCursor) {
+        api.releaseSearchCursor(page.nextCursor, targetSlot, tag, targetMeId);
+      }
+    }).catch(() => {});
+    try {
+      return await Promise.race([
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            reject(new Error("Истекло время ожидания поиска пресетов"));
+          }, 15_000);
+        }),
+        request,
+      ]);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
   }
 
   function prepareBackup() {
@@ -2098,6 +2148,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     backupStatus = "";
     backupGeneration++;
     presetSearch?.abort();
+    pendingSavedRestore = null;
     savedRequest++;
     savedBackupBusy = null;
   });
@@ -2206,13 +2257,16 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const request = ++savedRequest;
     const targetSlot = backupSlot;
     const targetMeId = me.id;
+    prepareBackup();
     savedBackupBusy = "load";
     const search = new AbortController();
     presetSearch = search;
     try {
-      const found = (await Promise.all([SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map(async (tag) => {
-        const messages = [];
+      const settingsAtStart = exportSettingsJson(includeBackupTheme, theme, targetSlot, true);
+      const scanTag = async (tag: string) => {
         let cursor: string | null = null;
+        let candidate: { name: string; json: string; id: number } | null = null;
+        let incomplete = false;
         const release = () => {
           if (cursor) api.releaseSearchCursor(cursor, targetSlot, tag, targetMeId);
           cursor = null;
@@ -2220,37 +2274,62 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         search.signal.addEventListener("abort", release);
         try {
           for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-            const page = await api.searchChat(targetMeId, tag, targetSlot, cursor);
+            const page = await searchSavedPage(tag, targetSlot, targetMeId, cursor);
             // Rust consumes the old token on success, even if cancellation raced this reply.
             cursor = page.nextCursor;
             if (search.signal.aborted) break;
-            messages.push(...page.messages);
+            for (const message of [...page.messages].sort((a, b) => b.id - a.id)) {
+              try {
+                const parsedCandidate = parseSavedMessagesBackupPayload(message.text);
+                validateSettingsJson(parsedCandidate.json);
+                if (!candidate || message.id > candidate.id) {
+                  candidate = { ...parsedCandidate, id: message.id };
+                }
+              } catch {
+                // Skip casual notes and incompatible candidates.
+              }
+            }
             if (!page.hasMore || !cursor) break;
+            if (pageIndex === 99) incomplete = true;
           }
+          return { candidate, incomplete, error: "" };
+        } catch (error) {
+          return { candidate, incomplete: true, error: describeError(error) };
         } finally {
           search.signal.removeEventListener("abort", release);
           release();
         }
-        return messages;
-      }))).flat().sort((left, right) => right.id - left.id);
+      };
+      const results = await Promise.all([SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map(scanTag));
+      const candidates = results.flatMap(result => result.candidate ? [result.candidate] : []);
+      const parsed = candidates.sort((a, b) => b.id - a.id)[0] ?? null;
+      const incomplete = results.some(result => result.incomplete);
+      const errors = results.map(result => result.error).filter(Boolean);
       if (!currentBackup(gen)) return;
-      let parsed: { name: string; json: string } | null = null;
-      for (const m of found) {
-        if (!m.text.includes(SAVED_PRESET_TAG) && !m.text.includes(LEGACY_SAVED_PRESET_TAG)) continue;
-        try {
-          parsed = parseSavedMessagesBackupPayload(m.text);
-          break;
-        } catch {
-          // Ignore casual messages mentioning the tag and inspect older matches.
-        }
-      }
       if (!parsed) {
-        backupStatus = "В «Избранном» не найдено сохранённых пресетов project_alpha";
+        backupStatus = errors.length
+          ? `Ошибка поиска в «Избранном»: ${errors.join("; ")}`
+          : incomplete
+            ? "Поиск пресетов завершился не полностью. Повторите попытку позже."
+            : "В «Избранном» не найдено совместимых пресетов project_alpha";
+        return;
+      }
+      const selected = { name: parsed.name, json: parsed.json, partial: incomplete };
+      if (incomplete) {
+        pendingSavedRestore = selected;
+        backupStatus = `Поиск завершился не полностью. Найдена копия «${parsed.name}»; проверьте её перед применением`;
+        return;
+      }
+      if (exportSettingsJson(includeBackupTheme, theme, targetSlot, true) !== settingsAtStart) {
+        pendingSavedRestore = selected;
+        backupStatus = `Настройки изменились во время поиска пресета «${parsed.name}»`;
         return;
       }
       applyBackupTheme(importSettingsJson(parsed.json, { slot: targetSlot }));
-      backupStatus = `Загружен пресет «${parsed.name}» из «Избранного»`;
-      showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
+      backupStatus = settingsStorage.failed
+        ? `Пресет «${parsed.name}» применён, но не сохранён на диск`
+        : `Загружен пресет «${parsed.name}» из «Избранного»`;
+      if (!settingsStorage.failed) showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
     } catch (err) {
       if (currentBackup(gen)) {
         backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
@@ -8007,6 +8086,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   </div>
                   {#if backupStatus}
                     <span class="pref-note" role="status">{backupStatus}</span>
+                  {/if}
+                  {#if pendingSavedRestore}
+                    <div class="pref-actions">
+                      <button type="button" class="ghost" onclick={applyPendingSavedRestore}>Применить найденную копию</button>
+                      <button type="button" class="ghost" onclick={keepCurrentSettings}>Оставить изменения</button>
+                    </div>
                   {/if}
                 </div>
                 <div class="ghost-subhead">Избранное Telegram</div>

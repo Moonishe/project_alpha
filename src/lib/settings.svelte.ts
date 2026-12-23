@@ -2166,3 +2166,44 @@ export function importSettingsJson(
   saveSettingsWithTheme(importedTheme);
   return importedTheme;
 }
+
+/** Checks backup structure without changing settings, storage or theme. */
+export function validateSettingsJson(rawJson: string): void {
+  if (exceedsBackupLimit(rawJson)) throw new Error(BACKUP_SIZE_ERROR);
+  let parsed: { schemaVersion?: unknown; settings?: unknown; delta?: unknown };
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("Некорректный JSON настроек");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Некорректный JSON настроек");
+  }
+  let payload: Record<string, unknown>;
+  if (parsed.schemaVersion !== undefined) {
+    if (parsed.schemaVersion !== 1) {
+      throw new Error(`Неподдерживаемая версия файла настроек (${String(parsed.schemaVersion)})`);
+    }
+    if (!parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings)) {
+      throw new Error("Неверная структура файла настроек");
+    }
+    payload = parsed.settings as Record<string, unknown>;
+  } else {
+    payload = parsed;
+  }
+  const keys = Object.keys(payload);
+  if (!(parsed.schemaVersion === 1 && parsed.delta === true && keys.length === 0) &&
+      !keys.some((key) => Object.prototype.hasOwnProperty.call(DEFAULTS, key))) {
+    throw new Error("Файл не содержит известных настроек project_alpha");
+  }
+  const input = { ...payload };
+  if (parsed.schemaVersion === 1 && (parsed as { themeIncluded?: unknown }).themeIncluded === false) {
+    for (const key of BACKUP_APPEARANCE_KEYS) input[key] = settings[key];
+  }
+  for (const key of ["chatWallpaperPattern", "chatWallpaperOpacity", "chatWallpaperCustom"] as const) {
+    if (!Object.prototype.hasOwnProperty.call(input, key)) input[key] = settings[key];
+  }
+  const next = parseFromRaw(input);
+  // Preserve all conditions importSettingsJson enforces after parsing.
+  if (!next || typeof next !== "object") throw new Error("Неверная структура файла настроек");
+}

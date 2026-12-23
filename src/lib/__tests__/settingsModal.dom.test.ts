@@ -9,6 +9,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { flushSync, tick } from "svelte";
 import SettingsModal from "../SettingsModal.svelte";
 import { api, type FilterBatchResponse } from "../ipc";
+import { validateSettingsJson } from "../settings.svelte";
 import { updater } from "../updater.svelte";
 import NeuralText from "../NeuralText.svelte";
 import { HELLAS_NEURAL_PRESET_ID, applyNeuralPreset } from "../neuralTyping";
@@ -936,6 +937,81 @@ describe("SettingsModal", () => {
       }
     });
 
+    it.each(["keep", "apply"])("asks before applying a late preset after ordinary settings edits (%s)", async choice => {
+      const view = await mountBackup();
+      let finish!: () => void;
+      const delayed = new Promise<void>(resolve => { finish = resolve; });
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => {
+        await delayed;
+        return {
+          messages: tag === "#project_alpha_preset"
+            ? [makeMessage(310, { text: '#project_alpha_preset late\n{"schemaVersion":1,"name":"Late","settings":{"textScalePct":155}}' })]
+            : [],
+          nextCursor: null,
+          hasMore: false,
+        };
+      });
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        settings.textScalePct = 200;
+        await settle();
+        expect(settings.textScalePct).toBe(200);
+        finish();
+        await settle();
+        expect(view.container.textContent).toContain("Настройки изменились во время поиска");
+        if (choice === "apply") {
+          await fireEvent.click(view.getByText("Применить найденную копию"));
+          expect(settings.textScalePct).toBe(155);
+          expect(view.container.textContent).toContain("Загружен пресет «Late»");
+        } else {
+          await fireEvent.click(view.getByText("Оставить изменения"));
+          expect(settings.textScalePct).toBe(200);
+          expect(view.container.textContent).toContain("Текущие изменения оставлены");
+        }
+      } finally {
+        finish();
+        search.mockRestore();
+      }
+    });
+
+    it("skips an incompatible newer backup and selects the newest compatible one", async () => {
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => ({
+        messages: tag === "#project_alpha_preset" ? [
+          makeMessage(320, { text: '#project_alpha_preset future\n{"schemaVersion":2,"name":"Future","settings":{"textScalePct":150}}' }),
+          makeMessage(310, { text: '#project_alpha_preset working\n{"schemaVersion":1,"name":"Working","settings":{"textScalePct":135}}' }),
+        ] : [],
+        nextCursor: null,
+        hasMore: false,
+      }));
+      const original = settings.textScalePct;
+      try {
+        expect(() => validateSettingsJson('{"schemaVersion":2,"settings":{"textScalePct":150}}')).toThrow(/Неподдерживаемая версия/);
+        expect(settings.textScalePct).toBe(original);
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(settings.textScalePct).toBe(135));
+        expect(view.container.textContent).toContain("Загружен пресет «Working»");
+      } finally {
+        search.mockRestore();
+      }
+    });
+
+    it("reports an oversized comparison snapshot and clears the Saved Messages loading state", async () => {
+      const view = await mountBackup();
+      const original = settings.pluginBlockedHashes;
+      settings.pluginBlockedHashes = Array.from({ length: 9000 }, (_, i) => `${"a".repeat(56)}${String(i).padStart(8, "0")}`);
+      const search = vi.spyOn(api, "searchChat");
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(view.container.textContent).toContain("512 КБ"));
+        expect(search).not.toHaveBeenCalled();
+        expect(view.getByText("Загрузить из «Избранного»").hasAttribute("disabled")).toBe(false);
+      } finally {
+        settings.pluginBlockedHashes = original;
+        search.mockRestore();
+      }
+    });
+
     it.each(["switch", "close", "manual"])("stops both Saved Messages searches on %s and releases late cursors for A", async action => {
       const view = await mountBackup();
       let finish!: () => void;
@@ -991,6 +1067,66 @@ describe("SettingsModal", () => {
       } finally {
         search.mockRestore();
         release.mockRestore();
+      }
+    });
+
+    it("asks before applying a candidate found at the 100-page boundary", async () => {
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag, _slot, cursor) => {
+        if (tag === "#kyus_preset") return { messages: [], nextCursor: null, hasMore: false };
+        const page = Number(cursor ?? 0) + 1;
+        return {
+          messages: page === 100
+            ? [makeMessage(120, { text: '#project_alpha_preset old\n{"schemaVersion":1,"name":"Old","settings":{"textScalePct":120}}' })]
+            : [],
+          nextCursor: String(page),
+          hasMore: true,
+        };
+      });
+      const release = vi.spyOn(api, "releaseSearchCursor").mockImplementation(() => {});
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(search).toHaveBeenCalledTimes(101));
+        await settle();
+        expect(settings.textScalePct).toBe(100);
+        expect(view.container.textContent).toContain("не полностью");
+        await fireEvent.click(view.getByText("Применить найденную копию"));
+        expect(settings.textScalePct).toBe(120);
+        expect(view.container.textContent).toContain("из неполного поиска");
+        expect(release).toHaveBeenCalledWith("100", "A", "#project_alpha_preset", 1);
+      } finally {
+        search.mockRestore();
+        release.mockRestore();
+      }
+    });
+
+    it("times out a stalled search branch and releases a cursor returned after timeout", async () => {
+      vi.useFakeTimers();
+      const view = await mountBackup();
+      let finish!: (page: Awaited<ReturnType<typeof api.searchChat>>) => void;
+      const stalled = new Promise<Awaited<ReturnType<typeof api.searchChat>>>(resolve => { finish = resolve; });
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => {
+        if (tag === "#project_alpha_preset") {
+          return { messages: [makeMessage(310, { text: '#project_alpha_preset found\n{"schemaVersion":1,"name":"Found","settings":{"textScalePct":145}}' })], nextCursor: null, hasMore: false };
+        }
+        return stalled;
+      });
+      const release = vi.spyOn(api, "releaseSearchCursor").mockImplementation(() => {});
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await vi.advanceTimersByTimeAsync(15_000);
+        await settle();
+        expect(settings.textScalePct).toBe(100);
+        expect(view.container.textContent).toContain("не полностью");
+        expect(view.container.textContent).toContain("Found");
+        finish({ messages: [], nextCursor: "late-token", hasMore: true });
+        await settle();
+        expect(release).toHaveBeenCalledWith("late-token", "A", "#kyus_preset", 1);
+      } finally {
+        finish({ messages: [], nextCursor: null, hasMore: false });
+        search.mockRestore();
+        release.mockRestore();
+        vi.useRealTimers();
       }
     });
 
