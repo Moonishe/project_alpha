@@ -157,14 +157,14 @@
     const isOnlineNow = online;
     const reconnected = isOnlineNow && !prevOnline;
     prevOnline = isOnlineNow;
-    if (reconnected && settings.showBirthdaysPill && (loadError || needsReconnectRefresh || !hasLoaded)) {
+    if (reconnected && settings.showBirthdaysPill) {
       fetchBirthdays(slot, true);
     }
   });
 
   $effect(() => {
     const onBrowserOnline = () => {
-      if (settings.showBirthdaysPill && online && (loadError || needsReconnectRefresh || !hasLoaded)) {
+      if (settings.showBirthdaysPill && online) {
         fetchBirthdays(slot, true);
       }
     };

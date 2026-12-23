@@ -258,7 +258,17 @@ describe("R24-2: BirthdaysPill error preservation and reconnect recovery", () =>
           },
         ];
       }
-      throw new Error("Transient RPC failure");
+      if (call === 2) throw new Error("Transient RPC failure");
+      return [
+        {
+          peerId: 78,
+          name: "Ирина",
+          photoId: null,
+          day: today.getDate(),
+          month: today.getMonth() + 1,
+          year: 1991,
+        },
+      ];
     });
 
     try {
@@ -275,7 +285,15 @@ describe("R24-2: BirthdaysPill error preservation and reconnect recovery", () =>
       await view.rerender({ slot: "1", online: true, onopenchat: vi.fn() });
       await settle();
 
+      expect(callsOf("upcoming_birthdays")).toHaveLength(2);
       expect(view.container.textContent).toContain("Сегодня");
+      await fireEvent.click(view.getByRole("button", { name: /Дни рождения:/ }));
+      expect(view.getByRole("alert").textContent).toContain("Не удалось обновить");
+
+      await fireEvent.click(view.getByRole("button", { name: "Повторить" }));
+      await waitFor(() => expect(callsOf("upcoming_birthdays")).toHaveLength(3));
+      await waitFor(() => expect(view.getByText("Ирина")).toBeTruthy());
+      expect(view.queryByRole("alert")).toBeNull();
     } finally {
       settings.showBirthdaysPill = prevShow;
     }
