@@ -289,7 +289,26 @@ function splitGraphemes(text: string): string[] {
   if (GRAPHEME_SEGMENTER) {
     return Array.from(GRAPHEME_SEGMENTER.segment(text), (part) => part.segment);
   }
-  return Array.from(text);
+  const points = Array.from(text);
+  const graphemes: string[] = [];
+  let regionalIndicators = 0;
+  let joinNext = false;
+  for (const point of points) {
+    const cp = point.codePointAt(0)!;
+    const isRegionalIndicator = cp >= 0x1f1e6 && cp <= 0x1f1ff;
+    const isEmojiModifier = cp >= 0x1f3fb && cp <= 0x1f3ff;
+    const isExtend = COMBINING_MARK_RE.test(point) || isEmojiModifier || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || cp === 0x20e3;
+    if (graphemes.length > 0 && (isExtend || joinNext || cp === 0x200d || (isRegionalIndicator && regionalIndicators % 2 === 1))) {
+      graphemes[graphemes.length - 1] += point;
+    } else {
+      graphemes.push(point);
+    }
+    if (cp === 0x200d) joinNext = true;
+    else if (joinNext) joinNext = false;
+    if (isRegionalIndicator) regionalIndicators += 1;
+    else if (!isExtend) regionalIndicators = 0;
+  }
+  return graphemes;
 }
 
 function sanitizeShortLabelText(raw: string): string {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   safeInitial,
   sanitizeDisplayLabel,
@@ -39,6 +39,21 @@ describe("sanitizeDisplayLabel", () => {
 });
 
 describe("safeInitial", () => {
+  it("keeps grapheme clusters intact when Intl.Segmenter is unavailable", async () => {
+    vi.resetModules();
+    vi.stubGlobal("Intl", { Segmenter: undefined });
+    try {
+      const { safeInitial: fallbackSafeInitial } = await import("../textSanitize");
+      expect(fallbackSafeInitial("👩‍💻 Dev")).toBe("👩‍💻");
+      expect(fallbackSafeInitial("🇷🇺 Russia")).toBe("🇷🇺");
+      expect(fallbackSafeInitial("👍🏽 Done")).toBe("👍🏽");
+      expect(fallbackSafeInitial("е\u0308жик")).toBe("Е\u0308");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
   it("returns uppercased first printable base character", () => {
     expect(safeInitial("alice")).toBe("A");
     expect(safeInitial("  иван")).toBe("И");
