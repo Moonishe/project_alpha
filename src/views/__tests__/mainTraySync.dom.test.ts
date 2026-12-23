@@ -6,6 +6,20 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.1.0" }));
 
+const lazyGate = vi.hoisted(() => ({ component: "" }));
+vi.mock("../../lib/lazy.svelte", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/lazy.svelte")>();
+  return {
+    ...actual,
+    lazyComponent: (importer: Parameters<typeof actual.lazyComponent>[0]) => {
+      if (lazyGate.component && importer.toString().includes(lazyGate.component)) {
+        return { current: null, loading: true, error: false, load: async () => null };
+      }
+      return actual.lazyComponent(importer);
+    },
+  };
+});
+
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import Main from "../Main.svelte";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
@@ -47,6 +61,7 @@ async function openChat() {
 }
 
 beforeEach(() => {
+  lazyGate.component = "";
   vi.useFakeTimers();
   localStorage.clear();
   resize(1360);
@@ -74,6 +89,21 @@ afterEach(() => {
 });
 
 describe("Windows notification view sync", () => {
+  it("keeps the chat covered while Contacts is still loading", async () => {
+    lazyGate.component = "Contacts.svelte";
+    await openChat();
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(".menu-trigger-btn")!);
+    await flush();
+    expect(view()).toMatchObject({ peerId: null });
+    const contacts = [...document.querySelectorAll<HTMLButtonElement>(".drawer-nav-item")]
+      .find((button) => button.textContent?.trim() === "Контакты")!;
+    expect(contacts).toBeTruthy();
+    await fireEvent.click(contacts);
+    await flush();
+    expect(document.querySelector(".drawer")).toBeNull();
+    expect(view()).toMatchObject({ peerId: null, secondaryPeerId: null });
+  });
+
   it("keeps action order across delayed native replies and merges concurrent drains", async () => {
     const slow = deferredInvoke<ShellActionEvent[]>("take_pending_shell_action");
     const first = [{ kind: "toggle_streamer" }] as const;

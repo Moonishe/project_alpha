@@ -6003,7 +6003,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   let switchingAccount = $state(false);
   let addingAccount = $state(false);
-  const chatObscured = $derived(isStreamerActive() || surfaceLocked || switchingAccount || drawer || settings || saver || downloadCenterOpen || folderManagerOpen || pluginsOpen);
+  const chatObscured = $derived(
+    isStreamerActive() || surfaceLocked || switchingAccount || drawer || settings || saver ||
+    localChannelsOpen || channelFeedOpen || downloadCenterOpen || folderManagerOpen || pluginsOpen ||
+    contactsOpen || groupMentionsOpen || cleanerOpen || mirrorOpen || quickSwitcherOpen ||
+    forwarding !== null || Boolean(activeDlpPrompt),
+  );
   const commandCapabilities = $derived<Readonly<Record<string, boolean>>>({
     "history.back": false,
     "history.forward": false,
