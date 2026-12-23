@@ -122,6 +122,37 @@ describe("theLooker store", () => {
     expect(getLookerHistory("slot1", 10)).toEqual([]);
   });
 
+  it("rejects invalid slot names before indexing activity or scheduling expiry", () => {
+    for (const slot of ["..", "a..b", "a/b", "a\\b", "a:b"]) {
+      recordLookerEvent(slot, 7, { peerId: -1, chatTitle: "Chat", action: "typing", at: Date.now() });
+      expect(getLookerHistory(slot, 7)).toEqual([]);
+    }
+    expect(getLookerActiveExpiryCount()).toBe(0);
+  });
+
+  it("does not schedule expiry for a late action outside the five retained chats", () => {
+    const now = Date.now();
+    for (let i = 1; i <= 5; i++) {
+      recordLookerEvent("42", 7, { peerId: -i, chatTitle: "Chat", action: "message", at: now - i });
+    }
+    const before = getLookerHistory("42", 7);
+    recordLookerEvent("42", 7, { peerId: -6, chatTitle: "Late", action: "typing", at: now - 100 });
+    expect(getLookerHistory("42", 7)).toEqual(before);
+    expect(getLookerActiveExpiryCount()).toBe(0);
+  });
+
+  it("does not reactivate a cancelled DM when its original event is replayed", () => {
+    const event = { peerId: 7, direct: true, chatTitle: "Alice", action: "typing", at: Date.now() } as const;
+    recordLookerEvent("42", 7, event);
+    retractLookerEvent("42", 7, 7);
+    recordLookerEvent("42", 7, event);
+    expect(getLookerEntry("42", 7)?.ended).toBe(true);
+    expect(getLookerActiveExpiryCount()).toBe(0);
+    recordLookerEvent("42", 7, { ...event, at: event.at + 1 });
+    expect(getLookerEntry("42", 7)?.ended).toBeUndefined();
+    expect(getLookerActiveExpiryCount()).toBe(1);
+  });
+
   it("records negative Bot-API group/channel peerId while ignoring 0 and userId", () => {
     recordLookerEvent("slot1", 42, { peerId: 0, chatTitle: "Zero", action: "typing", at: 100 });
     recordLookerEvent("slot1", 42, { peerId: 42, chatTitle: "Self", action: "typing", at: 200 });

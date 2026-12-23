@@ -53,7 +53,8 @@ let expiryTargetMs = 0;
 let expiryBatchPending = false;
 
 function normalizeSlot(slot: string | undefined): string {
-  return typeof slot === "string" ? slot.trim() : "";
+  const key = typeof slot === "string" ? slot.trim() : "";
+  return key.includes("..") || /[\\/:]/.test(key) ? "" : key;
 }
 
 function expiryKey(slotKey: string, userId: number, peerId: number): string {
@@ -128,8 +129,10 @@ export function recordLookerEvent(
   }
 
   const existing = users.get(userId) ?? [];
-  const stale = existing.some((item) => item.peerId === entry.peerId && item.at > entry.at);
-  if (stale) return;
+  const previous = existing.find((item) => item.peerId === entry.peerId);
+  if (previous && previous.at > entry.at) return;
+  // A replay of the same action must not undo a later cancellation.
+  if (previous?.ended && previous.at === entry.at && previous.action === entry.action) return;
 
   const nextEntry: LookerEntry = {
     peerId: entry.peerId,
@@ -144,10 +147,11 @@ export function recordLookerEvent(
   };
   const sorted = [nextEntry, ...existing.filter((item) => item.peerId !== entry.peerId)]
     .sort((a, b) => b.at - a.at);
-  for (let i = MAX_CHATS_PER_USER; i < sorted.length; i += 1) {
-    activeExpiries.delete(expiryKey(slotKey, userId, sorted[i].peerId));
-  }
   const updated = sorted.slice(0, MAX_CHATS_PER_USER);
+  if (!updated.includes(nextEntry)) return;
+  for (let i = MAX_CHATS_PER_USER; i < sorted.length; i += 1) {
+    if (activeExpiries.delete(expiryKey(slotKey, userId, sorted[i].peerId))) requestExpiryRecompute();
+  }
 
   // Re-insert so the user moves to the tail (most recently used) for LRU trimming.
   if (users.has(userId)) {
@@ -159,7 +163,7 @@ export function recordLookerEvent(
       const evicted = users.get(oldestUserId);
       if (evicted) {
         for (const item of evicted) {
-          activeExpiries.delete(expiryKey(slotKey, oldestUserId, item.peerId));
+          if (activeExpiries.delete(expiryKey(slotKey, oldestUserId, item.peerId))) requestExpiryRecompute();
         }
       }
       users.delete(oldestUserId);
