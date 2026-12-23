@@ -370,6 +370,7 @@ const info = {
 } satisfies Row;
 
 let demoLocalSequence = 0;
+const demoChannelIds = new Map<string, number>([["rust_ru", -1001004]]);
 let demoLocalChannels: Row[] = [
   {
     peerId: -1001004,
@@ -504,12 +505,20 @@ mockIPC((cmd, args) => {
       return [...demoLocalChannels];
     case "add_local_channel": {
       const raw = String(a.usernameOrLink ?? "").trim().replace(/^https?:\/\/t\.me\//, "").replace(/^@/, "");
-      const peerId = -1002000 - ++demoLocalSequence;
+      const username = raw || `channel_${demoLocalChannels.length + 1}`;
+      const key = username.toLowerCase();
+      const peerId = demoChannelIds.get(key) ?? -1002000 - demoChannelIds.size;
+      if (a.expectedPeerId != null && a.expectedPeerId !== peerId) {
+        throw { code: "CHANNEL_USERNAME_CHANGED", message: "Channel username changed", waitSeconds: null };
+      }
+      const existing = demoLocalChannels.find((c) => c.peerId === peerId);
+      if (existing) return { channel: existing, softWarning: demoLocalChannels.length > 30 };
+      demoChannelIds.set(key, peerId);
       const channel: Row = {
         peerId,
-        subscriptionId: `demo-${demoLocalSequence}`,
+        subscriptionId: `demo-${++demoLocalSequence}`,
         accessHash: Math.abs(peerId) * 10,
-        username: raw || `channel_${demoLocalChannels.length + 1}`,
+        username,
         title: raw ? `@${raw}` : "Локальный канал",
         photoId: null,
         lastMsgId: 1,
@@ -537,8 +546,8 @@ mockIPC((cmd, args) => {
     case "refresh_local_channels":
       return { refreshed: demoLocalChannels.length, newMessages: 0, floodWaitSec: null };
     case "channel_status": {
-      const isLocal = demoLocalChannels.some((c) => c.peerId === a.peerId);
-      return { joined: !isLocal, canPost: false, isPublic: true, username: "rust_ru", isLocal };
+      const local = demoLocalChannels.find((c) => c.peerId === a.peerId);
+      return { joined: !local, canPost: false, isPublic: true, username: local?.username ?? "rust_ru", isLocal: !!local };
     }
     case "join_channel":
       demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);

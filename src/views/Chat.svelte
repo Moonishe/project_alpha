@@ -1677,7 +1677,7 @@
         showToast("Удалено из локальных каналов");
       } else if (status.username) {
         const revision = getLocalListRevision?.();
-        const { channel } = await api.addLocalChannel(status.username, job.slot);
+        const { channel } = await api.addLocalChannel(status.username, job.slot, target.id);
         if (!accountJobIsCurrent(job)) return;
         if (channel.peerId !== target.id) {
           notify?.(target, job.slot, "refresh");

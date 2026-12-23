@@ -216,9 +216,24 @@ it("keeps a public channel local after opening its mention and adding it from th
   await fireEvent.click(button(".lc-local"));
   await settle(20);
   expect(callsOf("add_local_channel")).toHaveLength(1);
+  expect(callsOf("add_local_channel")[0].args[0]).toEqual({
+    slot: "42", usernameOrLink: channel.username, expectedPeerId: peerId,
+  });
   expect.soft(badge()).toBe("3");
   expect(document.querySelector(".peer .title")?.textContent).toBe(channel.title);
   expect(document.querySelector(".lc-local.active")).not.toBeNull();
+});
+
+it("keeps the preview unsaved and explains a reassigned username", async () => {
+  await openMentionPreview();
+  const add = deferredInvoke("add_local_channel");
+  await fireEvent.click(button(".lc-local"));
+  add.reject({ code: "CHANNEL_USERNAME_CHANGED", message: "changed", waitSeconds: null });
+  await settle(20);
+  expect(document.body.textContent).toContain("Это имя теперь принадлежит другому каналу");
+  expect(button(".lc-local").getAttribute("aria-pressed")).toBe("false");
+  expect(button(".lc-local").disabled).toBe(false);
+  expect(badge()).toBeUndefined();
 });
 
 it.each(["original", "replacement", null])("ignores a delayed add after the local list changed (subscription=%s)", async (subscriptionId) => {

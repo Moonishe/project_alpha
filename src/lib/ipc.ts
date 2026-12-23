@@ -2614,8 +2614,8 @@ export const api = {
     invoke<RoundVideoReport>("inspect_round_video", { slot, peerId, messageId }),
   listLocalChannels: (slot = currentAccountSlot) =>
     invoke<LocalChannelRow[]>("list_local_channels", { slot }),
-  addLocalChannel: (usernameOrLink: string, slot = currentAccountSlot) =>
-    invoke<AddLocalChannelResult>("add_local_channel", { slot, usernameOrLink }),
+  addLocalChannel: (usernameOrLink: string, slot = currentAccountSlot, expectedPeerId: number | null = null) =>
+    invoke<AddLocalChannelResult>("add_local_channel", { slot, usernameOrLink, expectedPeerId }),
   removeLocalChannel: (peerId: number, subscriptionId: string, slot = currentAccountSlot) =>
     invoke<boolean>("remove_local_channel", { slot, peerId, subscriptionId }),
   markLocalChannelRead: (peerId: number, subscriptionId: string, maxId: number, slot = currentAccountSlot) =>

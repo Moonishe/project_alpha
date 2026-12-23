@@ -2475,9 +2475,10 @@ pub async fn add_local_channel(
     tg: State<'_, Telegram>,
     slot: Option<String>,
     username_or_link: String,
+    expected_peer_id: Option<i64>,
 ) -> Result<AddLocalChannelResult, UiError> {
     ensure_main_window(&window)?;
-    local_channels::add_local_channel(&tg, slot.as_deref(), &username_or_link).await
+    local_channels::add_local_channel(&tg, slot.as_deref(), &username_or_link, expected_peer_id).await
 }
 
 #[tauri::command]

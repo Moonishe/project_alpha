@@ -133,6 +133,7 @@ it("keeps a new draft while refreshing a successful write from a closed panel", 
   await screen.findByText(channel.title);
   await fireEvent.input(screen.getByRole("textbox"), { target: { value: "@first" } });
   await fireEvent.click(screen.getByRole("button", { name: /Добавить канал/ }));
+  expect(callsOf("add_local_channel")[0].args[0]).toEqual({ slot: "42", usernameOrLink: "@first", expectedPeerId: null });
   await view.rerender({ ...props, open: false });
   await view.rerender(props);
   await screen.findByText(channel.title);

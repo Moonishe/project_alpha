@@ -212,6 +212,7 @@ pub async fn add_local_channel(
     tg: &Telegram,
     slot: Option<&str>,
     username_or_link: &str,
+    expected_peer_id: Option<i64>,
 ) -> Result<AddLocalChannelResult, UiError> {
     let username = parse_public_username(username_or_link)?;
     let handles = handles_for_action(tg, slot).await?;
@@ -233,14 +234,30 @@ pub async fn add_local_channel(
         read_through_id: 0,
     };
 
-    let (channel, count) = chats::with_db_async(&handles.db, move |conn| {
+    save_resolved_channel(&handles.db, row, expected_peer_id).await
+}
+
+async fn save_resolved_channel(
+    db: &crate::store::Db,
+    row: LocalChannelRow,
+    expected_peer_id: Option<i64>,
+) -> Result<AddLocalChannelResult, UiError> {
+    let peer_id = row.peer_id;
+    // A chat preview selects a peer. Only manual link entry follows the current username owner.
+    if expected_peer_id.is_some_and(|expected| expected != peer_id) {
+        return Err(UiError::new(
+            "CHANNEL_USERNAME_CHANGED",
+            "the username now belongs to another channel",
+        ));
+    }
+    let (channel, count) = chats::with_db_async(db, move |conn| {
         cache::upsert_local_channel(conn, &row)?;
         let list = cache::list_local_channels(conn)?;
         let count = list.len();
         let saved = list
             .into_iter()
             .find(|c| c.peer_id == peer_id)
-            .unwrap_or(row.clone());
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         Ok((saved, count))
     })
     .await?;
@@ -823,6 +840,46 @@ mod tests {
             parse_public_username("https://t.me/joinchat/AbCd").unwrap_err().code,
             "PRIVATE_INVITE_UNSUPPORTED"
         );
+    }
+
+    #[tokio::test]
+    async fn chat_add_rejects_a_reassigned_username_before_writing() {
+        let db = crate::store::open(":memory:").unwrap();
+        let row = super::LocalChannelRow {
+            peer_id: -1000000000123,
+            access_hash: 1,
+            username: "report".into(),
+            title: "Report".into(),
+            photo_id: None,
+            last_msg_id: 0,
+            unread_count: 0,
+            last_text: String::new(),
+            last_date: 0,
+            added_at: 1,
+            subscription_id: String::new(),
+            read_through_id: 0,
+        };
+        let selected = row.peer_id - 1;
+        let result = super::save_resolved_channel(&db, row.clone(), Some(selected)).await;
+        let rows = || super::cache::list_local_channels(&db.lock().unwrap()).unwrap();
+        assert!(rows().is_empty(), "a different channel was saved");
+        assert_eq!(result.unwrap_err().code, "CHANNEL_USERNAME_CHANGED");
+
+        let manual = super::save_resolved_channel(&db, row.clone(), None)
+            .await
+            .unwrap();
+        let matched = super::save_resolved_channel(&db, row.clone(), Some(row.peer_id))
+            .await
+            .unwrap();
+        assert_eq!(matched.channel, manual.channel);
+        let changed = super::LocalChannelRow {
+            title: "Changed".into(),
+            ..row
+        };
+        assert!(super::save_resolved_channel(&db, changed, Some(selected))
+            .await
+            .is_err());
+        assert_eq!(rows(), vec![manual.channel]);
     }
 
     #[tokio::test]

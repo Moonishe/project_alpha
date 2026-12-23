@@ -251,6 +251,11 @@
       "en": "Telegram redirected this file to a CDN server, which is not supported yet.",
       "category": "retryable"
     },
+    "CHANNEL_USERNAME_CHANGED": {
+      "ru": "Это имя теперь принадлежит другому каналу. Откройте нужный канал заново и повторите попытку.",
+      "en": "This username now belongs to a different channel. Reopen the intended channel and try again.",
+      "category": "input"
+    },
     "USERNAME_NOT_OCCUPIED": {
       "ru": "Такого имени пользователя нет.",
       "en": "That username does not exist.",
