@@ -406,6 +406,19 @@
     .tabs button .count { margin-inline-start: 0; }
   }
   .integrated.library { max-height: none; overflow: visible; }
+  /* Activity uses a single navigation rail above the chart. Keep all five
+     media shortcuts visible on one row in a wide profile; the compact rule
+     below switches to three columns when the panel gets narrow. */
+  .library.activity .attachments { display: block; }
+  .library.activity .tab-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .library.activity .tab-strip button { display: flex; min-width: 0; min-height: 44px; flex-direction: column; justify-content: center; align-items: center; padding: 3px 2px; gap: 2px; font-size: var(--fs-2xs, 10px); text-align: center; }
+  .library.activity .tab-strip button :global(.ox-icon) { width: 18px; height: 18px; }
+  .library.activity .tab-strip .section-name { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .library.activity .tab-strip .count { margin: 0; min-width: 0; padding: 1px 4px; border-radius: 999px; background: var(--tint); color: color-mix(in srgb, var(--tone) 80%, var(--text)); font-size: 9px; }
+  @container profile-panel (max-width: 479.98px) {
+    .library.activity .tab-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .library.activity .tab-strip button { min-height: 40px; }
+  }
   @media (forced-colors: active) {
     .library button.on { outline: 1px solid Highlight; outline-offset: -1px; }
     .library button:focus-visible { outline: 2px dashed ButtonText; outline-offset: -3px; }
