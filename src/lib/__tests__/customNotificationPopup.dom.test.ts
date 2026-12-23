@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const eventListeners = new Map<string, Array<(event: { payload: unknown }) => void>>();
+let registration: Promise<void> | undefined;
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../test-setup/tauri");
@@ -9,6 +10,7 @@ vi.mock("@tauri-apps/api/core", async () => {
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+    if (registration) await registration;
     const list = eventListeners.get(eventName) ?? [];
     list.push(handler);
     eventListeners.set(eventName, list);
@@ -113,12 +115,50 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  registration = undefined;
   cleanup();
   globalThis.ResizeObserver = OriginalResizeObserver;
   vi.useRealTimers();
 });
 
 describe("CustomNotificationPopup", () => {
+  it("subscribes before bootstrap and keeps live updates ahead of late snapshots", async () => {
+    let ready!: () => void;
+    registration = new Promise<void>((resolve) => { ready = resolve; });
+    const snapshot = deferredInvoke<CustomNotificationSnapshot>("notify_popup_bootstrap");
+    const view = render(CustomNotificationPopup);
+    await settle();
+    expect(callsOf("notify_popup_bootstrap")).toHaveLength(0);
+    ready();
+    await settle();
+    expect(callsOf("notify_popup_bootstrap")).toHaveLength(1);
+    emitTauriEvent("notify-popup:update", { items: [makeItem({ id: "live" })] });
+    snapshot.resolve({ items: [] });
+    await settle();
+    expect(view.container.querySelector('[data-notify-id="live"]')).not.toBeNull();
+  });
+
+  it("releases a late subscription without bootstrapping a closed popup", async () => {
+    let ready!: () => void;
+    registration = new Promise<void>((resolve) => { ready = resolve; });
+    const view = render(CustomNotificationPopup);
+    await settle();
+    view.unmount();
+    ready();
+    await settle();
+    expect(eventListeners.get("notify-popup:update") ?? []).toHaveLength(0);
+    expect(callsOf("notify_popup_bootstrap")).toHaveLength(0);
+  });
+
+  it("still shows the initial cards if subscription fails", async () => {
+    registration = Promise.reject(new Error("event registration failed"));
+    stubCommand("notify_popup_bootstrap", { items: [makeItem({ id: "initial" })] });
+    const view = render(CustomNotificationPopup);
+    await settle();
+    expect(callsOf("notify_popup_bootstrap")).toHaveLength(1);
+    expect(view.container.querySelector('[data-notify-id="initial"]')).not.toBeNull();
+  });
+
   it("renders avatar image, fallback initials monogram, group sender highlight, and non-default attribution", async () => {
     const snap: CustomNotificationSnapshot = {
       items: [

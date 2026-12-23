@@ -110,7 +110,7 @@ impl<T> CursorRegistry<T> {
 
     pub fn forget_old_generations(&mut self, slot: &str, generation: u64) {
         self.entries.retain(|_, entry| {
-            entry.owner.slot != slot || entry.owner.generation == generation
+            entry.owner.slot != slot || entry.owner.generation >= generation
         });
     }
 
@@ -493,6 +493,9 @@ mod tests {
         assert!(!registry.contains(&retired, &retired_arc));
         let (new_a, new_arc) = registry.insert(owner("a", 2, None), 4, now).unwrap();
         assert!(registry.lookup(&new_a, &a, now).is_none());
+        // A request that obtained its handles before logout can resume late.
+        registry.forget_old_generations("a", 1);
+        assert!(registry.contains(&new_a, &new_arc));
         registry.forget_slot("a");
         assert!(!registry.contains(&new_a, &new_arc));
         assert!(registry.contains(&other, &other_arc));

@@ -1768,12 +1768,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   let openTrayPeerId = $state<number | null>(null);
   const openTrayDialog = $derived(openTrayPeerId === null ? null : (shown.find((d) => d.id === openTrayPeerId) ?? null));
   let archivePending = $state.raw<ReadonlySet<number>>(new Set());
-  let archiveFailure = $state<{ peerId: number; archived: boolean } | null>(null);
-  const archiveFailureDialog = $derived(
-    archiveFailure === null
-      ? null
-      : (dialogs.find((d) => d.id === archiveFailure!.peerId) ?? null),
-  );
+  let archiveFailure = $state.raw<{ dialog: Dialog; archived: boolean } | null>(null);
   let swipeRaf = 0;
   let latestSwipeDx = 0;
   let listDestroyed = false;
@@ -1865,12 +1860,15 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     const capturedSlot = slot, generation = rowGestureGeneration;
     archiveFailure = null;
     archivePending = new Set([...archivePending, dialog.id]);
+    let failed = false;
     try {
-      const result = await onarchive(dialog, archived);
-      if (!listDestroyed && slot === capturedSlot && generation === rowGestureGeneration && result === false) archiveFailure = { peerId: dialog.id, archived };
+      failed = (await onarchive(dialog, archived)) === false;
     } catch {
-      if (!listDestroyed && slot === capturedSlot && generation === rowGestureGeneration) archiveFailure = { peerId: dialog.id, archived };
+      failed = true;
     } finally {
+      if (failed && !listDestroyed && slot === capturedSlot && generation === rowGestureGeneration) {
+        archiveFailure = { dialog, archived };
+      }
       if (!listDestroyed && slot === capturedSlot) { const next = new Set(archivePending); next.delete(dialog.id); archivePending = next; }
     }
   }
@@ -2266,7 +2264,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     const dropRect = viewport?.getBoundingClientRect();
     const insideList = Boolean(viewport && dropHit && viewport.contains(dropHit) && dropRect &&
       event.clientX >= dropRect.left && event.clientX < dropRect.right &&
-      event.clientY >= dropRect.top && event.clientY < dropRect.bottom);
+      event.clientY >= dropRect.top && event.clientY < dropRect.bottom &&
+      event.clientY - dropRect.top + viewport.scrollTop < shown.length * rowHeight);
     const draggedPeers = [...dragPeerIds];
     const movedId = dragDialog?.id;
     const targetIdx = dragTargetIndex;
@@ -3457,6 +3456,18 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
             </span>
           </button>
         {/if}
+        {#if archiveFailure && !query.trim()}
+          {@const failure = archiveFailure}
+          {@const target = dialogs.find((d) => d.id === failure.dialog.id) ?? failure.dialog}
+          <div class="archive-failure-banner" role="alert">
+            <span>
+              {failure.archived ? "Не удалось архивировать" : "Не удалось вернуть из архива"}:
+              {masked ? mask.label(target.id) : sanitizeDisplayLabel(dialogTitle(target))}
+            </span>
+            <button type="button" class="selection-action" onclick={() => void requestRowArchive(target, failure.archived)}>Повторить</button>
+            <button type="button" class="selection-action" aria-label="Закрыть уведомление об ошибке архива" onclick={() => { archiveFailure = null; }}>Закрыть</button>
+          </div>
+        {/if}
         {#if query.trim()}
           <div class="results">
             <div class="search-filter-tabs" role="tablist" tabindex="-1" aria-label="Фильтр глобального поиска" onkeydown={navigateTabs} {@attach sideways}>
@@ -3588,24 +3599,6 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
                   <button type="button" class="selection-action" onclick={openSelectedFolderMenu} aria-haspopup="menu">В папку…</button>
                 {/if}
                 <button type="button" class="selection-action" onclick={clearDialogSelection}>Снять выбор</button>
-              </div>
-            {/if}
-            {#if archiveFailure && archiveFailureDialog}
-              <div class="archive-failure-banner" role="alert">
-                <span>
-                  {archiveFailure.archived ? "Не удалось архивировать" : "Не удалось вернуть из архива"}:
-                  {masked ? mask.label(archiveFailureDialog.id) : sanitizeDisplayLabel(dialogTitle(archiveFailureDialog))}
-                </span>
-                <button
-                  type="button"
-                  class="selection-action"
-                  onclick={() => {
-                    const pendingFailure = archiveFailure;
-                    const target = archiveFailureDialog;
-                    if (pendingFailure && target) void requestRowArchive(target, pendingFailure.archived);
-                  }}
-                >Повторить</button>
-                <button type="button" class="selection-action" aria-label="Закрыть уведомление об ошибке архива" onclick={() => { archiveFailure = null; }}>Закрыть</button>
               </div>
             {/if}
             {#if openTrayDialog}

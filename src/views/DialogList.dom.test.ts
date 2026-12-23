@@ -2668,6 +2668,39 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
     }
   });
 
+  it("keeps archive failure visible after the failed chat leaves the loaded page", async () => {
+    const onarchive = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const { render } = await import("@testing-library/svelte");
+    const rendered = render(DialogList, { props: {
+      dialogs: [makeDialog({ id: 1, title: "Alpha Chat" }), makeDialog({ id: 2, title: "Beta Chat" })],
+      slot: "42", activeId: null, now: 1_700_000_000, loading: false, error: "", online: true,
+      onopen: vi.fn(), onend: vi.fn(), onmenu: vi.fn(), onmarkread: vi.fn(), oninfo: vi.fn(), onpin: vi.fn(),
+      onunread: vi.fn(), onarchive, onmute: vi.fn(), onopenmessage: vi.fn(), onclear: vi.fn(), ondelete: vi.fn(),
+    }});
+    try {
+      const target = rendered.container as HTMLElement;
+      const row = target.querySelector<HTMLButtonElement>('[data-dialog-id="1"]')!;
+      pinRowRect(row, 360);
+      row.dispatchEvent(makePtr("pointerdown", 100, 20));
+      window.dispatchEvent(makePtr("pointermove", 190, 20));
+      window.dispatchEvent(makePtr("pointerup", 190, 20));
+      await settle();
+      await rendered.rerender({ dialogs: [makeDialog({ id: 2, title: "Beta Chat" })] });
+      expect(target.querySelector(".archive-failure-banner[role='alert']")?.textContent).toContain("Не удалось архивировать");
+      await rendered.rerender({ dialogs: [] });
+      const banner = target.querySelector<HTMLElement>(".archive-failure-banner[role='alert']")!;
+      expect(banner.textContent).toContain("Alpha Chat");
+      expect(target.textContent).toContain("Чатов нет");
+      banner.querySelector<HTMLButtonElement>("button")!.click();
+      await settle();
+      expect(onarchive).toHaveBeenCalledTimes(2);
+      expect(onarchive).toHaveBeenLastCalledWith(expect.objectContaining({ id: 1, title: "Alpha Chat" }), true);
+      expect(target.querySelector(".archive-failure-banner")).toBeNull();
+    } finally {
+      rendered.unmount();
+    }
+  });
+
   it("opens inline action tray on 40% left swipe with zero writes, and cancels on Escape and lostpointercapture", async () => {
     const view = mountWave2();
     try {
@@ -2832,6 +2865,31 @@ describe("Wave 2 A3/C3/D1: archive swipe, action tray, drop guards, and masking"
     } finally {
       document.elementFromPoint = prevElementFromPoint;
       foreign.remove();
+      view.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores a drop below the last row inside a taller viewport", async () => {
+    vi.useFakeTimers();
+    const view = mountWave2();
+    const viewport = view.target.querySelector<HTMLElement>(".viewport")!;
+    const hit = vi.spyOn(document, "elementFromPoint").mockReturnValue(viewport);
+    try {
+      viewport.getBoundingClientRect = () => new DOMRect(0, 0, 360, 500);
+      const row = view.target.querySelector<HTMLElement>('[data-dialog-id="1"]')!;
+      pinRowRect(row);
+      row.dispatchEvent(makePtr("pointerdown", 100, 20));
+      vi.advanceTimersByTime(300);
+      await flush();
+      expect(view.target.querySelector(".drag-ghost")).not.toBeNull();
+      window.dispatchEvent(makePtr("pointermove", 100, 420));
+      window.dispatchEvent(makePtr("pointerup", 100, 420));
+      await flush();
+      expect(localStorage.getItem(chatOrderKey("42", 0))).toBeNull();
+      expect(view.onaddtofolder).not.toHaveBeenCalled();
+    } finally {
+      hit.mockRestore();
       view.cleanup();
       vi.useRealTimers();
     }

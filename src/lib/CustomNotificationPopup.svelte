@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import {
     api,
     describeError,
@@ -485,31 +486,24 @@
     }
 
     let unlisten: (() => void) | null = null;
-    import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<CustomNotificationSnapshot>("notify-popup:update", (event) => {
+    // Subscribe first so an update between the snapshot and registration isn't lost.
+    async function initializePopup() {
+      try {
+        const stop = await listen<CustomNotificationSnapshot>("notify-popup:update", (event) => {
           if (destroyed) return;
           receivedLiveUpdate = true;
           applySnapshot(event.payload);
-        }),
-      )
-      .then((fn) => {
-        if (destroyed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {});
-
-    api
-      .notifyPopupBootstrap()
-      .then((snap) => {
-        if (!destroyed && !receivedLiveUpdate) {
-          applySnapshot(snap);
-        }
-      })
-      .catch(() => {});
+        });
+        if (destroyed) return stop();
+        unlisten = stop;
+      } catch {
+        // The initial snapshot is still available if subscription fails.
+      }
+      if (destroyed) return;
+      const snap = await api.notifyPopupBootstrap();
+      if (!destroyed && !receivedLiveUpdate) applySnapshot(snap);
+    }
+    void initializePopup().catch(() => {});
 
     return () => {
       observer?.disconnect();
