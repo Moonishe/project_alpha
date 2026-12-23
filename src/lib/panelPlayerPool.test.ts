@@ -79,6 +79,50 @@ describe("PanelFrameCache", () => {
     cache.clear();
     vi.restoreAllMocks();
   });
+
+  it("does not let an older slow capture replace a newer frame for the same key", async () => {
+    const callbacks: BlobCallback[] = [];
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage: vi.fn() }),
+      toBlob: (callback: BlobCallback) => callbacks.push(callback),
+    } as unknown as HTMLCanvasElement;
+    vi.stubGlobal("document", { createElement: vi.fn(() => canvas) });
+    const createObjectURL = vi.fn()
+      .mockReturnValueOnce("blob:new")
+      .mockReturnValueOnce("blob:old");
+    vi.spyOn(URL, "createObjectURL").mockImplementation(createObjectURL);
+    const cache = new PanelFrameCache("a");
+    const source = { width: 120, height: 60 } as HTMLCanvasElement;
+    const oldCapture = cache.capture("animated", source, 96);
+    const newCapture = cache.capture("animated", source, 96);
+
+    callbacks[1](new Blob(["new"], { type: "image/webp" }));
+    expect(await newCapture).toMatchObject({ kind: "url", url: "blob:new" });
+    callbacks[0](new Blob(["old"], { type: "image/webp" }));
+    expect(await oldCapture).toBeUndefined();
+    expect(cache.get("animated", 96)).toMatchObject({ url: "blob:new" });
+    cache.clear();
+  });
+
+  it("does not retain capture versions for frames evicted from the bounded cache", async () => {
+    let nextBlob = 0;
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage: vi.fn() }),
+      toBlob: (callback: BlobCallback) => callback(new Blob([String(nextBlob++)], { type: "image/webp" })),
+    } as unknown as HTMLCanvasElement;
+    vi.stubGlobal("document", { createElement: vi.fn(() => canvas) });
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:frame");
+    const cache = new PanelFrameCache("a", { maxEntries: 1 });
+    const source = { width: 64, height: 64 } as HTMLCanvasElement;
+    for (let index = 0; index < 40; index++) await cache.capture(`animated-${index}`, source);
+    expect(cache.stats.entries).toBe(1);
+    expect((cache as unknown as { captureVersions: Map<string, number> }).captureVersions.size).toBe(1);
+    cache.clear();
+  });
 });
 
 describe("PanelPlayerPool", () => {

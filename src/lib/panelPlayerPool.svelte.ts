@@ -24,6 +24,10 @@ export class PanelFrameCache {
   private entries = new Map<string, PanelFrame>();
   private bytes = 0;
   private generation = 0;
+  // A cache key can have more than one rasterization in flight. Keep only
+  // the newest capture for that key; an older, slower toBlob() must not
+  // replace a frame produced later.
+  private captureVersions = new Map<string, number>();
   private readonly maxEntries: number;
   private readonly maxBytes: number;
   private readonly onEvict?: (id: string, frame: PanelFrame) => void;
@@ -50,6 +54,7 @@ export class PanelFrameCache {
   private store(id: string, frame: PanelFrame): boolean {
     if (!this.maxEntries || frame.bytes > this.maxBytes) { releaseFrame(frame); return false; }
     const key = this.key(id, frame.size);
+    this.captureVersions.set(key, (this.captureVersions.get(key) ?? 0) + 1);
     const previous = this.entries.get(key);
     if (previous) { this.entries.delete(key); this.bytes -= previous.bytes; this.release(id, previous); }
     this.entries.set(key, frame);
@@ -70,7 +75,13 @@ export class PanelFrameCache {
   }
 
   private release(id: string, frame: PanelFrame): void {
-    try { this.onEvict?.(id, frame); } finally { releaseFrame(frame); }
+    const key = this.key(id, frame.size);
+    try { this.onEvict?.(id, frame); } finally {
+      // Do not retain a version for a key that has no cached frame. If a
+      // capture is still in flight, deleting the version also invalidates it.
+      if (!this.entries.has(key)) this.captureVersions.delete(key);
+      releaseFrame(frame);
+    }
   }
 
   /** Transfers ownership, including rejected bitmaps, to this cache. */
@@ -97,9 +108,13 @@ export class PanelFrameCache {
     const height = "videoHeight" in source ? source.videoHeight : "naturalHeight" in source ? source.naturalHeight : source.height;
     if (!(width > 0 && height > 0)) return;
     const generation = this.generation;
+    const captureKey = this.key(id, size);
+    const captureVersion = (this.captureVersions.get(captureKey) ?? 0) + 1;
+    this.captureVersions.set(captureKey, captureVersion);
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = size;
-    const current = () => !signal?.aborted && generation === this.generation;
+    const current = () => !signal?.aborted && generation === this.generation &&
+      this.captureVersions.get(captureKey) === captureVersion;
     try {
       const context = canvas.getContext("2d");
       if (!context) return;
@@ -112,12 +127,16 @@ export class PanelFrameCache {
       // Undecoded sources or asset protocols can reject drawing/taint canvases.
       return;
     } finally {
+      if (this.captureVersions.get(captureKey) === captureVersion && !this.entries.has(captureKey)) {
+        this.captureVersions.delete(captureKey);
+      }
       canvas.width = canvas.height = 0;
     }
   }
 
   clear(): void {
     this.generation++;
+    this.captureVersions.clear();
     const released = [...this.entries.entries()];
     this.entries.clear();
     this.bytes = 0;
