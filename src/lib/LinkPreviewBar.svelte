@@ -7,12 +7,24 @@
   const previewUrl = $derived(options.url);
   const previewDisabled = $derived(options.disabled);
   const previewSlot = $derived(slot);
+  const fallbackHost = $derived.by(() => {
+    try { return new URL(options.url).hostname || options.url; }
+    catch { return options.url; }
+  });
   $effect(() => {
     const url = previewUrl;
     const account = previewSlot;
     preview = null;
     error = "";
     if (previewDisabled) { loading = false; return; }
+    let parsed: URL;
+    try { parsed = new URL(url); }
+    catch { loading = false; error = "Некорректная ссылка"; return; }
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname || parsed.username || parsed.password) {
+      loading = false;
+      error = "Некорректная ссылка";
+      return;
+    }
     let live = true;
     loading = true;
     const timer = setTimeout(() => {
@@ -27,7 +39,7 @@
 
 <div class="link-preview-bar" aria-label="Превью ссылки">
   <div class="preview-copy" title={error || options.url}>
-    <strong>{options.disabled ? "Превью скрыто" : preview?.title || preview?.site || new URL(options.url).hostname}</strong>
+    <strong>{options.disabled ? "Превью скрыто" : preview?.title || preview?.site || fallbackHost}</strong>
     <span aria-live="polite">{error || (loading ? "Загрузка превью…" : preview?.description || options.url)}</span>
   </div>
   <div class="preview-controls">

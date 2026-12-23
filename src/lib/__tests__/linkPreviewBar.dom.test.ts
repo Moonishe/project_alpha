@@ -37,4 +37,17 @@ describe("link preview controls", () => {
     await settle();
     expect(callsOf("link_preview")).toHaveLength(1);
   });
+
+  it("keeps the controls renderable and skips IPC when the stored URL is malformed", async () => {
+    const malformed = "https://[unfinished";
+    const view = render(LinkPreviewBar, {
+      props: { slot: "111", options: previewDefaults(malformed), onchange: vi.fn() },
+    });
+    await settle();
+
+    expect(view.container.textContent).toContain(malformed);
+    expect(view.getByRole("button", { name: "Скрыть" })).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(callsOf("link_preview")).toHaveLength(0);
+  });
 });
