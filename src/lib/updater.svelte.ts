@@ -505,8 +505,37 @@ class UpdaterController {
     this.lastCheckOutcome = null;
     this.state = { kind: "checking" };
     try {
-      const snap = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => null);
+      let statusFailed = false;
+      let snap = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => {
+        statusFailed = true;
+        return null;
+      });
+      // A transient status IPC failure must not be followed by a new check that
+      // could overwrite an operation still running in the backend. Retry the
+      // status query a couple of times before giving the user an explicit retry.
+      for (let attempt = 1; statusFailed && attempt < 3; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (myGen !== this.opGeneration || this.channel !== requestedChannel) return;
+        statusFailed = false;
+        snap = await invoke<BackendUpdaterSnapshot>("updater_status").catch(() => {
+          statusFailed = true;
+          return null;
+        });
+      }
       if (myGen !== this.opGeneration || this.channel !== requestedChannel) return;
+      if (statusFailed) {
+        this.state = silent
+          ? { kind: "idle" }
+          : {
+              kind: "error",
+              release: null,
+              attemptId: this.nextAttemptId(),
+              stage: "check",
+              message: "Не удалось получить состояние обновления. Повторите попытку.",
+              retryable: true,
+            };
+        return;
+      }
       if (snap && typeof snap.self_update_supported === "boolean") {
         this.selfUpdateSupported = snap.self_update_supported;
       }

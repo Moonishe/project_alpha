@@ -11,6 +11,59 @@ afterEach(() => {
 });
 
 describe("restored updater operations", () => {
+  it("recovers a running install after a failed initial status request", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    const release = { update_id: "abc", version: "1.2.3", active_channel: updater.channel };
+    invoke.mockRejectedValueOnce(new Error("IPC offline"))
+      .mockResolvedValueOnce({ ...release, phase: "installing" })
+      .mockResolvedValueOnce({ ...release, phase: "ready" });
+    const check = updater.check(true);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(updater.state.kind).toBe("installing");
+    expect(updater.editingPausedForInstall).toBe(true);
+    await vi.advanceTimersByTimeAsync(400);
+    await check;
+    expect(updater.state.kind).toBe("ready_to_install");
+    expect(updater.editingPausedForInstall).toBe(false);
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(Array(3).fill("updater_status"));
+  });
+
+  it("waits for platform support before offering a download after an IPC failure", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    let first = true;
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "updater_check") return { status: "available", id: "abc", version: "1.2.3" };
+      if (first) {
+        first = false;
+        throw new Error("IPC offline");
+      }
+      return { phase: "idle", self_update_supported: false };
+    });
+    const check = updater.check();
+    await vi.advanceTimersByTimeAsync(400);
+    await check;
+    expect(updater.state).toMatchObject({ kind: "available", release: { manualOnly: true } });
+    await updater.startDownload();
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(["updater_status", "updater_status", "updater_check"]);
+  });
+
+  it("leaves a manual retry when the initial status remains unavailable", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.useFakeTimers();
+    const { updater } = await import("../updater.svelte");
+    invoke.mockRejectedValue(new Error("IPC offline"));
+    const check = updater.check();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await check;
+    expect(updater.state).toMatchObject({ kind: "error", stage: "check", retryable: true });
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(Array(3).fill("updater_status"));
+    expect(updater.isBusy).toBe(false);
+  });
+
   it("keeps a restored download cancellable across five failed status polls", async () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {});
     vi.useFakeTimers();
