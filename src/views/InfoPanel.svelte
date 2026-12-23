@@ -8,6 +8,8 @@
     api,
     deletedMediaUrl,
     describeError,
+    dayKey,
+    formatShortDate,
     formatDay,
     formatCount,
     formatFileSize,
@@ -18,6 +20,7 @@
     type AccountJob,
     type GroupMemberRow,
     type LastSeen,
+    type ApproxActivity,
     type Message,
     type PeerInfo,
     type Presence,
@@ -40,7 +43,7 @@
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { allowedLinkHref } from "../lib/richText";
   import { fallbackPeerTint } from "../lib/peerTint";
-  import { getLookerHistory, formatLookerStatus } from "../lib/theLooker.svelte";
+  import { getLookerHistory, type LookerAction } from "../lib/theLooker.svelte";
   import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
   import ProfileMusic from "../lib/ProfileMusic.svelte";
@@ -232,7 +235,7 @@
   }: {
     peerId: number;
     /** The active dialog can render immediately while peerInfo loads. */
-    summary?: Pick<PeerInfo, "id" | "kind" | "title" | "photoId">;
+    summary?: Pick<PeerInfo, "id" | "kind" | "title" | "photoId"> & { presence?: Presence | null };
     /** Account captured by Main when this panel was mounted. */
     slot: string;
     /** Main passes null while the first privacy snapshot is pending. */
@@ -356,6 +359,7 @@
     info?.id === peerId ? info : !profile && summary?.id === peerId ? summary : null);
   /** AyuMode last-seen: the last recorded online status of this peer. */
   let seen = $state<LastSeen | null>(null);
+  let observedActivity = $state<ApproxActivity | null>(null);
   let error = $state("");
   let active = $state<SharedKind | null>(null);
   let activityOpen = $state(false);
@@ -720,6 +724,8 @@
       slot === accountSlot && accountJobIsCurrent(request);
     info = null;
     seen = null;
+    observedActivity = null;
+    activityExpanded = false;
     scamMatch = null;
     error = "";
     active = null;
@@ -788,6 +794,9 @@
       fallbackHandle = null;
       if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
       requested = true;
+      api.userApproxActivity(id, accountSlot).then(result => {
+        if (profileCurrent()) observedActivity = result;
+      }, () => {});
       api.contactLastSeen(id, accountSlot).then(
         (result) => {
           if (profileCurrent()) seen = result;
@@ -869,7 +878,41 @@
   const showcase = $derived(person ? info?.showcase : undefined);
   const profileTint = $derived(info ? (showcase?.accent ?? fallbackPeerTint(info.id)) : undefined);
   const showcaseCurrent = () => !masked && profileIsCurrent();
-  const online = $derived(!profile && person && seen?.kind === "online" && seen.at > now);
+  const livePresence = $derived(summary?.id === peerId && slot === accountSlot ? summary.presence : null);
+  const showPresence = $derived(!masked && !profile && info?.id === peerId && info.kind === "user" && !info.technical?.flags.includes("bot"));
+  const online = $derived(showPresence && livePresence?.kind === "online" && livePresence.at > now);
+  const heroUsername = $derived(info?.username ? "@" + sanitizeDisplayLabel(info.username).replace(/^@/, "") : "");
+  const actionNames: Record<LookerAction, string> = {
+    status: "Посещение", typing: "Набор текста", voice: "Запись голосового", round: "Запись кружка",
+    video: "Отправка видео", photo: "Отправка фото", file: "Отправка файла", sticker: "Выбор стикера",
+    message: "Сообщение", read: "Прочтение", reaction: "Реакция",
+  };
+  let activityExpanded = $state(false);
+  const activityRows = $derived.by(() => {
+    const rows: { at: number; action: LookerAction; source: string }[] = [];
+    if (!showPresence) return rows;
+    function add(at: number, action: LookerAction, source: string) {
+      if (Number.isSafeInteger(at) && at > 0 && at <= now) rows.push({ at, action, source });
+    }
+    // Only offline carries a last-visit timestamp. Never reuse an online expiry.
+    for (const p of [livePresence, seen]) {
+      if (p?.kind === "offline") add(p.at, "status", "Точный статус Telegram");
+    }
+    if (settings.theLookerEnabled) {
+      for (const item of getLookerHistory(accountSlot, peerId)) {
+        const chat = item.direct ? "Личная переписка" : `«${sanitizeDisplayLabel(item.chatTitle)}»`;
+        add(Math.floor((item.statusAt ?? item.at) / 1000), item.action,
+          item.action === "status" ? "Точный статус Telegram" : `TheLooker · ${chat}`);
+      }
+    }
+    const event = observedActivity;
+    if (event?.source === "group" || event?.source === "dm") {
+      const chat = event.source === "dm" ? "Личная переписка" : event.chatTitle ? `«${sanitizeDisplayLabel(event.chatTitle)}»` : "Общая группа";
+      if (!rows.some(r => r.action === "message" && r.at === event.at && r.source.endsWith(`· ${chat}`))) add(event.at, "message", chat);
+    } else if (event?.source === "read") add(event.at, "read", "Отметка о прочтении в личном чате");
+    rows.sort((a, b) => b.at - a.at);
+    return rows.filter((row, i) => row.action !== "status" || i === rows.findIndex(r => r.action === "status"));
+  });
 
   $effect(() => {
     const cur = info;
@@ -911,8 +954,10 @@
     if (profile) return "Мой профиль";
     if (info.kind === "user") {
       if (info.technical?.flags.includes("bot")) return "Бот";
-      if (seen) return presenceText({ kind: seen.kind as Presence["kind"], at: seen.at }, now);
-      return info.username ? "@" + sanitizeDisplayLabel(info.username) : "Личный чат";
+      if (online) return "Сейчас в сети";
+      if (livePresence) return presenceText(livePresence, now);
+      if (seen?.kind === "offline" && seen.at > 0) return presenceText({ kind: "offline", at: seen.at }, now);
+      return "Статус недоступен";
     }
     if (info.kind === "saved") return "Избранное";
     if (info.members == null) return info.kind === "channel" ? "Канал" : "Группа";
@@ -1624,12 +1669,9 @@
       style:--hero-tint={AVATAR_TINTS[Math.abs(displayed.id) % AVATAR_TINTS.length]}
       style:--collectible={settings.profileAccentBackground ? showcase?.accent : undefined}
       style:--collectible-dark={settings.profileAccentBackground ? showcase?.darkAccent : undefined}>
-    {#key peerId}
-      <ProfileNavigation bind:this={navigation} {tabs} {active} {activityOpen} loading={!info && !error}
-        kind={displayedKind} prefix={tabId} onselect={select} onactivity={openActivity} />
-    {/key}
-    <div class="profile-scroll" hidden={!home} inert={!home}>
-    <div class="hero">
+    {#snippet profileIntro()}
+    <div hidden={!home} inert={!home}>
+    <div class="hero" class:online>
       {#if displayed.photoId && !(displayed.kind === "saved" && !profile)}
         <button
           type="button"
@@ -1667,25 +1709,98 @@
         {/if}
         </div>
         <p class="dim" class:online>{info ? subtitle : error ? "Данные из списка чатов" : "Загружаем профиль…"}</p>
-        {#if heroRawId}
-          <div class="id-chips">
-          <button
-            type="button"
-            class="hero-id-pill"
-            title="Нажмите, чтобы скопировать ID"
-            aria-label={`Скопировать ID ${heroRawId}`}
-            onclick={() => void copyInfoValue(heroRawId, "heroId")}
-          >{heroRawId}<Icon name={copiedField === "heroId" ? "check-circle" : "copy"} size={13} tone="solid" /></button>
-          </div>
+        {#if activityRows.length}
+          {@const latest = activityRows[0]}
+          <button type="button" class="activity-peek" aria-expanded={activityExpanded}
+            onclick={() => activityExpanded = !activityExpanded} title="Последняя активность и источники">
+            <Icon name="eye" size={15} />
+            <span>{actionNames[latest.action]} · {dayKey(latest.at) === dayKey(now) ? "" : formatShortDate(latest.at) + " "}{formatTime(latest.at)}</span>
+            <span class="activity-arrow" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
+          </button>
         {/if}
+        {#if info && showcase?.music && accountSlot && !masked}
+          {#key `${accountSlot}:${info.id}`}
+            <ProfileMusic bind:this={musicPanel} first={showcase.music} peerId={info.id} slot={accountSlot} current={showcaseCurrent} />
+          {/key}
+        {/if}
+        <div class="id-chips hero-identifiers">
+          {#if heroRawId}
+            <button type="button" class="hero-id-pill" aria-label={`Скопировать ID ${heroRawId}`}
+              onclick={() => void copyInfoValue(heroRawId, "heroId")}>
+              <span class="identity-label" aria-hidden="true">ID</span>{heroRawId}<Icon name={copiedField === "heroId" ? "check-circle" : "copy"} size={13} tone="solid" />
+            </button>
+          {/if}
+          {#if heroUsername}
+            <button type="button" class="hero-id-pill hero-username" aria-label={`Скопировать ${heroUsername}`}
+              onclick={() => void copyInfoValue(heroUsername, "heroUsername")}>
+              <span dir="ltr">{heroUsername}</span><Icon name={copiedField === "heroUsername" ? "check-circle" : "copy"} size={13} tone="solid" />
+            </button>
+            <button type="button" class="hero-id-pill hero-link" aria-label="Скопировать ссылку на профиль" title="Скопировать ссылку на профиль"
+              onclick={() => void copyInfoValue(shareLink!, "heroLink")}>
+              <Icon name={copiedField === "heroLink" ? "check-circle" : "link"} size={13} /><span>Ссылка</span>
+            </button>
+          {/if}
+        </div>
       </div>
     </div>
 
+    {#if activityExpanded && activityRows.length}
+      <section class="presence-evidence" aria-label="Последняя активность">
+        {#each activityRows as row}
+          <div class="evidence-row">
+            <time datetime={new Date(row.at * 1000).toISOString()}>{formatTime(row.at)}</time>
+            <div><strong>{actionNames[row.action]}</strong><span>{formatDay(row.at)} · {row.source}</span></div>
+          </div>
+        {/each}
+        {#if activityRows.some(row => row.action !== "status")}
+          <p>Время действия может отличаться от времени последнего посещения.</p>
+        {/if}
+      </section>
+    {/if}
     {#if info}
     {@const canDiscuss = info.kind === "channel" && info.linkedDiscussion && onopenchat}
     {@const canSendGift = Boolean(accountSlot) && !profile && info.kind === "user" && !info.technical?.flags.includes("bot")}
     {@const canMessage = !profile && onopenchat && info.kind !== "saved"}
     {@const hasQuickActions = (isGroupLike && shareLink) || canDiscuss || canSendGift || canMessage}
+    {#if hasQuickActions}
+      <div class="actions">
+        {#if canMessage}
+          <button type="button" class="tile message-sender" onclick={() => {
+            if (info && showcaseCurrent()) onopenchat?.({ id: info.id, title, photoId: info.photoId,
+              kind: info.kind === "group" || info.kind === "channel" ? info.kind : undefined });
+          }}>
+            <Icon name="chat" size={17} /><span>{isGroupLike ? "Открыть чат" : "Написать"}</span>
+          </button>
+        {/if}
+        {#if isGroupLike && shareLink}
+          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={() => void copyInfoValue(shareLink!, "share")}>
+            <Icon name={copiedField === "share" ? "check-circle" : "link"} size={18} />
+            <span>{copiedField === "share" ? "Скопировано" : "Ссылка"}</span>
+          </button>
+        {/if}
+        {#if canDiscuss}
+          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={openDiscussion}>
+            <Icon name="chat" size={18} /><span>Обсуждение</span>
+          </button>
+        {/if}
+        {#if canSendGift}
+          <button type="button" class="tile" title="Подписанный подарок" onclick={() => (signedGiftOpen = true)}>
+            <Icon name="gift" size={18} /><span>Подарить</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {/if}
+    </div>
+    {/snippet}
+    <div class="profile-scroll" class:shared={!home}>
+    {#key peerId}
+      <ProfileNavigation bind:this={navigation} {tabs} {active} {activityOpen} loading={!info && !error}
+        kind={displayedKind} prefix={tabId} onselect={select} onactivity={openActivity}
+        intro={profileIntro} notifications={canMute ? { enabled: !info?.muted, busy: muteBusy, error: muteError, toggle: toggleMute } : undefined} />
+    {/key}
+    <div class="profile-details" hidden={!home} inert={!home}>
+    {#if info}
     {#if telegramWarnings?.scam || telegramWarnings?.fake || scamMatch}
       <div class="warnings" role="status">
         {#if telegramWarnings?.scam}
@@ -1717,9 +1832,6 @@
 
     {#if showcase && accountSlot && !masked}
       {#key `${accountSlot}:${info.id}`}
-        {#if showcase.music}
-          <ProfileMusic bind:this={musicPanel} first={showcase.music} peerId={info.id} slot={accountSlot} current={showcaseCurrent} />
-        {/if}
         {#if showcase.giftCount > 0}
           <ProfileGifts bind:this={giftsPanel} count={showcase.giftCount} peerId={info.id} slot={accountSlot}
             current={showcaseCurrent} oncopy={copyInfoValue} copied={copiedField} onopensender={visitSender}
@@ -1728,72 +1840,16 @@
         {#if showcase.channel && onopenchat}
           {@const channel = showcase.channel}
           {@const channelTitle = sanitizeDisplayLabel(channel.title) || "Канал"}
-          <button type="button" class="profile-channel"
+          <button type="button" class="profile-channel" title={`Личный канал: ${channelTitle}`} aria-label={`Личный канал: ${channelTitle}`}
             onclick={() => { if (showcaseCurrent()) onopenchat?.({ ...channel, title: channelTitle, kind: "channel" }); }}>
-            <Avatar peerId={channel.id} photoId={channel.photoId} title={channelTitle} size={36} slot={accountSlot} />
-            <span class="channel-copy"><small>Личный канал</small><strong dir="auto">{channelTitle}</strong></span>
+            <Avatar peerId={channel.id} photoId={channel.photoId} title={channelTitle} size={32} slot={accountSlot} />
+            <span class="channel-copy"><strong dir="auto">{channelTitle}</strong><small>Личный канал</small></span>
             <Icon name="chevron-right" size={16} tone="muted" />
           </button>
         {/if}
       {/key}
     {/if}
 
-    {#if canMute}
-      <div class="mute-card">
-        <button
-          type="button"
-          class="mute-switch-row"
-          role="switch"
-          aria-checked={!info.muted}
-          use:squish={{ scale: 0.98 }}
-          onclick={toggleMute}
-          disabled={muteBusy}
-          aria-busy={muteBusy}
-        >
-          <span class="ico" class:muted-off={info.muted} aria-hidden="true">
-            <Icon name={info.muted ? "bell-off" : "bell"} size={18} />
-          </span>
-          <span class="mute-switch-copy">
-            <span class="mute-switch-title">Уведомления<span class="mute-switch-sub">: {info.muted ? "Выкл." : "Вкл."}</span></span>
-          </span>
-          <span class="mute-pill-track" class:on={!info.muted} aria-hidden="true">
-            <span class="mute-pill-thumb"></span>
-          </span>
-        </button>
-      </div>
-      {#if muteError}<p class="error small" role="alert">{muteError}</p>{/if}
-    {/if}
-    {#if hasQuickActions}
-      <div class="actions">
-        {#if canMessage}
-          <button type="button" class="tile message-sender" onclick={() => {
-            if (info && showcaseCurrent()) onopenchat?.({ id: info.id, title, photoId: info.photoId,
-              kind: info.kind === "group" || info.kind === "channel" ? info.kind : undefined });
-          }}>
-            <Icon name="chat" size={17} />
-            <span>{isGroupLike ? "Открыть чат" : "Написать"}</span>
-          </button>
-        {/if}
-        {#if isGroupLike && shareLink}
-          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={() => void copyInfoValue(shareLink!, "share")}>
-            <Icon name={copiedField === "share" ? "check-circle" : "link"} size={18} />
-            <span>{copiedField === "share" ? "Скопировано" : "Ссылка"}</span>
-          </button>
-        {/if}
-        {#if canDiscuss}
-          <button type="button" class="tile" use:squish={{ dragPull: true, scale: 0.94, tilt: true }} onclick={openDiscussion}>
-            <Icon name="chat" size={18} />
-            <span>Обсуждение</span>
-          </button>
-        {/if}
-        {#if canSendGift}
-          <button type="button" class="tile" onclick={() => (signedGiftOpen = true)}>
-            <Icon name="gift" size={18} />
-            <span>Подписанный подарок</span>
-          </button>
-        {/if}
-      </div>
-    {/if}
 
     {#if info.id || info.phone || info.username || info.birthday || info.about || info.commonChats || info.inviteLink || seen}
       {@const regEstimate = !isGroupLike ? estimateAccountRegistration(info.id) : null}
@@ -1907,30 +1963,6 @@
               <dt>Общие группы</dt>
             </div>
           </div>
-        {/if}
-        {#if !isGroupLike && settings.theLookerEnabled}
-          {@const lookerRows = getLookerHistory(slot, peerId)}
-          {#if lookerRows.length > 0}
-            <div class="row looker-row">
-              <span class="ico"><Icon name="eye" size={18} /></span>
-              <div>
-                <dd class="looker-dd">
-                  {#each lookerRows.slice(0, 3) as item (`${item.peerId}:${item.at}`)}
-                    {#if onopenchat}
-                      <button
-                        type="button"
-                        class="link looker-jump"
-                        onclick={() => { if (profileIsCurrent()) onopenchat({ id: item.peerId }); }}
-                      >{formatLookerStatus(item, now * 1000)}</button>
-                    {:else}
-                      <span class="looker-item">{formatLookerStatus(item, now * 1000)}</span>
-                    {/if}
-                  {/each}
-                </dd>
-                <dt>Активность в общих чатах</dt>
-              </div>
-            </div>
-          {/if}
         {/if}
         {#if info.inviteLink}
           <div class="row">
@@ -2142,6 +2174,7 @@
     {:else}
       <div class="preview-lines" aria-hidden="true"><span></span><span></span><span></span></div>
     {/if}
+    </div>
     </div>
     {#if activityOpen}
       <div class="content showing activity-scroll">
@@ -2642,7 +2675,7 @@
     opacity: 0.85;
   }
 
-  .panel[hidden], .profile-scroll[hidden], .content[hidden] { display: none; }
+  .panel[hidden], .profile-details[hidden], .content[hidden] { display: none; }
   .panel:focus-visible { outline: none; }
   .panel.profile-dragging { user-select: none; }
   .panel > header { touch-action: pan-y; }
@@ -2670,6 +2703,13 @@
   .activity-scroll { scrollbar-gutter: stable; }
   .profile-scroll { display: flex; flex-direction: column; container: profile-body / inline-size; }
   .profile-scroll > :global(*) { flex-shrink: 0; }
+  .profile-details { display: flex; flex-direction: column; }
+  .profile-details > :global(*) { flex-shrink: 0; }
+  .profile-scroll.shared { flex: 0 0 max(11em, min(32cqw, 190px)); }
+  .no-media .profile-scroll.shared { flex: none; max-height: 45%; }
+  @container profile-panel (max-width: 479.98px) {
+    .profile-scroll.shared { flex: none; max-height: 55%; }
+  }
 
   .panel:not(.docked) {
     inset: 0;
@@ -2808,19 +2848,31 @@
   .hero-avatar-bloom { box-shadow: 0 0 0 2px var(--contour-edge), 0 4px 14px #0002; }
   .hero h2 { font-size: calc(var(--fs-xl) * 1.12); font-weight: 650; line-height: 1.2; letter-spacing: -.018em; }
   .hero .dim { font-size: var(--fs-sm); color: var(--text-dim); }
-  .hero p.online { color: var(--accent); font-weight: 550; }
+  .hero p.online { color: var(--ok); font-weight: 600; }
+  .hero.online .hero-avatar-bloom { position: relative; }
+  .hero.online .hero-avatar-bloom::after {
+    content: ""; position: absolute; right: 6%; bottom: 6%; pointer-events: none;
+    width: 16%; aspect-ratio: 1; border-radius: 50%; background: var(--ok);
+    box-shadow: 0 0 0 3px var(--bg-input);
+  }
   .profile-channel {
     display: flex; align-items: center; gap: 10px; min-width: 0;
-    margin: 0 var(--info-gutter) 6px; padding: 7px 10px;
+    margin: 0 var(--info-gutter) 6px; padding: 6px 10px;
     border: 0; border-radius: var(--radius-card);
     background: var(--profile-card); font: inherit; text-align: left;
     color: var(--text); cursor: pointer;
   }
   .profile-channel:hover { background: var(--bg-hover); }
   .profile-channel:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
-  .channel-copy { display: grid; min-width: 0; flex: 1; gap: 2px; }
-  .channel-copy small { font-size: var(--fs-xs); color: var(--text-dim); }
-  .channel-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); font-weight: 600; }
+  .channel-copy { display: flex; align-items: baseline; min-width: 0; flex: 1; gap: 7px; }
+  .channel-copy small { flex: none; margin-inline-start: auto; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
+  @container profile-panel (max-width: 320px) {
+    .profile-channel { gap: 7px; padding: 4px 8px; }
+    .channel-copy small { display: none; }
+    .profile-channel::before { content: "Канал"; order: 1; color: var(--text-dim); font-size: var(--fs-xs); }
+    .profile-channel > :global(.ox-icon) { order: 2; }
+  }
+  .channel-copy strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); font-weight: 650; }
   .hero-avatar-bloom {
     display: inline-flex;
     align-items: center;
@@ -2831,7 +2883,7 @@
     border-radius: 50%;
   }
 
-  .profile-name { display: grid; gap: 4px; min-width: 0; }
+  .profile-name { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; width: 100%; }
   .name-line { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: 4px; }
   .name-line:has(:global(.client-badges:empty)) { gap: 0; }
 
@@ -2954,112 +3006,13 @@
     text-align: center;
   }
 
-  .mute-card {
-    container: mute-card / inline-size;
-    margin: 0 var(--info-gutter) 4px;
-    border-radius: var(--radius-control, 12px);
-    background: var(--profile-card);
-    overflow: hidden;
-  }
-
-  .mute-switch-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 7px 12px;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-    color: var(--text);
-    text-align: left;
-    cursor: pointer;
-    transition: background-color 140ms ease;
-  }
-
-  .mute-switch-row:hover:not(:disabled) {
-    background: var(--bg-hover);
-  }
-
-  .mute-switch-row:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-
-  .mute-switch-row .ico {
-    color: var(--accent);
-  }
-
-  .mute-switch-row .ico.muted-off {
-    color: var(--text-dim);
-  }
-
-  .mute-switch-copy {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .mute-switch-title {
-    overflow-wrap: anywhere;
-    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
-    color: var(--text);
-  }
-
-  .mute-switch-sub {
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    color: var(--text-dim);
-  }
-
-  .mute-pill-track {
-    position: relative;
-    flex: none;
-    width: 36px;
-    height: 20px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--text) 16%, transparent);
-    border: 1px solid var(--contour-edge);
-    transition: background-color 160ms ease, border-color 160ms ease;
-  }
-
-  .mute-pill-track.on {
-    background: var(--accent);
-    border-color: transparent;
-  }
-
-  .mute-pill-thumb {
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 1px 3px rgb(0 0 0 / 28%);
-    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .mute-pill-track.on .mute-pill-thumb {
-    transform: translateX(16px);
-  }
-
-  @media (forced-colors: active) {
-    .mute-pill-thumb {
-      forced-color-adjust: none;
-      background: ButtonText;
-      box-shadow: none;
-    }
-  }
-
   .actions {
     display: flex;
     flex-wrap: wrap;
     gap: 5px;
-    margin: 0 var(--info-gutter) 6px;
+    margin: 0;
   }
+  .actions .tile { justify-content: center; gap: 7px; }
   .tile {
     display: flex;
     align-items: center;
@@ -3079,10 +3032,15 @@
     text-align: left;
     cursor: pointer;
   }
-  .tile span { min-width: 0; overflow-wrap: anywhere; }
+  .tile span { min-width: 0; overflow-wrap: normal; }
   .tile :global(svg) { flex: none; }
   .block-action { flex: none; margin: 2px var(--info-gutter); background: transparent; color: var(--danger, #e7737d); }
   .tile:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
+  @container profile-panel (max-width: 330px) {
+    .actions .tile { flex-basis: 108px; padding-inline: 6px; gap: 5px; }
+    .hero-link span { display: none; }
+    .hero-link { justify-content: center; width: 28px; }
+  }
   .card {
     margin: 0 var(--info-gutter) 6px;
     padding: 4px 0;
@@ -3279,7 +3237,7 @@
 
   @container profile-panel (max-width: 25em) {
     .members-body { padding-inline: 10px; }
-    .members-toggle, .row, .mute-switch-row { padding-inline: 10px; gap: 8px; }
+    .members-toggle, .row { padding-inline: 10px; gap: 8px; }
     .members-list .member-row-btn { flex-direction: column; gap: 2px; align-items: start; }
     .member-row-btn .member-name, .member-row-btn .member-handle {
       overflow-wrap: anywhere;
@@ -3296,19 +3254,10 @@
 
   @container profile-panel (max-width: 19em) {
     .hero h2 { font-size: var(--fs-lg); }
-    .mute-switch-row .ico, .mute-switch-sub { display: none; }
     .header-actions { flex: none; }
     header { gap: 4px; padding-left: 12px; }
     .panel-heading { font-size: var(--fs-md); }
     .panel-heading small { display: none; }
-  }
-  @container mute-card (max-width: 15em) {
-    .mute-switch-sub { display: none; }
-  }
-  @container mute-card (max-width: 12.5em) {
-    .mute-switch-row .ico { display: none; }
-    .mute-switch-row { flex-wrap: wrap; gap: 5px; padding: 8px; justify-content: center; text-align: center; }
-    .mute-switch-copy { flex: 1 1 max-content; align-items: center; }
   }
 
   .members-list {
@@ -3362,20 +3311,32 @@
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
   }
 
-  .looker-dd {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
+  .hero-identifiers { gap: 5px; }
+  .hero-id-pill { min-height: 28px; }
+  .hero-username { color: var(--accent); }
+  .hero-username span { min-width: 0; overflow-wrap: anywhere; }
+  .identity-label { opacity: .7; font-size: .9em; }
+  .activity-peek {
+    justify-self: start; display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center; gap: 6px; min-height: 32px; max-width: 100%; padding: 5px 8px;
+    border: 0; border-radius: 10px; color: var(--accent); background: color-mix(in srgb, currentColor 9%, transparent);
+    font: inherit; font-size: var(--fs-sm); font-weight: 550; font-variant-numeric: tabular-nums;
+    text-align: start; overflow-wrap: anywhere; cursor: pointer;
   }
-
-  .looker-jump {
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    cursor: pointer;
-  }
-
-  .looker-item {
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    color: var(--text);
+  .activity-peek:is(:hover, [aria-expanded="true"]) { background: color-mix(in srgb, currentColor 16%, transparent); }
+  .activity-peek:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .activity-arrow { display: flex; }
+  .activity-peek[aria-expanded="true"] .activity-arrow { transform: rotate(90deg); }
+  @container profile-body (max-width: 320px) { .activity-peek { justify-self: center; } }
+  .presence-evidence { margin: 0 var(--info-gutter) 10px; padding: 4px 12px; background: var(--profile-card); border-radius: var(--radius-card); min-width: 0; }
+  .evidence-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; font-size: var(--fs-sm); text-align: start; }
+  .evidence-row time { padding-block: 9px; font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
+  .evidence-row > div { display: grid; gap: 2px; padding: 9px 0 9px 12px; border-inline-start: 1px solid var(--contour-edge); position: relative; overflow-wrap: anywhere; }
+  .evidence-row > div::before { content: ""; position: absolute; left: -4px; top: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
+  .evidence-row:first-child > div::before { background: var(--accent); }
+  .evidence-row span, .presence-evidence p { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; }
+  .presence-evidence p { padding-block: 8px; border-top: 1px solid var(--contour-edge); }
+  @media (prefers-reduced-motion: no-preference) {
   }
 
   .category-empty {
@@ -3395,13 +3356,20 @@
   }
   @container profile-panel (max-width: 409px) {
     .profile-workspace { --info-gutter: 8px; }
-    .hero { padding: 13px 10px; gap: 8px; }
+    .hero { padding: 12px 2px; gap: 8px; }
+    .hero-avatar-bloom { width: 88px; height: 88px; }
+    .hero-avatar-bloom :global(.avatar) { width: 100% !important; height: 100% !important; }
     .hero h2 { font-size: var(--fs-lg); }
     .row { padding-inline: 9px; gap: 7px; }
   }
   @container profile-panel (max-width: 282px) {
     .profile-workspace { --info-gutter: 7px; }
     .row { padding-inline: 8px; gap: 6px; }
+  }
+  @container profile-panel (max-height: 600px) {
+    .hero { padding-block: 9px; gap: 6px; }
+    .hero-avatar-bloom { width: 80px; height: 80px; }
+    .hero-avatar-bloom :global(.avatar) { width: 100% !important; height: 100% !important; }
   }
 
   .hero-avatar-trigger {
@@ -3791,10 +3759,10 @@
   }
 
   :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) :is(.backdrop, .panel, .hero-avatar-bloom) { animation: none; }
-  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) .panel :is(button, .ico, .members-chev, .mute-pill-track, .mute-pill-thumb) { transition: none; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) .panel :is(button, .ico, .members-chev) { transition: none; }
   @media (prefers-reduced-motion: reduce) {
     .backdrop, .panel:not(.docked), .hero-avatar-bloom { animation: none; }
-    .panel :is(button, .ico, .members-chev, .mute-pill-track, .mute-pill-thumb) { transition: none; }
+    .panel :is(button, .ico, .members-chev) { transition: none; }
   }
 
   .username-dd {

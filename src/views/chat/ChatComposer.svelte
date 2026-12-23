@@ -56,6 +56,10 @@
     scrollbar-color: var(--contour-edge) transparent;
   }
 
+  textarea::placeholder {
+    white-space: nowrap;
+  }
+
 
   .composer-counter {
     flex: none;

@@ -240,10 +240,11 @@
             {@const reactorName = sanitizeDisplayLabel(r.name || resolvePeerTitle(r.peerId))}
             <div class="msg-info-item">
               <span class="msg-info-item-main">
+                <Avatar peerId={r.peerId} photoId={r.photoId} title={reactorName} size={28} {slot} />
                 <span>{#if r.emoji}{r.emoji}{:else}<Icon name="sparkle" size={14} />{/if}</span>
                 <span class="msg-info-item-name" title={reactorName}>{reactorName}</span>
               </span>
-              <span class="msg-info-item-time">{formatTime(r.date)}</span>
+              <time class="msg-info-item-time" title={formatDay(r.date)}>{formatTime(r.date)}</time>
             </div>
           {/each}
           {#if info.reactionsError}

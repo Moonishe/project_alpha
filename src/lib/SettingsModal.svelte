@@ -7456,13 +7456,13 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                 class="pref-row"
                 use:holdDescription={{
                   title: "Наблюдатель за чатами (TheLooker)",
-                  text: "Показывает в профиле и шапке ЛС, в каком общем чате собеседник печатает или был активен.",
+                  text: "Показывает действия в общих чатах и время последнего сигнала из личной переписки. Время получения сигнала может отличаться от времени выхода из сети.",
                   onshow: (p) => (heldDesc = p),
                 }}
               >
                 <span class="pref-copy">
                   <span class="pref-title">Наблюдатель за чатами (TheLooker)</span>
-                  <span class="pref-note">Показывает, в каком общем чате собеседник активен сейчас</span>
+                  <span class="pref-note">Показывает недавние действия в личных и общих чатах</span>
                 </span>
                 <input
                   type="checkbox"

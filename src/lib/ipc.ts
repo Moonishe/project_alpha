@@ -950,7 +950,7 @@ export type ReadParticipant = {
 
 export type Presence = {
   kind: "online" | "offline" | "recently" | "week" | "month" | "hidden";
-  /** Unix seconds: until when "online" holds, or when "offline" began. */
+  /** Unix seconds: expiry while online; exact last-seen timestamp while offline. */
   at: number;
 };
 
@@ -999,7 +999,9 @@ export function presenceText(presence: Presence | null | undefined, now: number)
     case "hidden":
       return "был(а) давно";
   }
-  // "offline", or an "online" that expired: `at` is the last moment seen.
+  // Only an explicit offline status carries Telegram's exact last-seen time.
+  // `online.at` is an expiry bound and must not be presented as a seen time.
+  if (presence.kind === "online") return "был(а) недавно";
   const ago = now - presence.at;
   if (ago < 60) return "был(а) только что";
   if (ago < 3600) {
@@ -1461,6 +1463,7 @@ export type UiEvent =
   | { type: "outgoingQueue"; peerId: number; messages: Message[]; topicId: number | null }
   | { type: "readOutbox"; peerId: number; maxId: number; source: ReadOutboxSource }
   | { type: "readInbox"; peerId: number; stillUnread: number }
+  | { type: "mediaRead"; messageIds: number[]; date?: number; channelId?: number }
   | { type: "presence"; peerId: number; presence: Presence }
   | { type: "reactions"; peerId: number; id: number; reactions: Reaction[] }
   | { type: "upload"; token: string; bytes: number }

@@ -86,7 +86,7 @@
 
 <section aria-label="Музыка профиля" class="profile-music"
   style:--album-color={tint?.id === track.id ? tint.color : undefined}>
-  <div class="now-playing">
+  <div class="now-playing" class:expanded>
     <button type="button" class="cover" class:active={player.active} onclick={() => void player.toggle(track)}
       aria-label={playLabel + " «" + title(track) + "»"} title={playLabel}>
       {#key track.id}
@@ -103,7 +103,6 @@
         <strong dir="auto">{title(track)}</strong>
         <span dir="auto">{artist(track)}</span>
       </span>
-      {#if !progress && track.duration > 0}<span class="time">{formatDuration(track.duration)}</span>{/if}
       <span class="list-icon"><Icon name="chevron-down" size={16} tone="solid" /></span>
     </button>
   </div>
@@ -147,11 +146,16 @@
     --ink: var(--album-color, var(--profile-tint, var(--accent)));
     display: grid;
     min-width: 0;
-    margin: 0 var(--info-gutter, 10px) 8px;
-    padding: 7px 9px;
-    border-radius: var(--radius-card);
-    background: linear-gradient(115deg, color-mix(in srgb, var(--ink) 15%, var(--bg-input) 65%), color-mix(in srgb, var(--ink) 4%, var(--bg-input) 62%));
-    border: 1px solid color-mix(in srgb, var(--ink) 18%, var(--contour-edge));
+    grid-template-columns: minmax(0, 1fr);
+    margin-block: 4px;
+    width: min(100%, 340px);
+    justify-self: start;
+    color: var(--text);
+    font-weight: 400;
+    letter-spacing: normal;
+  }
+  @container profile-panel (max-width: 479.98px) {
+    .profile-music { justify-self: center; }
   }
   button {
     color: inherit; font: inherit; background: none; border: none;
@@ -161,19 +165,34 @@
   .now-playing, .summary, .song, .progress-line {
     display: flex; align-items: center; min-width: 0; gap: 8px;
   }
+  .now-playing {
+    padding: 2px 8px 2px 2px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--ink) 13%, var(--profile-card, var(--bg-input)));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent);
+    transition: padding var(--dur-ui) var(--ease-ui), border-radius var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
+  }
   .cover {
-    flex: none; position: relative; width: 42px; height: 42px; border-radius: 11px;
+    flex: none; position: relative; width: 30px; height: 30px; border-radius: 50%;
     background: linear-gradient(140deg, color-mix(in srgb, var(--ink) 45%, var(--bg-hover)), var(--bg-raised));
-    box-shadow: 0 2px 6px rgb(0 0 0 / 12%);
   }
   .play-glyph {
-    display: grid; place-items: center; position: absolute; inset: 7px;
-    color: white; background: rgb(0 0 0 / 62%); border-radius: 50%;
-    border: 1px solid rgb(255 255 255 / 35%);
+    display: grid; place-items: center; position: absolute; inset: 0;
+    color: white; background: rgb(0 0 0 / 55%); border-radius: 50%;
     transition: transform 160ms ease, background-color 160ms;
   }
-  .cover:hover .play-glyph, .cover.active .play-glyph { transform: scale(1.1); background: rgb(0 0 0 / 78%); }
-  .summary { flex: 1; padding: 4px 4px 4px 0; gap: 6px; }
+  .cover:hover .play-glyph, .cover.active .play-glyph { background: rgb(0 0 0 / 72%); }
+  .summary { flex: 1; min-height: 30px; gap: 6px; }
+  .summary .track-copy { display: flex; align-items: baseline; gap: 0; }
+  .summary .track-copy strong { flex: 0 1 auto; max-width: 48%; font-size: var(--fs-sm); }
+  .summary .track-copy span { flex: 1; min-width: 0; }
+  .summary .track-copy span::before { content: " — "; }
+  .now-playing.expanded { padding: 5px 10px 5px 5px; border-radius: 17px; background: color-mix(in srgb, var(--ink) 20%, var(--profile-card, var(--bg-input))); }
+  .now-playing.expanded .cover { width: 38px; height: 38px; }
+  .now-playing.expanded .summary { min-height: 38px; }
+  .now-playing.expanded .summary .track-copy { display: grid; gap: 2px; }
+  .now-playing.expanded .summary .track-copy strong { max-width: 100%; }
+  .now-playing.expanded .summary .track-copy span::before { content: none; }
   .list-icon { display: grid; color: var(--text-dim); transition: transform var(--dur-ui) var(--ease-ui); }
   .summary[aria-expanded="true"] .list-icon { transform: rotate(180deg); }
   .summary:hover .list-icon { color: var(--text); }
@@ -209,8 +228,6 @@
   @container profile-panel (max-width: 330px) or (max-width: 22em) {
     .time { display: none; }
     .now-playing { gap: 7px; }
-    .cover { width: 38px; height: 38px; }
-    .play-glyph { inset: 5px; }
     .song { gap: 5px; padding-inline: 3px; }
   }
   @media (prefers-reduced-motion: no-preference) {
@@ -218,7 +235,8 @@
     @starting-style { .playlist { opacity: 0; transform: translateY(-3px); } }
   }
   @media (prefers-reduced-motion: reduce) {
-    .list-icon, .song { transition: none; }
+    .now-playing, .list-icon, .song { transition: none; }
     .play-glyph, .cover:hover .play-glyph, .cover.active .play-glyph { transition: none; transform: none; }
   }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) :is(.now-playing, .playlist, .list-icon, .play-glyph, .song) { transition: none; }
 </style>

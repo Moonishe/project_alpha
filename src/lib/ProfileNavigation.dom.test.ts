@@ -84,7 +84,9 @@ describe("ProfileNavigation narrow layout", () => {
   it("keeps the profile header centered through 480px while preserving the two-column layout above it", () => {
     expect(navigationSource).toContain("@container profile-panel (max-width: 479.98px)");
     expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
-    expect(navigationSource).toContain("grid-template-columns: repeat(auto-fit, minmax(min(100%, 70px), 1fr));");
+    expect(navigationSource).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
+    expect(navigationSource).toContain(".tab-strip .count");
+    expect(navigationSource).toContain("@container profile-panel (width < 170px)");
     expect(navigationSource).not.toContain(".tabs {\n      display: flex;");
     expect(navigationSource).not.toContain("overflow-x: auto;");
     expect(infoPanelSource).toMatch(/@container profile-panel \(max-width: 479\.98px\)\s*\{\s*\.hero \{[^}]*justify-items: center; text-align: center;/);

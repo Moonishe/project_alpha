@@ -88,6 +88,42 @@ describe("theLooker store", () => {
     expect(getLookerActiveExpiryCount()).toBe(0);
   });
 
+  it("keeps delayed Telegram status independent of DM typing and cancellation", () => {
+    const at = Date.now();
+    const dm = { peerId: 77, chatTitle: "Alice", direct: true } as const;
+    const status = (time: number) => recordLookerEvent("slot1", 77, {
+      ...dm, action: "status", source: "telegram-status", at: time, statusAt: time,
+    });
+    recordLookerEvent("slot1", 77, { ...dm, action: "typing", at });
+    status(at - 1000);
+    status(at - 2000);
+    expect(getLookerHistory("slot1", 77).map(e => e.at)).toEqual([at, at - 1000]);
+    status(at);
+    status(at);
+    expect(getLookerActiveExpiryCount()).toBe(1);
+    retractLookerEvent("slot1", 77, 77);
+    expect(getLookerActiveExpiryCount()).toBe(0);
+    expect(getLookerHistory("slot1", 77)).toMatchObject([
+      { action: "status", statusAt: at }, { action: "typing", ended: true },
+    ]);
+    recordLookerEvent("slot1", 77, { ...dm, action: "voice", at: at + 1 });
+    expect(getLookerHistory("slot1", 77).map(e => e.action)).toEqual(["voice", "status"]);
+  });
+
+  it("retains one status alongside five chats and ignores evicted typing timers", () => {
+    const at = Date.now();
+    recordLookerEvent("slot1", 77, {
+      peerId: 77, chatTitle: "Alice", direct: true, action: "status",
+      source: "telegram-status", at: at - 100, statusAt: at - 100,
+    });
+    for (let i = 1; i <= 5; i++) {
+      recordLookerEvent("slot1", 77, { peerId: i, chatTitle: "Group", action: "message", at: at + i });
+    }
+    recordLookerEvent("slot1", 77, { peerId: 6, chatTitle: "Older", action: "typing", at });
+    expect(getLookerHistory("slot1", 77).map(e => e.peerId)).toEqual([5, 4, 3, 2, 1, 77]);
+    expect(getLookerActiveExpiryCount()).toBe(0);
+  });
+
   it("isolates entries across account slots", () => {
     recordLookerEvent("slotA", 10, {
       peerId: 9001,

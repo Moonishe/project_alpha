@@ -12,6 +12,7 @@ import { localToday } from "../lib/activityCalendar";
 import { ALPHA_SMALL_ICONS } from "../lib/alphaSmallIconPaths";
 import { ICON_PATHS } from "../lib/iconPaths";
 import { settings } from "../lib/settings.svelte";
+import { clearLookerSlot, recordLookerEvent } from "../lib/theLooker.svelte";
 import { acceptBlockedPeers } from "../lib/moderation.svelte";
 import { toastState } from "../lib/notify.svelte";
 import { onTestCleanup } from "../lib/test-setup/cleanup";
@@ -101,6 +102,56 @@ beforeEach(() => {
 });
 
 describe("profile navigation and activity", () => {
+  it("expands the latest action beside the avatar with one exact visit and a separate observation", async () => {
+    const enabled = settings.theLookerEnabled;
+    const at = Math.floor(Date.now() / 1000) - 60;
+    const peer = makePeerInfo(7, []);
+    const summary = { ...peer, presence: { kind: "offline" as const, at } };
+    stubCommand("peer_info", peer);
+    settings.theLookerEnabled = true;
+    try {
+      recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "status", at: at * 1000, source: "telegram-status" });
+      recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "typing", at: (at + 30) * 1000 });
+      const { container } = mountPanel(7, { summary });
+      await settle();
+      const button = container.querySelector<HTMLButtonElement>(".hero .profile-name .activity-peek")!;
+      expect(button.textContent).toContain("Набор текста");
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      button.click();
+      await settle();
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      const rows = container.querySelectorAll(".evidence-row");
+      expect(rows).toHaveLength(2);
+      expect(rows[0].textContent).toContain("TheLooker · Личная переписка");
+      expect(rows[1].textContent).toContain("Точный статус Telegram");
+      expect(rows[1].querySelector("time")?.dateTime).toBe(new Date(at * 1000).toISOString());
+      button.click();
+      await settle();
+      expect(container.querySelector(".presence-evidence")).toBeNull();
+      settings.theLookerEnabled = false;
+      await settle();
+      expect(button.textContent).toContain("Посещение");
+    } finally {
+      settings.theLookerEnabled = enabled;
+      clearLookerSlot("111");
+    }
+  });
+
+  it("removes the online avatar dot on expiry without inventing a visit", async () => {
+    const peer = makePeerInfo(7, []);
+    const at = Math.floor(Date.now() / 1000) + 60;
+    const summary = { ...peer, presence: { kind: "online" as const, at } };
+    stubCommand("peer_info", peer);
+    const view = mountPanel(7, { summary });
+    await settle();
+    expect(view.container.querySelector(".hero.online .hero-avatar-bloom")).toBeTruthy();
+    expect(view.container.querySelector(".hero p.online")?.textContent).toContain("Сейчас в сети");
+    await view.rerender({ now: at + 1 });
+    await settle();
+    expect(view.container.querySelector(".hero.online")).toBeNull();
+    expect(view.container.querySelector(".activity-peek")).toBeNull();
+  });
+
   it("moves a chat profile through the pin control without replacing its mounted panel", async () => {
     stubCommand("peer_info", makePeerInfo(7, []));
     const onpinchange = vi.fn();
@@ -204,11 +255,43 @@ describe("profile navigation and activity", () => {
     const nav = container.querySelector("nav.library")!;
     const tabs = [...nav.querySelectorAll('[role="tab"]')];
     expect([...nav.querySelectorAll(".section-name")].map(el => el.textContent)).toEqual([
-      "Профиль", "Активность", "Медиа", "Голосовые", "Музыка",
+      "Профиль", "Активность", "Медиа", "Голосовые", "Музыка", "Уведомления",
     ]);
     expect(tabs.map(t => t.querySelector(".count")?.textContent)).toEqual([formatCount(1018), "37К", "1М"]);
     expect(tabs[1].getAttribute("aria-label")).toBe("Голосовые · " + formatCount(37_120));
     expect(tabs[2].getAttribute("title")).toBe("Музыка · " + formatCount(1_200_000));
+    expect(callsOf("shared_media")).toHaveLength(0);
+  });
+
+  it("places actions before the six chat tiles and keeps notifications independent from media", async () => {
+    stubCommand("peer_info", makePeerInfo(7, [
+      { kind: "photo", count: 1 }, { kind: "file", count: 2 }, { kind: "link", count: 3 },
+      { kind: "voice", count: 4 }, { kind: "audio", count: 5 },
+    ]));
+    const pending = deferredInvoke<void>("set_muted");
+    const onmuted = vi.fn();
+    const { container, getByRole } = mountPanel(7, { onopenchat: vi.fn(), onmuted });
+    await settle();
+    const sections = [...container.querySelectorAll(".sections, .hero, .actions, .attachments, .profile-details")];
+    expect(sections.map(el => el.classList[0])).toEqual(["sections", "hero", "actions", "attachments", "profile-details"]);
+    const tiles = [...container.querySelectorAll(".tab-strip button")];
+    expect(tiles.map(el => el.getAttribute("role"))).toEqual(["tab", "tab", "tab", "tab", "tab", "switch"]);
+    const toggle = getByRole("switch", { name: "Уведомления" });
+    expect(tiles[5]).toBe(toggle);
+    expect(toggle.closest('[role="tablist"]')).toBeNull();
+    toggle.click();
+    await settle();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.getAttribute("aria-busy")).toBe("true");
+    expect(toggle.hasAttribute("disabled")).toBe(true);
+    pending.resolve(undefined);
+    await settle();
+    expect(onmuted).toHaveBeenCalledWith(true);
+    expect(toggle.getAttribute("aria-busy")).toBe("false");
+    toggle.click();
+    await settle();
+    expect(onmuted).toHaveBeenLastCalledWith(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(callsOf("shared_media")).toHaveLength(0);
   });
 
@@ -1133,7 +1216,7 @@ describe("InfoPanel stale responses and busy guards", () => {
 
     expect(onmuted).not.toHaveBeenCalled();
     expect(view.container.textContent).toContain("Peer 8");
-    expect(view.container.textContent).toContain("Уведомления: Вкл.");
+    expect(view.getByRole("switch", { name: "Уведомления" }).getAttribute("aria-checked")).toBe("true");
   });
 
   it("allows only one save for a message while the request is pending", async () => {
@@ -1338,7 +1421,7 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
 
       const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
       expect(pill).not.toBeNull();
-      expect(pill?.textContent?.trim()).toBe("1930060042");
+      expect(pill?.textContent?.trim()).toBe("ID1930060042");
       expect(pill?.querySelector("path")?.getAttribute("d")).toBe(ALPHA_SMALL_ICONS.copy?.path ?? ICON_PATHS.copy);
 
       pill?.click();
@@ -1379,13 +1462,13 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
       await settle();
 
       const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
-      expect(pill?.textContent?.trim()).toBe("1930060042");
+      expect(pill?.textContent?.trim()).toBe("ID1930060042");
 
       const seqBefore = toastState.seq;
       pill?.click();
       await settle();
       expect(writeText).toHaveBeenCalledWith("1930060042");
-      expect(pill?.textContent?.trim()).toBe("1930060042");
+      expect(pill?.textContent?.trim()).toBe("ID1930060042");
       expect(toastState.seq).toBeGreaterThan(seqBefore);
       expect(toastState.kind).toBe("error");
       expect(toastState.text).toContain("Не удалось скопировать");

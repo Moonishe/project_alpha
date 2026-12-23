@@ -42,6 +42,7 @@
     dialogs,
     selfId,
     slot,
+    initialFolderId,
     waitingForWrite = false,
     onupdated,
     onclose,
@@ -50,6 +51,7 @@
     dialogs: Dialog[];
     selfId: number;
     slot: string;
+    initialFolderId?: number;
     waitingForWrite?: boolean;
     onupdated: (next: Folder[]) => void;
     onclose: () => void;
@@ -304,6 +306,10 @@
   onMount(() => {
     invoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     box?.focus();
+    if (initialFolderId !== undefined) {
+      const folder = folders.find(item => item.id === initialFolderId);
+      if (folder) void startEdit(folder);
+    }
     return () => {
       if (invoker?.isConnected) invoker.focus();
     };
@@ -1047,7 +1053,7 @@
   <div class="backdrop modal-backdrop" onclick={closeIfIdle} role="presentation"
     transition:folderSurfaceTransition|global={{ backdrop: true }}></div>
   <div
-    class="modal glass-panel-static glass-sheet fm-modal"
+    class="modal glass-panel-static glass-sheet fm-modal folder-manager"
     role="dialog"
     aria-modal="true"
     aria-hidden={exiting ? "true" : undefined}

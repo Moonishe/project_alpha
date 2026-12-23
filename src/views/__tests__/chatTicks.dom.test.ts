@@ -17,6 +17,7 @@ import {
   settle,
 } from "../../lib/test-setup/chat";
 import { callsOf, deferredInvoke, stubCommand, type MockChannel } from "../../lib/test-setup/tauri";
+import { clearLookerSlot, getLookerEntry } from "../../lib/theLooker.svelte";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
@@ -63,6 +64,47 @@ beforeEach(() => {
 // window listeners would survive into the next test otherwise.
 afterEach(() => {
   cleanup();
+  clearLookerSlot("42");
+});
+
+describe("unattributed media reads", () => {
+  const voice = (peerId: number) => makeMessage(12, { peerId, outgoing: true, kind: "voice" });
+  const receipt = { type: "mediaRead", messageIds: [12], date: 1_700_000_100 } as const;
+
+  it("ignores matching outgoing voice IDs in two different dialogs", async () => {
+    const dialogs = [makeDialog({ id: 7, title: "Alice" }), makeDialog({ id: 9, title: "Bob" })];
+    mountMain(dialogs);
+    await settle();
+    for (const dialog of dialogs) {
+      const rows = [voice(dialog.id)];
+      stubCommand("cached_history", () => rows);
+      stubCommand("history", () => rows);
+      await fireEvent.click(dialogRow(dialog.title));
+      await settle(12);
+      expect(header()).toContain(dialog.title);
+      expect(ticks(12)).toBe("Отправлено");
+      sendEvent({ ...receipt, messageIds: [...receipt.messageIds] });
+      await settle();
+      expect(getLookerEntry("42", 7)).toBeNull();
+      expect(getLookerEntry("42", 9)).toBeNull();
+      expect(ticks(12)).toBe("Отправлено");
+    }
+  });
+
+  it("does not replay a media read received while the dialog was closed", async () => {
+    stubCommand("cached_history", () => [voice(9)]);
+    stubCommand("history", () => [voice(9)]);
+    mountMain([makeDialog({ id: 9, title: "Bob", lastId: 12, lastOutgoing: true })]);
+    await settle();
+    expect(document.querySelector(".chat header")).toBeNull();
+    sendEvent({ ...receipt, messageIds: [...receipt.messageIds] });
+    await settle();
+    expect(getLookerEntry("42", 9)).toBeNull();
+    await fireEvent.click(dialogRow("Bob"));
+    await settle(12);
+    expect(ticks(12)).toBe("Отправлено");
+    expect(getLookerEntry("42", 9)).toBeNull();
+  });
 });
 
 describe("readOutbox in the open chat", () => {

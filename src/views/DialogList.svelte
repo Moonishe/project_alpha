@@ -101,6 +101,7 @@
     localChannelsUnread = 0,
     onopenlocalchannels,
     onmanagefolders,
+    oneditfolder,
     onreorderfolders,
     privacy = null,
     securityStatus = null,
@@ -157,6 +158,7 @@
     localChannelsUnread?: number;
     onopenlocalchannels?: () => void;
     onmanagefolders?: () => void;
+    oneditfolder?: (folderId: number) => void;
     onreorderfolders?: (order: number[]) => void;
     privacy?: AppSettings | null;
     securityStatus?: SecurityStatus | null;
@@ -1119,7 +1121,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   }
 
   function handleFolderTabPointerDown(event: PointerEvent, id: number) {
-    if (event.button !== 0 || id === 0) return;
+    if (id === 0) return;
     cancelFolderReorder();
     folderHoldId = id;
     folderHoldPointerId = event.pointerId;
@@ -1135,6 +1137,15 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
         folderHoldChargingId = id;
       }
     }, FOLDER_REORDER_CHARGE_MS);
+    if (event.button === 2) {
+      folderHoldTimer = setTimeout(() => {
+        const folder = orderedFolders.find(item => item.id === id);
+        cancelFolderReorder();
+        if (folder) oneditfolder?.(folder.id);
+      }, FOLDER_REORDER_HOLD_MS);
+      return;
+    }
+    if (event.button !== 0) return;
     folderHoldTimer = setTimeout(activateFolderReorder, FOLDER_REORDER_HOLD_MS);
   }
 
@@ -2897,6 +2908,12 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
         use:squish={{ scale: 0.96 }}
         use:glassShine
         onpointerdown={(event) => handleFolderTabPointerDown(event, f.id)}
+        oncontextmenu={(event) => {
+          if (!oneditfolder) return;
+          event.preventDefault();
+          cancelFolderReorder();
+          oneditfolder(f.id);
+        }}
         onclick={() => {
           if (suppressFolderDragClick) {
             suppressFolderDragClick = false;
@@ -4636,7 +4653,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   }
 
   .folders-wrap.side {
-    width: 76px;
+    width: 66px;
     height: auto;
     align-self: stretch;
     margin: 8px 0 8px 8px;
@@ -4926,8 +4943,8 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     flex-direction: column;
     justify-content: center;
     gap: 4px;
-    padding: 8px 4px;
-    border-radius: 16px;
+    padding: 5px 3px;
+    border-radius: 14px;
   }
 
   .tab-ico {
@@ -5066,9 +5083,11 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
 
   .folders-manage-btn.side {
     width: calc(100% - 12px);
-    height: 34px;
+    height: 32px;
     margin: 2px 6px 6px;
-    border-radius: 14px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    color: var(--accent);
     border-top: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
   }
 

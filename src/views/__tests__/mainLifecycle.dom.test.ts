@@ -13,10 +13,24 @@ import { makeDialog, makeMessage, makePeer, makeSettings } from "../../lib/test-
 import { settle } from "../../lib/test-setup/chat";
 import { callsOf, deferredInvoke, stubCommand, type MockChannel } from "../../lib/test-setup/tauri";
 import { forgetMediaUrls, type AccountInfo, type UiEventEnvelope, api } from "../../lib/ipc";
+import { presenceText } from "../../lib/ipc";
 import * as dialogBatch from "../../lib/dialogBatch";
 import * as dialogUpdates from "../../lib/dialogUpdates";
 import { settings } from "../../lib/settings.svelte";
+import { clearLookerSlot, getLookerEntry } from "../../lib/theLooker.svelte";
 import * as sound from "../../lib/notifySound";
+
+describe("presence timestamp semantics", () => {
+  it("does not present an online expiry as an exact last-seen time", () => {
+    expect(presenceText({ kind: "online", at: 1_700_000_000 }, 1_700_000_060)).toBe("был(а) недавно");
+    expect(presenceText({ kind: "offline", at: 1_700_000_000 }, 1_700_000_030)).toBe("был(а) только что");
+  });
+
+  it("does not promote an expired online expiry timestamp to last seen", async () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    expect(presenceText({ kind: "online", at: future }, future + 60)).toBe("был(а) недавно");
+  });
+});
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
@@ -704,6 +718,36 @@ describe("Main presence events", () => {
     expect(document.querySelectorAll(".dialog").length).toBe(2);
     view.unmount();
   });
+});
+
+it("keeps a repeated DM observation separate from hidden presence after typing expires", async () => {
+  const enabled = settings.theLookerEnabled;
+  try {
+    settings.theLookerEnabled = true;
+    clearLookerSlot("42");
+    stubCommand("peer_presence", () => ({ kind: "hidden", at: 0 }));
+    mountMain();
+    await settle(20);
+    document.querySelector<HTMLElement>("button.dialog")!.click();
+    await settle(20);
+    const channel = eventChannel();
+    const typing: UiEventEnvelope = { account: "42", event: { type: "typing", peerId: 7, userId: 7, action: "typing" } };
+    emit(channel, [typing]);
+    vi.advanceTimersByTime(4500);
+    emit(channel, [typing]);
+    const last = Date.now();
+    await settle();
+    expect(getLookerEntry("42", 7)).toMatchObject({ direct: true, action: "typing", at: last });
+    vi.advanceTimersByTime(6100);
+    await settle();
+    expect(document.querySelector(".chat header .status")?.textContent).toContain("был(а) давно");
+    expect(document.querySelector(".chat header .status.online")).toBeNull();
+    expect(document.querySelector(".chat header .looker-pill")?.textContent).toMatch(/Действие в этом чате · \d{2}:\d{2}/);
+    expect(document.querySelector(".chat header .approx-time")).toBeNull();
+  } finally {
+    settings.theLookerEnabled = enabled;
+    clearLookerSlot("42");
+  }
 });
 
 describe("Main after unmount", () => {

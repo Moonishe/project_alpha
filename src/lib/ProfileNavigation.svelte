@@ -1,8 +1,11 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import { formatCount, type PeerInfo, type SharedKind } from "./ipc";
 
-  let { tabs, active, activityOpen, loading, kind, prefix, onselect, onactivity }: {
+  let { tabs, active, activityOpen, loading, kind, prefix, onselect, onactivity, notifications, intro }: {
+    intro?: Snippet;
+    notifications?: { enabled: boolean; busy: boolean; error: string; toggle: () => void };
     tabs: { kind: SharedKind; label: string; count: number; icon: IconName }[];
     active: SharedKind | null;
     activityOpen: boolean;
@@ -68,7 +71,7 @@
 
 <svelte:window onresize={keepFocusOnResize} />
 
-<nav bind:this={library} class="library" class:standalone={!tabs.length && !loading} aria-label="Разделы профиля">
+<nav bind:this={library} class="library" class:standalone={!tabs.length && !loading} class:integrated={!!intro} aria-label="Разделы профиля">
   <div class="sections">
     <button type="button" class="profile-home" class:on={home} aria-label="Профиль" aria-current={home ? "page" : undefined}
       title={home ? "К началу профиля" : undefined} onclick={() => onselect(null)}>
@@ -81,10 +84,12 @@
       <span class="section-name">Активность</span>
     </button>
   </div>
-  {#if tabs.length}
+  {#if intro}{@render intro()}{/if}
+  {#if tabs.length || notifications}
     <div class="attachments">
-      <div class="section-title" aria-hidden="true">Вложения</div>
-      <div class="tab-strip">
+      {#if tabs.length}<div class="section-title" aria-hidden="true">{notifications ? 'В чате' : 'Вложения'}</div>{/if}
+      <div class="tab-strip" class:full={tabs.length === 5 && !!notifications}>
+      {#if tabs.length}
       <div class="tabs" id={prefix + "-tabs"} role="tablist" aria-label="Вложения чата" aria-orientation={compactLayout ? "horizontal" : "vertical"} bind:this={list}>
         {#each tabs as tab, idx (tab.kind)}
           {@const label = tab.label + " · " + formatCount(tab.count)}
@@ -100,7 +105,17 @@
           </button>
         {/each}
       </div>
+      {/if}
+      {#if notifications}
+        <button type="button" class="notify" role="switch" aria-label="Уведомления"
+          aria-checked={notifications.enabled} aria-busy={notifications.busy} disabled={notifications.busy}
+          onclick={notifications.toggle} title={notifications.enabled ? 'Выключить уведомления' : 'Включить уведомления'}>
+          <Icon name={notifications.enabled ? 'bell' : 'bell-off'} size={23} />
+          <span class="section-name">Уведомления</span><span class="count" aria-hidden="true">{notifications.enabled ? 'Вкл.' : 'Выкл.'}</span>
+        </button>
+      {/if}
       </div>
+      {#if notifications?.error}<p class="error" role="alert">{notifications.error}</p>{/if}
     </div>
   {/if}
 </nav>
@@ -146,7 +161,20 @@
     border-bottom: 1px solid var(--contour-edge);
     overflow-wrap: anywhere;
   }
-  .tabs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .integrated.library { order: 0; align-self: stretch; flex: none; max-height: none; overflow: visible; padding: 6px var(--info-gutter, 14px); }
+  .integrated .sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .integrated .sections button { flex-direction: row; min-height: 36px; gap: 6px; justify-content: center; }
+  .integrated .tab-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; }
+  .integrated .tab-strip button { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; justify-content: stretch; align-items: center; min-height: 48px; padding: 5px 7px; gap: 5px; text-align: start; font-size: var(--fs-xs); }
+  .integrated .tab-strip .section-name { grid-column: 2; grid-row: 1; }
+  .integrated .tab-strip .count { grid-column: 3; grid-row: 1; justify-self: end; }
+  .integrated .section-name { overflow-wrap: normal; }
+  .integrated .count { margin-inline-start: 0; }
+  .integrated .section-title { text-align: start; padding: 6px; }
+  .tabs { display: contents; }
+  .notify[aria-checked="false"] { --tone: var(--text-dim); --tint: var(--bg-input); }
+  .notify:disabled { cursor: progress; }
+  .error { padding: 6px; overflow-wrap: anywhere; color: var(--danger); }
   button {
     --tone: var(--accent);
     --tint: color-mix(in srgb, var(--accent) 12%, transparent);
@@ -222,7 +250,7 @@
   button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
   @container profile-panel (min-width: 480px) {
     .library { flex-basis: max(10.5em, min(29cqw, 184px)); }
-    .sections button, .tabs button {
+    .sections button, .tab-strip button {
       display: flex;
       flex-direction: row;
       justify-content: flex-start;
@@ -234,6 +262,8 @@
       letter-spacing: normal;
     }
     .section-title { text-align: start; padding-inline: 6px; }
+    .notify { flex-wrap: wrap; }
+    .notify .section-name { overflow-wrap: normal; }
     .count { margin-inline-start: auto; }
   }
   @container profile-panel (max-height: 556px) or (height < 26em) {
@@ -300,29 +330,43 @@
       text-align: start;
       padding: 4px 6px;
     }
-    .tab-strip { display: block; min-width: 0; }
-    .tabs {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 70px), 1fr));
-      min-width: 0;
-      gap: 2px;
-    }
-    .tabs button {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      min-width: 0;
-      min-height: 54px;
-      gap: 2px;
-      padding: 5px 2px;
-      font-size: var(--nav-font);
-      text-align: center;
-      overflow-wrap: normal;
-    }
-    .tabs .section-name { white-space: normal; }
-    .tabs .count { font-size: 10px; min-width: 0; padding: .12em .3em; }
+     .tab-strip {
+       display: grid;
+       grid-template-columns: repeat(2, minmax(0, 1fr));
+       min-width: 0;
+       gap: 2px;
+     }
+     .tab-strip.full { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+     .integrated .tab-strip button {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        justify-content: stretch;
+        align-items: center;
+        min-width: 0;
+        min-height: 42px;
+        gap: 5px;
+        padding: 5px 7px;
+        font-size: var(--nav-font);
+        text-align: start;
+        overflow-wrap: normal;
+      }
+     .tab-strip button :global(.ox-icon) { width: 19px; height: 19px; }
+     .tab-strip .section-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+     .integrated .tab-strip .count {
+        margin-inline-start: 0;
+        min-width: 0;
+        padding: 0;
+        border-radius: 0;
+        background: transparent;
+        color: var(--text-dim);
+        font-size: 10px;
+        font-weight: 600;
+        line-height: 1;
+   }
   }
+   @container profile-panel (width < 170px) or (width < 11em) {
+     .tab-strip, .tab-strip.full { grid-template-columns: minmax(0, 1fr); }
+   }
   @container profile-panel (width < 222px) or (width < 15.5em) {
     .library .sections :global(.ox-icon) { display: none; }
     .library .sections { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); }
@@ -339,6 +383,7 @@
     .tabs button { flex-wrap: wrap; justify-content: center; }
     .tabs button .count { margin-inline-start: 0; }
   }
+  .integrated.library { max-height: none; overflow: visible; }
   @media (forced-colors: active) {
     .library button.on { outline: 1px solid Highlight; outline-offset: -1px; }
     .library button:focus-visible { outline: 2px dashed ButtonText; outline-offset: -3px; }

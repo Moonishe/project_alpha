@@ -8454,7 +8454,9 @@
             ]);
           }
         }
-        if (event.source === "live" && dialog.kind === "user") {
+        // A non-advancing read watermark can be replayed or duplicated and is
+        // not evidence of a new observation. Only a real advance is useful.
+        if (event.source === "live" && event.maxId > previous && dialog.kind === "user") {
           const nowSec = Math.floor(Date.now() / 1000);
           if (!approxActivity || nowSec >= approxActivity.at) {
             approxActivity = { at: nowSec, source: "read", chatTitle: null };
@@ -10262,7 +10264,9 @@
                 {:else if dialog.kind === "user" && dialog.presence}
                   {@const approxKind = isApproxPresenceKind(dialog.presence.kind)}
                   {@const approx =
-                    approxKind && approxActivity && approxActivity.at > 0 ? approxActivity : null}
+                    approxKind && approxActivity && approxActivity.at > 0 &&
+                    (!activeLookerEntry?.direct || approxActivity.at > Math.floor(activeLookerEntry.at / 1000))
+                      ? approxActivity : null}
                   <span class="status" class:online={isOnline(dialog.presence, now)}
                     >{presenceText(dialog.presence, now)}{#if approx}
                       <span class="approx-time" title={approxActivityTitle(approx)}>
@@ -10281,7 +10285,16 @@
           </div>
           {#if !masked && prefs.theLookerEnabled && dialog.kind === "user"}
             {@const lookerEntry = activeLookerEntry}
-            {#if lookerEntry && lookerEntry.peerId !== dialog.id}
+            {#if lookerEntry?.direct && lookerEntry.peerId === dialog.id}
+              <span class="looker-pill" title={lookerEntry.source ? "Время последнего посещения по данным Telegram" : "Время получения сигнала клиентом"}>
+                <Icon name="eye" size={12} strokeWidth={2} animate={false} />
+                <span class="looker-pill-text">{lookerEntry.source
+                    ? formatLookerStatus(lookerEntry, now * 1000)
+                    : "Действие в этом чате · "}{!lookerEntry.source ? (dayKey(Math.floor(lookerEntry.at / 1000)) === dayKey(now)
+                    ? formatTime(lookerEntry.at / 1000)
+                    : formatCompactDayTime(lookerEntry.at / 1000)) : ""}</span>
+              </span>
+            {:else if lookerEntry && lookerEntry.peerId !== dialog.id}
               <button
                 type="button"
                 class="looker-pill"
@@ -14906,6 +14919,10 @@
     cursor: pointer;
     overflow: hidden;
     transition: background-color 150ms ease, border-color 150ms ease;
+  }
+
+  span.looker-pill {
+    cursor: default;
   }
 
   .looker-pill-text {

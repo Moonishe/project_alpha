@@ -295,7 +295,7 @@
     position: relative;
     z-index: 1;
     width: min(400px, 100%);
-    height: min(560px, calc(100dvh - 32px));
+    height: min(460px, calc(100dvh - 32px));
     max-height: calc(100dvh - 32px);
     display: flex;
     flex-direction: column;

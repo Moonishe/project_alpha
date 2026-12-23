@@ -75,7 +75,7 @@
   import { acceptBlockedPeers, blockedPeersFor, refreshBlockedPeers } from "../lib/moderation.svelte";
   import { acceptEphemeralEvent } from "../lib/welcomeMessages.svelte";
   import { evaluateAutoArchive, runAutoArchiveSweep, type AutoArchiveResult } from "../lib/autoArchiver";
-  import { recordLookerEvent, retractLookerEvent } from "../lib/theLooker.svelte";
+  import { recordLookerEvent, retractLookerEvent, recordLookerReactions } from "../lib/theLooker.svelte";
   import { DEVICE_PRESETS, type SettingsTab } from "../lib/devicePresets";
   import { lazyComponent } from "../lib/lazy.svelte";
   import SidebarUpdateCard from "../lib/SidebarUpdateCard.svelte";
@@ -2915,6 +2915,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   let folders = $state.raw<Folder[]>([]);
   let folderManagerOpen = $state(false);
+  let folderManagerEditId = $state<number | undefined>();
   let foldersGen = 0;
   let folderMembershipConfirmation = $state<{
     preview: FolderMembershipPreview;
@@ -5124,6 +5125,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     let nextHiddenPreviews: Map<number, number> | null = null;
     for (const envelope of mine) {
       const event = currentOutboxEvent(envelope.event);
+      // Neither a message ID nor a channel ID identifies the reader.
+      // Keep these updates out of both mounted panes and their pending queues.
+      if (event.type === "mediaRead") continue;
       if (
         event.type !== "presence" &&
         event.type !== "typing" &&
@@ -5407,12 +5411,20 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       chatEvents.push(event);
     } else if (event.type === "typing") {
       ontyping(event.peerId, event.userId, event.action, event.topicId);
-      if (prefs.theLookerEnabled && event.userId > 0) {
+      if (prefs.theLookerEnabled && event.userId > 0 && event.userId !== me?.id) {
         if (event.action === "cancel") {
           retractLookerEvent(activeSlot, event.userId, event.peerId);
         } else {
           const chatRow = batch.get(event.peerId);
-          if (chatRow && chatRow.kind !== "user") {
+          if (chatRow?.kind === "user" && !chatRow.bot && event.peerId === event.userId) {
+            recordLookerEvent(activeSlot, event.userId, {
+              peerId: event.peerId,
+              chatTitle: dialogTitle(chatRow),
+              action: event.action,
+              at: Date.now(),
+              direct: true,
+            });
+          } else if (chatRow && chatRow.kind !== "user") {
             recordLookerEvent(activeSlot, event.userId, {
               peerId: event.peerId,
               chatTitle: dialogTitle(chatRow),
@@ -5423,7 +5435,27 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         }
       }
     } else if (event.type === "presence") {
+      if (!online && event.presence.kind === "online") {
+        // Ignore a cached expiry delivered during reconnect/catch-up. It is
+        // not proof that the peer is still online or when they were last seen.
+        return;
+      }
       const dialog = batch.get(event.peerId);
+      if (
+        prefs.theLookerEnabled && event.peerId > 0 && event.peerId !== me?.id &&
+        dialog?.kind === "user" && !dialog.bot && event.presence.kind === "offline" &&
+        event.presence.at > 0 && event.presence.at <= Math.floor(Date.now() / 1000)
+      ) {
+        recordLookerEvent(activeSlot, event.peerId, {
+          peerId: event.peerId,
+          chatTitle: dialogTitle(dialog),
+          action: "status",
+          at: event.presence.at * 1000,
+          direct: true,
+          source: "telegram-status",
+          statusAt: event.presence.at * 1000,
+        });
+      }
       if (dialog) {
         const cur = dialog.presence;
         const next = event.presence;
@@ -5473,6 +5505,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       const sorted = pinOrder(updated);
       batch.replace(sorted);
     } else {
+      if (event.type === "reactions" && prefs.theLookerEnabled && !hiddenByModeration) {
+        const chatRow = batch.get(event.peerId);
+        if (chatRow && (chatRow.kind === "group" || chatRow.kind === "channel")) {
+          recordLookerReactions(activeSlot, event.peerId, dialogTitle(chatRow), event.id, event.reactions, me.id);
+        }
+      }
       if (event.type === "message") {
         const viewingThisMessage = !event.message.outgoing &&
           viewingLatest(event.message.peerId, event.topicId ?? null, visibility);
@@ -6275,7 +6313,11 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         cleanerOnlyPeerId = dialog.id;
         cleanerOpen = true;
       }}
-      onmanagefolders={() => (folderManagerOpen = true)}
+      onmanagefolders={() => { folderManagerEditId = undefined; folderManagerOpen = true; }}
+      oneditfolder={(folderId) => {
+        folderManagerEditId = folderId;
+        folderManagerOpen = true;
+      }}
       onreorderfolders={handleReorderFolders}
       {privacy}
       {securityStatus}
@@ -7623,6 +7665,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   {@const FolderManagerModal = FolderManagerModalLazy.current}
   <FolderManagerModal
     {folders}
+    initialFolderId={folderManagerEditId}
     waitingForWrite={folderWritePending}
     {dialogs}
     selfId={me.id}
@@ -7633,7 +7676,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         folders = applyFolderOrder(next, loadFolderOrder(activeSlot));
       } else void loadFolders();
     }}
-    onclose={() => (folderManagerOpen = false)}
+    onclose={() => { folderManagerOpen = false; folderManagerEditId = undefined; }}
   />
 {/if}
 </div>

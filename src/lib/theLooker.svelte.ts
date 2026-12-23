@@ -24,7 +24,7 @@ export type LookerEntry = {
   at: number;
   direct?: true;
   ended?: true;
-  source?: "telegram-status" | "telegram-media-read";
+  source?: "telegram-status";
   statusAt?: number;
   messageId?: number;
   emoji?: string;
@@ -129,8 +129,13 @@ export function recordLookerEvent(
   }
 
   const existing = users.get(userId) ?? [];
-  const previous = existing.find((item) => item.peerId === entry.peerId);
-  if (previous && previous.at > entry.at) return;
+  // A server status and a DM action share a peer but advance independently.
+  const status = entry.action === "status";
+  if (status && !entry.direct) return;
+  const sameRecord = (item: LookerEntry) =>
+    item.peerId === entry.peerId && (item.action === "status") === status;
+  const previous = existing.find(sameRecord);
+  if (previous && (previous.at > entry.at || (status && previous.at === entry.at))) return;
   // A replay of the same action must not undo a later cancellation.
   if (previous?.ended && previous.at === entry.at && previous.action === entry.action) return;
 
@@ -145,12 +150,14 @@ export function recordLookerEvent(
     ...(entry.messageId ? { messageId: entry.messageId } : {}),
     ...(entry.emoji ? { emoji: entry.emoji } : {}),
   };
-  const sorted = [nextEntry, ...existing.filter((item) => item.peerId !== entry.peerId)]
-    .sort((a, b) => b.at - a.at);
-  const updated = sorted.slice(0, MAX_CHATS_PER_USER);
+  const sorted = [nextEntry, ...existing.filter((item) => !sameRecord(item))]
+    .sort((a, b) => b.at - a.at || Number(b.action === "status") - Number(a.action === "status"));
+  // Keep one last-seen timestamp alongside the bounded chat history.
+  let chats = 0;
+  const updated = sorted.filter((item) => item.action === "status" || ++chats <= MAX_CHATS_PER_USER);
   if (!updated.includes(nextEntry)) return;
-  for (let i = MAX_CHATS_PER_USER; i < sorted.length; i += 1) {
-    if (activeExpiries.delete(expiryKey(slotKey, userId, sorted[i].peerId))) requestExpiryRecompute();
+  for (const item of sorted) {
+    if (!updated.includes(item) && activeExpiries.delete(expiryKey(slotKey, userId, item.peerId))) requestExpiryRecompute();
   }
 
   // Re-insert so the user moves to the tail (most recently used) for LRU trimming.
@@ -171,6 +178,7 @@ export function recordLookerEvent(
   }
   users.set(userId, updated);
   lookerVersion += 1;
+  if (status) return;
   const key = expiryKey(slotKey, userId, nextEntry.peerId);
   if (isActiveAction(nextEntry.action)) {
     activeExpiries.set(key, nextEntry.at + ACTIVE_WINDOW_MS);
@@ -251,12 +259,6 @@ export function formatLookerStatus(entry: LookerEntry, nowMs = Date.now()): stri
     return sameDay
       ? `Telegram: был(а) в сети в ${time}`
       : `Telegram: был(а) в сети ${new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short" }).format(date)} в ${time}`;
-  }
-  if (entry.action === "read" && entry.source === "telegram-media-read") {
-    const seconds = Math.floor((entry.statusAt ?? entry.at) / 1000);
-    const date = new Date(seconds * 1000);
-    const time = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
-    return `Telegram: открыто медиа в ${time}`;
   }
   if (
     !entry.ended && rawDelta > -2_000 &&

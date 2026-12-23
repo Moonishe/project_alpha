@@ -150,6 +150,17 @@ pub enum UiEvent {
         peer_id: i64,
         still_unread: i32,
     },
+    /// Telegram marked media contents as read. `date` is the server timestamp
+    /// when supplied by MTProto; it is absent for channel updates.
+    MediaRead {
+        message_ids: Vec<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        date: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        channel_id: Option<i64>,
+    },
     /// The reactions under a message changed.
     Reactions {
         peer_id: i64,
@@ -1584,6 +1595,9 @@ pub async fn run(
                 }
             }
         }
+        if first_atomic {
+            filter_difference_activity(&mut ops, &mut events);
+        }
         // Coalesce/dedup the batch's cache ops, preserving arrival order for
         // everything that is not merged (see `coalesce_ops` for the per-type
         // safety rules: adjacent bumps/disjoint Saves, max ReadOutbox per peer).
@@ -2653,6 +2667,24 @@ fn notification_text(message: &MessageRow) -> String {
     .to_owned()
 }
 
+/// Difference batches are isolated from socket updates. Keep read watermarks
+/// and server-dated offline statuses, without assigning replay time to them.
+fn filter_difference_activity(ops: &mut Vec<CacheOp>, events: &mut Vec<UiEvent>) {
+    ops.retain(|op| match op {
+        CacheOp::Receipt { .. } => false,
+        CacheOp::LastSeen { kind, .. } => kind != "online",
+        _ => true,
+    });
+    events.retain_mut(|event| match event {
+        UiEvent::Typing { .. } => false,
+        UiEvent::ReadOutbox { source, .. } => {
+            *source = ReadOutboxSource::Snapshot;
+            true
+        }
+        _ => true,
+    });
+}
+
 /// Buffers one update's cache mutations (replayed in arrival order at the
 /// batch's end) and returns the event for the window. Media preservation is
 /// deferred to `spawn_media_copies` — it must run after the batch commit.
@@ -2913,6 +2945,16 @@ fn raw_event(
                 still_unread,
             })
         }
+        U::ReadMessagesContents(read) => Some(UiEvent::MediaRead {
+            message_ids: read.messages,
+            date: read.date,
+            channel_id: None,
+        }),
+        U::ChannelReadMessagesContents(read) => Some(UiEvent::MediaRead {
+            message_ids: read.messages,
+            date: None,
+            channel_id: Some(read.channel_id),
+        }),
         U::ReadChannelInbox(read) => {
             // Same for channels read on another device.
             let peer_id = chats::dialog_id(PeerId::channel(read.channel_id)?);
@@ -2986,20 +3028,20 @@ fn raw_event(
                 peer_id,
                 user_id: peer_id,
                 topic_id: typing.top_msg_id,
-                action: typing_action(&typing.action),
+                action: typing_action(&typing.action)?,
             })
         }
         U::ChatUserTyping(typing) => Some(UiEvent::Typing {
             peer_id: chats::dialog_id(PeerId::chat(typing.chat_id)?),
             user_id: chats::dialog_id(PeerId::from(typing.from_id)),
             topic_id: None,
-            action: typing_action(&typing.action),
+            action: typing_action(&typing.action)?,
         }),
         U::ChannelUserTyping(typing) => Some(UiEvent::Typing {
             peer_id: chats::dialog_id(PeerId::channel(typing.channel_id)?),
             user_id: chats::dialog_id(PeerId::from(typing.from_id)),
             topic_id: typing.top_msg_id,
-            action: typing_action(&typing.action),
+            action: typing_action(&typing.action)?,
         }),
         U::PinnedMessages(pinned) => Some(UiEvent::Pinned {
             peer_id: chats::dialog_id(PeerId::from(pinned.peer)),
@@ -3197,9 +3239,9 @@ fn raw_event(
     }
 }
 /// What the other side is doing, as the window words it.
-fn typing_action(action: &tl::enums::SendMessageAction) -> &'static str {
+fn typing_action(action: &tl::enums::SendMessageAction) -> Option<&'static str> {
     use tl::enums::SendMessageAction as A;
-    match action {
+    Some(match action {
         A::SendMessageTypingAction => "typing",
         A::SendMessageCancelAction => "cancel",
         A::SendMessageRecordAudioAction | A::SendMessageUploadAudioAction(_) => "voice",
@@ -3208,8 +3250,10 @@ fn typing_action(action: &tl::enums::SendMessageAction) -> &'static str {
         A::SendMessageUploadPhotoAction(_) => "photo",
         A::SendMessageUploadDocumentAction(_) => "file",
         A::SendMessageChooseStickerAction => "sticker",
-        _ => "typing",
-    }
+        // This event also carries actions unrelated to composing a message.
+        // Leave unsupported actions out of the indicator and Looker entirely.
+        _ => return None,
+    })
 }
 
 /// One cache mutation produced by an update. The batch replays these in
@@ -4296,6 +4340,23 @@ mod tests {
     }
 
     #[test]
+    fn difference_keeps_watermarks_and_server_dates_without_fresh_activity() {
+        let mut ops = vec![
+            CacheOp::ReadOutbox { peer_id: 7, max_id: 12 },
+            CacheOp::Receipt { peer_id: 7, max_id: 12, at: 500 },
+            CacheOp::LastSeen { peer_id: 7, kind: "online".into(), at: 550 },
+            CacheOp::LastSeen { peer_id: 7, kind: "offline".into(), at: 400 },
+        ];
+        let mut events = vec![
+            UiEvent::Typing { peer_id: 7, user_id: 7, topic_id: None, action: "typing" },
+            UiEvent::ReadOutbox { peer_id: 7, max_id: 12, source: ReadOutboxSource::Live },
+        ];
+        filter_difference_activity(&mut ops, &mut events);
+        assert!(matches!(ops.as_slice(), [CacheOp::ReadOutbox { max_id: 12, .. }, CacheOp::LastSeen { at: 400, .. }]));
+        assert!(matches!(events.as_slice(), [UiEvent::ReadOutbox { max_id: 12, source: ReadOutboxSource::Snapshot, .. }]));
+    }
+
+    #[test]
     fn typing_action_distinguishes_recording_uploads_and_cancellation() {
         use tl::enums::SendMessageAction as A;
         for (action, expected) in [
@@ -4314,8 +4375,57 @@ mod tests {
                 "file",
             ),
         ] {
-            assert_eq!(typing_action(&action), expected);
+            assert_eq!(typing_action(&action), Some(expected));
         }
+        for unsupported in [
+            A::SendMessageGeoLocationAction,
+            A::SendMessageChooseContactAction,
+            A::SendMessageGamePlayAction,
+        ] {
+            assert_eq!(typing_action(&unsupported), None);
+        }
+    }
+
+    #[test]
+    fn media_read_update_preserves_server_date_and_channel_scope() {
+        let settings = Settings::new(std::env::temp_dir());
+        let mut ops = Vec::new();
+        let mut blocks = Vec::new();
+        let mut events = Vec::new();
+        let update = tl::enums::Update::ReadMessagesContents(
+            tl::types::UpdateReadMessagesContents {
+                messages: vec![4, 8],
+                pts: 1,
+                pts_count: 1,
+                date: Some(1_700_000_123),
+            },
+        );
+        super::raw_event(&mut ops, &mut blocks, &mut events, update, &settings, "42", 99);
+        assert!(ops.is_empty());
+        assert!(matches!(events.as_slice(), [UiEvent::MediaRead {
+            message_ids, date: Some(1_700_000_123), channel_id: None
+        }] if message_ids == &[4, 8]));
+
+        let mut events = Vec::new();
+        super::raw_event(
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut events,
+            tl::enums::Update::ChannelReadMessagesContents(
+                tl::types::UpdateChannelReadMessagesContents {
+                    channel_id: 77,
+                    top_msg_id: None,
+                    saved_peer_id: None,
+                    messages: vec![12],
+                },
+            ),
+            &settings,
+            "42",
+            99,
+        );
+        assert!(matches!(events.as_slice(), [UiEvent::MediaRead {
+            message_ids, date: None, channel_id: Some(77)
+        }] if message_ids == &[12]));
     }
 
     #[test]
