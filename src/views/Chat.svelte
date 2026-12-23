@@ -4887,6 +4887,7 @@
       void request().then(
         (page) => {
           if (!current()) return;
+          searchLoadError = "";
           searchRawResults = page.hits;
           searchTotal = Math.max(page.total, page.hits.length);
           searchNextBeforeId = page.nextBeforeId;
@@ -4894,7 +4895,7 @@
           searchHasMore = page.hasMore;
           searchHitIndex = 0;
         },
-        (err) => { if (current()) error = describeError(err); },
+        (err) => { if (current()) searchLoadError = describeError(err); },
       ).finally(() => { if (current()) searchBusy = false; });
     }, 350);
     return () => {
