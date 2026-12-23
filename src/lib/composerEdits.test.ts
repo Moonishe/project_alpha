@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { wholeCharacters, replacement, toggleLines, toggleMarker, type ComposerEdit } from "./composerEdits";
 import { composerLinkTarget, markupLoss, textUrlTargetOk, toMarkup } from "./ipc";
 
@@ -6,6 +6,27 @@ const apply = (source: string, edit: ComposerEdit) =>
   source.slice(0, edit.start) + edit.text + source.slice(edit.end);
 
 describe("composer ranges", () => {
+  it("keeps full grapheme boundaries when Intl.Segmenter is unavailable", async () => {
+    vi.resetModules();
+    vi.stubGlobal("Intl", { Segmenter: undefined });
+    try {
+      const { wholeCharacters: fallbackWholeCharacters } = await import("./composerEdits");
+      for (const cluster of ["е\u0308", "👩‍💻", "🇷🇺", "👍🏽"]) {
+        const text = `а${cluster}б`;
+        for (let caret = 2; caret < cluster.length + 1; caret++) {
+          expect(fallbackWholeCharacters(text, caret, caret)).toEqual({
+            start: cluster.length + 1,
+            end: cluster.length + 1,
+          });
+        }
+        expect(fallbackWholeCharacters(text, 2, 3)).toEqual({ start: 1, end: cluster.length + 1 });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
   it.each(["е\u0308", "👩‍💻", "🇷🇺", "👍🏽", "❤️", "🧑🏼‍🚀"])("respects every caret and partial selection in %s", cluster => {
     const text = "а" + cluster + "б";
     const end = cluster.length + 1;

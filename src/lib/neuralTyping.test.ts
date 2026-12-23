@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CUSTOM_NEURAL_PRESET_ID,
   HELLAS_LOWER_GLYPHS,
@@ -17,6 +17,18 @@ import {
 import type { NeuralTypingSettings } from "./settings.svelte";
 
 describe("tokenizeNeuralText", () => {
+  it("keeps grapheme tokens intact when Intl.Segmenter is unavailable", async () => {
+    vi.resetModules();
+    vi.stubGlobal("Intl", { Segmenter: undefined });
+    try {
+      const { tokenizeNeuralText: fallbackTokenize } = await import("./neuralTyping");
+      expect(fallbackTokenize("е\u0308👩‍💻🇷🇺👍🏽", false)).toEqual(["е\u0308", "👩‍💻", "🇷🇺", "👍🏽"]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
   it("returns empty array for empty input", () => {
     expect(tokenizeNeuralText("", false)).toEqual([]);
     expect(tokenizeNeuralText("", true)).toEqual([]);

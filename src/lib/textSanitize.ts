@@ -284,7 +284,7 @@ const GRAPHEME_SEGMENTER =
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
     : null;
 
-function splitGraphemes(text: string): string[] {
+export function splitGraphemes(text: string): string[] {
   if (!text) return [];
   if (GRAPHEME_SEGMENTER) {
     return Array.from(GRAPHEME_SEGMENTER.segment(text), (part) => part.segment);

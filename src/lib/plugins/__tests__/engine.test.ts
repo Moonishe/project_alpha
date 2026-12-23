@@ -159,6 +159,24 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     expect(mockRes).toEqual({ action: "modify", text: "aBcD", toast: undefined });
   });
 
+  it("keeps built-in text-tools graphemes intact without Intl.Segmenter", async () => {
+    vi.stubGlobal("Intl", { Segmenter: undefined });
+    try {
+      await pluginEngine.init();
+      await pluginEngine.toggle("text-tools", true);
+      const result = await pluginEngine.runSendMessage({
+        peerId: 1,
+        chatKind: "user",
+        text: ".flip 👩‍💻🇷🇺е\u0308",
+        slot: "1",
+      });
+      expect(result).toEqual({ action: "modify", text: "е\u0308🇷🇺👩‍💻", toast: undefined });
+    } finally {
+      vi.unstubAllGlobals();
+      pluginEngine.reset();
+    }
+  });
+
   it("runs regex-filter render decoration and msg-stats menu action", async () => {
     await pluginEngine.init();
     await pluginEngine.toggle("regex-filter", true);

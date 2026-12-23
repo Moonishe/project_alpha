@@ -6,6 +6,7 @@ import { openMenu, type MenuItem } from "../../lib/menu.svelte";
 import { showToast } from "../../lib/notify.svelte";
 import { extractWikiQueryHint, extractGithubTargetHint } from "../../lib/quickLookup";
 import { cleanTextUrls } from "../../lib/urlCleanerLazy";
+import { splitGraphemes } from "../../lib/textSanitize";
 
 /** Live accessors keep edits attached to their pane and revision, while selection,
  * composition, clipboard continuations and link dialog state belong to the editor. */
@@ -296,13 +297,7 @@ export function createComposerEditing(context: {
         disabled: !hasText,
         action: () => {
           if (!selectionCurrent()) return;
-          const reverseGraphemes = (str: string) => {
-            if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
-              const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-              return [...seg.segment(str)].map((s) => s.segment).reverse().join("");
-            }
-            return [...str].reverse().join("");
-          };
+          const reverseGraphemes = (str: string) => splitGraphemes(str).reverse().join("");
           if (hasSel) {
             insertAtRange(selStart, selEnd, reverseGraphemes(source.slice(selStart, selEnd)));
           } else {

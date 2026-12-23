@@ -1,24 +1,31 @@
+import { splitGraphemes } from "./textSanitize";
+
 /** Offsets in a textarea and the Telegram entity format are UTF-16 offsets. */
 export type TextRange = { start: number; end: number };
 export type ComposerEdit = TextRange & { text: string; selectStart: number; selectEnd: number };
-
-const graphemes = typeof Intl.Segmenter === "function"
-  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-  : null;
 
 /** Extend a selection to grapheme boundaries. A caret inside a cluster moves
  * past it so insertion never overwrites the character under the cursor. */
 export function wholeCharacters(source: string, start: number, end: number): TextRange {
   if (!source.length) return { start: 0, end: 0 };
-  if (graphemes) {
-    const segments = graphemes.segment(source);
-    const first = segments.containing(start);
-    if (start === end) {
-      const caret = first && first.index < start ? first.index + first.segment.length : start;
-      return { start: caret, end: caret };
-    }
-    const last = segments.containing(end - 1);
-    return { start: first?.index ?? start, end: last ? last.index + last.segment.length : end };
+  const segments = splitGraphemes(source);
+  let offset = 0;
+  let first: { index: number; segment: string } | undefined;
+  let last: { index: number; segment: string } | undefined;
+  for (const segment of segments) {
+    const item = { index: offset, segment };
+    if (start >= offset && start < offset + segment.length) first = item;
+    if (end > offset && end <= offset + segment.length) last = item;
+    offset += segment.length;
+  }
+  if (start === end) {
+    const caret = first && first.index < start ? first.index + first.segment.length : start;
+    return { start: caret, end: caret };
+  }
+  if (segments.length) {
+    const rangeStart = first?.index ?? start;
+    const rangeEnd = last ? last.index + last.segment.length : end;
+    return { start: rangeStart, end: rangeEnd };
   }
   // Older engines still need to keep surrogate pairs intact.
   const split = (i: number) => i > 0 && (source.codePointAt(i - 1) ?? 0) > 0xffff;

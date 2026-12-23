@@ -5,6 +5,7 @@ import type {
   NeuralScrambleScript,
   NeuralTypingSettings,
 } from "./settings.svelte";
+import { splitGraphemes } from "./textSanitize";
 
 export type NeuralPreset = {
   id: number;
@@ -316,22 +317,6 @@ export function isNeuralMotionReduced(): boolean {
     }
   }
   return false;
-}
-
-let cachedGraphemeSegmenter: Intl.Segmenter | null | undefined;
-
-function splitGraphemes(text: string): string[] {
-  if (!text) return [];
-  if (cachedGraphemeSegmenter === undefined) {
-    cachedGraphemeSegmenter =
-      typeof Intl !== "undefined" && "Segmenter" in Intl
-        ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-        : null;
-  }
-  if (cachedGraphemeSegmenter) {
-    return Array.from(cachedGraphemeSegmenter.segment(text), (s) => s.segment);
-  }
-  return Array.from(text);
 }
 
 export function tokenizeNeuralText(text: string, byWords: boolean): string[] {

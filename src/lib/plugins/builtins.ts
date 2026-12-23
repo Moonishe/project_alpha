@@ -165,7 +165,18 @@ if (sdk.hasPermission("messages.send")) {
   sdk.registerMenu({ id: "help", location: "chat_header", label: "Текстовые команды", icon: "info" });
 }
 function graphemes(text) {
-  if (typeof Intl.Segmenter !== "function") return [...text];
+  if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") {
+    const parts = [...text]; const out = []; let regional = 0; let joinNext = false;
+    for (const part of parts) {
+      const cp = part.codePointAt(0); const ri = cp >= 0x1f1e6 && cp <= 0x1f1ff;
+      const extend = /\\p{M}/u.test(part) || (cp >= 0x1f3fb && cp <= 0x1f3ff) || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || cp === 0x20e3;
+      if (out.length && (extend || joinNext || cp === 0x200d || (ri && regional % 2 === 1))) out[out.length - 1] += part;
+      else out.push(part);
+      if (cp === 0x200d) joinNext = true; else if (joinNext) joinNext = false;
+      if (ri) regional++; else if (!extend) regional = 0;
+    }
+    return out;
+  }
   return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
 }`}
 
