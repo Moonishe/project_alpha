@@ -6832,6 +6832,12 @@ fn birthday_cache() -> &'static std::sync::Mutex<BirthdayCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn birthday_rpc_result<T>(
+    result: Result<T, grammers_client::InvocationError>,
+) -> Result<T, UiError> {
+    result.map_err(UiError::from)
+}
+
 /// Clears any cached birthday entries for `slot` (e.g. on account logout).
 pub fn clear_birthday_cache(slot: &str) {
     let mut cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -6847,17 +6853,13 @@ pub fn clear_all_birthday_caches() {
 }
 
 /// Fetches contact birthdays from Telegram's `contacts.getBirthdays` with a 6h
-/// per-account in-memory TTL cache. Returns an empty list on RPC errors instead
-/// of crawling individual profiles.
+/// per-account in-memory TTL cache. Errors are returned so the UI can offer a
+/// retry instead of treating a failed request as a valid empty list.
 pub async fn upcoming_birthdays(
     tg: &Telegram,
     slot: Option<&str>,
 ) -> Result<Vec<BirthdayEntry>, UiError> {
-    let handles = match crate::actions::handles_for_action(tg, slot).await {
-        Ok(h) => h,
-        Err(err) if err.code == "SLOT_INVALID" => return Err(err),
-        Err(_) => return Ok(Vec::new()),
-    };
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
 
     {
         let cache = birthday_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -6870,14 +6872,8 @@ pub async fn upcoming_birthdays(
 
     let request = tl::functions::contacts::GetBirthdays {};
     let cache_epoch = BIRTHDAY_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    let tl::enums::contacts::ContactBirthdays::Birthdays(found) =
-        match handles.client.invoke(&request).await {
-            Ok(res) => res,
-            Err(err) => {
-                tracing::debug!("upcoming_birthdays failed: {err}");
-                return Ok(Vec::new());
-            }
-        };
+    let response = birthday_rpc_result(handles.client.invoke(&request).await)?;
+    let tl::enums::contacts::ContactBirthdays::Birthdays(found) = response;
 
     if !tg.slot_is_current(&handles.slot, handles.generation) {
         return Err(UiError::new("ACCOUNT_GONE", "the account was logged out"));
@@ -8066,6 +8062,19 @@ mod mark_read_topic_tests {
         assert!(super::voice_read_uses_channel_rpc(PeerKind::Channel));
         assert!(!super::voice_read_uses_channel_rpc(PeerKind::User));
         assert!(!super::voice_read_uses_channel_rpc(PeerKind::Chat));
+    }
+}
+
+#[cfg(test)]
+mod birthday_rpc_tests {
+    use super::birthday_rpc_result;
+
+    #[test]
+    fn birthday_rpc_errors_remain_errors_for_frontend_retry() {
+        let error = grammers_client::InvocationError::Io(std::io::Error::other("connection lost"));
+        let result = birthday_rpc_result::<()>(Err(error));
+
+        assert_eq!(result.unwrap_err().code, "NETWORK");
     }
 }
 
