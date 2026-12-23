@@ -569,6 +569,7 @@
     files: File[];
     caption: string;
     asPhoto: boolean;
+    itemSpoilers: boolean[];
     kind: "sticker" | "gif";
   } | null>(null);
   let adminConfirm = $state<{ kind: "kick" | "ban" | "purge"; userId: number; label: string } | null>(null);
@@ -7880,6 +7881,7 @@
   // Sending files: chosen with the clip button, pasted, or dropped.
   let picked = $state<File[] | null>(null);
   let pickedCaption = $state("");
+  let pickedSpoilers = $state<boolean[]>([]);
   type MediaReplacementSession = { target: Message; files: File[]; scope: OutgoingScope; job: AccountJob };
   let mediaReplacement = $state.raw<MediaReplacementSession | null>(null);
   let replacementOperation: MediaReplacementSession | null = null;
@@ -8082,19 +8084,20 @@
       if (appSettings?.askBeforeSendingSticker && isSticker) {
         picked = null;
         pickedCaption = caption;
-        pendingMediaConfirm = { files, caption, asPhoto, kind: "sticker" };
+        pendingMediaConfirm = { files: [...files], caption, asPhoto, itemSpoilers: files.map((_, index) => Boolean(itemSpoilers?.[index])), kind: "sticker" };
         return;
       }
       if (appSettings?.askBeforeSendingGif && isGif) {
         picked = null;
         pickedCaption = caption;
-        pendingMediaConfirm = { files, caption, asPhoto, kind: "gif" };
+        pendingMediaConfirm = { files: [...files], caption, asPhoto, itemSpoilers: files.map((_, index) => Boolean(itemSpoilers?.[index])), kind: "gif" };
         return;
       }
     }
     const reply = replyTo;
     picked = null;
     pickedCaption = "";
+    pickedSpoilers = [];
     const scope = outgoingScope();
     const job = startAccountJob(scope.slot);
     let expandedCaption = cleanOutgoingText(expandMentionsForSend(caption));
@@ -11806,17 +11809,20 @@
   <SendFiles
     files={picked}
     initialCaption={pickedCaption}
+    initialItemSpoilers={pickedSpoilers}
     onsend={handleSendFiles}
     onadd={() => fileInput?.click()}
     onpick={pick}
     onremove={(index) => {
       const rest = (picked ?? []).filter((_, at) => at !== index);
       picked = rest.length > 0 ? rest : null;
+      pickedSpoilers = pickedSpoilers.filter((_, at) => at !== index);
       if (!picked) pickedCaption = "";
     }}
     onclose={() => {
       picked = null;
       pickedCaption = "";
+      pickedSpoilers = [];
     }}
   />
 {/if}
@@ -11916,7 +11922,7 @@
     onconfirm={() => {
       const job = pendingMediaConfirm;
       pendingMediaConfirm = null;
-      if (job) void sendFiles(job.files, job.caption, job.asPhoto, true);
+      if (job) void sendFiles(job.files, job.caption, job.asPhoto, true, job.itemSpoilers);
     }}
     oncancel={() => {
       const job = pendingMediaConfirm;
@@ -11924,6 +11930,7 @@
       if (job) {
         picked = job.files;
         pickedCaption = job.caption;
+        pickedSpoilers = job.itemSpoilers;
       }
     }}
   />

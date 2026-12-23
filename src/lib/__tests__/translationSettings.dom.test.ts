@@ -23,6 +23,55 @@ afterEach(() => {
 });
 
 describe("TranslationSettingsSection LLM key masking (R40-1)", () => {
+  it("does not delete the saved OpenAI key after editing another provider draft", async () => {
+    const privacy = makeSettings({
+      translationProvider: "llm",
+      llmProvider: "openai",
+      llmApiKeys: "sk-openai-saved",
+      llmModel: "gpt-4o-mini",
+    });
+    const view = render(TranslationSettingsSection, { props: { privacy, open: true } });
+    await settle();
+
+    const providerSelect = view.getByLabelText("LLM Провайдер") as HTMLSelectElement;
+    await fireEvent.change(providerSelect, { target: { value: "gemini" } });
+    await fireEvent.click(view.getByRole("button", { name: "Показать или изменить API-ключи LLM" }));
+    const keys = view.container.querySelector<HTMLTextAreaElement>("#tr-llm-keys")!;
+    await fireEvent.input(keys, { target: { value: "AIza-gemini-draft" } });
+    await fireEvent.change(providerSelect, { target: { value: "openai" } });
+    await settle();
+
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить переводчик" }));
+    const args = callsOf("set_translation_settings")[0].args[0] as { llmApiKeys: string; llmProvider: string };
+    expect(args.llmProvider).toBe("openai");
+    expect(args.llmApiKeys).toBe("sk-openai-saved");
+  });
+
+  it("keeps a vaulted OpenAI key when another provider draft is edited and discarded", async () => {
+    const privacy = makeSettings({
+      translationProvider: "llm",
+      llmProvider: "openai",
+      llmApiKeys: "",
+      hasLlmApiKeys: true,
+      llmModel: "gpt-4o-mini",
+    });
+    const view = render(TranslationSettingsSection, { props: { privacy, open: true } });
+    await settle();
+
+    const providerSelect = view.getByLabelText("LLM Провайдер") as HTMLSelectElement;
+    await fireEvent.change(providerSelect, { target: { value: "gemini" } });
+    await fireEvent.click(view.getByRole("button", { name: "Показать или изменить API-ключи LLM" }));
+    const keys = view.container.querySelector<HTMLTextAreaElement>("#tr-llm-keys")!;
+    await fireEvent.input(keys, { target: { value: "AIza-gemini-draft" } });
+    await fireEvent.change(providerSelect, { target: { value: "openai" } });
+    await settle();
+
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить переводчик" }));
+    const args = callsOf("set_translation_settings")[0].args[0] as { llmApiKeys: string; llmProvider: string };
+    expect(args.llmProvider).toBe("openai");
+    expect(args.llmApiKeys).toBe("__KEEP__");
+  });
+
   it("masks saved LLM API keys by default, reveals multiline editor on demand, preserves drafts, and auto-remasks on provider change or close", async () => {
     const privacy = makeSettings({
       translationProvider: "llm",

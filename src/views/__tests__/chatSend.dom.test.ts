@@ -17,10 +17,75 @@ import {
   typeDraft,
   typeInto,
 } from "../../lib/test-setup/chat";
-import { makeMessage } from "../../lib/test-setup/fixtures";
-import { callsOf, deferredInvoke, deferredOutgoing, lastCallOf } from "../../lib/test-setup/tauri";
+import { makeMessage, makeSettings } from "../../lib/test-setup/fixtures";
+import { callsOf, deferredInvoke, deferredOutgoing, lastCallOf, stubCommand } from "../../lib/test-setup/tauri";
 
 describe("Chat outgoing payload preservation", () => {
+  it.each(["GIF", "sticker"] as const)("keeps per-file spoiler flags when confirming a %s album", async (kind) => {
+    const isGif = kind === "GIF";
+    stubCommand("submit_outgoing", () => ({ queued: false, messages: [makeMessage(401, { outgoing: true })] }));
+    const view = mountChat({
+      slot: "111",
+      appSettings: makeSettings({ askBeforeSendingGif: isGif, askBeforeSendingSticker: !isGif }),
+    });
+    await settle();
+
+    const extension = isGif ? "gif" : "webp";
+    const mime = isGif ? "image/gif" : "image/webp";
+    const first = new File(["media-a"], `one.${extension}`, { type: mime });
+    const second = new File(["media-b"], `two.${extension}`, { type: mime });
+    const input = query("input.file-input") as HTMLInputElement;
+    Object.defineProperty(input, "files", { configurable: true, value: [first, second] });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+
+    const spoilerButtons = [...document.querySelectorAll<HTMLButtonElement>("button.spoiler-btn")];
+    expect(spoilerButtons).toHaveLength(2);
+    await spoilerButtons[0].click();
+    await settle();
+    await view.target.querySelector<HTMLButtonElement>(".primary")?.click();
+    await settle();
+
+    const confirm = document.querySelector<HTMLButtonElement>('.confirm button.primary');
+    expect(confirm).not.toBeNull();
+    await confirm!.click();
+    await settle();
+
+    const payload = lastCallOf("submit_outgoing")?.args[0] as {
+      submission?: { files?: Array<{ spoiler?: boolean }> };
+    };
+    expect(payload.submission?.files?.map((file) => file.spoiler)).toEqual([true, false]);
+  });
+
+  it.each(["GIF", "sticker"] as const)("restores per-file spoilers when a %s confirmation is canceled", async (kind) => {
+    const isGif = kind === "GIF";
+    const view = mountChat({
+      slot: "111",
+      appSettings: makeSettings({ askBeforeSendingGif: isGif, askBeforeSendingSticker: !isGif }),
+    });
+    await settle();
+
+    const extension = isGif ? "gif" : "webp";
+    const mime = isGif ? "image/gif" : "image/webp";
+    const first = new File(["media-a"], `one.${extension}`, { type: mime });
+    const second = new File(["media-b"], `two.${extension}`, { type: mime });
+    const input = query("input.file-input") as HTMLInputElement;
+    Object.defineProperty(input, "files", { configurable: true, value: [first, second] });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+
+    const spoilerButtons = [...document.querySelectorAll<HTMLButtonElement>("button.spoiler-btn")];
+    await spoilerButtons[0].click();
+    await settle();
+    await view.target.querySelector<HTMLButtonElement>(".primary")?.click();
+    await settle();
+    await document.querySelector<HTMLButtonElement>(".confirm button.ghost")?.click();
+    await settle();
+
+    const restored = [...document.querySelectorAll<HTMLButtonElement>("button.spoiler-btn")];
+    expect(restored.map((button) => button.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+  });
+
   it.each(["sent", "queued", "switched", "rejected"])(
     "keeps one retry across remounts until the outbox answers (%s)",
     async (mode) => {

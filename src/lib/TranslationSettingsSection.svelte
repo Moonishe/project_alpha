@@ -57,7 +57,7 @@
     }
   });
 
-  type LlmProviderDraft = { keys: string; model: string; baseUrl: string };
+  type LlmProviderDraft = { keys: string; keysEdited: boolean; model: string; baseUrl: string };
   let llmDrafts: Record<string, LlmProviderDraft> = {};
 
   let saving = $state(false);
@@ -132,6 +132,7 @@
       ...llmDrafts,
       [norm.llmProvider]: {
         keys: norm.llmApiKeys,
+        keysEdited: false,
         model: norm.llmModel,
         baseUrl: norm.llmBaseUrl,
       },
@@ -145,6 +146,7 @@
     const nextProvider = (e.currentTarget as HTMLSelectElement).value;
     llmDrafts[prevProvider] = {
       keys: llmApiKeys,
+      keysEdited: llmKeysEdited,
       model: llmModel,
       baseUrl: llmBaseUrl,
     };
@@ -152,14 +154,17 @@
     const cached = llmDrafts[nextProvider];
     if (cached) {
       llmApiKeys = cached.keys;
+      llmKeysEdited = cached.keysEdited;
       llmModel = cached.model;
       llmBaseUrl = cached.baseUrl;
     } else if (nextProvider === (privacy?.llmProvider || "openai")) {
       llmApiKeys = privacy?.llmApiKeys || "";
+      llmKeysEdited = false;
       llmModel = privacy?.llmModel || "";
       llmBaseUrl = privacy?.llmBaseUrl || "";
     } else {
       llmApiKeys = "";
+      llmKeysEdited = false;
       llmModel = "";
       llmBaseUrl = "";
     }

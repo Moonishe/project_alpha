@@ -29,6 +29,7 @@
     initialCaption = "",
     mode = "send",
     initialSpoiler = false,
+    initialItemSpoilers = [],
   }: {
     files: File[];
     /** `asPhoto`: send pictures compressed as photos rather than as files. */
@@ -42,6 +43,7 @@
     initialCaption?: string;
     mode?: "send" | "replace";
     initialSpoiler?: boolean;
+    initialItemSpoilers?: boolean[];
   } = $props();
 
   let box = $state<HTMLDivElement>();
@@ -425,11 +427,12 @@
         rotations = {};
         flipped = {};
         const initSpoilers: Record<number, boolean> = {};
-        if (initialSpoiler) {
-          currentFiles.forEach((f, idx) => {
-            if (isSpoilerEligible(f) || mode === "replace") initSpoilers[idx] = true;
-          });
-        }
+        currentFiles.forEach((f, idx) => {
+          if (
+            (Boolean(initialItemSpoilers[idx]) || (initialSpoiler && (isSpoilerEligible(f) || mode === "replace"))) &&
+            (isSpoilerEligible(f) || mode === "replace")
+          ) initSpoilers[idx] = true;
+        });
         spoilers = initSpoilers;
         prevFiles = currentFiles;
         return;
