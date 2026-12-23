@@ -13,20 +13,28 @@ export type LookerAction =
   | "file"
   | "sticker"
   | "message"
-  | "read";
+  | "read"
+  | "reaction"
+  | "status";
 
 export type LookerEntry = {
   peerId: number;
   chatTitle: string;
   action: LookerAction;
   at: number;
+  direct?: true;
+  ended?: true;
+  source?: "telegram-status" | "telegram-media-read";
+  statusAt?: number;
+  messageId?: number;
+  emoji?: string;
 };
 
 const MAX_USERS_PER_SLOT = 500;
 const MAX_CHATS_PER_USER = 5;
-const ACTIVE_WINDOW_MS = 8_000;
+const ACTIVE_WINDOW_MS = 6_000;
 
-const ACTIVE_ACTION_LABELS: Record<Exclude<LookerAction, "message" | "read">, string> = {
+const ACTIVE_ACTION_LABELS: Record<Exclude<LookerAction, "message" | "read" | "reaction" | "status">, string> = {
   typing: "печатает",
   voice: "записывает голосовое",
   round: "записывает кружок",
@@ -53,7 +61,7 @@ function expiryKey(slotKey: string, userId: number, peerId: number): string {
 }
 
 function isActiveAction(action: LookerAction): boolean {
-  return action !== "message" && action !== "read";
+  return action !== "message" && action !== "read" && action !== "reaction" && action !== "status";
 }
 
 function scheduleNextExpiry(): void {
@@ -97,8 +105,7 @@ function requestExpiryRecompute(): void {
 }
 
 /**
- * Record a user activity event in a shared chat for the given account slot.
- * Ignores invalid IDs, self-DMs (`entry.peerId === userId`), invalid timestamps, and empty titles/slots.
+ * Record activity in a shared chat or an explicitly identified incoming DM.
  */
 export function recordLookerEvent(
   slot: string | undefined,
@@ -110,7 +117,7 @@ export function recordLookerEvent(
   if (!Number.isFinite(userId) || userId <= 0) return;
   if (!entry || !Number.isFinite(entry.peerId) || entry.peerId === 0) return;
   if (!Number.isFinite(entry.at) || entry.at <= 0) return;
-  if (entry.peerId === userId) return;
+  if ((entry.peerId === userId) !== (entry.direct === true)) return;
   const chatTitle = entry.chatTitle?.trim();
   if (!chatTitle) return;
 
@@ -129,6 +136,11 @@ export function recordLookerEvent(
     chatTitle,
     action: entry.action,
     at: entry.at,
+    ...(entry.direct ? { direct: true } : {}),
+    ...(entry.source ? { source: entry.source } : {}),
+    ...(Number.isFinite(entry.statusAt) && entry.statusAt! > 0 ? { statusAt: entry.statusAt } : {}),
+    ...(entry.messageId ? { messageId: entry.messageId } : {}),
+    ...(entry.emoji ? { emoji: entry.emoji } : {}),
   };
   const sorted = [nextEntry, ...existing.filter((item) => item.peerId !== entry.peerId)]
     .sort((a, b) => b.at - a.at);
@@ -181,10 +193,12 @@ export function retractLookerEvent(
   const existing = users?.get(userId);
   if (!users || !existing || existing.length === 0) return;
   const idx = existing.findIndex(
-    (item) => item.peerId === peerId && item.action !== "message" && item.action !== "read",
+    (item) => item.peerId === peerId && !item.ended && isActiveAction(item.action),
   );
   if (idx < 0) return;
-  const next = existing.filter((_, i) => i !== idx);
+  const next: LookerEntry[] = existing[idx].direct
+    ? existing.map((item, i) => i === idx ? { ...item, ended: true as const } : item)
+    : existing.filter((_, i) => i !== idx);
   if (next.length === 0) {
     users.delete(userId);
   } else {
@@ -220,23 +234,40 @@ export function getLookerHistory(slot: string | undefined, userId: number): Look
 }
 
 /**
- * Format a `LookerEntry` into a localized status line (live action within 8s, otherwise past activity).
+ * Format a `LookerEntry` into a localized status line (live action within 6s).
  */
 export function formatLookerStatus(entry: LookerEntry, nowMs = Date.now()): string {
   const rawDelta = Number.isFinite(entry.at) ? nowMs - entry.at : 0;
   const delta = Math.max(0, rawDelta);
+  if (entry.action === "status" && entry.source === "telegram-status") {
+    const seconds = Math.floor((entry.statusAt ?? entry.at) / 1000);
+    const date = new Date(seconds * 1000);
+    const time = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
+    const sameDay = new Date(nowMs).toDateString() === date.toDateString();
+    return sameDay
+      ? `Telegram: был(а) в сети в ${time}`
+      : `Telegram: был(а) в сети ${new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short" }).format(date)} в ${time}`;
+  }
+  if (entry.action === "read" && entry.source === "telegram-media-read") {
+    const seconds = Math.floor((entry.statusAt ?? entry.at) / 1000);
+    const date = new Date(seconds * 1000);
+    const time = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" }).format(date);
+    return `Telegram: открыто медиа в ${time}`;
+  }
   if (
-    rawDelta > -2_000 &&
+    !entry.ended && rawDelta > -2_000 &&
     delta < ACTIVE_WINDOW_MS &&
     entry.action !== "message" &&
-    entry.action !== "read"
+    entry.action !== "read" && entry.action !== "reaction"
   ) {
+    if (entry.action === "status") return "";
     const label = ACTIVE_ACTION_LABELS[entry.action];
     if (label) {
       return `${label} в «${entry.chatTitle}»`;
     }
   }
 
+  if (entry.action === "reaction") return `Реакция ${entry.emoji || ""} в «${entry.chatTitle}»`;
   const age = delta;
   if (age < 60_000) {
     return `был(а) активен в «${entry.chatTitle}» · только что`;
@@ -277,4 +308,12 @@ export function clearLookerSlot(slot?: string): void {
 
 export function getLookerActiveExpiryCount(): number {
   return activeExpiries.size;
+}
+
+export function recordLookerReactions(slot: string, peerId: number, chatTitle: string, messageId: number, reactions: { emoji: string; recent?: { peerId: number; date: number }[] }[], selfId: number): void {
+  if (!Number.isSafeInteger(messageId) || messageId <= 0) return;
+  for (const reaction of reactions) for (const actor of reaction.recent ?? []) {
+    if (!Number.isSafeInteger(actor.peerId) || actor.peerId <= 0 || actor.peerId === selfId || !Number.isSafeInteger(actor.date) || actor.date <= 0 || actor.date * 1000 > Date.now() + 2000) continue;
+    recordLookerEvent(slot, actor.peerId, { peerId, chatTitle, action: "reaction", at: actor.date * 1000, messageId, emoji: reaction.emoji });
+  }
 }

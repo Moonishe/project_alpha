@@ -6,6 +6,7 @@ import {
   getLookerEntry,
   getLookerHistory,
   recordLookerEvent,
+  recordLookerReactions,
   retractLookerEvent,
   type LookerAction,
 } from "../theLooker.svelte";
@@ -68,6 +69,25 @@ describe("theLooker store", () => {
     expect(history.map((e) => e.peerId)).toEqual([1007, 1006, 1005, 1004, 1003]);
   });
 
+  it("keeps the exact Telegram last-seen time separate from observation time", () => {
+    const statusAt = Date.UTC(2025, 3, 9, 12, 34) / 1000;
+    const observedAt = statusAt * 1000 + 5_000;
+    recordLookerEvent("slot1", 77, {
+      peerId: 77,
+      chatTitle: "Alice",
+      action: "status",
+      at: statusAt * 1000,
+      statusAt: statusAt * 1000,
+      source: "telegram-status",
+      direct: true,
+    });
+    const entry = getLookerEntry("slot1", 77)!;
+    expect(entry).toMatchObject({ source: "telegram-status", statusAt: statusAt * 1000 });
+    expect(formatLookerStatus(entry, observedAt)).toContain("Telegram: был(а) в сети");
+    expect(formatLookerStatus(entry, observedAt)).not.toContain("только что");
+    expect(getLookerActiveExpiryCount()).toBe(0);
+  });
+
   it("isolates entries across account slots", () => {
     recordLookerEvent("slotA", 10, {
       peerId: 9001,
@@ -120,6 +140,35 @@ describe("theLooker store", () => {
     });
   });
 
+  it("records recent Telegram reactions with emoji, source message, and server time", () => {
+    const now = Math.floor(Date.now() / 1000);
+    recordLookerReactions("slot1", -10042, "Дизайн-чат", 731, [
+      { emoji: "🔥", recent: [{ peerId: 101, date: now - 60 }, { peerId: 1000, date: now - 20 }] },
+      { emoji: "❤️", recent: [{ peerId: 102, date: now - 30 }] },
+    ], 1000);
+
+    expect(getLookerEntry("slot1", 101)).toMatchObject({
+      peerId: -10042, chatTitle: "Дизайн-чат", action: "reaction",
+      at: (now - 60) * 1000, messageId: 731, emoji: "🔥",
+    });
+    expect(formatLookerStatus(getLookerEntry("slot1", 101)!, Date.now())).toBe("Реакция 🔥 в «Дизайн-чат»");
+    expect(getLookerEntry("slot1", 102)).toMatchObject({ action: "reaction", messageId: 731, emoji: "❤️" });
+    expect(getLookerEntry("slot1", 1000)).toBeNull();
+  });
+
+  it("ignores malformed reaction actors and future server timestamps", () => {
+    const now = Math.floor(Date.now() / 1000);
+    recordLookerReactions("slot1", -10, "Chat", 5, [
+      { emoji: "👍", recent: [
+        { peerId: 0, date: now }, { peerId: 2, date: 0 },
+        { peerId: 3, date: now + 30 },
+      ] },
+    ], 1);
+    expect(getLookerHistory("slot1", 0)).toEqual([]);
+    expect(getLookerEntry("slot1", 2)).toBeNull();
+    expect(getLookerEntry("slot1", 3)).toBeNull();
+  });
+
   it("keeps the freshest entry first when an older event arrives late", () => {
     recordLookerEvent("slot1", 55, { peerId: -1001, chatTitle: "Newer", action: "typing", at: 2_000 });
     recordLookerEvent("slot1", 55, { peerId: -1002, chatTitle: "Older", action: "message", at: 1_000 });
@@ -159,7 +208,7 @@ describe("theLooker store", () => {
     expect(getLookerEntry("slot1", 501)?.action).toBe("typing");
   });
 
-  it("formats live actions within 8000ms and past activity afterwards", () => {
+  it("formats live actions within 6000ms and past activity afterwards", () => {
     const baseAt = 1_000_000;
     const liveCases: Array<[Exclude<LookerAction, "message" | "read">, string]> = [
       ["typing", "печатает в «Dev»"],
@@ -173,19 +222,19 @@ describe("theLooker store", () => {
 
     for (const [action, expected] of liveCases) {
       expect(
-        formatLookerStatus({ peerId: 55, chatTitle: "Dev", action, at: baseAt }, baseAt + 7_999),
+        formatLookerStatus({ peerId: 55, chatTitle: "Dev", action, at: baseAt }, baseAt + 5_999),
       ).toBe(expected);
     }
 
-    // Exactly 8000ms -> past activity ("только что")
+    // Exactly 6000ms -> past activity ("только что")
     expect(
       formatLookerStatus(
         { peerId: 55, chatTitle: "Dev", action: "typing", at: baseAt },
-        baseAt + 8_000,
+        baseAt + 6_000,
       ),
     ).toBe("был(а) активен в «Dev» · только что");
 
-    // "message" and "read" are always past activity even < 8000ms
+    // "message" and "read" are always past activity even < 6000ms
     expect(
       formatLookerStatus(
         { peerId: 55, chatTitle: "Dev", action: "message", at: baseAt },
@@ -252,7 +301,20 @@ describe("theLooker store", () => {
     ).toBe("был(а) активен в «Dev» · только что");
   });
 
-  it("schedules 8s expiry timer to refresh active typing status", () => {
+  it("refreshes a DM once per repeat, cancels without changing its timestamp and isolates accounts", () => {
+    const entry = { direct: true, peerId: 7, chatTitle: "Alice", action: "typing", at: 1000 } as const;
+    recordLookerEvent("42", 7, entry);
+    recordLookerEvent("42", 7, { ...entry, at: 6000 });
+    recordLookerEvent("42", 7, entry);
+    expect(getLookerHistory("42", 7)).toHaveLength(1);
+    expect(getLookerEntry("43", 7)).toBeNull();
+    expect(formatLookerStatus(getLookerEntry("42", 7)!, 7100)).toContain("печатает");
+    retractLookerEvent("42", 7, 7);
+    expect(getLookerEntry("42", 7)).toMatchObject({ ended: true, at: 6000 });
+    expect(formatLookerStatus(getLookerEntry("42", 7)!, 7100)).not.toContain("печатает");
+  });
+
+  it("schedules 6s expiry timer to refresh active typing status", () => {
     vi.useFakeTimers();
     try {
       const start = 1_700_000_000_000;
@@ -261,7 +323,7 @@ describe("theLooker store", () => {
       const entry = getLookerEntry("slot1", 7)!;
       expect(formatLookerStatus(entry, Date.now())).toBe("печатает в «Chat»");
 
-      vi.advanceTimersByTime(8_100);
+      vi.advanceTimersByTime(6_100);
       expect(formatLookerStatus(getLookerEntry("slot1", 7)!, Date.now())).toBe(
         "был(а) активен в «Chat» · только что",
       );
@@ -302,7 +364,7 @@ describe("theLooker store", () => {
       recordLookerEvent("slot1", 3, { peerId: 202, chatTitle: "TypingRoom", action: "message", at: start + 50 });
       expect(getLookerActiveExpiryCount()).toBe(18);
 
-      vi.advanceTimersByTime(8_100);
+      vi.advanceTimersByTime(6_100);
       expect(formatLookerStatus(getLookerEntry("slot1", 1)!, Date.now())).toBe(
         "был(а) активен в «RoundRoom» · только что",
       );
