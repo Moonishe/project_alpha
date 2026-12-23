@@ -22,6 +22,40 @@ describe("currencyLens", () => {
     ]);
   });
 
+  it("keeps small decimal-comma fractions distinct from thousands", () => {
+    const amounts = extractCurrencyMatches("0,001 BTC; €0,125; 1,250 USD; $1,250.50");
+    expect(amounts.map((m) => m.amount)).toEqual([0.001, 0.125, 1250, 1250.5]);
+  });
+
+  it("keeps all digits of a long decimal comma in prefix amounts", () => {
+    expect(extractCurrencyMatches("€0,01234").map((m) => m.amount)).toEqual([0.01234]);
+  });
+
+  it("parses and displays satoshi amounts without treating the fractional tail as whole BTC", () => {
+    const fractions = extractCurrencyMatches("0,00000001 BTC и 0.00000002 BTC");
+    expect(fractions.map((m) => m.amount)).toEqual([1e-8, 2e-8]);
+    expect(formatMoney(1e-8, "BTC")).toBe("0,00000001 BTC");
+  });
+
+  it("never turns the tail of an unsupported decimal into a standalone amount", () => {
+    expect(extractCurrencyMatches("0,000000001 BTC")).toEqual([]);
+  });
+
+  it("treats a conversion that overflows as unavailable", () => {
+    expect(convertAmount(10, "BTC", "USD", { USD: 1, BTC: 1e-308 })).toBeNull();
+  });
+
+  it("does not swallow a multiplier letter from the next word", () => {
+    const amounts = extractCurrencyMatches("$10 monthly, €20 каждому, $5k, $3 млн");
+    expect(amounts.map((m) => m.raw)).toEqual(["$10", "€20", "$5k", "$3 млн"]);
+  });
+
+  it("detects the Russian ruble abbreviation even when it is the only hint", () => {
+    expect(extractCurrencyMatches("Цена 100 р.")).toEqual([
+      { raw: "100 р.", start: 5, end: 11, code: "RUB", amount: 100 },
+    ]);
+  });
+
   it("ignores dates, times, version strings, and numbers inside URLs/words", () => {
     const text = "Версия 1.2.3 от 12/05 в 14:30, ссылка https://example.com/v2/100usd?a=1";
     expect(extractCurrencyMatches(text)).toEqual([]);

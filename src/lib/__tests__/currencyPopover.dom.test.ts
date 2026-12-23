@@ -1,4 +1,5 @@
 import { cleanup, render, waitFor } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CurrencyMatch, CurrencyRatesSnapshot } from "../currencyLens";
 
@@ -31,6 +32,27 @@ describe("CurrencyPopover summary totals", () => {
   afterEach(() => {
     cleanup();
     closeCurrencyPopover();
+  });
+
+  it("does not offer an old conversion for copying while a reopened popover waits for rates", async () => {
+    const snapshot = { base: "USD", updatedAt: 1, rates: { USD: 1, RUB: 100 }, source: "live" };
+    let finish!: (value: CurrencyRatesSnapshot) => void;
+    mockGetCurrencyRates.mockResolvedValueOnce(snapshot)
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const anchor = new DOMRect(10, 10, 0, 0);
+    openCurrencyPopover([makeMatch("$10", 10, "USD")], anchor);
+    const view = render(CurrencyPopover);
+    await view.findByText("1 000 ₽");
+    closeCurrencyPopover();
+    await tick();
+    openCurrencyPopover([makeMatch("$2", 2, "USD")], anchor);
+    await tick();
+    const copy = view.getByRole("button", { name: "Копировать" }) as HTMLButtonElement;
+    expect(copy.disabled).toBe(true);
+    expect(view.queryByText("200 ₽")).toBeNull();
+    finish({ ...snapshot, rates: { USD: 1, RUB: 90 } });
+    await view.findByText("180 ₽");
+    expect(copy.disabled).toBe(false);
   });
 
   it("marks partial total when some currencies lack a rate instead of showing it as full Итого", async () => {

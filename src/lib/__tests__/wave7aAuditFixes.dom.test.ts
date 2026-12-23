@@ -204,6 +204,59 @@ describe("Wave 7A audit regression fixes", () => {
     expect(current.rates.RUB).toBe(99);
   });
 
+  it("joins a pending manual rate refresh on reopen even with a fresh cache", async () => {
+    const snapshot = { base: "USD", updatedAt: Math.floor(Date.now() / 1000), source: "live" };
+    invokeMock.mockResolvedValueOnce({ ...snapshot, rates: { USD: 1, RUB: 90 } });
+    await getCurrencyRates();
+    let finish!: (value: CurrencyRatesSnapshot) => void;
+    invokeMock.mockImplementationOnce(() => new Promise<CurrencyRatesSnapshot>((r) => { finish = r; }));
+    const manual = getCurrencyRates(true);
+    const reopened = getCurrencyRates();
+    finish({ ...snapshot, rates: { USD: 1, RUB: 100 } });
+    await manual;
+    expect((await reopened).rates.RUB).toBe(100);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries after a backend fallback instead of caching base rates for six hours", async () => {
+    const snapshot = { base: "USD", updatedAt: Math.floor(Date.now() / 1000) };
+    invokeMock
+      .mockResolvedValueOnce({ ...snapshot, source: "fallback", rates: { USD: 1, RUB: 92 } })
+      .mockResolvedValueOnce({ ...snapshot, source: "live", rates: { USD: 1, RUB: 99 } });
+    expect((await getCurrencyRates()).source).toBe("fallback");
+    expect((await getCurrencyRates()).rates.RUB).toBe(99);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a successful concurrent quote when the later refresh only has fallback rates", async () => {
+    const snapshot = { base: "USD", updatedAt: Math.floor(Date.now() / 1000) };
+    let finish!: (value: CurrencyRatesSnapshot) => void;
+    invokeMock
+      .mockImplementationOnce(() => new Promise<CurrencyRatesSnapshot>((r) => { finish = r; }))
+      .mockResolvedValueOnce({ ...snapshot, source: "fallback", rates: { USD: 1, RUB: 92 } });
+    const first = getCurrencyRates();
+    await getCurrencyRates(true);
+    finish({ ...snapshot, source: "live", rates: { USD: 1, RUB: 99 } });
+    await first;
+    expect((await getCurrencyRates()).rates.RUB).toBe(99);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("labels reused rates as cached and preserves the timestamp of carried quotes", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    invokeMock.mockResolvedValueOnce({
+      base: "USD", updatedAt: now, rates: { USD: 1, RUB: 90, TON: 0.2 },
+      source: "live", fiatSource: "live", cryptoSource: "cache", cryptoUpdatedAt: now - 60,
+    });
+    const first = await getCurrencyRates();
+    const reused = await getCurrencyRates();
+    expect(first.fiatSource).toBe("live");
+    expect(reused.source).toBe("cache");
+    expect(reused.fiatSource).toBe("cache");
+    expect(reused.cryptoUpdatedAt).toBe(now - 60);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
   it("#057: failed P2P reply offer remains retryable until confirmed sent", async () => {
     clearP2pKeysForSlot("alice");
     clearP2pKeysForSlot("bob");

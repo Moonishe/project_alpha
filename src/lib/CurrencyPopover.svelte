@@ -120,6 +120,11 @@
   $effect(() => {
     if (!currencyPopover.open) return;
     void loadRates(false);
+    return () => {
+      ++ratesReqId;
+      snapshot = null;
+      refreshing = false;
+    };
   });
 
   async function loadRates(force: boolean) {

@@ -143,9 +143,11 @@ const TOKEN_TO_CODE: Record<string, string> = {
   фунтов: "GBP",
 };
 
-const HINT_RE = /[$€₽₴₸£¥₺]|(?:usd|usdt|eur|rub|rur|uah|kzt|gbp|cny|jpy|try|byn|pln|chf|aed|ton|btc|eth|руб|долл|евро|грн|тенге|тг|лир|юан|фунт|\bр\.)/i;
-const PREFIX_RE = /([$€₽₴₸£¥₺])\s?(\d{1,15}(?:[ \u00A0,]\d{3}){0,4}(?:[.,]\d{1,6})?|\d{1,15}(?:[.,]\d{1,6})?)(?:\s?(k|к|тыс\.?|m|млн))?/gi;
-const SUFFIX_RE = /(\d{1,15}(?:[ \u00A0,]\d{3}){0,4}(?:[.,]\d{1,6})?|\d{1,15}(?:[.,]\d{1,6})?)(?:\s?(k|к|тыс\.?|m|млн))?\s?([$€₽₴₸£¥₺]|usdt|usd|eur|rub|rur|uah|kzt|gbp|cny|jpy|try|byn|pln|chf|aed|ton|btc|eth|рублей|рубля|рубль|руб\.?|долларов|доллара|доллар|долл\.?|евро|грн\.?|тенге|тг\.?|лиры|лир|юаней|юань|фунтов|фунт|р\.)/gi;
+const HINT_RE = /[$€₽₴₸£¥₺]|(?:usd|usdt|eur|rub|rur|uah|kzt|gbp|cny|jpy|try|byn|pln|chf|aed|ton|btc|eth|руб|долл|евро|грн|тенге|тг|лир|юан|фунт|р\.)/i;
+// A three-digit group must end at a digit boundary: 0,01234 is one fraction.
+const MONEY_NUMBER = /\d{1,15}(?:[ \u00A0,]\d{3}(?!\d)){0,4}(?:[.,]\d{1,8})?/;
+const PREFIX_RE = new RegExp(String.raw`([$€₽₴₸£¥₺])\s?(${MONEY_NUMBER.source})(?:\s?(k|к|тыс\.?|m|млн)(?![\p{L}\p{N}_]))?`, "giu");
+const SUFFIX_RE = new RegExp(String.raw`(${MONEY_NUMBER.source})(?:\s?(k|к|тыс\.?|m|млн))?\s?([$€₽₴₸£¥₺]|usdt|usd|eur|rub|rur|uah|kzt|gbp|cny|jpy|try|byn|pln|chf|aed|ton|btc|eth|рублей|рубля|рубль|руб\.?|долларов|доллара|доллар|долл\.?|евро|грн\.?|тенге|тг\.?|лиры|лир|юаней|юань|фунтов|фунт|р\.)`, "gi");
 
 const MAX_MATCHES = 32;
 const CACHE_TTL_MS = 6 * 3600 * 1000;
@@ -160,7 +162,7 @@ export function hasCurrencyHint(text: string): boolean {
 function normalizeNumber(numRaw: string, multRaw: string | undefined): number | null {
   let s = numRaw.replace(/[ \u00A0]/g, "");
   // Distinguish thousands commas (`1,250` or `1,250.50`) from decimal comma (`49,99`).
-  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(s)) {
+  if (!/^0+,\d+$/.test(s) && /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(s)) {
     s = s.replace(/,/g, "");
   } else if (s.includes(",") && !s.includes(".")) {
     s = s.replace(",", ".");
@@ -192,6 +194,8 @@ function isBoundarySafe(text: string, start: number, end: number): boolean {
   const prev = start > 0 ? text[start - 1] : "";
   const next = end < text.length ? text[end] : "";
   if (prev && /[\p{L}\p{N}_/\\.:]/u.test(prev)) return false;
+  // Don't salvage the digits after a decimal comma as a new sum.
+  if (prev === "," && start >= 2 && /\d/.test(text[start - 2]) && /\d/.test(text[start])) return false;
   if (next && /[\p{L}\p{N}_/\\:]/u.test(next)) return false;
   if (next === "." && end + 1 < text.length && /\d/.test(text[end + 1])) return false;
   return true;
@@ -304,7 +308,8 @@ export function convertAmount(
   if (!Number.isFinite(fromRate) || !Number.isFinite(toRate) || fromRate <= 0 || toRate <= 0) {
     return null;
   }
-  return (amount / fromRate) * toRate;
+  const converted = (amount / fromRate) * toRate;
+  return Number.isFinite(converted) ? converted : null;
 }
 
 export function formatMoney(amount: number, code: string): string {
@@ -312,7 +317,8 @@ export function formatMoney(amount: number, code: string): string {
   let digits = 2;
   if (isCrypto) {
     const abs = Math.abs(amount);
-    digits = abs < 0.01 ? 6 : abs < 10 ? 4 : 2;
+    if (abs < 0.01) digits = code === "BTC" ? 8 : 6;
+    else if (abs < 10) digits = 4;
   } else if (Math.abs(amount) >= 100 && Math.abs(amount - Math.round(amount)) < 0.005) {
     digits = 0;
   }
@@ -335,6 +341,8 @@ export function resetCurrencyRatesCacheForTest(): void {
 }
 
 export async function getCurrencyRates(forceRefresh = false): Promise<CurrencyRatesSnapshot> {
+  // A reopened popover must join an ongoing manual refresh before trying the cache.
+  if (!forceRefresh && inflightRates) return inflightRates;
   const now = Date.now();
   if (
     !forceRefresh &&
@@ -345,16 +353,20 @@ export async function getCurrencyRates(forceRefresh = false): Promise<CurrencyRa
   ) {
     return cachedRates;
   }
-  if (!forceRefresh && inflightRates) {
-    return inflightRates;
-  }
   const reqGen = ++ratesRequestGen;
   const task = invoke<CurrencyRatesSnapshot>("currency_rates", { forceRefresh })
     .then((snap) => {
       if (snap && snap.rates && Object.keys(snap.rates).length > 0) {
+        if (snap.source === "fallback") return cachedRates ?? snap;
         if (reqGen >= lastAppliedRatesGen) {
           lastAppliedRatesGen = reqGen;
-          cachedRates = snap;
+          // Keep the original result live for its caller, as in the Rust cache.
+          cachedRates = {
+            ...snap,
+            source: snap.source === "live" ? "cache" : snap.source,
+            fiatSource: snap.fiatSource === "live" ? "cache" : snap.fiatSource,
+            cryptoSource: snap.cryptoSource === "live" ? "cache" : snap.cryptoSource,
+          };
           return snap;
         }
         return cachedRates ?? snap;

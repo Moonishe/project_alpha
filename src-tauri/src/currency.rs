@@ -165,6 +165,18 @@ fn fallback_snapshot(now: i64) -> CurrencyRatesSnapshot {
 pub fn parse_er_api_rates(body: &str) -> Result<HashMap<String, f64>, String> {
     let val: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("invalid rates JSON: {e}"))?;
+    if val
+        .get("result")
+        .is_some_and(|v| v.as_str() != Some("success"))
+    {
+        return Err("rate provider reported failure".to_owned());
+    }
+    if val
+        .get("base_code")
+        .is_some_and(|v| v.as_str() != Some("USD"))
+    {
+        return Err("unexpected currency base".to_owned());
+    }
     let Some(obj) = val.get("rates").and_then(|v| v.as_object()) else {
         return Err("missing rates object".to_owned());
     };
@@ -183,7 +195,7 @@ pub fn parse_er_api_rates(body: &str) -> Result<HashMap<String, f64>, String> {
             }
         }
     }
-    if rates.is_empty() {
+    if !rates.keys().any(|code| code != "USD") {
         return Err("no valid rates parsed".to_owned());
     }
     rates.insert("USD".to_owned(), 1.0);
@@ -360,6 +372,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_failed_or_non_usd_quotes_before_replacing_cached_rates() {
+        for body in [
+            r#"{"result":"error","rates":{"EUR":0.91}}"#,
+            r#"{"result":"success","base_code":"EUR","rates":{"USD":1.1,"RUB":100}}"#,
+            r#"{"result":"success","base_code":"USD","rates":{"USD":1,"RUB":-1}}"#,
+        ] {
+            assert!(parse_er_api_rates(body).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
     fn parses_er_api_and_coingecko_rates() {
         let er = r#"{"result":"success","rates":{"USD":1,"EUR":0.91,"RUB":94.5,"BAD":-1,"X":2}}"#;
         let mut rates = parse_er_api_rates(er).unwrap();
@@ -428,7 +451,10 @@ mod tests {
         std::fs::create_dir(&destination).unwrap();
         std::fs::write(destination.join("sentinel"), b"preserve").unwrap();
         cache.store_cached(&fallback_snapshot(123)).await;
-        assert_eq!(std::fs::read(destination.join("sentinel")).unwrap(), b"preserve");
+        assert_eq!(
+            std::fs::read(destination.join("sentinel")).unwrap(),
+            b"preserve"
+        );
         let entries = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(cache.load_cached().await.unwrap().updated_at, 123);
 
