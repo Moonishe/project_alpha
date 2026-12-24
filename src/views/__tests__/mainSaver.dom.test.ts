@@ -25,8 +25,10 @@ function mountMain() {
 
 async function openSaver() {
   await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
-  await fireEvent.click(screen.getByRole("button", { name: "Экономия памяти" }));
-  const dialog = await screen.findByRole("dialog", { name: "Экономия памяти" }, { timeout: 4000 });
+  const drawer = document.querySelector<HTMLElement>(".drawer")!;
+  await fireEvent.click(within(drawer).getByRole("button", { name: "Настройки" }));
+  const dialog = await screen.findByRole("dialog", { name: "Настройки" }, { timeout: 4000 });
+  await fireEvent.click(dialog.querySelector<HTMLButtonElement>("#settings-tab-memory")!);
   return within(dialog).getByRole("checkbox", {
     name: /Неактивные аккаунты/,
   }) as HTMLInputElement;

@@ -98,7 +98,10 @@
     onscrub(ratioToItemIndex(r, items.length, cumHeights, totalHeight));
   }
 
-  function handlePointerDown(event: PointerEvent) {
+  let markerDrag: { pointerId: number; startY: number; promoted: boolean } | null = null;
+  let suppressMarkerClick = false;
+
+  function startRailDrag(event: PointerEvent) {
     if (dragging || !event.isPrimary || event.button !== 0 || items.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
@@ -106,8 +109,45 @@
     cancelPendingScrub();
     dragging = true;
     dragPointerId = event.pointerId;
-    (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+    try {
+      railEl?.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore synthetic/non-capturable pointer events (e.g. jsdom or already released).
+    }
     scrubAtClientY(event.clientY);
+  }
+
+  function handlePointerDown(event: PointerEvent) {
+    startRailDrag(event);
+  }
+
+  function handleMarkerPointerDown(event: PointerEvent) {
+    event.stopPropagation();
+    suppressMarkerClick = false;
+    if (dragging || !event.isPrimary || event.button !== 0 || items.length === 0) {
+      markerDrag = null;
+      return;
+    }
+    markerDrag = { pointerId: event.pointerId, startY: event.clientY, promoted: false };
+  }
+
+  function handleMarkerPointerMove(event: PointerEvent) {
+    if (!markerDrag || markerDrag.pointerId !== event.pointerId) return;
+    if (!markerDrag.promoted) {
+      if (Math.abs(event.clientY - markerDrag.startY) < 5) return;
+      markerDrag.promoted = true;
+      suppressMarkerClick = true;
+      startRailDrag(event);
+      return;
+    }
+    handlePointerMove(event);
+  }
+
+  function handleMarkerPointerEnd(event: PointerEvent) {
+    if (!markerDrag || markerDrag.pointerId !== event.pointerId) return;
+    const promoted = markerDrag.promoted;
+    markerDrag = null;
+    if (promoted) finishDrag(event);
   }
 
   function handlePointerMove(event: PointerEvent) {
@@ -138,6 +178,7 @@
 
   function cancelDrag() {
     cancelPendingScrub();
+    markerDrag = null;
     const target = railEl;
     const pid = dragPointerId;
     dragging = false;
@@ -236,6 +277,10 @@
 
   function activateMarker(group: TimelineMarkerGroup, event: MouseEvent) {
     event.stopPropagation();
+    if (suppressMarkerClick) {
+      suppressMarkerClick = false;
+      return;
+    }
     if (group.markers.length === 1) jumpToMarker(group.markers[0]);
     else openMarkerGroup(group, event.currentTarget as HTMLButtonElement, 0, event);
   }
@@ -276,18 +321,17 @@
     onpointerup={finishDrag}
     onpointercancel={finishDrag}
     onlostpointercapture={finishDrag}
-  >
-    <span class="timeline-thumb" style:top="calc(14px + (100% - 28px) * {clampedRatio.toFixed(4)})"></span>
-    {#if (dragging || railHover || railFocused) && dateLabel && !menuOpen}
-      <div
-        class="timeline-date-pill glass-surface"
-        style:top="clamp(14px, calc(14px + (100% - 28px) * {clampedRatio.toFixed(4)}), calc(100% - 14px))"
-        use:liquidGlass={{ radius: 14, tier: "capsule" }}
-      >
-        {dateLabel}
-      </div>
-    {/if}
-  </div>
+  ></div>
+  <span class="timeline-thumb" style:top="calc(14px + (100% - 28px) * {clampedRatio.toFixed(4)})"></span>
+  {#if (dragging || hovering || railFocused) && dateLabel && !menuOpen}
+    <div
+      class="timeline-date-pill glass-surface"
+      style:top="clamp(14px, calc(14px + (100% - 28px) * {clampedRatio.toFixed(4)}), calc(100% - 14px))"
+      use:liquidGlass={{ radius: 14, tier: "capsule" }}
+    >
+      {dateLabel}
+    </div>
+  {/if}
   {#each markers as group (group.markers[0].messageId)}
     {@const single = group.markers.length === 1}
     {@const label = single ? `${markerTitle(group.markers[0])}, перейти к сообщению` : groupTitle(group)}
@@ -304,7 +348,10 @@
       aria-haspopup={single ? undefined : "menu"}
       aria-expanded={single ? undefined : menuOpen && menuGroupId === group.markers[0].messageId}
       title={label}
-      onpointerdown={(event) => event.stopPropagation()}
+      onpointerdown={handleMarkerPointerDown}
+      onpointermove={handleMarkerPointerMove}
+      onpointerup={handleMarkerPointerEnd}
+      onpointercancel={handleMarkerPointerEnd}
       onclick={(event) => activateMarker(group, event)}
     >
       {#if !single}
@@ -328,7 +375,7 @@
     right: 6px;
     top: calc(var(--chat-top-inset, 68px) + 12px);
     bottom: calc(var(--chat-bottom-inset, 72px) + 124px);
-    width: 48px;
+    width: 28px;
     --timeline-reaction: #75b8ff;
     --timeline-edited: #f9cd54;
     --timeline-deleted: #ff7878;
@@ -349,8 +396,7 @@
     flex: 1;
     width: 16px;
     flex-shrink: 0;
-    align-self: flex-end;
-    margin-right: 2px;
+    align-self: center;
     opacity: 0.75;
     transition: opacity calc(180ms * var(--anim-speed-scale, 1)) ease;
     pointer-events: auto;
@@ -364,11 +410,11 @@
 
   .timeline-scrubber:is(.shown, :hover) .timeline-rail { opacity: 1; }
 
-  /* Scrubbing and marker activation have separate hit lanes. */
+  /* Expand hit area slightly around the rail for easier dragging. */
   .timeline-rail::before {
     content: "";
     position: absolute;
-    inset: 0 -6px 0 -2px;
+    inset: 0 -6px;
     touch-action: none;
   }
 
@@ -377,14 +423,18 @@
     outline-offset: 2px;
   }
 
+  .timeline-scrubber.dragging .timeline-rail:focus-visible {
+    outline: none;
+  }
+
   .timeline-marker {
     --marker-color: var(--timeline-reaction);
     position: absolute;
-    left: 14px;
+    left: 50%;
     display: grid;
     place-items: center;
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
     padding: 0;
     border: 0;
     border-radius: 9px;
@@ -451,10 +501,10 @@
   .marker-kinds i.pin { background: var(--timeline-pin); }
 
   @media (hover: hover) and (pointer: fine) {
-    .timeline-marker:hover { background: color-mix(in srgb, var(--marker-color) 15%, var(--bg-raised)); }
+    .timeline-marker:hover { background: color-mix(in srgb, var(--marker-color) 18%, transparent); }
     .timeline-marker:hover::after { scale: 1.24; }
   }
-  .timeline-marker:active { background: color-mix(in srgb, var(--marker-color) 25%, var(--bg-raised)); }
+  .timeline-marker:active { background: color-mix(in srgb, var(--marker-color) 28%, transparent); }
   .timeline-marker:active::after { scale: 0.90; }
   .timeline-marker:focus-visible {
     outline: 2px solid var(--focus-ring, var(--accent));
@@ -471,10 +521,12 @@
     background: var(--accent, #5ea5e8);
     box-shadow: 0 2px 8px rgb(0 0 0 / 35%);
     pointer-events: none;
+    z-index: 1;
     transition: transform calc(140ms * var(--anim-speed-scale, 1)) ease, box-shadow calc(140ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .timeline-scrubber.dragging .timeline-thumb {
+    z-index: 3;
     transform: translate(-50%, -50%) scale(1.22);
     box-shadow:
       0 0 0 4px color-mix(in srgb, var(--accent) 24%, transparent),
@@ -483,7 +535,8 @@
 
   .timeline-date-pill {
     position: absolute;
-    right: 46px;
+    right: 34px;
+    z-index: 4;
     transform: translateY(-50%);
     padding: 4px 10px;
     border-radius: 14px;
@@ -528,24 +581,24 @@
     .timeline-thumb { background: Highlight; }
   }
 
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-rail,
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-thumb {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-rail,
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-thumb {
     transition: none;
   }
 
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-marker::after {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-marker::after {
     transition: none;
   }
 
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-marker:is(:hover, :active)::after {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-marker:is(:hover, :active)::after {
     scale: none;
   }
 
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-date-pill {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-date-pill {
     animation: none;
   }
 
-  :global(:root[data-reduced-motion="true"]) .timeline-scrubber.dragging .timeline-thumb {
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-scrubber.dragging .timeline-thumb {
     transform: translate(-50%, -50%);
   }
 

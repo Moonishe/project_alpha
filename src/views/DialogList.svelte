@@ -102,6 +102,7 @@
     localChannelsUnread = 0,
     onopenlocalchannels,
     onmanagefolders,
+    onopensettings,
     oneditfolder,
     onreorderfolders,
     privacy = null,
@@ -186,6 +187,7 @@
     onend: () => void;
     /** The hamburger button was pressed. */
     onmenu: () => void;
+    onopensettings?: () => void;
     updateBadge?: boolean;
     updateBadgeLabel?: string;
     onmarkread: (dialog: Dialog) => void;
@@ -3366,22 +3368,27 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   <div class="pane-body" class:side={hasFolders && renderSide}>
     {#if hasFolders && renderSide}
       <div
-        class="folders-wrap side"
+        class="side-rail"
         class:collapsed={compact && !compactSearchOpen}
         inert={compact && !compactSearchOpen}
-        class:can-left={canScrollLeft}
-        class:can-right={canScrollRight}
       >
-        {@render folderTabs(true)}
-        {#if !(compact && !compactSearchOpen)}
+        <div
+          class="folders-wrap side"
+          class:can-left={canScrollLeft}
+          class:can-right={canScrollRight}
+        >
+          {@render folderTabs(true)}
+        </div>
+        {#if onopensettings && !(compact && !compactSearchOpen)}
           <button
             type="button"
-            class="folders-manage-btn side"
-            title="Настроить папки"
-            aria-label="Настроить папки"
-            onclick={() => onmanagefolders?.()}
+            class="side-settings-btn"
+            use:squish={{ scale: 0.92 }}
+            title="Настройки"
+            aria-label="Настройки"
+            onclick={() => onopensettings?.()}
           >
-            <Icon name="settings" size={16} />
+            <Icon name="settings" size={20} strokeWidth={1.85} animate={false} />
           </button>
         {/if}
       </div>
@@ -4276,7 +4283,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     box-shadow: none;
   }
 
-  :global(:root:is([data-eco="true"], [data-bg-idle="true"])) :is(header, .icon, .collapse-chrome, .folders-wrap.side, .body, .tab, .tab-ico) {
+  :global(:root:is([data-eco="true"], [data-bg-idle="true"], [data-reduced-motion="true"])) :is(header, .icon, .collapse-chrome, .side-rail, .side-settings-btn, .side-settings-btn :global(.ox-icon), .body, .tab, .tab-ico) {
     transition: none;
   }
 
@@ -4660,21 +4667,24 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     border-radius: 999px;
   }
 
-  .folders-wrap.side {
+  .side-rail {
     width: 66px;
-    height: auto;
+    flex: none;
     align-self: stretch;
+    min-height: 0;
     margin: 8px 0 8px 8px;
-    border-radius: 22px;
+    padding-bottom: var(--pill-dock-h, 0px);
     display: flex;
     flex-direction: column;
+    align-items: center;
+    gap: 10px;
     transition:
       width var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1),
       margin var(--dur-layout, 280ms) cubic-bezier(0.22, 1, 0.36, 1),
       opacity var(--dur-ui) var(--ease-ui);
   }
 
-  .folders-wrap.side.collapsed {
+  .side-rail.collapsed {
     width: 0;
     margin: 0;
     opacity: 0;
@@ -4682,8 +4692,89 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     pointer-events: none;
   }
 
-  .folders-wrap.side.collapsed .folders-manage-btn {
-    display: none;
+  .folders-wrap.side {
+    width: 100%;
+    flex: 0 1 auto;
+    min-height: 0;
+    margin: 0;
+    border-radius: 20px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .side-settings-btn {
+    flex: none;
+    margin-top: auto;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    color: var(--text-dim);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgb(0 0 0 / 12%);
+    transition:
+      color var(--dur-ui) var(--ease-ui),
+      background-color var(--dur-ui) var(--ease-ui),
+      border-color var(--dur-ui) var(--ease-ui),
+      box-shadow var(--dur-ui) var(--ease-ui);
+  }
+
+  :global(:root[data-theme="light"]) .side-settings-btn {
+    background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+    box-shadow: 0 2px 8px rgb(15 28 46 / 8%);
+  }
+
+  .side-settings-btn:hover,
+  .side-settings-btn:focus-visible {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .side-settings-btn:hover,
+  :global(:root[data-theme="light"]) .side-settings-btn:focus-visible {
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-raised));
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .side-settings-btn,
+    :global(:root[data-theme="light"]) .side-settings-btn {
+      background: var(--glass-panel-solid);
+      box-shadow: none;
+    }
+
+    .side-settings-btn:is(:hover, :focus-visible),
+    :global(:root[data-theme="light"]) .side-settings-btn:is(:hover, :focus-visible) {
+      background: color-mix(in srgb, var(--accent) 14%, var(--glass-panel-solid));
+      box-shadow: none;
+    }
+  }
+
+  .side-settings-btn:focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
+  }
+
+  @media (forced-colors: active) {
+    .side-settings-btn:focus-visible {
+      outline-color: Highlight;
+    }
+  }
+
+  .side-settings-btn :global(.ox-icon) {
+    transition: transform calc(260ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-hq="false"], [data-bg-idle="true"])) .side-settings-btn:hover :global(.ox-icon) {
+      transform: rotate(35deg);
+    }
   }
 
   .folders-manage-btn.compact-manage-btn {
@@ -4721,12 +4812,12 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   }
 
   .folders.side {
-    flex: 1;
+    flex: 0 1 auto;
     min-height: 0;
     flex-direction: column;
     gap: 4px;
     margin: 0;
-    padding: 8px 6px calc(8px + var(--pill-dock-h, 0px));
+    padding: 6px 4px;
     border-radius: 0;
     background: transparent;
     box-shadow: none;
@@ -5087,16 +5178,6 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
   .folders-manage-btn:hover {
     color: var(--text);
     background: color-mix(in srgb, var(--text) 8%, transparent);
-  }
-
-  .folders-manage-btn.side {
-    width: calc(100% - 12px);
-    height: 32px;
-    margin: 2px 6px 6px;
-    border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 9%, transparent);
-    color: var(--accent);
-    border-top: 1px solid color-mix(in srgb, var(--contour-edge) 55%, transparent);
   }
 
   .folders-manage-btn.top {
@@ -5723,7 +5804,9 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     .folder-pill,
     .tab,
     .folders-manage-btn,
-    .folders-wrap.side,
+    .side-rail,
+    .side-settings-btn,
+    .side-settings-btn :global(.ox-icon),
     .dialog,
     .archive,
     .body,

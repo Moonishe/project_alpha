@@ -122,7 +122,7 @@ describe("Drawer keyboard navigation", () => {
     expect(more.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement === more).toBe(true);
     await fireEvent.keyDown(more, { key: "End" });
-    expect(document.activeElement?.classList.contains("saver-icon-btn")).toBe(true);
+    expect(document.activeElement?.classList.contains("settings-btn")).toBe(true);
     await fireEvent.keyDown(document.activeElement!, { key: "Home" });
     expect(document.activeElement?.textContent?.trim()).toBe("Мой профиль");
   });

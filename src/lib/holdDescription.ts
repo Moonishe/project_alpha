@@ -63,6 +63,7 @@ const SCOPE_CANDIDATE_SELECTOR = [
   ".search-btn",
   ".local-channels-btn",
   ".folders-manage-btn",
+  ".side-settings-btn",
   ".hub-deeplink-btn",
   ".fb-btn",
   ".composer-pill button",

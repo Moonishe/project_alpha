@@ -65,20 +65,14 @@ afterEach(() => {
 });
 
 describe("Wave 8 UI upgrade — Main.svelte", () => {
-  it("switches the drawer theme with Russian labels", async () => {
+  it("omits the drawer theme switch and memory saver icon button", async () => {
     mountMain();
     await settle();
     await fireEvent.click(screen.getByRole("button", { name: "Меню" }));
     await settle();
-    const themeSwitch = screen.getByRole("switch", { name: /Включить (светлую|тёмную) тему/ });
-    expect(themeSwitch.querySelector(".theme-label")?.textContent?.trim()).toBe("Включить светлую тему");
-    await fireEvent.click(themeSwitch);
-    await settle();
-    expect(themeSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(themeSwitch.querySelector(".theme-label")?.textContent?.trim()).toBe("Включить тёмную тему");
-    await fireEvent.click(themeSwitch);
-    await settle();
-    expect(themeSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(document.querySelector(".drawer .theme-pill")).toBeNull();
+    expect(document.querySelector(".drawer .saver-icon-btn")).toBeNull();
+    expect(document.querySelector(".drawer .settings-btn")).not.toBeNull();
   });
 
   it("renders .empty-card.glass-panel-static with quick-action buttons when no chat is selected", async () => {

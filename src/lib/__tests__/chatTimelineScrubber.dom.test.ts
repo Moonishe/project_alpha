@@ -245,3 +245,33 @@ it("paginates an exceptionally crowded group without dropping any album target",
   expect(onjump).toHaveBeenCalledWith(60, true);
   view.unmount();
 });
+
+it("promotes vertical pointer drags on a centered marker into rail scrubbing without triggering jump", async () => {
+  const onjump = vi.fn();
+  const onscrub = vi.fn();
+  const items = Array.from({ length: 100 }, (_, i) => ({
+    first: { id: i + 1, date: 1700000000 + i * 60, reactions: i === 50 ? [{}] : [] },
+  }));
+  const view = render(ChatTimelineScrubber, { items, visible: true, onjump, onscrub });
+  const rail = view.getByRole("slider", { name: "Шкала времени чата" });
+  vi.spyOn(rail, "getBoundingClientRect").mockReturnValue({
+    top: 0, bottom: 200, left: 0, right: 16, width: 16, height: 200, x: 0, y: 0, toJSON: () => ({}),
+  });
+  const marker = view.getByRole("button", { name: /Сообщение с реакцией 51/ });
+
+  // Vertical drag >= 5px over the marker scrubs the rail and suppresses click jump.
+  await fireEvent.pointerDown(marker, { pointerId: 1, isPrimary: true, button: 0, clientY: 100 });
+  await fireEvent.pointerMove(marker, { pointerId: 1, isPrimary: true, button: 0, clientY: 140 });
+  await fireEvent.pointerUp(marker, { pointerId: 1, isPrimary: true, button: 0, clientY: 140 });
+  await fireEvent.click(marker);
+  expect(onscrub).toHaveBeenCalled();
+  expect(onjump).not.toHaveBeenCalled();
+
+  // A normal click without drag still jumps to the marker.
+  onscrub.mockClear();
+  await fireEvent.pointerDown(marker, { pointerId: 2, isPrimary: true, button: 0, clientY: 100 });
+  await fireEvent.pointerUp(marker, { pointerId: 2, isPrimary: true, button: 0, clientY: 100 });
+  await fireEvent.click(marker);
+  expect(onjump).toHaveBeenCalledWith(51, true);
+  view.unmount();
+});

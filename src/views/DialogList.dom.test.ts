@@ -48,6 +48,7 @@ function mountList(
     folders?: Folder[];
     dialogs?: Dialog[];
     onmanagefolders?: () => void;
+    onopensettings?: () => void;
     oneditfolder?: (id: number) => void;
     onreorderfolders?: (order: number[]) => void;
     onvisiblechange?: (rows: Dialog[]) => void;
@@ -93,6 +94,7 @@ function mountList(
       onclear: vi.fn(),
       ondelete: vi.fn(),
       onmanagefolders: options.onmanagefolders,
+      onopensettings: options.onopensettings,
       oneditfolder: options.oneditfolder,
       onreorderfolders: options.onreorderfolders,
       onvisiblechange: options.onvisiblechange,
@@ -227,11 +229,13 @@ describe("DialogList search keyboard", () => {
     } finally { closeMenu(); view.unmount(); }
   });
 
-  it("D7: renders a visible compact-mode folder settings button and omits the collapsed side button", () => {
+  it("D7: renders a visible compact-mode folder settings button and omits the collapsed side rail settings button", () => {
     const onmanagefolders = vi.fn();
-    const view = mountList({ compact: true, folders: [makeFolder(12)], onmanagefolders });
+    const onopensettings = vi.fn();
+    const view = mountList({ compact: true, folders: [makeFolder(12)], onmanagefolders, onopensettings });
     try {
-      expect(view.target.querySelector(".folders-wrap.side.collapsed .folders-manage-btn")).toBeNull();
+      expect(view.target.querySelector(".side-rail.collapsed .side-settings-btn")).toBeNull();
+      expect(view.target.querySelector(".folders-wrap.side .folders-manage-btn")).toBeNull();
       const buttons = [...view.target.querySelectorAll<HTMLButtonElement>('button[aria-label="Настроить папки"]')];
       expect(buttons).toHaveLength(1);
       expect(buttons[0].classList.contains("compact-manage-btn")).toBe(true);
@@ -1766,20 +1770,21 @@ describe("DialogList folder gear button and 3s hold-to-reorder", () => {
     vi.useRealTimers();
   });
 
-  it("invokes onmanagefolders when clicking the gear button in side and top modes", () => {
+  it("renders the app settings gear below the side folder rail and folder manage gear in top mode", () => {
     settings.folderPosition = "side";
-    const onmanageSide = vi.fn();
+    const onopensettings = vi.fn();
     const sideView = mountList({
       slot: "acc1",
       folders: [makeFolder(12)],
-      onmanagefolders: onmanageSide,
+      onmanagefolders: vi.fn(),
+      onopensettings,
     });
-    const sideGear = sideView.target.querySelector<HTMLButtonElement>('button[aria-label="Настроить папки"]');
-    expect(sideGear).not.toBeNull();
-    expect(sideGear!.classList.contains("side")).toBe(true);
-    sideGear!.click();
+    expect(sideView.target.querySelector(".folders-wrap.side .folders-manage-btn")).toBeNull();
+    const sideSettings = sideView.target.querySelector<HTMLButtonElement>('.side-rail > button.side-settings-btn[aria-label="Настройки"]');
+    expect(sideSettings).not.toBeNull();
+    sideSettings!.click();
     flushSync();
-    expect(onmanageSide).toHaveBeenCalledTimes(1);
+    expect(onopensettings).toHaveBeenCalledTimes(1);
     sideView.unmount();
 
     settings.folderPosition = "top";

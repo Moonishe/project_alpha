@@ -96,7 +96,17 @@ async function mountFolders() {
   }
   const order = () => [...container.querySelectorAll<HTMLElement>(".folders.side .tab[data-folder-id]")].slice(1).map((t) => Number(t.dataset.folderId));
   async function manager() {
-    const open = container.querySelector<HTMLButtonElement>('button[aria-label="Настроить папки"]')!;
+    const menuBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Меню"]')!;
+    expect(menuBtn).toBeTruthy();
+    await fireEvent.click(menuBtn);
+    await settle();
+    const more = container.querySelector<HTMLButtonElement>(".drawer-more-toggle")!;
+    if (more.getAttribute("aria-expanded") !== "true") {
+      await fireEvent.click(more);
+      await settle();
+    }
+    const open = [...container.querySelectorAll<HTMLButtonElement>("#drawer-more-group button")]
+      .find((b) => b.textContent?.trim() === "Папки")!;
     expect(open).toBeTruthy();
     await fireEvent.click(open);
     await vi.dynamicImportSettled();

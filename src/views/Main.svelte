@@ -107,8 +107,7 @@
   import { clearHistoryFlights, runHistoryPrefetchFlight } from "../lib/historyFlight";
   import { forgetMediaUrls } from "../lib/ipc";
   import { liquidGlass, squish } from "../lib/liquidGlass";
-  import { chooseTheme, currentTheme, THEME_LABEL } from "../lib/theme";
-  import ThemeGlyph from "../lib/ThemeGlyph.svelte";
+  import { chooseTheme, currentTheme } from "../lib/theme";
 import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, FoundChat, FoundMessage } from "../lib/ipc";
   import Confirm from "../lib/Confirm.svelte";
   import type { MentionAvatarInfo } from "../lib/RichText.svelte";
@@ -6763,6 +6762,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       ontogglequickchat={toggleQuickChat}
       onend={() => loadPage(false)}
       onmenu={() => openOverlay("drawer")}
+      onopensettings={() => openOverlay("settings")}
       updateBadge={updater.hasBadge}
       updateBadgeLabel={updater.state.kind === "downloading"
         ? "Меню — загружается обновление"
@@ -7463,19 +7463,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
             {/if}
           </div>
         {/if}
-        <button
-          type="button"
-          class="theme-pill"
-          role="switch"
-          aria-checked={theme === "dark"}
-          aria-label={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}
-          title={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}
-          use:squish={{ scale: 0.97 }}
-          onclick={toggleTheme}
-        >
-          <ThemeGlyph {theme} size={17} />
-          <span class="theme-label">{theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}</span>
-        </button>
       </div>
 
       <div class="accounts" role="group" aria-label="Аккаунты" aria-busy={switchingAccount}>
@@ -7771,17 +7758,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         >
           <Icon name="settings" size={20} strokeWidth={1.8} class="menu-ico" />
           <span>Настройки</span>
-        </button>
-        <button
-          type="button"
-          class="saver-icon-btn"
-          aria-label="Экономия памяти"
-          title="Экономия памяти"
-          onclick={() => {
-            openOverlay("saver");
-          }}
-        >
-          <Icon name="cpu" size={20} strokeWidth={1.8} class="menu-ico" />
         </button>
       </div>
       <button
@@ -9021,21 +8997,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     gap: 3px 5px;
   }
 
-  .drawer .theme-pill {
-    grid-column: 1 / -1;
-    justify-content: flex-start;
-    width: 100%;
-    min-height: 32px;
-    margin-top: 8px;
-    padding: 5px 10px;
-    gap: 8px;
-    border-radius: var(--radius-control, 12px);
-    background-color: var(--hover-quiet);
-    color: var(--text);
-    font-size: var(--fs-sm);
-    font-weight: 500;
-  }
-
   .drawer .drawer-close,
   .drawer .account-leave {
     flex: none;
@@ -9043,10 +9004,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     height: 32px;
     border-radius: 50%;
     color: var(--text-dim-glass);
-  }
-
-  .drawer .theme-pill:hover:enabled {
-    background-color: var(--hover-quiet-active);
   }
 
   .drawer .drawer-phone-btn,
@@ -9211,8 +9168,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   }
 
   .drawer .drawer-nav-item,
-  .drawer .settings-btn,
-  .drawer .saver-icon-btn {
+  .drawer .settings-btn {
     justify-content: flex-start;
     min-height: 40px;
     padding: 7px 11px;
@@ -9307,13 +9263,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   .drawer .settings-btn {
     flex: 1;
     font-weight: 600;
-  }
-
-  .drawer .saver-icon-btn {
-    justify-content: center;
-    width: 40px;
-    padding: 0;
-    flex: none;
   }
 
   .drawer .version {
