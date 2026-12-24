@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "project_alpha"
-version = "0.0.4-unstable.2"
+version = "0.0.5-unstable.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
