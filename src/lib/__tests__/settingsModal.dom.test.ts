@@ -1395,6 +1395,49 @@ describe("SettingsModal", () => {
       } finally { vi.unstubAllGlobals(); }
     });
 
+    it.each(["corrupt", "missing"] as const)("preserves pending saved restore and backup status when applying a %s preset fails", async (kind) => {
+      const saved = saveSettingsPreset("local-target", "light", "A");
+      settings.textScalePct = 130;
+      saveSettingsOnly();
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => {
+        if (tag !== "#project_alpha_preset") return { messages: [], nextCursor: null, hasMore: false };
+        // Trigger conflict during search so pendingSavedRestore and backupStatus are set.
+        settings.textScalePct = 140;
+        return {
+          messages: [makeMessage(92, { text: `#project_alpha_preset Cloud\n${JSON.stringify({ schemaVersion: 1, name: "Cloud", settings: { textScalePct: 155 } })}` })],
+          nextCursor: null,
+          hasMore: false,
+        };
+      });
+      try {
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(view.getByText("Применить найденную копию")).toBeTruthy());
+        const statusText = "Настройки изменились во время поиска пресета «Cloud»";
+        expect(view.container.textContent).toContain(statusText);
+
+        const key = "project_alpha.settings.presets:A";
+        const raw = localStorage.getItem(key);
+        expect(raw).toBeTruthy();
+        if (kind === "corrupt") {
+          const list = JSON.parse(raw!) as Array<{ id: string; json: string }>;
+          list.find((p) => p.id === saved.id)!.json = "{not-valid-json";
+          localStorage.setItem(key, JSON.stringify(list));
+        } else {
+          localStorage.setItem(key, "[]");
+        }
+
+        await fireEvent.click(view.getByRole("button", { name: "Применить пресет «local-target»" }));
+        expect(toastState.kind).toBe("error");
+        expect(toastState.text).toContain(kind === "corrupt" ? "JSON" : "Пресет не найден");
+        expect(view.getByText("Применить найденную копию")).toBeTruthy();
+        expect(view.container.textContent).toContain(statusText);
+        expect(settings.textScalePct).toBe(140);
+      } finally {
+        search.mockRestore();
+      }
+    });
+
     it("reports cloud import persistence deferred by pending vault migration", async () => {
       const { _resetSettingsSecretsForTest, settingsStorage } = await import("../settings.svelte");
       const view = await mountBackup();

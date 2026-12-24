@@ -8,7 +8,10 @@ vi.mock("@tauri-apps/api/core", async () => {
 });
 
 import { flushSync, mount, unmount } from "svelte";
+import { render } from "@testing-library/svelte";
 import MessageInfoModal, { type MessageInfoViewState } from "../../lib/MessageInfoModal.svelte";
+import WebPreviewCard from "../../lib/WebPreviewCard.svelte";
+import { settings } from "../../lib/settings.svelte";
 import { saveGroupMentions, loadGroupMentions } from "../../lib/groupMentions";
 import { click, messageMenuAction, mountChat, openContextMenu, settle } from "../../lib/test-setup/chat";
 import { makeMessage } from "../../lib/test-setup/fixtures";
@@ -509,5 +512,61 @@ describe("Chat & modal audit regression fixes", () => {
     flushSync();
 
     expect(host.textContent).toContain("Не прочитано (сейчас в сети)");
+  });
+
+  it("disables legacy todo reveal button while masked", async () => {
+    const prev = settings.streamerMode;
+    try {
+      const todo = makeMessage(81, { kind: "todo", text: "", fileName: "Old\n☐ Item" });
+      mountChat({ cached: [todo] });
+      await settle();
+      const btn = document.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!;
+      expect(btn.disabled).toBe(false);
+      settings.streamerMode = true;
+      await settle();
+      expect(btn.disabled).toBe(true);
+      settings.streamerMode = false;
+      await settle();
+      expect(btn.disabled).toBe(false);
+    } finally {
+      settings.streamerMode = prev;
+    }
+  });
+
+  it("sets disabled while masked and aria-expanded only when WebPreviewCard is concealed", async () => {
+    const onlink = vi.fn();
+    const preview = { url: "https://example.com/secret", site: "Example", title: "Secret", description: "Desc" };
+    const concealedMessage = {
+      id: 90,
+      text: "Hidden https://example.com/secret",
+      entities: [{ kind: "spoiler" as const, offset: 7, length: 26 }],
+    };
+    const concealedView = render(WebPreviewCard, {
+      props: { preview, message: concealedMessage, outgoing: false, masked: false, scope: "0:1", onlink },
+    });
+    const concealedBtn = concealedView.container.querySelector<HTMLButtonElement>("button.web")!;
+    expect(concealedBtn.disabled).toBe(false);
+    expect(concealedBtn.getAttribute("aria-expanded")).toBe("false");
+    concealedBtn.click();
+    await settle();
+    expect(concealedBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(onlink).not.toHaveBeenCalled();
+
+    await concealedView.rerender({ preview, message: concealedMessage, outgoing: false, masked: true, scope: "0:1", onlink });
+    expect(concealedBtn.disabled).toBe(true);
+    expect(concealedBtn.getAttribute("aria-expanded")).toBe("false");
+    concealedView.unmount();
+
+    const plainMessage = { id: 91, text: "Check https://example.com/secret", entities: [] };
+    const plainView = render(WebPreviewCard, {
+      props: { preview, message: plainMessage, outgoing: false, masked: false, scope: "0:1", onlink },
+    });
+    const plainBtn = plainView.container.querySelector<HTMLButtonElement>("button.web")!;
+    expect(plainBtn.disabled).toBe(false);
+    expect(plainBtn.hasAttribute("aria-expanded")).toBe(false);
+    await plainView.rerender({ preview, message: plainMessage, outgoing: false, masked: true, scope: "0:1", onlink });
+    expect(plainBtn.disabled).toBe(true);
+    expect(plainBtn.hasAttribute("aria-expanded")).toBe(false);
+    plainView.unmount();
   });
 });

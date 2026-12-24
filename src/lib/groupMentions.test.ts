@@ -151,4 +151,29 @@ describe("groupMentions", () => {
     expect(findCooldownTriggerWait("`team`", "group", after, 105_000)).toBe(0);
     expect(findCooldownTriggerWait("hi team", "group", after, 105_000)).toBe(25);
   });
+
+  it("matches Rust linkFormatDepth when formatting delimiters cross link brackets", () => {
+    const config: GroupMentionsConfig = {
+      enabled: true,
+      groupsOnly: true,
+      groups: [
+        { id: "g1", trigger: "team", usernames: ["alice"], cooldownSec: 0, enabled: true },
+      ],
+    };
+
+    // Case 1: outer ** closes inside pending [label, canceling the link; @all is plain text.
+    const crossedClose = "**bold [label** @all](https://example.com)";
+    expect(hasUnprotectedAllMention(crossedClose)).toBe(true);
+    expect(expandGroupMentions(crossedClose.replace("@all", "team"), "group", config, 1000).expanded).toBe(true);
+
+    // Case 2: unclosed ** inside [, so ]( does not close the link; @all is plain text.
+    const unclosedInner = "[bold **@all](https://example.com)";
+    expect(hasUnprotectedAllMention(unclosedInner)).toBe(true);
+    expect(expandGroupMentions(unclosedInner.replace("@all", "team"), "group", config, 1000).expanded).toBe(true);
+
+    // Case 3: ]( inside **...** is literal; **...** stays open and protects @all as a Bold entity.
+    const boldAcrossLink = "[bold **label](https://example.com) @all **after**";
+    expect(hasUnprotectedAllMention(boldAcrossLink)).toBe(false);
+    expect(expandGroupMentions(boldAcrossLink.replace("@all", "team"), "group", config, 1000).expanded).toBe(false);
+  });
 });

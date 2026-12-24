@@ -192,12 +192,28 @@
       const todo = message.todo;
       text = todo ? [
         maskMessageSpoilers({ text: todo.title, entities: todo.titleEntities }),
-        ...todo.items.map((item) => (item.completed ? "☑ " : "☐ ") + maskMessageSpoilers(item)),
+        ...todo.items.flatMap((item) => {
+          const maskedItem = maskMessageSpoilers(item);
+          return maskedItem.trim() ? [`${item.completed ? "☑ " : "☐ "}${maskedItem}`] : [];
+        }),
       ].filter((line) => line.trim()).join("\n") : "Список дел";
       if (!text) text = "Список дел";
     }
     const display = settings.zalgoFilter ? stripZalgo(text) : text;
     return display || (message.kind === "todo" ? "Список дел" : message.fileName) || "Медиасообщение";
+  }
+
+  const postCardTexts = $derived.by(() => {
+    void settings.zalgoFilter;
+    const map = new Map<string, string>();
+    for (const post of posts) {
+      map.set(`${post.peerId}:${post.message.id}`, feedCardText(post.message));
+    }
+    return map;
+  });
+
+  function cachedFeedCardText(post: FeedPost): string {
+    return postCardTexts.get(`${post.peerId}:${post.message.id}`) ?? feedCardText(post.message);
   }
 
   const visiblePosts = $derived.by(() => {
@@ -210,7 +226,7 @@
       if (!q) return true;
       return (
         normalizeListQuery(post.peerTitle).includes(q) ||
-        normalizeListQuery(feedCardText(post.message)).includes(q) ||
+        normalizeListQuery(cachedFeedCardText(post)).includes(q) ||
         (post.message.kind !== "todo" && normalizeListQuery(post.message.fileName).includes(q))
       );
     });
@@ -960,7 +976,7 @@
               <span class="media-badge"><Icon name={badge.icon} size={12} />{badge.label}</span>
             {/if}
             <p class="feed-card-body">
-              {feedCardText(post.message)}
+              {cachedFeedCardText(post)}
             </p>
             <div class="feed-card-foot">
               <span class="open-hint">Открыть пост</span>

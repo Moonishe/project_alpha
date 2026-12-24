@@ -7602,7 +7602,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
 {#if contactsOpen && ContactsLazy.current}
   {@const Contacts = ContactsLazy.current}
-  <Contacts {now} slot={activeSlot} onpick={openContact} onclose={closeContacts} />
+  <Contacts {now} slot={activeSlot} onpick={openContact} onclose={() => closeContacts()} />
 {:else if contactsOpen}
   <div class="qs-fallback-backdrop" onclick={() => closeContacts()} role="presentation">
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->

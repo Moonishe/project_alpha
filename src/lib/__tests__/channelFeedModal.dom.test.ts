@@ -71,6 +71,43 @@ describe("ChannelFeedModal", () => {
     await fireEvent.click(screen.getByText("PIN ••••"));
     expect(onopenpost).toHaveBeenCalledWith(ordinary);
   });
+
+  it("omits whitespace-only todo items so bare checkboxes never render", async () => {
+    const check = makePost({ id: 404 });
+    Object.assign(check.message, {
+      kind: "todo",
+      text: "",
+      fileName: "",
+      todo: {
+        title: "   ",
+        titleEntities: [],
+        items: [
+          { id: 1, text: "", entities: [], completed: false },
+          { id: 2, text: "   \t  ", entities: [], completed: true },
+          { id: 3, text: "Buy milk", entities: [], completed: false },
+          { id: 4, text: "Done task", entities: [], completed: true },
+        ],
+      },
+    });
+    const allBlank = makePost({ id: 405 });
+    Object.assign(allBlank.message, {
+      kind: "todo",
+      text: "",
+      fileName: "",
+      todo: {
+        title: " ",
+        titleEntities: [],
+        items: [{ id: 1, text: "   ", entities: [], completed: true }],
+      },
+    });
+    stubCommand("channel_feed", () => [check, allBlank]);
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() } });
+    await screen.findByText(/Buy milk/);
+    const bodies = Array.from(document.querySelectorAll(".feed-card-body"), (el) => el.textContent?.trim());
+    expect(bodies).toEqual(["☐ Buy milk\n☑ Done task", "Список дел"]);
+    await fireEvent.input(screen.getByPlaceholderText("Поиск по ленте…"), { target: { value: "buy milk" } });
+    expect(document.querySelectorAll(".feed-card-body")).toHaveLength(1);
+  });
   it("clears filters and unfinished category selections across accounts", async () => {
     stubCommand("channel_feed", (args: unknown[]) => [(args[0] as { slot: string }).slot === "0"
       ? makePost({ id: 1 }) : makePost({ id: 2, peerId: -10020, peerTitle: "Other" })]);

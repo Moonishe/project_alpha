@@ -1,7 +1,10 @@
 import { beforeEach, it, expect, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", async () => (await import("../../lib/test-setup/tauri")).tauriCoreMock());
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0" }));
-import { fireEvent, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen } from "@testing-library/svelte";
+import Chat from "../Chat.svelte";
+import { makeDialog } from "../../lib/test-setup/fixtures";
+import type { ForumTopic } from "../../lib/forum";
 import { settings, saveSettings } from "../../lib/settings.svelte";
 import { loadGroupMentions, saveGroupMentions, hasUnprotectedAllMention, expandGroupMentions } from "../../lib/groupMentions";
 import { activateAccount } from "../../lib/ipc";
@@ -240,4 +243,80 @@ it("never exposes an interrupted @all resume to a later account generation", asy
   expect(reopened.slot).toBe(view.slot);
   expect(screen.queryByRole("button", { name: "Продолжить" })).toBeNull();
   expect(bodies()).toHaveLength(1);
+});
+
+it("aborts sending if masked becomes true during flushUndoSendNow", async () => {
+  settings.undoSendEnabled = true;
+  settings.streamerMode = false;
+  saveSettings();
+  const prevMask = settings.streamerMode;
+  try {
+    const first = deferredInvoke("submit_outgoing");
+    await mountGroup();
+    await compose("один team");
+    expect(bodies()).toHaveLength(0);
+    await compose("два team");
+    expect(bodies()).toEqual(["один @w3name"]);
+    settings.streamerMode = true;
+    first.resolve({ queued: true, messages: [] });
+    await settle(12);
+    expect(bodies()).toEqual(["один @w3name"]);
+  } finally {
+    settings.streamerMode = prevMask;
+  }
+});
+
+it("aborts sending if forumTopic.closed becomes true during flushUndoSendNow", async () => {
+  settings.undoSendEnabled = true;
+  saveSettings();
+  const slot = "111";
+  activateAccount(slot);
+  const dialog = makeDialog({ id: -1001234567890, kind: "group" });
+  const topic: ForumTopic = {
+    id: 10,
+    title: "Topic",
+    iconColor: 0,
+    iconEmojiId: null,
+    topMessageId: 0,
+    lastDate: 0,
+    readInboxMaxId: 0,
+    readOutboxMaxId: 0,
+    unread: 0,
+    pinned: false,
+    closed: false,
+    hidden: false,
+    preview: "",
+  };
+  stubCommand("forum_topic_history", () => ({ messages: [], hasMore: false }));
+  const props = {
+    dialog,
+    slot,
+    now: 1_700_000_000,
+    initialDraft: "",
+    appSettings: null,
+    jumpTo: null,
+    typing: null,
+    forumTopic: topic,
+    commandOverrides: {},
+    onread: vi.fn(),
+    onsent: vi.fn(),
+    oninfo: vi.fn(),
+    onforward: vi.fn(),
+    onopenchat: vi.fn(),
+    onopenprofile: vi.fn(),
+    ondraft: vi.fn(),
+    onjumped: vi.fn(),
+  };
+  const view = render(Chat, { props });
+  await settle(12);
+  const first = deferredInvoke("submit_outgoing");
+  await compose("один team");
+  expect(bodies()).toHaveLength(0);
+  await compose("два team");
+  expect(bodies()).toEqual(["один @w3name"]);
+  await view.rerender({ ...props, forumTopic: { ...topic, closed: true } });
+  first.resolve({ queued: true, messages: [] });
+  await settle(12);
+  expect(bodies()).toEqual(["один @w3name"]);
+  view.unmount();
 });

@@ -38,7 +38,7 @@
   }
 </script>
 
-<button type="button" class="web" class:outgoing onclick={activate}>
+<button type="button" class="web" class:outgoing disabled={masked} aria-expanded={concealed ? !hidden : undefined} onclick={activate}>
   {#if hidden}
     <span class="web-title">Показать скрытое превью ссылки</span>
   {:else}

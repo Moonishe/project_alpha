@@ -1436,7 +1436,12 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             if !table_exists {
                 continue;
             }
-            *flag = true;
+            let has_last_text: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'last_text')",
+                [table],
+                |row| row.get(0),
+            )?;
+            *flag = has_last_text;
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'preview_unverified')",
                 [table], |row| row.get(0),

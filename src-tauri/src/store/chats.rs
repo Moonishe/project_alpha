@@ -681,6 +681,7 @@ pub fn ensure_live_dialog_inner(
     else {
         return Ok(());
     };
+    let read_outbox = read_outbox_floor(conn, peer_id)?;
     conn.prepare_cached(
         "INSERT OR IGNORE INTO dialogs
             (position, peer_id, kind, title, last_text, last_date, last_outgoing,
@@ -689,7 +690,7 @@ pub fn ensure_live_dialog_inner(
              last_id, muted, mute_until, contact, bot, last_sender_id, last_reply_to_id,
              removed, ghost_read, local_pin_order, live_rev)
          SELECT ?1, ?2, ?3, CASE WHEN ?4 = '' AND ?2 > 0 THEN sender_name ELSE ?4 END,
-                ?7, date, outgoing, 0, 0, 0, 0, 0, 0, ?5, 0, 0, 0,
+                ?7, date, outgoing, 0, 0, 0, 0, 0, 0, ?5, ?8, 0, 0,
                 id, 0, 0, 0, 0, sender_id, reply_to_id, 0, 0, 0, 1
          FROM messages WHERE peer_id = ?2 AND id = ?6 AND deleted = 0",
     )?
@@ -700,7 +701,8 @@ pub fn ensure_live_dialog_inner(
         title,
         photo_id,
         message_id,
-        masked_text
+        masked_text,
+        read_outbox
     ])?;
     Ok(())
 }
@@ -922,6 +924,7 @@ fn save_dialog_row(
     let effective_muted = effective_mute_until > unix_now();
     let force_refresh = expected_live_rev.is_none();
     let rev_fence = expected_live_rev.unwrap_or(-1);
+    let read_outbox = row.read_outbox.max(read_outbox_floor(conn, row.id)?);
     let server_pinned = row.server_pinned || row.pinned;
     let server_pin_order = if server_pinned {
         if row.server_pin_order != 0 {
@@ -1001,7 +1004,7 @@ fn save_dialog_row(
         server_pinned,
         row.archived,
         row.photo_id,
-        row.read_outbox,
+        read_outbox,
         row.unread_reactions,
         row.last_id,
         effective_muted,
@@ -1111,6 +1114,14 @@ fn save_dialogs_with_pins_impl(
             tx.execute("UPDATE dialogs SET removed = 1", [])?;
             park_removed_rows(&tx)?;
         } else {
+            tx.execute(
+                "INSERT INTO outbox_watermarks (peer_id, max_id)
+                 SELECT peer_id, read_outbox FROM dialogs
+                 WHERE read_outbox > 0
+                 ON CONFLICT(peer_id) DO UPDATE SET max_id = excluded.max_id
+                 WHERE outbox_watermarks.max_id < excluded.max_id",
+                [],
+            )?;
             tx.execute("DELETE FROM dialogs", [])?;
         }
     }
@@ -9990,6 +10001,96 @@ mod tests {
         assert_eq!(rev(&conn), rev0 + 1, "older watermark must not bump live_rev");
         assert!(set_read_outbox_checked(&conn, 1, 6).unwrap());
         assert_eq!(rev(&conn), rev0 + 2);
+    }
+
+    #[test]
+    fn ensure_live_dialog_inner_preserves_durable_read_outbox_floor() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        // Peer 1: watermark only in outbox_watermarks (no dialog row).
+        conn.execute(
+            "INSERT INTO outbox_watermarks (peer_id, max_id) VALUES (1, 42)",
+            [],
+        )
+        .unwrap();
+        // Peer 2: higher legacy receipt in read_receipts than outbox_watermarks.
+        conn.execute(
+            "INSERT INTO outbox_watermarks (peer_id, max_id) VALUES (2, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO read_receipts (peer_id, max_id, at) VALUES (2, 55, 1000)",
+            [],
+        )
+        .unwrap();
+        for peer in [1_i64, 2] {
+            let mut m = message(90);
+            m.peer_id = peer;
+            save_messages(&mut conn, &[m]).unwrap();
+        }
+        ensure_live_dialog_inner(&conn, 1, "user", "One", None, 90).unwrap();
+        ensure_live_dialog_inner(&conn, 2, "user", "Two", None, 90).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(42));
+        assert_eq!(dialog_read_outbox(&conn, 2).unwrap(), Some(55));
+    }
+
+    #[test]
+    fn save_dialog_row_preserves_durable_read_outbox_floor_on_insert_and_update() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO outbox_watermarks (peer_id, max_id) VALUES (1, 42)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO read_receipts (peer_id, max_id, at) VALUES (2, 55, 1000)",
+            [],
+        )
+        .unwrap();
+
+        // INSERT with stale/0 read_outbox clamps against outbox_watermarks and read_receipts.
+        let mut stale_1 = dialog(1, "One");
+        stale_1.read_outbox = 0;
+        let mut stale_2 = dialog(2, "Two");
+        stale_2.read_outbox = 5;
+        save_dialog_row(&conn, 0, &stale_1, None).unwrap();
+        save_dialog_row(&conn, 1, &stale_2, None).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(42));
+        assert_eq!(dialog_read_outbox(&conn, 2).unwrap(), Some(55));
+
+        // Simulate stale cached dialogs.read_outbox below durable floor; ON CONFLICT update restores it.
+        conn.execute("UPDATE dialogs SET read_outbox = 0 WHERE peer_id IN (1, 2)", [])
+            .unwrap();
+        save_dialog_row(&conn, 0, &stale_1, Some(0)).unwrap();
+        save_dialog_row(&conn, 1, &stale_2, None).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(42));
+        assert_eq!(dialog_read_outbox(&conn, 2).unwrap(), Some(55));
+
+        // A strictly newer server read_outbox still advances.
+        stale_1.read_outbox = 60;
+        save_dialog_row(&conn, 0, &stale_1, None).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(60));
+    }
+
+    #[test]
+    fn save_dialogs_with_pins_full_reset_preserves_read_outbox_watermark() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let mut seeded = dialog(1, "One");
+        seeded.read_outbox = 37;
+        save_dialogs_with_pins(&mut conn, 0, &[seeded], false, false).unwrap();
+
+        // Full reset (generation == false, preserve_removed == false) without peer 1
+        // must carry its read_outbox into outbox_watermarks before DELETE FROM dialogs.
+        save_dialogs_with_pins(&mut conn, 0, &[dialog(2, "Two")], false, false).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), None);
+        assert_eq!(read_outbox_floor(&conn, 1).unwrap(), 37);
+
+        // Re-inserting peer 1 with stale 0 read_outbox preserves 37.
+        save_dialogs_with_pins(&mut conn, 0, &[dialog(1, "One")], false, false).unwrap();
+        assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(37));
     }
 
     #[test]

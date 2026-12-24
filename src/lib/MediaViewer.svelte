@@ -884,7 +884,7 @@
       out:viewerChromeTransition|global={{ y: 6, exit: true }}
     >
       {masked || !captionRevealed ? captionMasked : viewer.message.text}{#if hasCaptionSpoiler}
-        <button type="button" class="caption-reveal" aria-pressed={captionRevealed}
+        <button type="button" class="caption-reveal" disabled={masked} aria-pressed={captionRevealed}
           onclick={() => { if (!masked) revealedCaption = captionRevealed ? null : captionIdentity; }}>
           {captionRevealed ? "Скрыть спойлер" : "Показать спойлер"}
         </button>

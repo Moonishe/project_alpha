@@ -2414,8 +2414,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   function handleApplyPreset(id: string) {
     try {
-      const gen = startBackupAction();
       const { preset, persistence, wallpaper } = applySettingsPresetWithStatus(id, applyBackupTheme, backupSlot);
+      const gen = startBackupAction();
       trackBackupWallpaper(gen, wallpaper);
       recordBackupApplied(persistence, `Применён пресет «${preset.name}»`, `Пресет «${preset.name}» применён`);
     } catch (err) {

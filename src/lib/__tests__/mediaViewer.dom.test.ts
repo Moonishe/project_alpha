@@ -469,3 +469,22 @@ it.each([true, false])("masks media captions, supports explicit reveal, and re-c
   await view.rerender({ viewer: { ...viewer, message: { ...message, id: 457, text: "Plain text", entities: [] } }, onclose });
   expect(caption().textContent?.trim()).toBe("Plain text");
 });
+
+it("disables caption spoiler reveal button while masked", async () => {
+  const old = settings.streamerMode;
+  try {
+    const message = makeMessage(458, { kind: "photo", text: "Photo SECRET", entities: [{ kind: "spoiler", offset: 6, length: 6 }] });
+    const viewer = { video: false, src: "blob:sample", loading: false, error: "", size: 5, message };
+    const view = render(MediaViewer, { props: { viewer, onclose: vi.fn() } });
+    const btn = view.container.querySelector<HTMLButtonElement>(".caption-reveal")!;
+    expect(btn.disabled).toBe(false);
+    settings.streamerMode = true;
+    flushSync();
+    expect(btn.disabled).toBe(true);
+    settings.streamerMode = false;
+    flushSync();
+    expect(btn.disabled).toBe(false);
+  } finally {
+    settings.streamerMode = old;
+  }
+});

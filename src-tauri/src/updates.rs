@@ -4596,7 +4596,8 @@ mod tests {
         assert_eq!(cache::read_receipts(&conn, peer_id, 10).unwrap().len(), 1);
         assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), None);
 
-        // 2. Live message creates a `dialogs` row via EnsureDialog with `read_outbox = 0`.
+        // 2. Live message creates a `dialogs` row via EnsureDialog, inheriting
+        // the durable watermark (10) instead of regressing to 0.
         let mut msg = row(11, "Hello");
         msg.peer_id = peer_id;
         let peer = PeerSummary {
@@ -4618,10 +4619,15 @@ mod tests {
             &[],
             &mut ev_msg,
         ));
-        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(0));
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(10));
 
-        // A stale event must never poison the floor by populating a positive
-        // but smaller dialog watermark.
+        // Even if cached `dialogs.read_outbox` is stale (0), a stale event must
+        // never poison the floor by populating a positive but smaller watermark.
+        conn.execute(
+            "UPDATE dialogs SET read_outbox = 0 WHERE peer_id = ?1",
+            [peer_id],
+        )
+        .unwrap();
         let mut stale = vec![UiEvent::ReadOutbox {
             peer_id,
             max_id: 5,

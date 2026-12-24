@@ -209,6 +209,7 @@ export function protectedMentionRanges(text: string): TextRange[] {
   let i = 0;
   // One pending label, as in the outgoing Rust markup parser.
   let linkStart = -1;
+  let linkFormatDepth = -1;
   // Match formatting delimiters during the same scan as opaque code/link
   // spans. A literal ** or || inside inline code cannot close an outer span.
   const openFormats: { marker: string; start: number }[] = [];
@@ -264,11 +265,13 @@ export function protectedMentionRanges(text: string): TextRange[] {
     }
     if (text[i] === "[") {
       linkStart = i++;
+      linkFormatDepth = openFormats.length;
       continue;
     }
-    if (linkStart >= 0 && i > linkStart + 1 && text.startsWith("](", i)) {
+    if (linkStart >= 0 && openFormats.length === linkFormatDepth && i > linkStart + 1 && text.startsWith("](", i)) {
       const start = linkStart;
       linkStart = -1;
+      linkFormatDepth = -1;
       let depth = 1;
       let j = i + 2;
       while (j < len && depth > 0) {
@@ -292,6 +295,10 @@ export function protectedMentionRanges(text: string): TextRange[] {
       const opening = openFormats.findIndex(span => span.marker === two);
       if (opening >= 0) {
         const start = openFormats[opening].start;
+        if (linkStart >= 0 && opening < linkFormatDepth) {
+          linkStart = -1;
+          linkFormatDepth = -1;
+        }
         // Like Rust markup::parse, close the matching span and discard any
         // still-open inner markers; completed inner spans stay protected.
         openFormats.length = opening;

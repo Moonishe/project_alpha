@@ -9235,7 +9235,7 @@
       if (undoSendJob?.mode === "delayed") {
         const job = startAccountJob(scope.slot);
         await flushUndoSendNow();
-        if (!jobLive(job) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing) return;
+        if (!jobLive(job) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing || masked || forumTopic?.closed) return;
       }
       const mentionExpansion = expandMentionsForSend(text);
       let keepMentionReservation = false;
@@ -9246,7 +9246,7 @@
           sending = true;
           try {
             baseText = await baseText;
-            if (!jobLive(cleanJob) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing || forumTopic?.closed) return;
+            if (!jobLive(cleanJob) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing || masked || forumTopic?.closed) return;
           } catch (err) {
             if (jobLive(cleanJob)) error = describeError(err);
             return;
@@ -11194,7 +11194,7 @@
                     {#if !structuredTodo && file.fileName}
                       <div class="todo-legacy-notice">
                         <span>В старой копии скрытая разметка неизвестна.</span>
-                        <button type="button" class="todo-legacy-reveal" aria-pressed={legacyRevealed}
+                        <button type="button" class="todo-legacy-reveal" disabled={masked} aria-pressed={legacyRevealed}
                           onclick={(event) => {
                             event.stopPropagation();
                             if (masked) return;

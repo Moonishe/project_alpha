@@ -1062,7 +1062,7 @@
       const peerKind = event.peerKind === "user" || event.peerKind === "saved" ||
         event.peerKind === "group" || event.peerKind === "channel" ? event.peerKind : undefined;
       if (sameLive) {
-        sameLive.peerKind = peerKind;
+        sameLive.peerKind ??= peerKind;
         sameLive.topicId ??= event.topicId ?? undefined;
       } else add({
         at: event.at, action: "message", source: chat, peerId: sourcePeer, peerKind,
