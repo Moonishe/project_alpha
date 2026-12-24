@@ -395,6 +395,157 @@ describe("modal overlays own the keyboard", () => {
     expect(document.querySelector(".chat")).not.toBeNull();
   });
 
+  it("peels a focused dock playlist before the profile, without leaving the open chat", async () => {
+    const previous = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true, writable: true });
+    localStorage.setItem("project_alpha.infoDocked", "1");
+    const music = { id: "s1", title: "Берег", artist: "Розовые рассветы", cover: null, duration: 24, position: 0 };
+    stubCommand("peer_info", {
+      id: 7, kind: "user", title: "Alice", photoId: null, username: "alice", phone: null,
+      about: "", members: null, online: null, birthday: null, commonChats: null,
+      inviteLink: null, muted: false, media: [], telegramWarnings: null,
+      showcase: { music, giftCount: 0, channel: null, accent: null, darkAccent: null },
+    });
+    stubCommand("contact_last_seen", null);
+    stubCommand("profile_music", { tracks: [music], total: 1, nextOffset: null });
+    try {
+      mountMain();
+      await settle();
+      await openChat("Alice");
+      const summary = screen.getByRole("button", { name: "Открыть плейлист" });
+      await fireEvent.click(summary);
+      await settle();
+      const song = document.querySelector<HTMLElement>(".panel.docked .playlist .song")!;
+      song.focus();
+      // A confirmation above the focused dock still owns Escape.
+      const higher = document.createElement("div");
+      higher.className = "confirm";
+      document.body.append(higher);
+      try {
+        pressKey({ key: "Escape", code: "Escape" });
+        await settle();
+        expect(document.querySelector(".panel.docked .playlist .song")).toBe(song);
+      } finally { higher.remove(); }
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".playlist")).toBeNull();
+      expect(document.querySelector(".panel.docked")).not.toBeNull();
+      expect(document.activeElement).toBe(summary);
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".panel.docked")).toBeNull();
+      expect(dialogRow("Alice").classList.contains("active")).toBe(true);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: previous, configurable: true, writable: true });
+    }
+  });
+
+  it("peels focused dock common groups before the profile, without leaving the open chat", async () => {
+    const previous = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true, writable: true });
+    localStorage.setItem("project_alpha.infoDocked", "1");
+    const shared = { id: -29, title: "Тестовая группа", photoId: null };
+    stubCommand("peer_info", {
+      id: 7, kind: "user", title: "Alice", photoId: null, username: "alice", phone: null,
+      about: "", members: null, online: null, birthday: null, commonChats: 1,
+      inviteLink: null, muted: false, media: [], telegramWarnings: null,
+    });
+    stubCommand("contact_last_seen", null);
+    stubCommand("profile_common_groups", { groups: [shared], nextMaxId: null });
+    try {
+      mountMain();
+      await settle();
+      await openChat("Alice");
+      const summary = screen.getByRole("button", { name: /Общие группы.*1/ });
+      await fireEvent.click(summary);
+      await settle();
+      const group = screen.getByRole("button", { name: shared.title });
+      group.focus();
+      const higher = document.createElement("div");
+      higher.className = "confirm";
+      document.body.append(higher);
+      try {
+        pressKey({ key: "Escape", code: "Escape" });
+        await settle();
+        expect(screen.getByRole("button", { name: shared.title })).toBe(group);
+      } finally { higher.remove(); }
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(screen.queryByRole("button", { name: shared.title })).toBeNull();
+      expect(document.querySelector(".panel.docked")).not.toBeNull();
+      expect(document.activeElement).toBe(summary);
+      expect(dialogRow("Alice").classList.contains("active")).toBe(true);
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".panel.docked")).toBeNull();
+      expect(dialogRow("Alice").classList.contains("active")).toBe(true);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: previous, configurable: true, writable: true });
+    }
+  });
+
+  it("peels another open dock disclosure before closing and keeps dock pinned when closing an explicit infoId", async () => {
+    const previous = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true, writable: true });
+    localStorage.setItem("project_alpha.infoDocked", "1");
+    const music = { id: "s1", title: "Берег", artist: "Розовые рассветы", cover: null, duration: 24, position: 0 };
+    const shared = { id: -29, title: "Тестовая группа", photoId: null };
+    stubCommand("peer_info", (args: unknown[]) => {
+      const id = (args[0] as { peerId: number }).peerId;
+      return {
+        id, kind: "user", title: id === 9 ? "Bob" : "Alice", photoId: null, username: id === 9 ? "bob" : "alice",
+        phone: null, about: "", members: null, online: null, birthday: null, commonChats: 1,
+        inviteLink: null, muted: false, media: [], telegramWarnings: null,
+        showcase: { music, giftCount: 0, channel: null, accent: null, darkAccent: null },
+      };
+    });
+    stubCommand("contact_last_seen", null);
+    stubCommand("profile_music", { tracks: [music], total: 1, nextOffset: null });
+    stubCommand("profile_common_groups", { groups: [shared], nextMaxId: null });
+    try {
+      mountMain();
+      await settle();
+      await openChat("Alice");
+
+      // Open Bob's profile explicitly in the pinned dock while Alice's chat stays active.
+      await runRowMenuItem("Bob", "Информация");
+      await settle();
+      expect(document.querySelector(".panel.docked .hero h2")?.textContent).toBe("Bob");
+
+      // Open BOTH common groups and playlist, then focus the playlist song.
+      await fireEvent.click(screen.getByRole("button", { name: /Общие группы.*1/ }));
+      await settle();
+      expect(screen.getByRole("button", { name: shared.title })).not.toBeNull();
+      const playlistBtn = screen.getByRole("button", { name: "Открыть плейлист" });
+      await fireEvent.click(playlistBtn);
+      await settle();
+      const song = document.querySelector<HTMLElement>(".panel.docked .playlist .song")!;
+      song.focus();
+
+      // 1st Escape peels focused playlist, leaving common groups open.
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".playlist")).toBeNull();
+      expect(screen.getByRole("button", { name: shared.title })).not.toBeNull();
+      expect(document.activeElement).toBe(playlistBtn);
+
+      // 2nd Escape (focus still in closed .profile-music) peels the other open disclosure (common groups) first.
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(screen.queryByRole("button", { name: shared.title })).toBeNull();
+      expect(document.querySelector(".panel.docked .hero h2")?.textContent).toBe("Bob");
+
+      // 3rd Escape (all disclosures closed, focus in .common-groups) clears explicit infoId back to Alice WITHOUT unpinning the dock.
+      pressKey({ key: "Escape", code: "Escape" });
+      await settle();
+      expect(document.querySelector(".panel.docked .hero h2")?.textContent).toBe("Alice");
+      expect(localStorage.getItem("project_alpha.infoDocked")).toBe("1");
+      expect(dialogRow("Alice").classList.contains("active")).toBe(true);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: previous, configurable: true, writable: true });
+    }
+  });
+
   it("Escape closes the overlay info panel while a chat is open", async () => {
     // final-accept HIGH-1: Chat's new capture handler used to cancel compose
     // and stop the key before InfoPanel's bubble handler could close the panel.

@@ -125,7 +125,7 @@ it("offers one focused, retryable gift launcher with no payment/quote on load or
   expect(callsOf("confirm_signed_gift")).toHaveLength(0);
 });
 
-it("keeps contact basics ahead of the showcase, IDs keyboard-accessible, and the owner visible in Files and Activity", async () => {
+it("keeps the personal channel in the identity header above contact basics, IDs keyboard-accessible, and the owner visible in Files and Activity", async () => {
   const view = await mountProfile({
     about: "Информация о человеке",
     showcase: { music: null, giftCount: 0, accent: null, darkAccent: null, channel: { id: -10, title: "Мой канал", photoId: null } },
@@ -134,7 +134,9 @@ it("keeps contact basics ahead of the showcase, IDs keyboard-accessible, and the
   const actions = view.getByRole("button", { name: "Написать" });
   const about = view.getByText("Информация о человеке");
   expect(before(actions, about)).toBe(true);
-  expect(before(about, view.getByRole("button", { name: "Личный канал: Мой канал" }))).toBe(true);
+  const channel = view.getByRole("button", { name: "Личный канал: Мой канал" });
+  expect(channel.closest(".hero")).not.toBeNull();
+  expect(before(channel, actions)).toBe(true);
   const tech = view.getByRole("button", { name: "Технические данные" });
   tech.focus();
   const user = userEvent.setup();

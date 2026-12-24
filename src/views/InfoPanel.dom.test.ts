@@ -103,6 +103,196 @@ beforeEach(() => {
 });
 
 describe("profile navigation and activity", () => {
+  it("places one music control under the identity chips and never preloads its playlist or audio", async () => {
+    const music = { id: "s1", title: "Берег", artist: "Розовые рассветы", cover: null, duration: 24, position: 0 };
+    stubCommand("peer_info", makePeerInfo(7, [], { username: "anna", commonChats: 2,
+      showcase: { music, giftCount: 0, channel: null, accent: null, darkAccent: null } }));
+    const view = mountPanel(7, { onopenchat: vi.fn() });
+    await settle();
+    const header = view.container.querySelector(".hero-identifiers")!;
+    expect(header.nextElementSibling?.classList.contains("profile-features")).toBe(true);
+    expect(header.nextElementSibling?.firstElementChild?.getAttribute("aria-label")).toBe("Музыка профиля");
+    expect(view.container.querySelectorAll(".profile-music")).toHaveLength(1);
+    expect(view.container.querySelector(".profile-details .profile-music")).toBeNull();
+    expect(callsOf("profile_music_url")).toHaveLength(0);
+    expect(callsOf("profile_music")).toHaveLength(0);
+    const groups = view.getByRole("button", { name: /Общие группы.*2/ });
+    expect(groups.querySelector(".profile-group-count")?.nextElementSibling?.classList.contains("arrow")).toBe(true);
+    expect(groups.getAttribute("aria-expanded")).toBe("false");
+    expect(groups.closest(".contact-basics")).not.toBeNull();
+    expect(view.container.querySelector(".profile-details .common-groups")).toBeNull();
+    expect(callsOf("profile_common_groups")).toHaveLength(0);
+    stubCommand("peer_info", makePeerInfo(8, []));
+    await view.rerender({ peerId: 8 });
+    await settle();
+    expect(view.container.querySelector(".profile-music")).toBeNull();
+  });
+
+  it.each([
+    { hasChannel: true, hasMusic: true, canOpen: true, expected: ["Личный канал: Канал «Альфа»", "Музыка профиля"] },
+    { hasChannel: true, hasMusic: false, canOpen: true, expected: ["Личный канал: Канал «Альфа»"] },
+    { hasChannel: false, hasMusic: true, canOpen: true, expected: ["Музыка профиля"] },
+    { hasChannel: false, hasMusic: false, canOpen: true, expected: [] },
+    { hasChannel: true, hasMusic: true, canOpen: false, expected: ["Музыка профиля"] },
+    { hasChannel: true, hasMusic: false, canOpen: false, expected: [] },
+  ])("keeps the identity feature order and no empty strip for channel=$hasChannel, music=$hasMusic, navigate=$canOpen", async ({ hasChannel, hasMusic, canOpen, expected }) => {
+    const channel = { id: -10, title: "Канал «Альфа»", photoId: null };
+    const music = { id: "s1", title: "Трек", artist: "Автор", cover: null, duration: 24, position: 0 };
+    const onopenchat = vi.fn();
+    stubCommand("peer_info", makePeerInfo(7, [], { username: "anna",
+      showcase: { music: hasMusic ? music : null, channel: hasChannel ? channel : null, giftCount: 0, accent: null, darkAccent: null } }));
+    const view = mountPanel(7, { onopenchat: canOpen ? onopenchat : undefined });
+    await settle();
+    const features = view.container.querySelector(".hero .profile-features");
+    const labels = [...(features?.children ?? [])].map(el => el.getAttribute("aria-label"));
+    expect(labels).toEqual(expected);
+    expect(Boolean(features)).toBe(expected.length > 0);
+    expect(Boolean(features?.classList.contains("paired"))).toBe(expected.length === 2);
+    expect(view.container.querySelector(".profile-details .profile-channel, .profile-details .profile-music")).toBeNull();
+    if (hasChannel && canOpen) {
+      const button = view.getByRole("button", { name: "Личный канал: Канал «Альфа»" });
+      button.click();
+      expect(onopenchat).toHaveBeenLastCalledWith({ ...channel, kind: "channel" });
+    }
+    expect(callsOf("profile_music")).toHaveLength(0);
+    expect(callsOf("profile_music_url")).toHaveLength(0);
+  });
+
+  it("does not revive a stale personal channel when changing profiles or masking", async () => {
+    const channel = { id: -10, title: "Мой закрытый канал", photoId: null };
+    const data = (id: number) => makePeerInfo(id, [], { showcase: { music: null, channel, giftCount: 0, accent: null, darkAccent: null } });
+    const onopenchat = vi.fn();
+    stubCommand("peer_info", data(7));
+    const previousStreamerMode = settings.streamerMode;
+    try {
+      settings.streamerMode = false;
+      const view = mountPanel(7, { onopenchat });
+      await settle();
+      const old = view.getByRole("button", { name: /Личный канал/ });
+      stubCommand("peer_info", data(8));
+      await view.rerender({ peerId: 8 });
+      await settle();
+      old.click();
+      expect(onopenchat).not.toHaveBeenCalled();
+      const fresh = view.getByRole("button", { name: /Личный канал/ });
+      settings.streamerMode = true;
+      await settle();
+      expect(view.container.textContent).not.toContain(channel.title);
+      expect(view.container.querySelector(".profile-features")).toBeNull();
+      fresh.click();
+      expect(onopenchat).not.toHaveBeenCalled();
+    } finally { settings.streamerMode = previousStreamerMode; }
+  });
+
+  it("shows a count without a chevron or dead action when the common groups list is not available", async () => {
+    stubCommand("peer_info", makePeerInfo(7, [], { commonChats: 12 }));
+    const view = mountPanel();
+    await settle();
+    const row = view.container.querySelector(".common-groups-static")!;
+    expect(row.closest(".contact-basics")).not.toBeNull();
+    expect(view.container.querySelectorAll(".common-groups-static")).toHaveLength(1);
+    expect(row.querySelector("dt")?.textContent?.trim()).toBe("Общие группы");
+    expect(row.querySelector("dd")?.textContent?.trim()).toBe("12");
+    expect(row.querySelector("button, .arrow")).toBeNull();
+    expect(callsOf("profile_common_groups")).toHaveLength(0);
+  });
+
+  it.each([
+    { phone: "79001234567", username: "anna", birthday: "14.03", paired: true, oneIdentifier: false, soloIdentifier: false, soloDate: false, order: ["phone-row", "username-row", "birthday-row", "registration-row", "about-row", "common-groups"] },
+    { phone: null, username: "anna", birthday: "14.03", paired: true, oneIdentifier: true, soloIdentifier: true, soloDate: false, order: ["username-row", "birthday-row", "registration-row", "about-row", "common-groups"] },
+    { phone: "79001234567", username: null, birthday: "14.03", paired: true, oneIdentifier: true, soloIdentifier: true, soloDate: false, order: ["phone-row", "birthday-row", "registration-row", "about-row", "common-groups"] },
+    { phone: null, username: "anna", birthday: null, paired: false, oneIdentifier: true, soloIdentifier: false, soloDate: false, order: ["username-row", "registration-row", "about-row", "common-groups"] },
+    { phone: "79001234567", username: "anna", birthday: null, paired: false, oneIdentifier: false, soloIdentifier: false, soloDate: true, order: ["phone-row", "username-row", "registration-row", "about-row", "common-groups"] },
+  ])("keeps birthday and approximate registration in contact order for phone=$phone username=$username birthday=$birthday", async ({ phone, username, birthday, paired, oneIdentifier, soloIdentifier, soloDate, order }) => {
+    stubCommand("peer_info", makePeerInfo(7, [], { phone, username, birthday, about: "О себе", commonChats: 2, inviteLink: "https://t.me/+entry" }));
+    const view = mountPanel(7, { onopenchat: vi.fn() });
+    await settle();
+    const card = view.container.querySelector(".contact-basics")!;
+    expect(card.classList.contains("dates-paired")).toBe(paired);
+    expect(card.classList.contains("one-identifier")).toBe(oneIdentifier);
+    expect(card.classList.contains("solo-identifier")).toBe(soloIdentifier);
+    expect(card.classList.contains("solo-date")).toBe(soloDate);
+    expect([...card.children].map(element => order.find(name => element.classList.contains(name)))).toEqual(order);
+    expect(card.querySelector(".registration-row")?.textContent).toContain("Регистрация (прибл.)");
+    expect(view.container.querySelectorAll(".registration-row")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".common-groups")).toHaveLength(1);
+    const invite = view.getByRole("button", { name: "https://t.me/+entry" });
+    expect(invite.closest(".profile-details")).not.toBeNull();
+    expect(card.contains(invite)).toBe(false);
+  });
+
+  it("renders a contact card for registration alone without adding empty metadata", async () => {
+    stubCommand("peer_info", makePeerInfo(7, []));
+    const view = mountPanel();
+    await settle();
+    const card = view.container.querySelector(".contact-basics")!;
+    expect([...card.children]).toHaveLength(1);
+    expect(card.firstElementChild?.classList.contains("registration-row")).toBe(true);
+    expect(card.classList.contains("solo-date")).toBe(true);
+    expect(card.classList.contains("solo-identifier")).toBe(false);
+    expect(card.querySelector(".registration-row")?.textContent).toContain("Регистрация (прибл.)");
+  });
+
+  it("marks a public channel username as a solo identifier and never uses solid-fill .accent-bg on the panel", async () => {
+    const prevAccentBg = settings.profileAccentBackground;
+    settings.profileAccentBackground = true;
+    stubCommand("peer_info", makePeerInfo(55, [], {
+      kind: "channel",
+      title: "Новости",
+      username: "news_channel",
+      about: "Описание канала",
+    }));
+    try {
+      const view = mountPanel(55);
+      await settle();
+      const panel = view.container.querySelector<HTMLElement>(".panel")!;
+      expect(panel.classList.contains("profile-accent-bg")).toBe(true);
+      expect(panel.classList.contains("accent-bg")).toBe(false);
+
+      const card = view.container.querySelector(".contact-basics")!;
+      expect(card.classList.contains("solo-identifier")).toBe(true);
+      expect(card.classList.contains("solo-date")).toBe(false);
+
+      settings.profileAccentBackground = false;
+      await settle();
+      expect(panel.classList.contains("profile-accent-bg")).toBe(false);
+      expect(panel.classList.contains("accent-bg")).toBe(false);
+    } finally {
+      settings.profileAccentBackground = prevAccentBg;
+    }
+  });
+
+  it("keeps common groups disclosure keyboard focus and privacy within the moved contact card", async () => {
+    const group = { id: -29, title: "Тестовая группа", photoId: null };
+    const visit = vi.fn();
+    const close = vi.fn();
+    stubCommand("peer_info", makePeerInfo(7, [], { commonChats: 1 }));
+    stubCommand("profile_common_groups", { groups: [group], nextMaxId: null });
+    const view = mountPanel(7, { onopenchat: visit });
+    await view.rerender({ onclose: close });
+    await settle();
+    const toggle = view.getByRole("button", { name: /Общие группы/ });
+    expect(toggle.closest(".contact-basics")).not.toBeNull();
+    toggle.focus();
+    toggle.click();
+    await settle();
+    expect(view.getByRole("button", { name: group.title })).toBeTruthy();
+    view.getByRole("button", { name: group.title }).focus();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await settle();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(toggle);
+    expect(close).not.toHaveBeenCalled();
+    toggle.click();
+    await settle();
+    view.getByRole("button", { name: group.title }).click();
+    expect(visit).toHaveBeenLastCalledWith({ ...group, kind: "group" });
+    view.getByRole("button", { name: "Активность" }).click();
+    await settle();
+    expect(toggle.closest("[hidden][inert]")).not.toBeNull();
+    expect(view.queryByRole("button", { name: /Общие группы/ })).toBeNull();
+  });
+
   it("keeps activity navigation compact and exposes delete beside block actions", async () => {
     const ondeletechat = vi.fn();
     stubCommand("peer_info", makePeerInfo(7, [{ kind: "media", count: 24 }, { kind: "file", count: 6 }, { kind: "link", count: 11 }, { kind: "voice", count: 8 }, { kind: "audio", count: 4 }]));
@@ -417,6 +607,258 @@ describe("profile navigation and activity", () => {
       settings.theLookerEnabled = prevLooker;
       clearLookerSlot();
     }
+  });
+
+  it.each([
+    ["recently", "был(а) недавно"],
+    ["week", "был(а) на этой неделе"],
+    ["month", "был(а) в этом месяце"],
+    ["hidden", "был(а) давно"],
+  ] as const)("keeps %s authoritative and labels a local observation, not an exact hidden visit", async (kind, expected) => {
+    const current = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    const now = Math.floor(Date.now() / 1000);
+    const observed = now - 7 * 86400;
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    // Previous session received an exact Telegram visit; the current coarse
+    // status must not render it as a hidden last-seen instant.
+    recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "status",
+      at: (now - 60) * 1000, source: "telegram-status" });
+    recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "message", at: observed * 1000 });
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now,
+      summary: { ...peer, presence: { kind, at: now - 60 } }, onclose: vi.fn() } });
+    try {
+      await settle();
+      const status = view.container.querySelector(".profile-presence")!;
+      const peek = status.querySelector<HTMLButtonElement>(".activity-peek")!;
+      expect(status.textContent).toContain(expected);
+      expect(peek.textContent).toContain("TheLooker");
+      expect(peek.textContent).toContain(formatTime(observed));
+      expect(peek.textContent).toContain("~");
+      expect(peek.getAttribute("aria-label")).toContain("Наблюдение TheLooker");
+      expect(view.container.querySelector(".hero.online")).toBeNull();
+      peek.click();
+      await settle();
+      const rows = view.container.querySelectorAll(".evidence-row");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].querySelector("time")?.dateTime).toBe(new Date(observed * 1000).toISOString());
+      expect(rows[0].textContent).not.toContain("Точный статус Telegram");
+      settings.theLookerEnabled = false;
+      await settle();
+      expect(view.container.querySelector(".activity-peek")).toBeNull();
+    } finally { view.unmount(); clearLookerSlot(); settings.theLookerEnabled = current; }
+  });
+
+  it("does not mistake the persisted timestamp of a coarse status or a future exact visit for evidence", async () => {
+    vi.useFakeTimers();
+    const now = Math.floor(Date.now() / 1000);
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    stubCommand("contact_last_seen", { kind: "recently", at: now - 600 });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now, onclose: vi.fn() } });
+    try {
+      await settle();
+      await vi.advanceTimersByTimeAsync(10);
+      await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("был(а) недавно");
+      expect(view.container.querySelector(".activity-peek")).toBeNull();
+      await view.rerender({ summary: { ...peer, presence: { kind: "offline", at: now + 60 } }, now: now + 120 });
+      await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("Статус недоступен");
+      expect(view.container.querySelector(".activity-peek")).toBeNull();
+    } finally { view.unmount(); vi.useRealTimers(); }
+  });
+
+  it("labels observed chat activity while rejecting future records and old account data, including under masking", async () => {
+    vi.useFakeTimers();
+    const now = Math.floor(Date.now() / 1000);
+    const current = settings.theLookerEnabled, priorMask = settings.streamerMode;
+    settings.theLookerEnabled = true;
+    settings.streamerMode = false;
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    stubCommand("user_approx_activity", { at: now - 600, source: "dm", peerId: 7, chatTitle: null });
+    recordLookerEvent("111", 7, { peerId: -21, chatTitle: "Future", action: "typing", at: (now + 90) * 1000 });
+    recordLookerEvent("222", 7, { peerId: -22, chatTitle: "Other", action: "typing", at: (now - 30) * 1000 });
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now: now + 120,
+      summary: { ...peer, presence: { kind: "recently", at: 0 } }, onclose: vi.fn() } });
+    try {
+      await settle();
+      await vi.advanceTimersByTimeAsync(10);
+      await settle();
+      const peek = view.container.querySelector<HTMLButtonElement>(".activity-peek")!;
+      expect(peek.textContent).toContain("по чату");
+      expect(peek.textContent).toContain(formatTime(now - 600));
+      expect(peek.getAttribute("aria-label")).toContain("Приблизительная активность");
+      peek.click();
+      await settle();
+      expect(view.container.querySelectorAll(".evidence-row")).toHaveLength(1);
+      expect(view.container.querySelector(".evidence-row time")?.getAttribute("datetime")).toBe(new Date((now - 600) * 1000).toISOString());
+      settings.streamerMode = true;
+      await settle();
+      expect(view.container.querySelector(".activity-peek, .presence-evidence")).toBeNull();
+      settings.streamerMode = false;
+      activateAccount("222");
+      await view.rerender({ slot: "222" });
+      await settle();
+      expect(view.container.querySelector(".activity-peek, .presence-evidence")).toBeNull();
+      activateAccount("111");
+      await view.rerender({ slot: "111" });
+      await settle();
+      expect(view.container.querySelector(".activity-peek, .presence-evidence")).toBeNull();
+    } finally { view.unmount(); clearLookerSlot(); settings.theLookerEnabled = current; settings.streamerMode = priorMask; vi.useRealTimers(); }
+  });
+
+  it("retains a coarse or hidden precision fence when the resident dialog disappears, without reviving the cached exact visit", async () => {
+    vi.useFakeTimers();
+    const now = Math.floor(Date.now() / 1000);
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    stubCommand("contact_last_seen", { kind: "offline", at: now - 600 });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now, onclose: vi.fn() } });
+    const text = () => view.container.querySelector(".profile-presence")?.textContent;
+    try {
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      expect(text()).toContain("10 минут назад");
+      expect(view.container.querySelector(".activity-peek")).not.toBeNull();
+      for (const [kind, label] of [["recently", "был(а) недавно"], ["hidden", "был(а) давно"]] as const) {
+        await view.rerender({ summary: { ...peer, presence: { kind, at: 0 } } });
+        await settle();
+        expect(text()).toContain(label);
+        expect(view.container.querySelector(".activity-peek")).toBeNull();
+        await view.rerender({ summary: undefined });
+        await settle();
+        expect(text()).toContain(label);
+        expect(text()).not.toContain("10 минут назад");
+        expect(view.container.querySelector(".activity-peek")).toBeNull();
+      }
+      // A fresh valid exact status restores normal precision.
+      await view.rerender({ summary: { ...peer, presence: { kind: "offline", at: now - 180 } } });
+      await settle();
+      expect(text()).toContain("3 минуты назад");
+      expect(view.container.querySelector(".activity-peek")).not.toBeNull();
+    } finally { view.unmount(); vi.useRealTimers(); }
+  });
+
+  it("retains a coarse summary received before the delayed profile details when its dialog is evicted during loading", async () => {
+    vi.useFakeTimers();
+    const now = Math.floor(Date.now() / 1000);
+    const peer = makePeerInfo(7, []);
+    const details = deferredInvoke("peer_info");
+    stubCommand("contact_last_seen", { kind: "offline", at: now - 600 });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now,
+      summary: { ...peer, presence: { kind: "recently", at: 0 } }, onclose: vi.fn() } });
+    try {
+      await settle();
+      await view.rerender({ summary: undefined }); await settle();
+      details.resolve(peer);
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("был(а) недавно");
+      expect(view.container.querySelector(".activity-peek")).toBeNull();
+    } finally { view.unmount(); vi.useRealTimers(); }
+  });
+
+  it("does not revive a stale exact cached visit when the same profile is masked and unmasked after dialog eviction", async () => {
+    vi.useFakeTimers();
+    const previousMask = settings.streamerMode;
+    settings.streamerMode = false;
+    const now = Math.floor(Date.now() / 1000);
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    stubCommand("contact_last_seen", { kind: "offline", at: now - 600 });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now,
+      summary: { ...peer, presence: { kind: "recently", at: 0 } }, onclose: vi.fn() } });
+    try {
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      await view.rerender({ summary: undefined }); await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("был(а) недавно");
+      settings.streamerMode = true;
+      await settle();
+      expect(view.container.querySelector(".profile-presence, .activity-peek")).toBeNull();
+      settings.streamerMode = false;
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("был(а) недавно");
+      expect(view.container.querySelector(".activity-peek")).toBeNull();
+    } finally { view.unmount(); settings.streamerMode = previousMask; vi.useRealTimers(); }
+  });
+
+  it("never retains an online expiry as online or an exact visit after the dialog disappears", async () => {
+    vi.useFakeTimers();
+    const now = Math.floor(Date.now() / 1000);
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    stubCommand("contact_last_seen", { kind: "offline", at: now - 600 });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now,
+      summary: { ...peer, presence: { kind: "online", at: now + 60 } }, onclose: vi.fn() } });
+    try {
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      expect(view.container.querySelector(".hero.online")).not.toBeNull();
+      await view.rerender({ summary: undefined }); await settle();
+      expect(view.container.querySelector(".hero.online")).toBeNull();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("был(а) недавно");
+      expect(view.container.querySelector(".activity-peek")).toBeNull();
+    } finally { view.unmount(); vi.useRealTimers(); }
+  });
+
+  it("clears a clock-skew unavailable presence fence once wall time catches up", async () => {
+    vi.useFakeTimers();
+    const base = 1_750_000_000;
+    vi.setSystemTime(base * 1000);
+    const slightlyAhead = base + 5;
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", peer);
+    stubCommand("contact_last_seen", { kind: "offline", at: slightlyAhead });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now: base,
+      summary: { ...peer, presence: { kind: "offline", at: slightlyAhead } }, onclose: vi.fn() } });
+    try {
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      // Still ahead of wall clock -> fails closed.
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("Статус недоступен");
+
+      // Advance wall clock and `now` past the skewed timestamp, then evict summary.
+      vi.setSystemTime((slightlyAhead + 60) * 1000);
+      await view.rerender({ now: slightlyAhead + 60 });
+      await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("минуту назад");
+
+      await view.rerender({ summary: undefined, now: slightlyAhead + 60 });
+      await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("минуту назад");
+    } finally { view.unmount(); vi.useRealTimers(); }
+  });
+
+  it("does not carry a previous peer's coarse precision fence into a different profile or account", async () => {
+    vi.useFakeTimers();
+    const now = Math.floor(Date.now() / 1000);
+    const peer = makePeerInfo(7, []);
+    stubCommand("peer_info", (args: unknown[]) => makePeerInfo((args[0] as { peerId: number }).peerId, []));
+    stubCommand("contact_last_seen", { kind: "offline", at: now - 600 });
+    stubCommand("user_approx_activity", null);
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now,
+      summary: { ...peer, presence: { kind: "hidden", at: 0 } }, onclose: vi.fn() } });
+    try {
+      await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+      await view.rerender({ summary: undefined }); await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("был(а) давно");
+      await view.rerender({ peerId: 8 }); await settle();
+      await vi.advanceTimersByTimeAsync(10); await settle();
+      expect(view.container.querySelector(".profile-presence")?.textContent).toContain("10 минут назад");
+      activateAccount("222");
+      await view.rerender({ slot: "222" }); await settle();
+      expect(view.container.querySelector(".profile-presence, .activity-peek")).toBeNull();
+      const other = render(InfoPanel, { props: { peerId: 7, slot: "222", now, onclose: vi.fn() } });
+      try {
+        await settle(); await vi.advanceTimersByTimeAsync(10); await settle();
+        expect(other.container.querySelector(".profile-presence")?.textContent).toContain("10 минут назад");
+      } finally { other.unmount(); }
+    } finally { view.unmount(); vi.useRealTimers(); }
   });
 
   it("preserves cached approximate contact statuses when live presence is absent", async () => {

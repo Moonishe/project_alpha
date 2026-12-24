@@ -606,6 +606,7 @@
           <div class="gallery" bind:this={gallery} class:expanded class:virtualized aria-busy={list.loading}
             role={virtualized ? "group" : undefined} aria-label={virtualized ? "Коллекция подарков" : undefined}
             tabindex={virtualized ? -1 : undefined}
+            style:--preview-columns={!expanded ? Math.max(1, shown.length) : undefined}
             style:grid-template-columns={virtualized ? `repeat(${vCols}, minmax(0, 1fr))` : undefined}
             style:grid-auto-rows={virtualized ? `${vRowHeight - vGap}px` : undefined}
             style:gap={virtualized ? `${vGap}px` : undefined}
@@ -692,7 +693,17 @@
   .gift-tile:not(:disabled):active { transform: scale(.98); transition-duration: var(--dur-press); }
   .preview { display: grid; gap: 10px; }
   .preview .heading { min-width: 0; gap: 8px; }
-  .preview .gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 100%; }
+  /* Centre the compact preview as a single cluster: distributed 1fr tracks
+     used to leave up to an entire tile's width between adjacent gifts. Keep
+     the original poster size, but allow tracks to shrink evenly on phones. */
+  .preview .gallery {
+    grid-template-columns: repeat(var(--preview-columns, 3), minmax(0, 120px));
+    justify-content: center;
+    /* Add breathing room progressively once the preview can afford it;
+       narrow cards preserve their established spacing and poster sizes. */
+    gap: clamp(8px, calc(5.6cqi + clamp(0px, calc(6cqi - 22.8px), 10px)), 40px);
+    max-width: 100%;
+  }
   .preview .gift-tile { max-width: 120px; }
   .more { width: 100%; margin-top: 5px; }
   .profile-gifts[data-detail="true"] .inspect { animation: gift-detail-in 220ms var(--ease-out-expo, ease-out) both; }
@@ -718,8 +729,10 @@
   .rarity[data-tier="uncommon"] { --ink: color-mix(in srgb, #14b587 64%, var(--text)); }
   .rarity[data-tier="epic"] { --ink: color-mix(in srgb, #9950ef 52%, var(--text)); }
   .rarity[data-tier="legendary"] { --ink: color-mix(in srgb, #dc810d 50%, var(--text)); }
-  @container (min-width: 12.5em) and (max-width: 16em) {
+  @container (max-width: 16em) {
     .preview .gallery { gap: 6px; }
+  }
+  @container (min-width: 12.5em) and (max-width: 16em) {
     .preview .heading h3 { font-size: var(--fs-sm); }
   }
   @container (width < 12.5em) {

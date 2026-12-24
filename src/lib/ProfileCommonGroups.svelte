@@ -106,12 +106,10 @@
   <div class="common-groups">
     <dt>
       <button bind:this={trigger} class="trigger" type="button" aria-expanded={open} aria-controls={listId} onclick={toggle}>
-        <span class="symbol"><Icon name="users" size={18} /></span>
-        <span class="summary">
-          <span class="name">Общие группы</span>
-          <span class="count">{formatCount(count)}</span>
-        </span>
-        <span class="arrow" class:open><Icon name="chevron-right" size={16} /></span>
+        <span class="symbol"><Icon name="users" size={20} /></span>
+        <span class="name">Общие группы</span>
+        <span class="profile-group-count">{formatCount(count)}</span>
+        <span class="arrow" class:open aria-hidden="true"><Icon name="chevron-right" size={16} /></span>
       </button>
     </dt>
     <dd id={listId} hidden={!open} bind:this={list} aria-busy={loading}>
@@ -138,6 +136,7 @@
 {/if}
 
 <style>
+  .common-groups { container: common-group-row / inline-size; min-width: 0; font-size: var(--fs-md); }
   dt, dd { margin: 0; }
   button {
     display: flex;
@@ -164,33 +163,31 @@
     background: var(--profile-row-icon-bg, var(--hover-quiet));
     color: var(--profile-row-icon-fg, var(--text-dim));
   }
-  .trigger { align-items: flex-start; }
-  .trigger .symbol { margin-top: var(--profile-row-icon-offset, 0px); }
-  .summary {
-    display: flex;
-    flex-direction: column;
-    flex: 1;
-    gap: 1px;
-    min-width: 0;
-    padding-top: var(--profile-row-text-offset, 0px);
-    font-size: var(--fs-md);
-    line-height: 1.32;
-  }
-  .summary .count { font-size: var(--fs-xs); }
+  .trigger { align-items: center; }
+  .trigger .name { font-size: var(--fs-md); line-height: 1.32; text-align: start; }
   .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .arrow { align-self: center; flex: none; }
+  .arrow { flex: none; margin-inline-start: calc(-.35 * var(--profile-row-gap, 10px)); }
   .arrow.open { transform: rotate(90deg); }
   .trigger[aria-expanded="true"] .symbol,
   .trigger:hover .symbol { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+  .trigger:hover .profile-group-count { color: var(--text); }
   .more { color: var(--accent); }
-  .count, p, .more[aria-disabled="true"] { color: var(--text-dim); }
-  .count { font-variant-numeric: tabular-nums; }
+  p, .more[aria-disabled="true"] { color: var(--text-dim); }
   .group { padding: 5px 12px 5px 10px; gap: 7px; }
   .group .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .more, p { margin: 0; padding: 8px 12px 8px 45px; font-size: .93em; overflow-wrap: anywhere; }
   .more[aria-disabled="true"] { cursor: progress; }
+  /* Prioritize the label and count over decoration when large text leaves
+     too little space for two complete words. Keep the entire row clickable. */
+  @container common-group-row (max-width: 10.75em) {
+    .trigger .symbol { display: none; }
+    .trigger { gap: 5px; }
+  }
   @container profile-panel (max-width: 16em) {
     .more, p { padding-inline: 8px; }
+  }
+  @media (pointer: coarse) {
+    .group, .more { min-height: var(--hit-touch); }
   }
   @media (prefers-reduced-motion: no-preference) {
     :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) button {

@@ -105,6 +105,7 @@ describe("ProfileMusic playback", () => {
     const [audio] = elements;
     expect(audio.src).toBe("blob:mock-song");
     expect(cover.getAttribute("aria-label")).toBe("Пауза «Маяк»");
+    expect(view.container.querySelector(".meter")?.getAttribute("aria-hidden")).toBe("true");
     const slider = view.getByRole("slider", { name: "Перемотать трек" }) as HTMLInputElement;
     slider.value = "46";
     slider.dispatchEvent(new Event("input", { bubbles: true }));
@@ -113,6 +114,12 @@ describe("ProfileMusic playback", () => {
     audio.onloadedmetadata?.();
     flushSync();
     expect(audio.currentTime).toBe(46);
+    // Seek belongs to the same header row, not a second block below it.
+    expect(slider.closest(".now-playing")).toBe(cover.parentElement);
+    const description = document.getElementById(slider.getAttribute("aria-describedby")!);
+    expect(description?.textContent).toContain(first.artist);
+    expect(description?.querySelector("button, [tabindex]")).toBeNull();
+    expect(view.getByRole("button", { name: "Открыть плейлист" }).contains(slider)).toBe(false);
     expect(slider.max).toBe("132");
     audio.currentTime = 66;
     audio.ontimeupdate?.();
@@ -126,6 +133,7 @@ describe("ProfileMusic playback", () => {
     flushSync();
     expect(audio.paused).toBe(true);
     expect(cover.getAttribute("aria-label")).toBe("Продолжить «Маяк»");
+    expect(view.container.querySelector(".meter")).toBeNull();
     cover.click();
     await settle();
     expect(audio.play).toHaveBeenCalledTimes(2);
@@ -440,5 +448,14 @@ describe("ProfileMusic playlist and artwork", () => {
     view.getByRole("button", { name: "Слушать «Маяк»" }).click();
     await settle();
     expect(elements[0].paused).toBe(false);
+  });
+
+  it("ignores showTracks clicks once the account job is no longer current", async () => {
+    const view = mountMusic();
+    activateAccount("222");
+    view.getByRole("button", { name: "Открыть плейлист" }).click();
+    await settle();
+    expect(view.container.querySelector(".playlist")).toBeNull();
+    expect(callsOf("profile_music")).toHaveLength(0);
   });
 });

@@ -6429,6 +6429,11 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     }
     if (dialogList?.handleEscape?.(event)) return;
     if (layerOpen()) return;
+    if (dockId !== null && infoPanel?.handleDockFocusedEscape(infoId !== null)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     if (infoId !== null) {
       // A docked profile is closed here; the overlay panel closes itself, so
       // in that case the key must keep propagating to its own handler.

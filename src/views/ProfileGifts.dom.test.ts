@@ -97,6 +97,27 @@ describe("ProfileGifts gallery", () => {
     expect(profileGiftsSource).not.toContain("will-change: transform");
   });
 
+  it("packs the preview by the actual gift count without changing which gifts are shown", async () => {
+    await mountGifts();
+    expect(titles()).toEqual(["Солнце", "Небо", "Луна"]);
+    const gallery = () => document.querySelector<HTMLElement>(".gallery")!;
+    expect(gallery().style.getPropertyValue("--preview-columns")).toBe("3");
+    expect(profileGiftsSource).toMatch(/\.preview \.gallery \{[^}]*repeat\(var\(--preview-columns, 3\), minmax\(0, 120px\)\)[^}]*justify-content:\s*center;/);
+    await click(toggle);
+    expect(gallery().style.getPropertyValue("--preview-columns")).toBe("");
+    expect(titles()).toHaveLength(4);
+    await click(toggle);
+    expect(gallery().style.getPropertyValue("--preview-columns")).toBe("3");
+    expect(titles()).toHaveLength(3);
+  });
+
+  it("centres one or two gifts without reserving empty preview columns", async () => {
+    stubCommand("profile_gifts", page([sun, sky]));
+    await mountGifts(2);
+    expect(document.querySelector<HTMLElement>(".gallery")!.style.getPropertyValue("--preview-columns")).toBe("2");
+    expect(titles()).toEqual(["Солнце", "Небо"]);
+  });
+
   it("keeps the static poster visible when hover ends before animation becomes ready", async () => {
     const stillUrl = "data:image/png;base64,iVBORw0KGgo=";
     const resolveAnims: Array<(value: string | null) => void> = [];

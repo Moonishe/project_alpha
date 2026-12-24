@@ -142,7 +142,7 @@ describe("profile and contacts presence", () => {
     }
   });
 
-  it("sizes navigation to its own rail and keeps the reduced-motion docked content fade", () => {
+  it("sizes navigation to its own rail and prevents the dock or its header from sliding on reload", () => {
     const infoCss = componentCss(infoPanelSource);
     const navCss = componentCss(profileNavSource);
 
@@ -150,8 +150,11 @@ describe("profile and contacts presence", () => {
     expect(navCss).toContain("container: nav / inline-size");
     expect(navCss).toMatch(/@container nav \(width >= 268px\) and \(width >= 20em\)/);
 
-    expect(infoCss).toContain("animation: docked-panel-content-in calc(200ms * var(--anim-speed-scale, 1))");
-    expect(infoCss).toMatch(/@keyframes docked-panel-content-in\s*\{[\s\S]*translate3d\(14px,\s*0,\s*0\)/);
-    expect(infoCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*animation-name:\s*docked-panel-content-fade;/);
+    // Late profile details must not start a second spatial entrance on the
+    // workspace. Only normal-motion users get an opacity reveal of the dock.
+    expect(infoCss).toMatch(/@keyframes docked-profile-opacity\s*\{\s*from\s*\{\s*opacity:\s*0;\s*\}\s*to\s*\{\s*opacity:\s*1;\s*\}\s*\}/);
+    expect(infoCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*:global\(:root:not\(\[data-reduced-motion="true"\],[^{}]*\[data-eco="true"\][^{}]*\)\)\s*\.panel\.docked\s*\{\s*animation:\s*docked-profile-opacity/);
+    expect(infoCss).not.toContain("docked-panel-content-in");
+    expect(infoCss).toMatch(/\.profile-workspace\.home\s*>\s*\.profile-scroll,\s*\.activity-scroll\s*\{\s*scrollbar-gutter:\s*stable/);
   });
 });
