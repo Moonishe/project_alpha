@@ -67,7 +67,8 @@
     type PluginDlpDecision,
     type PluginDlpPrompt,
   } from "../lib/plugins/dlp";
-  import { applyFolderOrder, loadFolderOrder, saveFolderOrder } from "../lib/folderOrder";
+  import { applyFolderOrder, loadFolderOrder, saveFolderOrder, type FolderRefreshStatus } from "../lib/folderOrder";
+  import FolderRefreshNotice from "../lib/FolderRefreshNotice.svelte";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { maskMessageSpoilers, safeSpoilerPreview } from "../lib/spoilerPreview";
   import { formatMaskedPhone, isPhoneBlurred, needsPhoneReveal } from "../lib/phoneMask";
@@ -3055,6 +3056,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   let folderManagerEditId = $state<number | undefined>();
   let folderManagerModal = $state<ReturnType<typeof FolderManagerModalComponent>>();
   let foldersGen = 0;
+  let folderRefreshStatus = $state<FolderRefreshStatus>("idle");
   let folderMembershipConfirmation = $state<{
     preview: FolderMembershipPreview;
     slot: string;
@@ -3087,17 +3089,40 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   });
 
   async function loadFolders(userId = me.id, targetSlot = activeSlot) {
-    const gen = ++foldersGen;
     const job = startAccountJob(targetSlot);
+    if (destroyed || targetSlot !== activeSlot || !accountJobIsCurrent(job)) return;
+    const gen = ++foldersGen;
+    const live = () => !destroyed && gen === foldersGen && targetSlot === activeSlot && accountJobIsCurrent(job);
+    if (folderRefreshStatus !== "idle") folderRefreshStatus = "refreshing";
     try {
       const list = await api.folders(userId, targetSlot);
-      if (destroyed || gen !== foldersGen || targetSlot !== activeSlot || !accountJobIsCurrent(job)) {
-        return;
-      }
+      if (!live()) return;
       folders = applyFolderOrder(list, loadFolderOrder(targetSlot));
+      folderRefreshStatus = "idle";
     } catch {
-      // Optional folders refresh: preserve existing tabs on failure.
+      // Optional ordinary refresh: keep existing tabs. A refresh following a
+      // confirmed write is different: the displayed list may be out of date.
+      if (live() && folderRefreshStatus !== "idle") folderRefreshStatus = "failed";
     }
+  }
+
+  function publishFolderSnapshot(next: Folder[]) {
+    foldersGen++;
+    folders = applyFolderOrder(next, loadFolderOrder(activeSlot));
+    folderRefreshStatus = "idle";
+  }
+
+  function reconcileFolderWrite(confirmedOrder?: number[]) {
+    // The local order is already persisted by the manager. Preserve the
+    // current membership/title data until a read issued after the ACK arrives.
+    if (confirmedOrder) folders = applyFolderOrder(folders, confirmedOrder);
+    folderRefreshStatus = "refreshing";
+    void loadFolders();
+  }
+
+  function retryFolderRefresh() {
+    if (folderRefreshStatus !== "failed" || destroyed || surfaceLocked || switchingAccount) return;
+    void loadFolders();
   }
 
   // Writes share a queue so a slower request cannot undo a later drag on the server.
@@ -4550,6 +4575,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     splitPeerId = null;
     dialogs = [];
     foldersGen++;
+    folderRefreshStatus = "idle";
     folderReorderSeq++;
     confirmedFolderOrder = null;
     folderWriteQueue = Promise.resolve();
@@ -4603,28 +4629,13 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     }
   }
 
-  function mergeFolderPin(folder: Folder, saved: Folder, peerId: number): Folder {
-    const membership = (field: "pinnedPeers" | "include" | "exclude") => {
-      const remaining = folder[field].filter((id) => id !== peerId);
-      if (!saved[field].includes(peerId)) return remaining;
-      // The read model includes pinned peers at the start of both lists.
-      if (field === "pinnedPeers" || saved.pinnedPeers.includes(peerId)) return [peerId, ...remaining];
-      return [...remaining, peerId];
-    };
-    return {
-      ...folder,
-      pinnedPeers: membership("pinnedPeers"),
-      include: membership("include"),
-      exclude: membership("exclude"),
-    };
-  }
-
   function toggleFolderPin(folderId: number, dialog: Dialog, nextPinned: boolean) {
     const capturedSlot = activeSlot;
     const job = startAccountJob(capturedSlot);
     enqueueFolderWrite(async () => {
       if (destroyed || !accountJobIsCurrent(job)) return;
       const before = folders;
+      const revision = foldersGen;
       const latest = before.find((f) => f.id === folderId);
       if (!latest) return;
       try {
@@ -4633,16 +4644,11 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           pinChange: { peerId: dialog.id, pinned: nextPinned },
         }, capturedSlot);
         if (destroyed || !accountJobIsCurrent(job)) return;
-        // Invalidate older pending reads. A newer list already on screen can
-        // include renames, other pins and deletions missing from this reply.
-        foldersGen++;
-        if (folders === before) {
-          folders = applyFolderOrder(saved, loadFolderOrder(capturedSlot));
-        } else {
-          const confirmed = saved.find((f) => f.id === folderId);
-          if (!confirmed) return;
-          folders = folders.map((f) => f.id === folderId ? mergeFolderPin(f, confirmed, dialog.id) : f);
-        }
+        // A whole ACK may predate a newer refresh, even if its read is
+        // still in flight. Reconcile from the server after the write;
+        // never merge an old pin into a potentially reused folder ID.
+        if (folders === before && foldersGen === revision) publishFolderSnapshot(saved);
+        else reconcileFolderWrite();
       } catch (err) {
         if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
       }
@@ -6614,6 +6620,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     {/if}
   </aside>
   <section>
+    {#if !folderManagerOpen}
+      <FolderRefreshNotice status={folderRefreshStatus} onretry={retryFolderRefresh} />
+    {/if}
     {#if prefs.quickChatsBarEnabled && quickChatDialogs.length > 0}
       {#key activeSlot}
         <QuickChatsDock
@@ -7943,15 +7952,18 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     initialFolderId={folderManagerEditId}
     waitingForWrite={folderWritePending}
     getFolderRevision={() => foldersGen}
-    onrefreshneeded={() => void loadFolders()}
+    onrefreshneeded={(order) => {
+      if (folderManagerOpen && !switchingAccount && !surfaceLocked) reconcileFolderWrite(order);
+    }}
+    refreshStatus={folderRefreshStatus}
+    onretryrefresh={retryFolderRefresh}
     {dialogs}
     selfId={me.id}
     slot={activeSlot}
     onupdated={(next?: Folder[]) => {
-      if (Array.isArray(next)) {
-        foldersGen++;
-        folders = applyFolderOrder(next, loadFolderOrder(activeSlot));
-      } else void loadFolders();
+      if (!folderManagerOpen || switchingAccount || surfaceLocked) return;
+      if (Array.isArray(next)) publishFolderSnapshot(next);
+      else void loadFolders();
     }}
     onclose={() => { folderManagerOpen = false; folderManagerEditId = undefined; }}
   />

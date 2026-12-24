@@ -15,7 +15,8 @@
   import Icon from "./Icon.svelte";
   import { folderIcon, FOLDER_ICON_PRESETS } from "./folderIcons";
   import { floatingWindow } from "./floatingWindow";
-  import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder } from "./folderOrder";
+  import { applyFolderOrder, loadFolderOrder, moveFolderInOrder, saveFolderOrder, type FolderRefreshStatus } from "./folderOrder";
+  import FolderRefreshNotice from "./FolderRefreshNotice.svelte";
   import {
     api,
     describeError,
@@ -46,6 +47,8 @@
     waitingForWrite = false,
     getFolderRevision,
     onrefreshneeded,
+    refreshStatus = "idle",
+    onretryrefresh = () => {},
     onupdated,
     onclose,
   }: {
@@ -56,7 +59,9 @@
     initialFolderId?: number;
     waitingForWrite?: boolean;
     getFolderRevision?: () => number;
-    onrefreshneeded?: () => void;
+    onrefreshneeded?: (confirmedOrder?: number[]) => void;
+    refreshStatus?: FolderRefreshStatus;
+    onretryrefresh?: () => void;
     onupdated: (next: Folder[]) => void;
     onclose: () => void;
   } = $props();
@@ -806,6 +811,7 @@
     const reqGen = slotGen;
     const live = () => !modalDestroyed && slot === opSlot && slotGen === reqGen;
     const before = folders;
+    const revision = getFolderRevision?.();
     const prevOrder = orderIds;
     const positions = animateRows ? motionPositions(".folder-card") : null;
     orderIds = nextOrder;
@@ -821,7 +827,9 @@
       const next = await api.reorderFolders(selfId, nextOrder, opSlot);
       if (!live()) return false;
       saveFolderOrder(opSlot, nextOrder);
-      onupdated(folders === before ? next : applyFolderOrder(folders, nextOrder));
+      if (folders === before && getFolderRevision?.() === revision) onupdated(next);
+      else if (onrefreshneeded) onrefreshneeded(nextOrder);
+      else onupdated(applyFolderOrder(folders, nextOrder));
       succeeded = true;
       return true;
     } catch (err) {
@@ -1290,6 +1298,7 @@
         <button type="button" class="ghost" disabled={busy} onclick={useDraftAsNewFolder}>Использовать черновик для новой папки</button>
       </div>
     {/if}
+    <FolderRefreshNotice status={refreshStatus} onretry={onretryrefresh} />
     {#if busy && view === "list"}
       <p class="saving-banner" role="status">{savingOrder ? "Сохраняем порядок…" : "Сохраняем изменения…"}</p>
     {:else if errorText}

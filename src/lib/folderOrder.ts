@@ -2,6 +2,8 @@
  * Per-account folder ordering persisted in localStorage.
  */
 
+export type FolderRefreshStatus = "idle" | "refreshing" | "failed";
+
 export function folderOrderKey(slot: string | undefined): string {
   return `project_alpha.folderOrder:${slot || "default"}`;
 }

@@ -178,7 +178,7 @@ it("does not revert a newer folder name when the order response is stale", async
   expect(ui.tab(2).textContent).toContain("Renamed");
 });
 
-it("applies only the confirmed pin to a newer folder list, retaining other memberships", async () => {
+it("reconciles an older confirmed pin with a newer folder list, retaining other memberships", async () => {
   const ui = await mountFolders();
   await fireEvent.click(ui.tab(2));
   const save = deferredInvoke<Folder[]>("save_folder");
@@ -189,6 +189,9 @@ it("applies only the confirmed pin to a newer folder list, retaining other membe
   ui.refresh();
   await settle();
   expect(ui.tab(2).textContent).toContain("Renamed");
+  // The read issued after the ACK contains both the rename/other pin and
+  // the successful local pin. A read issued earlier may contain only one.
+  stubCommand("folders", () => [{ ...newer, include: [9, 7, 15], pinnedPeers: [9, 7] }, folder(3), folder(4)]);
   save.resolve([{ ...folder(2), include: [9, 7], pinnedPeers: [9] }, folder(3)]);
   await settle();
   expect(ui.tab(2).textContent).toContain("Renamed");
@@ -502,4 +505,122 @@ it.each(["discard", "stay"])("drains native navigation in FIFO order after disca
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     pendingShellActionsQueue.length = 0;
   }
+});
+
+it.each(["pin", "manager-order"])("reconciles stale %s ACK with a newer refresh still in flight", async (mode) => {
+  const ui = await mountFolders();
+  const command = mode === "pin" ? "save_folder" : "reorder_folders";
+  const write = deferredInvoke<Folder[]>(command);
+  if (mode === "pin") {
+    await fireEvent.click(ui.tab(2));
+    (await ui.pinAction("Bob")).action();
+  } else {
+    const modal = await ui.manager();
+    await fireEvent.click(modal.querySelector<HTMLButtonElement>('[aria-label="Переместить папку «Folder 3» вверх"]')!);
+  }
+  await settle();
+  const before = callsOf("folders").length;
+  const overlapping = deferredInvoke<Folder[]>("folders");
+  ui.refresh();
+  await settle();
+  expect(callsOf("folders")).toHaveLength(before + 1);
+  const reconcile = deferredInvoke<Folder[]>("folders");
+  const pinned = { ...folder(2), include: [9, 7], pinnedPeers: [9] };
+  write.resolve(mode === "pin" ? [pinned, folder(3)] : [folder(3), folder(2)]);
+  await settle();
+  expect(callsOf("folders")).toHaveLength(before + 2);
+  expect(document.querySelector(".folder-refresh-notice")?.textContent).toContain("Обновляем список");
+  reconcile.resolve(mode === "pin" ? [pinned, folder(4)] : [folder(4), folder(2)]);
+  await settle();
+  overlapping.resolve(mode === "pin" ? [pinned, folder(5)] : [folder(2), folder(5)]);
+  await settle();
+  expect(ui.tab(3)).toBeNull();
+  expect(ui.tab(4)).toBeTruthy();
+  expect(ui.tab(5)).toBeNull();
+  expect(document.querySelector(".folder-refresh-notice")).toBeNull();
+  expect(callsOf(command)).toHaveLength(1);
+  if (mode === "pin") expect((await ui.pinAction("Bob")).icon).toBe("unpin");
+  else expect(ui.order()).toEqual([2, 4]);
+});
+
+it("reports a failed post-save refresh and retries only the read", async () => {
+  const ui = await mountFolders();
+  await fireEvent.contextMenu(ui.tab(2));
+  await vi.dynamicImportSettled();
+  await settle();
+  const modal = document.querySelector<HTMLElement>(".fm-modal")!;
+  const write = deferredInvoke<Folder[]>("save_folder");
+  await fireEvent.input(modal.querySelector<HTMLInputElement>("input[placeholder='Название папки']")!, { target: { value: "Edited" } });
+  await fireEvent.submit(modal.querySelector("form")!);
+  await settle();
+  stubCommand("folders", [folder(2), folder(4)]);
+  ui.refresh();
+  await settle();
+  const before = callsOf("folders").length;
+  const reconcile = deferredInvoke<Folder[]>("folders");
+  write.resolve([{ ...folder(2), title: "Edited" }, folder(3)]);
+  await settle();
+  expect(callsOf("folders")).toHaveLength(before + 1);
+  reconcile.reject(new Error("offline"));
+  await settle();
+  const notice = modal.querySelector<HTMLElement>(".folder-refresh-notice")!;
+  expect(notice.querySelector('[role="alert"]')?.textContent).toContain("Изменения папок сохранены");
+  expect(ui.tab(2).textContent).toContain("Folder 2");
+  expect(ui.tab(4)).toBeTruthy();
+  expect(modal.querySelector("input[placeholder='Название папки']")).toBeNull();
+
+  // Closing the manager does not discard the retry, nor does the retry
+  // repeat creation, deletion or renaming.
+  await fireEvent.keyDown(window, { key: "Escape" });
+  await settle();
+  expect(document.querySelector(".fm-modal")).toBeNull();
+  const retry = deferredInvoke<Folder[]>("folders");
+  const retryButton = document.querySelector<HTMLButtonElement>(".folder-refresh-notice button")!;
+  expect(retryButton.textContent).toContain("Обновить список папок");
+  await fireEvent.click(retryButton);
+  await settle();
+  expect(callsOf("folders")).toHaveLength(before + 2);
+  expect(document.querySelector(".folder-refresh-notice")?.textContent).toContain("Обновляем список");
+  expect(callsOf("save_folder")).toHaveLength(1);
+  retry.resolve([{ ...folder(2), title: "Edited" }, folder(4)]);
+  await settle();
+  expect(ui.tab(2).textContent).toContain("Edited");
+  expect(ui.tab(3)).toBeNull();
+  expect(ui.tab(4)).toBeTruthy();
+  expect(document.querySelector(".folder-refresh-notice")).toBeNull();
+});
+
+it("discards late reconciliation status/results after A → B → A", async () => {
+  const bob = { ...me, id: 84, name: "Bob" };
+  stubCommand("accounts_list", [me, bob].map(user => ({ ...user, slot: String(user.id), userId: user.id, unread: 0, online: true })));
+  stubCommand("accounts_switch", (args: unknown[]) => ({ stage: "ready", me: (args[0] as {slot: string}).slot === "84" ? bob : me }));
+  const ui = await mountFolders();
+  await fireEvent.click(ui.tab(2));
+  const write = deferredInvoke<Folder[]>("save_folder");
+  (await ui.pinAction("Bob")).action();
+  await settle();
+  ui.refresh();
+  await settle();
+  const reconcile = deferredInvoke<Folder[]>("folders");
+  write.resolve([{ ...folder(2), pinnedPeers: [9] }, folder(3)]);
+  await settle();
+  expect(document.querySelector(".folder-refresh-notice")?.textContent).toContain("Обновляем список");
+  const select = async (name: string) => {
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(".menu-trigger-btn")!);
+    await settle();
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('.account[title="' + name + '"] .account-switch')!);
+    await settle();
+  };
+  stubCommand("folders", (args: unknown[]) => (args[0] as { slot: string }).slot === "84" ? [folder(84)] : [folder(42)]);
+  await select("Bob");
+  expect(ui.tab(84)).toBeTruthy();
+  expect(document.querySelector(".folder-refresh-notice")).toBeNull();
+  await select("Alice");
+  expect(ui.tab(42)).toBeTruthy();
+  reconcile.reject(new Error("old write refresh failed"));
+  await settle();
+  expect(ui.tab(42)).toBeTruthy();
+  expect(ui.tab(2)).toBeNull();
+  expect(document.querySelector(".folder-refresh-notice")).toBeNull();
+  expect(callsOf("save_folder")).toHaveLength(1);
 });
