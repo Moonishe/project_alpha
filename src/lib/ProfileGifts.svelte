@@ -60,6 +60,8 @@
   let vEnd = $state(0);
   let vScroller: HTMLElement | null = null;
   let vGalleryOffset = 0;
+  let vVisibleStart = 0;
+  let vVisibleEnd = 0;
   let vLastWidth = 0;
   let savedScrollTop = 0;
   let vRaf: number | null = null;
@@ -141,6 +143,18 @@
     return null;
   }
 
+  function viewport() {
+    const scroller = vScroller ?? findScroller(gallery);
+    const viewH = scroller ? (scroller.clientHeight || scroller.getBoundingClientRect().height || 720) : (window.innerHeight || 720);
+    const scrollerTop = scroller ? scroller.getBoundingClientRect().top + scroller.clientTop : 0;
+    const rect = gallery?.getBoundingClientRect();
+    const scrollTop = scroller ? scroller.scrollTop : (window.scrollY || 0);
+    const relTop = rect ? rect.top - scrollerTop : 0;
+    // Keep the last measured offset if the host is not yet laid out.
+    if (rect && (rect.height > 0 || relTop !== 0)) vGalleryOffset = relTop + scrollTop;
+    return { scroller, viewH, scrollTop };
+  }
+
   function updateVirtualWindow(forceMetrics = false) {
     if (!gallery || !expanded || selected || list.gifts.length <= VIRTUALIZE_THRESHOLD) return;
     const measured = gallery.clientWidth || gallery.getBoundingClientRect().width;
@@ -150,52 +164,61 @@
     const gap = narrow ? 4 : 10;
     const cols = narrow ? 3 : Math.max(1, Math.floor((width + gap) / 98));
     const colW = (width - gap * (cols - 1)) / cols;
-    const rowHeight = Math.min(132, Math.max(48, Math.round(colW))) + gap;
+    // Match the explicit virtual grid row height, including fractional widths.
+    const rowHeight = Math.min(132, Math.max(30, colW)) + gap;
     if (forceMetrics || cols !== vCols) vCols = cols;
     if (forceMetrics || gap !== vGap) vGap = gap;
     if (forceMetrics || rowHeight !== vRowHeight) vRowHeight = rowHeight;
 
-    const scroller = vScroller ?? findScroller(gallery);
-    const viewH = Math.max(240, scroller ? (scroller.clientHeight || scroller.getBoundingClientRect().height || 720) : (window.innerHeight || 720));
-    const scrollerTop = scroller ? scroller.getBoundingClientRect().top : 0;
-    const galleryTop = gallery.getBoundingClientRect().top;
-    const scrollTop = scroller ? scroller.scrollTop : (window.scrollY || 0);
-    const relTop = galleryTop - scrollerTop;
-    if (relTop !== 0) {
-      vGalleryOffset = Math.max(0, relTop + scrollTop);
-    }
-    const visibleTop = relTop !== 0 ? Math.max(0, -relTop) : Math.max(0, scrollTop - vGalleryOffset);
+    const { viewH, scrollTop } = viewport();
+    const relativeTop = scrollTop - vGalleryOffset;
     const totalRows = Math.ceil(list.gifts.length / cols);
-    const startRow = Math.max(0, Math.floor(visibleTop / rowHeight) - OVERSCAN_ROWS);
-    const endRow = Math.min(totalRows, Math.ceil((visibleTop + viewH) / rowHeight) + OVERSCAN_ROWS);
-    vStart = startRow * cols;
-    vEnd = Math.min(list.gifts.length, endRow * cols);
+    const firstVisibleRow = Math.max(0, Math.min(totalRows, Math.floor(relativeTop / rowHeight)));
+    const lastVisibleRow = Math.max(firstVisibleRow, Math.min(totalRows, Math.ceil((relativeTop + viewH) / rowHeight)));
+    // Prefer a complete on-screen row for keyboard re-entry, falling back
+    // to partial rows when the viewport is too short to fit a whole tile.
+    const firstFull = Math.max(firstVisibleRow, Math.ceil(relativeTop / rowHeight));
+    const lastFull = Math.min(lastVisibleRow, Math.floor((relativeTop + viewH + gap) / rowHeight));
+    vVisibleStart = Math.min(list.gifts.length, (firstFull < lastFull ? firstFull : firstVisibleRow) * cols);
+    vVisibleEnd = Math.min(list.gifts.length, (firstFull < lastFull ? lastFull : lastVisibleRow) * cols);
+    const startRow = Math.max(0, firstVisibleRow - OVERSCAN_ROWS);
+    const endRow = Math.min(totalRows, lastVisibleRow + OVERSCAN_ROWS);
+    const start = startRow * cols;
+    const end = Math.min(list.gifts.length, endRow * cols);
+
+    // Keep keyboard context without retaining all rows between the focused
+    // tile and the viewport. The next key can re-enter at the visible edge.
+    const focused = document.activeElement;
+    if (focused instanceof HTMLButtonElement && gallery.contains(focused) && focused.dataset.giftKey) {
+      const index = list.gifts.findIndex(g => g.key === focused.dataset.giftKey);
+      if (index < start || index >= end) gallery.focus({ preventScroll: true });
+    }
+    vStart = start;
+    vEnd = end;
   }
 
   function ensureIndexVisible(index: number) {
     if (index < 0 || index >= list.gifts.length || list.gifts.length <= VIRTUALIZE_THRESHOLD) return;
-    const cols = Math.max(1, vCols);
-    const row = Math.floor(index / cols);
-    const totalRows = Math.ceil(list.gifts.length / cols);
-    const scroller = vScroller ?? findScroller(gallery);
-    const viewH = Math.max(240, scroller ? (scroller.clientHeight || scroller.getBoundingClientRect().height || 720) : (window.innerHeight || 720));
-    const visibleRows = Math.max(1, Math.ceil(viewH / vRowHeight));
-    const startRow = Math.max(0, Math.min(row - OVERSCAN_ROWS, totalRows - visibleRows));
-    const endRow = Math.min(totalRows, startRow + visibleRows + OVERSCAN_ROWS * 2);
-    vStart = startRow * cols;
-    vEnd = Math.min(list.gifts.length, endRow * cols);
-    if (scroller) {
-      const targetTop = vGalleryOffset + row * vRowHeight;
-      const targetBottom = targetTop + vRowHeight;
-      const currentTop = scroller.scrollTop;
-      if (targetTop < currentTop) scroller.scrollTop = targetTop;
-      else if (targetBottom > currentTop + viewH) scroller.scrollTop = Math.max(0, targetBottom - viewH);
+    updateVirtualWindow();
+    const row = Math.floor(index / Math.max(1, vCols));
+    const { scroller, viewH, scrollTop } = viewport();
+    const targetTop = vGalleryOffset + row * vRowHeight;
+    const targetBottom = targetTop + vRowHeight - vGap;
+    const nextTop = targetTop < scrollTop ? targetTop
+      : targetBottom > scrollTop + viewH ? targetBottom - viewH : scrollTop;
+    if (nextTop !== scrollTop) {
+      if (scroller) scroller.scrollTop = Math.max(0, nextTop);
+      else window.scrollTo({ top: Math.max(0, nextTop), behavior: "instant" });
+      // Read the actual scroll position after scrolling, not a window centred
+      // on the target (which may already have been on screen).
+      updateVirtualWindow();
     }
   }
 
   function focusGiftByKey(key: string, fallbackIndex = 0) {
     const tiles = [...(gallery?.querySelectorAll<HTMLButtonElement>(".gift-tile") ?? [])];
-    const match = tiles.find(el => el.dataset.giftKey === key) ?? tiles[Math.max(0, Math.min(fallbackIndex, tiles.length - 1))];
+    const relativeIndex = virtualized ? fallbackIndex - vSafeStart : fallbackIndex;
+    const match = tiles.find(el => el.dataset.giftKey === key) ?? tiles[Math.max(0, Math.min(relativeIndex, tiles.length - 1))];
     match?.focus({ preventScroll: true });
   }
 
@@ -394,6 +417,25 @@
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !valid()) return;
       const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
       const target = event.target;
+      if (virtualized && target === gallery && (delta || event.key === "Tab")) {
+        // After wheel/resize eviction, return to a visible tile rather than
+        // letting Tab jump to a leading overscan row or an off-screen tile.
+        updateVirtualWindow();
+        const hasVisible = vVisibleStart < vVisibleEnd;
+        if (!hasVisible && !delta) return;
+        const index = hasVisible
+          ? (delta < 0 ? vVisibleEnd - 1 : vVisibleStart)
+          : Math.min(list.gifts.length - 1, vVisibleStart);
+        const gift = list.gifts[index];
+        if (!gift) return;
+        if (!hasVisible) ensureIndexVisible(index);
+        void tick().then(() => {
+          if (valid() && virtualized && document.activeElement === gallery) focusGiftByKey(gift.key, index);
+        });
+        event.stopPropagation();
+        event.preventDefault();
+        return;
+      }
       if (!delta || !(target instanceof HTMLButtonElement)) return;
       if (selected) void step(delta);
       else if (target.closest(".albums")) {
@@ -407,7 +449,9 @@
           if (nextGift) {
             ensureIndexVisible(idx + delta);
             void tick().then(() => {
-              if (valid() && !selected) focusGiftByKey(nextGift.key, idx + delta);
+              if (valid() && !selected && (document.activeElement === target || document.activeElement === gallery)) {
+                focusGiftByKey(nextGift.key, idx + delta);
+              }
             });
           }
         } else {
@@ -547,8 +591,12 @@
           </div>
         {/if}
         <div class="gallery-shell" class:expanded aria-hidden={shown.length === 0 ? "true" : undefined}>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex (the virtual group is only programmatically focusable, never an extra tab stop) -->
           <div class="gallery" bind:this={gallery} class:expanded class:virtualized aria-busy={list.loading}
+            role={virtualized ? "group" : undefined} aria-label={virtualized ? "Коллекция подарков" : undefined}
+            tabindex={virtualized ? -1 : undefined}
             style:grid-template-columns={virtualized ? `repeat(${vCols}, minmax(0, 1fr))` : undefined}
+            style:grid-auto-rows={virtualized ? `${vRowHeight - vGap}px` : undefined}
             style:gap={virtualized ? `${vGap}px` : undefined}
             style:padding-top={virtualized && vPadTop > 0 ? `${vPadTop}px` : undefined}
             style:padding-bottom={virtualized && vPadBottom > 0 ? `${vPadBottom}px` : undefined}>
@@ -615,6 +663,7 @@
   .albums-retry { min-height: 26px; padding: 0 6px; font-size: var(--fs-xs); }
   .sort { margin-left: auto; }
   .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(88px, 100%), 1fr)); gap: 10px; }
+  .gallery.virtualized:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
   .gallery-shell { max-height: 150px; overflow: hidden; transition: max-height 240ms var(--ease-out-expo, ease-out); }
   .gallery-shell.expanded { max-height: none; overflow: visible; }
   .gift-tile {

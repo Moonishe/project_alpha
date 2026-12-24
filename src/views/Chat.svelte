@@ -11082,7 +11082,12 @@
                         onclick={(event) => {
                           event.stopPropagation();
                           if (collapsedTodoIds.has(message.id)) collapsedTodoIds.delete(message.id);
-                          else collapsedTodoIds.add(message.id);
+                          else {
+                            // Return focus before making the animated body inert.
+                            const body = event.currentTarget.closest(".todo-special")?.querySelector(".todo-body");
+                            if (body?.contains(document.activeElement)) event.currentTarget.focus({ preventScroll: true });
+                            collapsedTodoIds.add(message.id);
+                          }
                         }}
                       >
                         <Icon name={collapsedTodoIds.has(message.id) ? "chevron-down" : "chevron-up"} size={15} tone="solid" />
@@ -11090,7 +11095,7 @@
                       {/if}
                     </div>
                     {#if todoItems.length}
-                    <div class="todo-body" aria-hidden={collapsedTodoIds.has(message.id)}>
+                    <div class="todo-body" aria-hidden={collapsedTodoIds.has(message.id)} inert={collapsedTodoIds.has(message.id)}>
                       <div class="todo-items">
                         {#each todoItems as entry, index (`${entry.id}:${index}`)}
                           <div class="todo-item"><span class:todo-done={entry.completed} aria-hidden="true">{entry.completed ? "✓" : "·"}</span><span class="todo-sr-status">{entry.completed ? "Выполнено: " : "Не выполнено: "}</span><span class="todo-item-text">{#if entry.entities.length}<RichText text={entry.text} entities={entry.entities} onlink={openLink} oncopyurl={copyLink} onmention={(username) => onopenchat({ username })} onmentionid={(id) => onopenchat({ id })} />{:else}{entry.text}{/if}</span></div>

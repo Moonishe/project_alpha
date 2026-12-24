@@ -342,7 +342,6 @@
       white-space: nowrap;
     }
     .sections button.on::before, .section-title { display: none; }
-    .library .notify .section-name { display: none; }
     .attachments {
       margin-top: 6px;
       display: grid;
@@ -375,6 +374,12 @@
       }
      .tab-strip button :global(.ox-icon) { width: 19px; height: 19px; }
      .tab-strip .section-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+     /* A switch needs a visible name as well as an on/off state. Wrap
+        its label without changing the attachment shortcuts. */
+     .library .tab-strip .notify { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 5px; padding: 5px; }
+     .library .notify :global(.ox-icon) { grid-row: 1 / 3; }
+     .library .notify .section-name { grid-column: 2; grid-row: 1; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+     .library .notify .count { grid-column: 2; grid-row: 2; justify-self: center; margin-inline-start: 0; }
      .integrated .tab-strip .count {
         margin-inline-start: 0;
         min-width: 0;
@@ -420,6 +425,7 @@
   @container profile-panel (max-width: 479.98px) {
     .library.activity .tab-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .library.activity .tab-strip button { min-height: 38px; }
+    .library.activity .tab-strip .notify .section-name { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
   }
   @media (forced-colors: active) {
     .library button.on { outline: 1px solid Highlight; outline-offset: -1px; }

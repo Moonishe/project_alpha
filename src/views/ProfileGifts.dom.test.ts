@@ -254,6 +254,22 @@ describe("ProfileGifts gallery", () => {
     const galleryEl = scroller.querySelector<HTMLElement>(".gallery.expanded")!;
     Object.defineProperty(galleryEl, "clientWidth", { configurable: true, value: 320 });
     expect(galleryEl.classList.contains("virtualized")).toBe(true);
+    // Model a gallery below the profile header, with a physically consistent
+    // rect as the scroller moves. No assumption of happy-dom layout.
+    const headerOffset = 100;
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 600, left: 0, right: 320, width: 320, height: 600, x: 0, y: 0, toJSON: () => ({}) });
+    galleryEl.getBoundingClientRect = () => {
+      const top = headerOffset - scroller.scrollTop;
+      return { top, bottom: top + 17590, left: 0, right: 320, width: 320, height: 17590, x: 0, y: top, toJSON: () => ({}) };
+    };
+    const scroll = async (position: number) => {
+      scroller.scrollTop = position;
+      scroller.dispatchEvent(new Event("scroll"));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      await settle();
+    };
+    await scroll(99);
 
     // Bounded DOM node count far below 480 tiles (~3840 elements).
     const initialTiles = galleryEl.querySelectorAll(".gift-tile");
@@ -269,11 +285,50 @@ describe("ProfileGifts gallery", () => {
     await settle();
     expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe("Подарок 2");
 
-    // Scroll deep into the gallery and confirm window shifts with bounded node count.
-    scroller.scrollTop = 6000;
-    scroller.dispatchEvent(new Event("scroll"));
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    // The target is already visible in row 4, so ArrowRight must not
+    // recenter the virtual window and turn the first 2 rows into padding.
+    const middle = galleryEl.querySelector<HTMLButtonElement>('[data-gift-key="Подарок 13"]')!;
+    middle.focus();
+    middle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
     await settle();
+    expect(scroller.scrollTop).toBe(99);
+    expect(galleryEl.querySelector<HTMLElement>(".gift-tile")?.dataset.giftKey).toBe("Подарок 1");
+    expect(galleryEl.style.paddingTop).toBe("");
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe("Подарок 14");
+
+    // Crossing the viewport edge scrolls only far enough for the next
+    // row, and keeps the viewport (plus overscan) mounted.
+    const edge = galleryEl.querySelector<HTMLButtonElement>('[data-gift-key="Подарок 18"]')!;
+    edge.focus({ preventScroll: true });
+    edge.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    await settle();
+    expect(scroller.scrollTop).toBe(260);
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe("Подарок 19");
+    expect(galleryEl.querySelector<HTMLElement>(".gift-tile")?.dataset.giftKey).toBe("Подарок 1");
+
+    // Scroll deep into the gallery: preserve a stable keyboard context
+    // while distant tile DOM is evicted. No jump back to the old tile.
+    await scroll(6000);
+    expect(middle.isConnected).toBe(false);
+    expect(document.activeElement).toBe(galleryEl);
+    expect(scroller.scrollTop).toBe(6000);
+    galleryEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    await settle();
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe("Подарок 163");
+    expect(scroller.scrollTop).toBe(6000);
+
+    // Repeat with Tab rather than arrows. No jump to the leading overscan.
+    await scroll(5000);
+    expect(document.activeElement).toBe(galleryEl);
+    galleryEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    await settle();
+    expect((document.activeElement as HTMLElement)?.dataset.giftKey).toBe("Подарок 136");
+    expect(scroller.scrollTop).toBe(5000);
+    // Scrolling while focus is outside the grid must not pull it into gifts.
+    const control = scroller.querySelector<HTMLButtonElement>(".sort")!;
+    control.focus();
+    await scroll(6000);
+    expect(document.activeElement).toBe(control);
     const scrolledTiles = galleryEl.querySelectorAll<HTMLButtonElement>(".gift-tile");
     expect(scrolledTiles.length).toBeGreaterThan(0);
     expect(scrolledTiles.length).toBeLessThan(60);
@@ -282,7 +337,7 @@ describe("ProfileGifts gallery", () => {
     const rowHeightEst = Math.round((320 - 20) / 3) + 10;
     const midTile = [...scrolledTiles].find((el) => {
       const idx = Number(el.dataset.giftKey!.replace(/\D/g, "")) - 1;
-      const top = Math.floor(idx / 3) * rowHeightEst;
+      const top = headerOffset + Math.floor(idx / 3) * rowHeightEst;
       return top >= scroller.scrollTop + 40 && top + rowHeightEst <= scroller.scrollTop + 560;
     }) ?? scrolledTiles[scrolledTiles.length - 1];
     const midKey = midTile.dataset.giftKey!;

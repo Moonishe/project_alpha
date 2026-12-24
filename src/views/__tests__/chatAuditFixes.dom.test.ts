@@ -275,6 +275,41 @@ describe("Chat & modal audit regression fixes", () => {
     expect(document.querySelectorAll(".todo-item")).toHaveLength(1);
   });
 
+  it("removes interactive todo descendants from the focus order when collapsed, then restores them", async () => {
+    mountChat({ cached: [makeMessage(11, {
+      kind: "todo", text: "", fileName: "",
+      todo: { title: "Plan", titleEntities: [], items: [
+        { id: 1, text: "Secret", entities: [{ kind: "spoiler", offset: 0, length: 6 }], completed: false },
+        { id: 2, text: "Link", entities: [{ kind: "textUrl", offset: 0, length: 4, target: "https://example.com" }], completed: true },
+      ] },
+    })] });
+    await settle();
+    const body = document.querySelector<HTMLElement>(".todo-body")!;
+    const toggle = document.querySelector<HTMLButtonElement>(".todo-toggle")!;
+    const link = body.querySelector<HTMLAnchorElement>("a[href]")!;
+    const spoiler = body.querySelector<HTMLElement>('[role="button"][tabindex="0"]')!;
+    expect(body.hasAttribute("inert")).toBe(false);
+    expect(link).toBeTruthy();
+    spoiler.focus();
+    expect(document.activeElement).toBe(spoiler);
+    toggle.click();
+    await settle();
+    expect(body.hasAttribute("inert")).toBe(true);
+    expect(body.getAttribute("aria-hidden")).toBe("true");
+    expect(toggle.closest("[inert]")).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    toggle.click();
+    await settle();
+    expect(body.hasAttribute("inert")).toBe(false);
+    expect(body.getAttribute("aria-hidden")).toBe("false");
+    link.focus();
+    expect(document.activeElement).toBe(link);
+    spoiler.focus();
+    spoiler.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(spoiler.getAttribute("aria-expanded")).toBe("true");
+  });
+
   it("renders structured todo titles/items with spoiler entities and ignores whitespace-only entries (#11)", async () => {
     const todo = makeMessage(11, {
       kind: "todo",

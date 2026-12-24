@@ -47,6 +47,27 @@ describe("ProfileNavigation narrow layout", () => {
     ]);
   });
 
+  it.each([false, true])("keeps the notification switch named and operable in the compact profile (activity=%s)", async activityOpen => {
+    const toggle = vi.fn();
+    const { container, rerender } = render(ProfileNavigation, {
+      props: { tabs: categories, active: null, activityOpen, loading: false, kind: "user", prefix: "notifications",
+        onselect: vi.fn(), onactivity: vi.fn(), notifications: { enabled: false, busy: false, error: "", toggle } },
+    });
+    const panel = container.querySelector<HTMLElement>(".library")!.parentElement!;
+    panel.getBoundingClientRect = () => ({ width: 340, height: 600, x: 0, y: 0, top: 0, left: 0, right: 340, bottom: 600, toJSON: () => ({}) });
+    window.dispatchEvent(new Event("resize"));
+    await tick();
+    const control = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(control.getAttribute("aria-label")).toBe("Уведомления");
+    expect(control.querySelector(".section-name")?.textContent).toBe("Уведомления");
+    expect(control.getAttribute("aria-checked")).toBe("false");
+    await fireEvent.click(control);
+    expect(toggle).toHaveBeenCalledOnce();
+    await rerender({ notifications: { enabled: true, busy: false, error: "", toggle } });
+    expect(control.getAttribute("aria-checked")).toBe("true");
+    expect(control.querySelector(".count")?.textContent).toBe("Вкл.");
+  });
+
   it("selects the voice category directly and preserves its accessible count", async () => {
     const { container, onselect } = await renderNavigation();
     const voice = container.querySelector<HTMLButtonElement>('[role="tab"][data-kind="voice"]')!;
@@ -84,7 +105,8 @@ describe("ProfileNavigation narrow layout", () => {
   it("keeps the profile header centered through 480px while preserving the two-column layout above it", () => {
     expect(navigationSource).toContain("@container profile-panel (max-width: 479.98px)");
     expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
-    expect(navigationSource).toContain(".library .notify .section-name { display: none; }");
+    expect(navigationSource).not.toContain(".library .notify .section-name { display: none; }");
+    expect(navigationSource).toMatch(/\.library \.notify \.section-name\s*\{[^}]*white-space: normal[^}]*overflow-wrap: anywhere/);
     expect(navigationSource).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
     expect(navigationSource).toContain(".tab-strip .count");
     expect(navigationSource).toContain("@container profile-panel (width < 170px)");
