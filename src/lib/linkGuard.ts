@@ -1091,6 +1091,20 @@ export function extractUrlsFromTextAndEntities(
   return out;
 }
 
+/** A delivered webpage can describe a concealed target, even when the
+ * visible text contains only a label. Without a matching visible link we
+ * cannot safely attribute the website metadata to public text.
+ */
+export function isWebPreviewConcealed(
+  text: string,
+  entities: readonly Entity[],
+  url: string,
+  visibleLinks?: readonly LinkOpenRequest[],
+): boolean {
+  return entities.some((e) => e.kind === "spoiler" && e.length > 0) &&
+    !(visibleLinks ?? extractUrlsFromTextAndEntities(text, entities, true)).some((link) => link.href === url);
+}
+
 function isPrivateIpv4Octets(octets: number[]): boolean {
   const [a, b] = octets;
   if (a === 0 || a === 10 || a === 127) return true;

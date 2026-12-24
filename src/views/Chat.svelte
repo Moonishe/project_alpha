@@ -198,6 +198,7 @@
   } from "../lib/gestures/messageSwipe";
   import RoundVideo from "../lib/RoundVideo.svelte";
   import RichText, { type MentionAvatarInfo } from "../lib/RichText.svelte";
+  import WebPreviewCard from "../lib/WebPreviewCard.svelte";
   import { rewriteBetterPreviewLinks } from "../lib/betterPreviews";
   import { startAudioFadeIn } from "../lib/audioCrossfade";
   import {
@@ -318,6 +319,7 @@
     openCheckedLink,
     describeLinkReasons,
     extractUrlsFromTextAndEntities,
+    isWebPreviewConcealed,
     type LinkDecision,
     type LinkOpenRequest,
   } from "../lib/linkGuard";
@@ -6062,13 +6064,12 @@
     }
     const visibleHttpLinks = extractUrlsFromTextAndEntities(first.text, first.entities, true)
       .filter((u) => /^https?:\/\//i.test(u.href));
-    const hasSpoiler = first.entities.some((e) => e.kind === "spoiler" && e.length > 0);
     // A delivered webpage can contain the concealed target even if the
     // message text only contains a label. With spoilers present, require a
     // corresponding visible link instead of guessing the preview's origin.
     const previewUrl = first.web?.url;
     const visiblePreviewUrl = previewUrl && /^https?:\/\//i.test(previewUrl) &&
-      (!hasSpoiler || visibleHttpLinks.some((u) => u.href === previewUrl))
+      !isWebPreviewConcealed(first.text, first.entities, previewUrl, visibleHttpLinks)
       ? previewUrl : undefined;
     const firstHttpUrl = visiblePreviewUrl ?? visibleHttpLinks[0]?.href;
     if (firstHttpUrl && /^https?:\/\//i.test(firstHttpUrl)) {
@@ -11052,7 +11053,8 @@
           {@const files = renderParts.filter((part) => !inlineMedia(part) && part.kind !== "text")}
           {@const agg = aggregateReactions(item.parts)}
           {@const reacts = shownReactions(agg.list)}
-          {@const web = renderParts.find((part) => part.web)?.web}
+          {@const webPart = renderParts.find((part) => part.web)}
+          {@const web = webPart?.web}
           {@const invertText = !!message.invertMedia && (pictures.length > 0 || !!web)}
           {@const radarMatch = matchItemRadar(item)}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -11367,13 +11369,10 @@
                   {@render messageCaptions(renderParts, item.first.id, false)}
                 {/if}{#if !item.text && !richBody && files.length === 0 && pictures.length === 0 && !web}<span
                     class="text muted-kind">{kindLabel(message.kind) ?? "Сообщение без текста"}</span
-                  >{/if}{#if web}<button
-                    class="web"
-                    onclick={() => void openLink({ href: web.url, label: web.title || web.site || web.url })}
-                    >{#if web.site}<span class="web-site">{web.site}</span>{/if}{#if web.title}<span class="web-title"
-                        >{web.title}</span
-                      >{/if}{#if web.description}<span class="web-desc">{web.description}</span>{/if}</button
-                  >{/if}{#if reacts.length > 0}
+                  >{/if}{#if web && webPart}<WebPreviewCard
+                    preview={web} message={webPart} outgoing={item.out} {masked}
+                    scope={JSON.stringify([accountSlot, dialog.id, topicId])} onlink={openLink}
+                  />{/if}{#if reacts.length > 0}
                   <div class="foot">
                     <div class="reactions">
                       <ReactionBar {reacts} targetByEmoji={agg.targetByEmoji} fallbackMsg={message} slot={accountSlot} burst={reactionBurst} {peerProfile} onreact={react} />
@@ -14888,78 +14887,6 @@
     unicode-bidi: isolate;
     user-select: text;
     -webkit-user-select: text;
-  }
-
-  .web {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    width: 100%;
-    min-width: 0;
-    overflow: hidden;
-    margin: 6px 0 2px;
-    padding: 6px 10px;
-    border: none;
-    border-left: 3px solid var(--link);
-    border-radius: 6px 10px 10px 6px;
-    background: color-mix(in srgb, var(--link) 7%, transparent);
-    color: var(--text);
-    font-weight: 400;
-    text-align: left;
-  }
-
-  .message.out .web {
-    border-left-color: color-mix(in srgb, var(--text) 65%, transparent);
-    background: color-mix(in srgb, var(--text) 10%, transparent);
-    color: var(--text);
-  }
-
-  .message.out .web-site,
-  .message.out .web-title,
-  .message.out .web-desc {
-    color: var(--text);
-  }
-
-  :global(:root[data-theme="light"]) .message.out .web {
-    border-left-color: rgb(7 28 48 / 72%);
-    background: rgb(255 255 255 / 22%);
-    color: #071c30;
-  }
-
-  :global(:root[data-theme="light"]) .message.out .web-site,
-  :global(:root[data-theme="light"]) .message.out .web-title,
-  :global(:root[data-theme="light"]) .message.out .web-desc {
-    color: #071c30;
-  }
-
-  .web-site {
-    max-width: 100%;
-    overflow-wrap: anywhere;
-    unicode-bidi: isolate;
-    color: var(--link);
-    font-size: calc(13.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
-  }
-
-  .web-title {
-    max-width: 100%;
-    overflow-wrap: anywhere;
-    unicode-bidi: isolate;
-    font-weight: 600;
-  }
-
-  .web-desc {
-    max-width: 100%;
-    overflow-wrap: anywhere;
-    unicode-bidi: isolate;
-    display: -webkit-box;
-    overflow: hidden;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 4;
-    line-clamp: 4;
-    font-size: calc(14px * var(--text-scale, var(--scale, 1)));
-    white-space: pre-wrap;
   }
 
   .message.out {

@@ -286,6 +286,70 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await vi.waitFor(() => expect(JSON.stringify(callsOf("load_instant_view"))).toContain(standalone));
   });
 
+  it("conceals hidden webpage metadata until deliberate reveal, without opening it", async () => {
+    const hidden = "https://example.com/hidden-card";
+    const publicUrl = "https://example.com/public-card";
+    const standalone = "https://example.com/standalone-card";
+    const web = (url: string, title: string) => ({
+      url, title, description: title + " description", site: title + " site",
+    });
+    const hiddenRow = makeMessage(1, {
+      text: "private public",
+      entities: [
+        { kind: "textUrl", offset: 0, length: 7, target: hidden },
+        { kind: "spoiler", offset: 0, length: 7 },
+        { kind: "textUrl", offset: 8, length: 6, target: publicUrl },
+      ],
+      web: web(hidden, "Private headline"),
+    });
+    const view = mountChat({
+      slot: "111",
+      cached: [
+        hiddenRow,
+        makeMessage(2, {
+          text: "private public", entities: hiddenRow.entities,
+          web: web(publicUrl, "Public headline"),
+        }),
+        makeMessage(3, { text: "", web: web(standalone, "Standalone headline") }),
+        makeMessage(4, {
+          text: hidden, entities: [{ kind: "spoiler", offset: 8, length: 7 }],
+          web: web(hidden, "Plain concealed headline"),
+        }),
+      ],
+    });
+    await settle();
+    const card = (id: number) => messageElement(id).querySelector<HTMLButtonElement>(".web")!;
+    expect(card(1).textContent).toContain("Показать скрытое превью");
+    expect(card(1).outerHTML).not.toContain("Private headline");
+    expect(card(1).outerHTML).not.toContain(hidden);
+    expect(card(4).textContent).toContain("Показать скрытое превью");
+    expect(card(4).outerHTML).not.toContain("Plain concealed headline");
+    expect(card(2).textContent).toContain("Public headline description");
+    expect(card(3).textContent).toContain("Standalone headline description");
+
+    card(1).click();
+    await settle();
+    expect(card(1).textContent).toContain("Private headline description");
+    expect(callsOf("open_checked_external_url")).toHaveLength(0);
+    expect(callsOf("load_instant_view")).toHaveLength(0);
+    expect(card(4).outerHTML).not.toContain("Plain concealed headline");
+
+    view.component.receive({ type: "edited", message: { ...hiddenRow, web: web(hidden, "Revised private headline") } });
+    await settle();
+    expect(card(1).textContent).toContain("Показать скрытое превью");
+    expect(card(1).outerHTML).not.toContain("Revised private headline");
+    card(1).click();
+    await settle();
+    expect(card(1).textContent).toContain("Revised private headline description");
+    expect(callsOf("open_checked_external_url")).toHaveLength(0);
+    card(1).click();
+    await vi.waitFor(() => expect(callsOf("open_checked_external_url")).toHaveLength(1));
+    expect(JSON.stringify(callsOf("open_checked_external_url"))).toContain(hidden);
+    card(2).click();
+    await vi.waitFor(() => expect(callsOf("open_checked_external_url")).toHaveLength(2));
+    expect(JSON.stringify(callsOf("open_checked_external_url"))).toContain(publicUrl);
+  });
+
   it("#13 renders special media cards and respects invertMedia ordering", async () => {
     mountChat({
       slot: "111",
