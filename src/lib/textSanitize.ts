@@ -291,6 +291,23 @@ const GRAPHEME_SEGMENTER =
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
     : null;
 
+// Unicode UAX #29 GB6–GB8, including extended Korean Jamo and precomposed
+// LV/LVT syllables. Keep equivalent rules in the built-in text-tools sandbox.
+function hangulType(cp: number): "L" | "V" | "T" | "LV" | "LVT" | "" {
+  if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) return "L";
+  if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) return "V";
+  if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) return "T";
+  if (cp >= 0xac00 && cp <= 0xd7a3) return (cp - 0xac00) % 28 === 0 ? "LV" : "LVT";
+  return "";
+}
+
+function joinsHangul(prev: number, cp: number): boolean {
+  const a = hangulType(prev), b = hangulType(cp);
+  return (a === "L" && (b === "L" || b === "V" || b === "LV" || b === "LVT")) ||
+    ((a === "LV" || a === "V") && (b === "V" || b === "T")) ||
+    ((a === "LVT" || a === "T") && b === "T");
+}
+
 export function splitGraphemes(text: string): string[] {
   if (!text) return [];
   if (GRAPHEME_SEGMENTER) {
@@ -328,6 +345,7 @@ export function splitGraphemes(text: string): string[] {
     if (
       graphemes.length > 0 &&
       (isCrlf ||
+        joinsHangul(prevCp, cp) ||
         isExtend ||
         isZwj ||
         (extPicState === 2 && isExtPic) ||

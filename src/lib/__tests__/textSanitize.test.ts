@@ -51,6 +51,8 @@ describe("safeInitial", () => {
       expect(splitGraphemes("न्‍दन्दب‍ت👩‍🔬")).toEqual(["न्‍द", "न्द", "ب‍", "ت", "👩‍🔬"]);
       expect(splitGraphemes("न्‌द")).toEqual(["न्‌", "द"]);
       expect(splitGraphemes("न्‍a")).toEqual(["न्‍", "a"]);
+      expect(splitGraphemes("한각각ᆨxᄀ가")).toEqual(["한", "각", "각ᆨ", "x", "ᄀ가"]);
+      expect(splitGraphemes("\uA960\uD7B0\uD7CB한ᄀ")).toEqual(["\uA960\uD7B0\uD7CB", "한", "ᄀ"]);
     } finally {
       vi.unstubAllGlobals();
       vi.resetModules();

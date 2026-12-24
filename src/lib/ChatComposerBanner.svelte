@@ -31,6 +31,7 @@
     failedOutgoing = [],
     retrying = {},
     outgoingLabel,
+    outgoingRetryLabel = () => "Повторить",
     onretryoutgoing,
     ondismissoutgoing = undefined,
     uploads = [],
@@ -49,6 +50,7 @@
     failedOutgoing?: readonly ComposerFailedEntry<any>[];
     retrying?: Readonly<Record<number, boolean>>;
     outgoingLabel: (payload: any) => string;
+    outgoingRetryLabel?: (payload: any) => string;
     onretryoutgoing: (failure: ComposerFailedEntry<any>) => void;
     ondismissoutgoing?: (failure: ComposerFailedEntry<any>) => void;
     uploads?: readonly ComposerUploadEntry[];
@@ -173,7 +175,7 @@
             onclick={() => onretryoutgoing(failure)}
           >
             <Icon name="refresh" size={14} tone="solid" />
-            {retrying[failure.id] ? "Повтор…" : "Повторить"}
+            {retrying[failure.id] ? (outgoingRetryLabel(failure.payload) === "Продолжить" ? "Отправка…" : "Повтор…") : outgoingRetryLabel(failure.payload)}
           </button>
           {#if ondismissoutgoing}
             <button

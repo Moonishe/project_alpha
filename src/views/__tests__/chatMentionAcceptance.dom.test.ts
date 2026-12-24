@@ -53,6 +53,8 @@ it("protected markup keeps both @all and custom triggers literal", async () => {
   for (const text of [
     "`@all`", "[a @all](https://site.test)", "++@all++", "> @all",
     "||one\ntwo @all||", String.raw`[a \] b @all](https://site.test)`,
+    "**пример `**` @all**", "||пароль `||` @all||", "++code `++` @all++",
+    "||nested ```lang\n||\n``` @all||",
   ]) {
     expect(hasUnprotectedAllMention(text), text).toBe(false);
     const custom = text.replace("@all", "team");
@@ -60,7 +62,9 @@ it("protected markup keeps both @all and custom triggers literal", async () => {
   }
   await mountGroup();
   await compose("||тест\n@all||");
-  expect(bodies()).toEqual(["||тест\n@all||"]);
+  await compose("||тест `||` @all||");
+  expect(bodies()).toEqual(["||тест\n@all||", "||тест `||` @all||"]);
+  expect(hasUnprotectedAllMention("||тест `||` @all|| обычное @all")).toBe(true);
   expect(callsOf("group_members")).toHaveLength(0);
 });
 
@@ -180,4 +184,46 @@ it("canceling an unsent undo countdown releases its reservation without stamping
   await compose("два team");
   await click("Отправить сейчас");
   expect(bodies()).toEqual(["два @w3name"]);
+});
+
+it("resuming a same-account interrupted @all requires explicit action and sends only the untouched tail", async () => {
+  const view = await mountGroup();
+  await compose("@all");
+  expect(bodies()).toHaveLength(1);
+  view.unmount();
+  await new Promise(resolve => setTimeout(resolve, 450));
+  await settle(12);
+  await mountGroup();
+  expect(bodies()).toHaveLength(1);
+  await click("Продолжить");
+  expect(bodies()).toHaveLength(2);
+  expect(bodies()[1]).toBe("@unituser35 @unituser36");
+  expect(screen.queryByRole("button", { name: "Продолжить" })).toBeNull();
+});
+
+it("accepted first part after closing a chat still offers only the untouched @all tail", async () => {
+  const deferred = deferredInvoke("submit_outgoing");
+  const view = await mountGroup();
+  await compose("@all");
+  view.unmount();
+  deferred.resolve({ queued: true, messages: [] });
+  await settle(12);
+  stubCommand("submit_outgoing", () => ({ queued: true, messages: [] }));
+  await mountGroup();
+  expect(bodies()).toHaveLength(1);
+  await click("Продолжить");
+  expect(bodies()[1]).toBe("@unituser35 @unituser36");
+});
+
+it("never exposes an interrupted @all resume to a later account generation", async () => {
+  const view = await mountGroup();
+  await compose("@all");
+  view.unmount();
+  await new Promise(resolve => setTimeout(resolve, 450));
+  await settle(12);
+  activateAccount("another-slot");
+  const reopened = await mountGroup();
+  expect(reopened.slot).toBe(view.slot);
+  expect(screen.queryByRole("button", { name: "Продолжить" })).toBeNull();
+  expect(bodies()).toHaveLength(1);
 });

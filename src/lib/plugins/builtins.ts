@@ -145,14 +145,14 @@ return {
 };
 `.trim();
 
-type TextToolsVariant = "legacy-1.0.0" | "legacy-1.1.0-naive" | "legacy-1.1.0-joinnext" | "legacy-1.1.1" | "current";
+type TextToolsVariant = "legacy-1.0.0" | "legacy-1.1.0-naive" | "legacy-1.1.0-joinnext" | "legacy-1.1.1" | "legacy-1.1.2" | "current";
 
 // Preserve exact previous factory versions for matching persisted built-ins.
 // Custom or user-modified plugins with the same id keep their own source,
 // settings and grants.
 function textToolsSource(variant: TextToolsVariant): string {
   const legacy = variant === "legacy-1.0.0";
-  const version = legacy ? "1.0.0" : variant === "current" ? "1.1.2" : variant === "legacy-1.1.1" ? "1.1.1" : "1.1.0";
+  const version = legacy ? "1.0.0" : variant === "current" ? "1.1.3" : variant === "legacy-1.1.2" ? "1.1.2" : variant === "legacy-1.1.1" ? "1.1.1" : "1.1.0";
   let graphemeHelper =
     variant === "legacy-1.1.0-naive"
       ? `function graphemes(text) {
@@ -195,15 +195,30 @@ function textToolsSource(variant: TextToolsVariant): string {
   }
   return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
 }`;
-  if (variant === "current") {
-    // Change only the current factory text, keeping the previous exact source
-    // byte-for-byte matchable during migrations.
+  if (variant === "current" || variant === "legacy-1.1.2") {
+    // Keep previous factory text byte-for-byte matchable during migrations.
     graphemeHelper = graphemeHelper
       .replace("let prevCp = -1;", `let prevCp = -1; let incbState = 0;
     const consonantRe = /${INCB_CONSONANT}/u, linkerRe = /${INCB_LINKER}/u, extendRe = /${INCB_EXTEND}/u;`)
       .replace("const extend = ", "const consonant = consonantRe.test(part), linker = linkerRe.test(part), incbExtend = extendRe.test(part);\n      const extend = (incbExtend && cp !== 0x200d) || linker || ")
       .replace("(extPicState === 2 && extPic) || ", "(extPicState === 2 && extPic) || (incbState === 2 && consonant) || ")
       .replace("if (ri) regional++; else regional = 0;", "if (consonant) incbState = 1; else if (linker) incbState = incbState ? 2 : 0; else if (!incbExtend) incbState = 0;\n      if (ri) regional++; else regional = 0;");
+  }
+  if (variant === "current") {
+    graphemeHelper = graphemeHelper.replace("function graphemes(text) {", `function hangulType(cp) {
+  if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) return "L";
+  if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) return "V";
+  if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) return "T";
+  if (cp >= 0xac00 && cp <= 0xd7a3) return (cp - 0xac00) % 28 === 0 ? "LV" : "LVT";
+  return "";
+}
+function joinsHangul(prev, cp) {
+  const a = hangulType(prev), b = hangulType(cp);
+  return (a === "L" && (b === "L" || b === "V" || b === "LV" || b === "LVT")) ||
+    ((a === "LV" || a === "V") && (b === "V" || b === "T")) ||
+    ((a === "LVT" || a === "T") && b === "T");
+}
+function graphemes(text) {`).replace("crlf || extend ||", "crlf || joinsHangul(prevCp, cp) || extend ||");
   }
   return `
 // @id text-tools
@@ -386,6 +401,7 @@ const LEGACY_TEXT_TOOLS_SOURCES = new Set([
   textToolsSource("legacy-1.1.0-naive"),
   textToolsSource("legacy-1.1.0-joinnext"),
   textToolsSource("legacy-1.1.1"),
+  textToolsSource("legacy-1.1.2"),
 ]);
 const LEGACY_MSG_STATS = messageStatsSource(true);
 
@@ -407,7 +423,7 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
   {
     id: "text-tools",
     name: "Текстовые команды и каомодзи",
-    version: "1.1.2",
+    version: "1.1.3",
     author: "project_alpha",
     description: "Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и пункт меню очистки текста.",
     permissions: ["ui", "messages.send", "menus"],

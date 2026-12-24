@@ -182,6 +182,10 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
         peerId: 1, chatKind: "user", text: ".wide न्‍दन्दب‍ت", slot: "1",
       });
       expect(conjunct).toEqual({ action: "modify", text: "न्‍द न्द ب‍ ت", toast: undefined });
+      const hangul = await pluginEngine.runSendMessage({
+        peerId: 1, chatKind: "user", text: ".flip 한각x", slot: "1",
+      });
+      expect(hangul).toEqual({ action: "modify", text: "x각한", toast: undefined });
     } finally {
       vi.unstubAllGlobals();
       pluginEngine.reset();
@@ -191,7 +195,7 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
   it("migrates exact legacy text-tools factory versions without touching modified copies (#4)", async () => {
     const { BUILTIN_PLUGINS, isLegacyBuiltin } = await import("../builtins");
     const current = BUILTIN_PLUGINS.find((p) => p.id === "text-tools")!;
-    expect(current.version).toBe("1.1.2");
+    expect(current.version).toBe("1.1.3");
     const { default: historical } = await import("./textToolsHistory.json");
     for (const source of Object.values(historical)) {
       expect(isLegacyBuiltin({ id: "text-tools", source })).toBe(true);
@@ -226,7 +230,7 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     await pluginEngine.init();
     const migrated = pluginEngine.plugins.find((p) => p.id === "text-tools")!;
     expect(migrated.source).toBe(current.source);
-    expect(migrated.version).toBe("1.1.2");
+    expect(migrated.version).toBe("1.1.3");
     expect(migrated.settings).toEqual({ customKey: "keep" });
     expect(migrated.enabled).toBe(true);
   });

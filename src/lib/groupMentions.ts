@@ -209,6 +209,9 @@ export function protectedMentionRanges(text: string): TextRange[] {
   let i = 0;
   let nextCloseBracketCache = -1;
   let noMoreCloseBrackets = false;
+  // Match formatting delimiters during the same scan as opaque code/link
+  // spans. A literal ** or || inside inline code cannot close an outer span.
+  const openFormats: { marker: string; start: number }[] = [];
 
   // Formatting can cross quote boundaries; protect quote lines without
   // skipping their delimiters in the scan below.
@@ -289,13 +292,18 @@ export function protectedMentionRanges(text: string): TextRange[] {
     // Paired two-character formatting delimiters (**bold**, __italic__, ++underline++, ~~strike~~, ||spoiler||).
     const two = text.slice(i, i + 2);
     if (two === "**" || two === "__" || two === "++" || two === "~~" || two === "||") {
-      const close = text.indexOf(two, i + 2);
-      if (close > i + 2) {
-        const end = close + 2;
-        ranges.push([i, end]);
-        i = end;
-        continue;
+      const opening = openFormats.findIndex(span => span.marker === two);
+      if (opening >= 0) {
+        const start = openFormats[opening].start;
+        // Like Rust markup::parse, close the matching span and discard any
+        // still-open inner markers; completed inner spans stay protected.
+        openFormats.length = opening;
+        if (i > start + 2) ranges.push([start, i + 2]);
+      } else {
+        openFormats.push({ marker: two, start: i });
       }
+      i += 2;
+      continue;
     }
     i += 1;
   }

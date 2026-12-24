@@ -7963,7 +7963,11 @@
     batchIndex?: number;
     batchTotal?: number;
     targetCount?: number;
+    // An interrupted (not failed) tail may be explicitly resumed only in
+    // the same active account generation; never silently send after a switch.
+    resumeEpoch?: number;
   };
+  type MentionBatchOutcome = { accepted: boolean; queued: boolean; failed: boolean };
   type OutgoingPayload =
     | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions }; plan?: MentionSendPlan }
     | { kind: "voice"; blob: Blob; reply: Message | null }
@@ -7983,7 +7987,8 @@
   // outlive it, and the next editor can have the same text and revision.
   const failedTextDrafts = new WeakMap<Extract<OutgoingPayload, { kind: "text" }>, DraftSnapshot>();
   const visibleFailedOutgoing = $derived(
-    failedOutgoingForScope<OutgoingPayload>({ slot: accountSlot, peerId, topicId: topicId ?? null }),
+    failedOutgoingForScope<OutgoingPayload>({ slot: accountSlot, peerId, topicId: topicId ?? null })
+      .filter(failure => outgoingResumeCurrent(failure)),
   );
   let outgoingQueue = $state.raw<QueueEntry[]>([]);
   let outboxLoad = 0;
@@ -8052,6 +8057,11 @@
     if (!destroyed && scopeMatchesCurrent(scope)) {
       error = failure.error;
     }
+  }
+
+  function outgoingResumeCurrent(failure: FailedOutgoing): boolean {
+    const epoch = failure.payload.kind === "text" ? failure.payload.plan?.resumeEpoch : undefined;
+    return epoch === undefined || accountJobIsCurrent({ slot: failure.scope.slot, epoch });
   }
 
   function outgoingLabel(payload: OutgoingPayload): string {
@@ -8897,6 +8907,7 @@
     scopeOverride?: ReturnType<typeof outgoingScope>,
     startedInComposerOverride?: boolean,
     plan?: MentionSendPlan,
+    batchOutcome?: MentionBatchOutcome,
   ): Promise<Message | "queued" | null> {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
@@ -8939,6 +8950,10 @@
         ? await api.sendMessage(scope.peerId, outgoingText, effectiveReplyToId, scope.slot, sendOpts)
         : await forumApi.send(scope.slot, scope.peerId, scope.topicId, outgoingText, effectiveReplyToId, sendOpts);
       accepted = true;
+      if (batchOutcome) {
+        batchOutcome.accepted = true;
+        batchOutcome.queued = queued;
+      }
       acceptMentionIds(job, plan?.mentionIds, failedId);
       // IDs are unique across slots. Retire the accepted retry even if its Chat is gone.
       if (failedId !== undefined) removeFailedOutgoing(failedId);
@@ -8960,6 +8975,7 @@
         const payload = { kind: "text" as const, text: outgoingText, reply: effectiveReplyToId === null ? null : reply, sendOpts, plan };
         if (clearDraft) failedTextDrafts.set(payload, clearDraft);
         failOutgoing(payload, err, scope, failedId);
+        if (batchOutcome) batchOutcome.failed = true;
       } else if (jobLive(job) && isScheduled) {
         showToast(describeError(err), "error");
       }
@@ -9069,10 +9085,27 @@
       mentionIds, remainingBatches: batches.slice(1).map(batch => batch.join(" ")),
       batchIndex: 1, batchTotal: batches.length, targetCount: targets.length,
     };
-    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, sendOpts, scope, undefined, plan);
-    if (!firstSent) return null;
-    await continueAllMention(plan, scope, job, sendOpts, firstSent === "queued");
+    const firstOutcome: MentionBatchOutcome = { accepted: false, queued: false, failed: false };
+    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, sendOpts, scope, undefined, plan, firstOutcome);
+    if (firstOutcome.accepted) await continueAllMention(plan, scope, job, sendOpts, firstOutcome.queued);
     return firstSent;
+  }
+
+  // Reuse the bounded and wiped-on-logout failed-outgoing store. This is only
+  // an offer to send a known untouched tail; it does not queue or transmit it.
+  // Scheduled @all keeps its existing behavior: a later explicit retry must
+  // not reuse a possibly expired schedule time.
+  function offerAllMentionResume(
+    nextText: string,
+    nextPlan: MentionSendPlan,
+    scope: OutgoingScope,
+    job: AccountJob,
+    sendOpts?: { silent?: boolean; scheduleDate?: number | null; linkPreview?: LinkPreviewOptions },
+  ) {
+    if (!accountJobIsCurrent(job) || sendOpts?.scheduleDate != null) return;
+    failOutgoing({ kind: "text", text: nextText, reply: null, sendOpts,
+      plan: { ...nextPlan, resumeEpoch: job.epoch },
+    }, `Отправка @all приостановлена: принято частей ${(nextPlan.batchIndex ?? 1) - 1} из ${nextPlan.batchTotal ?? 1}.`, scope);
   }
 
   async function continueAllMention(
@@ -9086,20 +9119,30 @@
     let accepted = plan.batchIndex ?? 1;
     const total = plan.batchTotal ?? accepted;
     for (let i = 0; i < tail.length; i++) {
-      if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
-      sending = true;
-      await new Promise(resolve => setTimeout(resolve, 350));
-      if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
       const nextPlan: MentionSendPlan = {
         remainingBatches: tail.slice(i + 1), batchIndex: accepted + 1, batchTotal: total, targetCount: plan.targetCount,
       };
-      const sent = await sendTextPayload(tail[i], null, null, undefined, sendOpts, scope, undefined, nextPlan);
-      if (!sent) {
+      if (!jobLive(job) || !scopeMatchesCurrent(scope)) {
+        offerAllMentionResume(tail[i], nextPlan, scope, job, sendOpts);
+        return;
+      }
+      sending = true;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      if (!jobLive(job) || !scopeMatchesCurrent(scope)) {
+        offerAllMentionResume(tail[i], nextPlan, scope, job, sendOpts);
+        return;
+      }
+      const outcome: MentionBatchOutcome = { accepted: false, queued: false, failed: false };
+      await sendTextPayload(tail[i], null, null, undefined, sendOpts, scope, undefined, nextPlan, outcome);
+      if (!outcome.accepted) {
+        if (!outcome.failed && (!jobLive(job) || !scopeMatchesCurrent(scope))) {
+          offerAllMentionResume(tail[i], nextPlan, scope, job, sendOpts);
+        }
         if (jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${total}`, "error");
         return;
       }
       accepted++;
-      queued ||= sent === "queued";
+      queued ||= outcome.queued;
     }
     if (jobLive(job)) {
       showToast(sendOpts?.scheduleDate != null ? `Запланировано упоминаний: ${plan.targetCount}`
@@ -9575,15 +9618,22 @@
 
   async function retryOutgoing(failure: FailedOutgoing) {
     const id = failure.id;
-    if (destroyed || !beginOutgoingRetry(id, outgoingScope())) return;
+    if (destroyed) return;
+    if (!outgoingResumeCurrent(failure)) {
+      removeFailedOutgoing(id);
+      return;
+    }
+    if (!beginOutgoingRetry(id, outgoingScope())) return;
     const payload = failure.payload;
     const job = startAccountJob(failure.scope.slot);
     const release = reserveGroupMentionIds(payload.kind === "text" ? payload.plan?.mentionIds ?? [] : payload.kind === "files" ? payload.mentionIds ?? [] : [], () => accountJobIsCurrent(job));
     try {
       if (payload.kind === "text") {
-        const sent = await sendTextPayload(payload.text, payload.reply, failedTextDrafts.get(payload) ?? null, id, payload.sendOpts, failure.scope, undefined, payload.plan);
-        if (sent && payload.plan?.batchTotal && jobLive(job) && scopeMatchesCurrent(failure.scope)) {
-          await continueAllMention(payload.plan, failure.scope, job, payload.sendOpts, sent === "queued");
+        const outcome: MentionBatchOutcome = { accepted: false, queued: false, failed: false };
+        if (payload.plan?.batchTotal) sending = true;
+        await sendTextPayload(payload.text, payload.reply, failedTextDrafts.get(payload) ?? null, id, payload.sendOpts, failure.scope, undefined, payload.plan, outcome);
+        if (outcome.accepted && payload.plan?.batchTotal) {
+          await continueAllMention(payload.plan, failure.scope, job, payload.sendOpts, outcome.queued);
         }
       } else if (payload.kind === "voice") {
         if (updater.editingPausedForInstall) return;
@@ -11477,6 +11527,7 @@
       failedOutgoing={visibleFailedOutgoing}
       {retrying}
       {outgoingLabel}
+      outgoingRetryLabel={(payload: OutgoingPayload) => payload.kind === "text" && payload.plan?.resumeEpoch !== undefined ? "Продолжить" : "Повторить"}
       onretryoutgoing={(entry) => {
         const match = findFailedOutgoing<OutgoingPayload>(entry.id);
         if (match) void retryOutgoing(match);
