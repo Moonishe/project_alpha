@@ -207,8 +207,8 @@ export function protectedMentionRanges(text: string): TextRange[] {
   const ranges: TextRange[] = [];
   const len = text.length;
   let i = 0;
-  let nextCloseBracketCache = -1;
-  let noMoreCloseBrackets = false;
+  // One pending label, as in the outgoing Rust markup parser.
+  let linkStart = -1;
   // Match formatting delimiters during the same scan as opaque code/link
   // spans. A literal ** or || inside inline code cannot close an outer span.
   const openFormats: { marker: string; start: number }[] = [];
@@ -256,37 +256,34 @@ export function protectedMentionRanges(text: string): TextRange[] {
       i += ticks;
       continue;
     }
-    // Markdown links / images: [label](destination) with balanced parentheses.
-    // Cache next `]` position so long runs of `[` never scan quadratically.
+    // Find the closing ]( in the same scan that skips opaque code above.
+    // A literal ] (even ]( inside code) is not the end of a link label.
+    if (linkStart >= 0 && text[i] === "\\" && i + 1 < len && /[\[\]\\]/.test(text[i + 1])) {
+      i += 2;
+      continue;
+    }
     if (text[i] === "[") {
-      if (!noMoreCloseBrackets && nextCloseBracketCache <= i) {
-        // Generated link labels escape brackets and backslashes.
-        let j = i + 1;
-        while (j < len && text[j] !== "]") {
-          if (text[j] === "\\" && j + 1 < len && /[\[\]\\]/.test(text[j + 1])) j += 2;
-          else j += 1;
-        }
-        nextCloseBracketCache = j < len ? j : -1;
-        if (nextCloseBracketCache === -1) noMoreCloseBrackets = true;
-      }
-      const closeBracket = noMoreCloseBrackets ? -1 : nextCloseBracketCache;
-      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
-        let depth = 1;
-        let j = closeBracket + 2;
-        while (j < len && depth > 0) {
-          if (text[j] === "\\" && j + 1 < len) {
-            j += 2;
-            continue;
-          }
-          if (text[j] === "(") depth += 1;
-          else if (text[j] === ")") depth -= 1;
-          j += 1;
-        }
-        if (depth === 0) {
-          ranges.push([i, j]);
-          i = j;
+      linkStart = i++;
+      continue;
+    }
+    if (linkStart >= 0 && i > linkStart + 1 && text.startsWith("](", i)) {
+      const start = linkStart;
+      linkStart = -1;
+      let depth = 1;
+      let j = i + 2;
+      while (j < len && depth > 0) {
+        if (text[j] === "\\" && j + 1 < len) {
+          j += 2;
           continue;
         }
+        if (text[j] === "(") depth += 1;
+        else if (text[j] === ")") depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        ranges.push([start, j]);
+        i = j;
+        continue;
       }
     }
     // Paired two-character formatting delimiters (**bold**, __italic__, ++underline++, ~~strike~~, ||spoiler||).

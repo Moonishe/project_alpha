@@ -68,6 +68,20 @@ it("protected markup keeps both @all and custom triggers literal", async () => {
   expect(callsOf("group_members")).toHaveLength(0);
 });
 
+it("keeps closing brackets inside inline code in link labels literal, but expands an explicit @all", async () => {
+  const link = "[клавиша `]` @all](https://example.org)";
+  const inner = "[пример `](url)` @all](https://example.org)";
+  await mountGroup();
+  await compose(link);
+  await compose(inner);
+  expect(bodies()).toEqual([link, inner]);
+  expect(callsOf("group_members")).toHaveLength(0);
+  members(2);
+  await compose(`${link} обычное @all`);
+  expect(callsOf("group_members")).toHaveLength(1);
+  expect(bodies()).toEqual([link, inner, `${link} обычное @unituser0 @unituser1`]);
+});
+
 it("accepted failed-banner retry begins cooldown at receipt", async () => {
   let down = true;
   stubCommand("submit_outgoing", () => {
