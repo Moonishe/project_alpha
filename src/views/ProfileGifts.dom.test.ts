@@ -206,6 +206,8 @@ describe("ProfileGifts gallery", () => {
     expect(block).toContain('.profile-gifts[data-detail="true"] .inspect');
     expect(block).toContain("animation: none");
     expect(block).toContain("transition: none");
+    // Match the exact active selector's specificity, not just .gift-tile:active.
+    expect(block).toMatch(/\.gift-tile:not\(:disabled\):active\s*\{[^}]*transform:\s*none/);
   });
 
   it("does not clip an expanded gallery with more than 1200px of content", async () => {
@@ -269,6 +271,33 @@ describe("ProfileGifts gallery", () => {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       await settle();
     };
+    await scroll(17100);
+    const nearTail = galleryEl.querySelector<HTMLButtonElement>('[data-gift-key="Подарок 470"]')!;
+    expect(nearTail.dataset.giftIndex).toBe("469");
+    nearTail.focus({ preventScroll: true });
+    const findIndex = Array.prototype.findIndex;
+    let fullGiftScans = 0;
+    const spy = vi.spyOn(Array.prototype, "findIndex").mockImplementation(function (this: unknown[], predicate, thisArg) {
+      if (this.length === gifts480.length && (this[0] as Partial<ProfileGift>)?.key === "Подарок 1") fullGiftScans++;
+      return findIndex.call(this, predicate, thisArg);
+    });
+    try {
+      await scroll(17101);
+      expect(document.activeElement).toBe(nearTail);
+      expect(fullGiftScans).toBe(0);
+      // Model a stale DOM index after a late reordering: the gift is still in
+      // the new window and must stay focused, even if its old index was not.
+      nearTail.dataset.giftIndex = "0";
+      await scroll(17102);
+      expect(document.activeElement).toBe(nearTail);
+      expect(fullGiftScans).toBe(0);
+      // The same stale hint must not protect an actually evicted tile.
+      await scroll(6000);
+      expect(nearTail.isConnected).toBe(false);
+      expect(document.activeElement).toBe(galleryEl);
+      expect(fullGiftScans).toBe(0);
+    } finally { spy.mockRestore(); }
+
     await scroll(99);
 
     // Bounded DOM node count far below 480 tiles (~3840 elements).

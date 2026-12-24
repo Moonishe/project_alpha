@@ -190,8 +190,19 @@
     // tile and the viewport. The next key can re-enter at the visible edge.
     const focused = document.activeElement;
     if (focused instanceof HTMLButtonElement && gallery.contains(focused) && focused.dataset.giftKey) {
-      const index = list.gifts.findIndex(g => g.key === focused.dataset.giftKey);
-      if (index < start || index >= end) gallery.focus({ preventScroll: true });
+      const key = focused.dataset.giftKey;
+      const index = Number(focused.dataset.giftIndex);
+      let keepFocus = false;
+      if (Number.isSafeInteger(index) && list.gifts[index]?.key === key) {
+        keepFocus = index >= start && index < end;
+      } else {
+        // A late pin/page update can reorder gifts before the DOM catches up.
+        // Look only in the upcoming rendered window, never the full collection.
+        for (let i = start; i < end; i++) {
+          if (list.gifts[i]?.key === key) { keepFocus = true; break; }
+        }
+      }
+      if (!keepFocus) gallery.focus({ preventScroll: true });
     }
     vStart = start;
     vEnd = end;
@@ -600,8 +611,8 @@
             style:gap={virtualized ? `${vGap}px` : undefined}
             style:padding-top={virtualized && vPadTop > 0 ? `${vPadTop}px` : undefined}
             style:padding-bottom={virtualized && vPadBottom > 0 ? `${vPadBottom}px` : undefined}>
-            {#each shown as gift (gift.key)}
-              <button type="button" class="gift-tile" data-gift-key={gift.key} title={name(gift) + tag(gift)}
+            {#each shown as gift, index (gift.key)}
+              <button type="button" class="gift-tile" data-gift-key={gift.key} data-gift-index={vSafeStart + index} title={name(gift) + tag(gift)}
                 aria-label={name(gift) + tag(gift) + (gift.pinned ? ", закреплён" : "")}
                 onpointerenter={(event) => { if (event.pointerType !== "touch") preview(gift.key); }} onpointerleave={() => preview(null)}
                 onfocus={(event) => { if (event.currentTarget.matches(":focus-visible")) preview(gift.key); }} onblur={() => preview(null)}
@@ -740,7 +751,7 @@
     .preview .heading button { padding-inline: 1px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .gift-tile, .gift-tile:is(:hover, :focus-visible, :active) { transition: none; transform: none; }
+    .gift-tile, .gift-tile:is(:hover, :focus-visible, :active), .gift-tile:not(:disabled):active { transition: none; transform: none; }
     .gallery-shell, .profile-gifts[data-detail="true"] .inspect { transition: none; animation: none; }
   }
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .gift-tile { transition: none; transform: none; }
