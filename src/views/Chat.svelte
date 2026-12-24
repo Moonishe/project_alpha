@@ -6060,11 +6060,17 @@
         action: () => void repeatItemAsCopy(item.parts.map((part) => part.id)),
       });
     }
-    const firstHttpUrl =
-      first.web?.url ??
-      extractUrlsFromTextAndEntities(first.text, first.entities).find((u) =>
-        /^https?:\/\//i.test(u.href),
-      )?.href;
+    const visibleHttpLinks = extractUrlsFromTextAndEntities(first.text, first.entities, true)
+      .filter((u) => /^https?:\/\//i.test(u.href));
+    const hasSpoiler = first.entities.some((e) => e.kind === "spoiler" && e.length > 0);
+    // A delivered webpage can contain the concealed target even if the
+    // message text only contains a label. With spoilers present, require a
+    // corresponding visible link instead of guessing the preview's origin.
+    const previewUrl = first.web?.url;
+    const visiblePreviewUrl = previewUrl && /^https?:\/\//i.test(previewUrl) &&
+      (!hasSpoiler || visibleHttpLinks.some((u) => u.href === previewUrl))
+      ? previewUrl : undefined;
+    const firstHttpUrl = visiblePreviewUrl ?? visibleHttpLinks[0]?.href;
     if (firstHttpUrl && /^https?:\/\//i.test(firstHttpUrl)) {
       coreGroup.push({
         label: "Instant View",

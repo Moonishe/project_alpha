@@ -575,6 +575,8 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
     // Recovery creates the current schema before copying rows. Repeat the
     // data portions of older migrations only for absent source columns.
     let mut backfills = Vec::new();
+    let mut repair_dialog_previews = false;
+    let mut repair_channel_previews = false;
     let mut row_buf: Vec<rusqlite::types::Value> = Vec::new();
     for (table, query) in SALVAGE_QUERIES {
         let mut read_stmt = match source.prepare(query) {
@@ -600,6 +602,7 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
         };
         let missing = |name: &str| !columns.iter().any(|col| col == name);
         if table == "dialogs" {
+            repair_dialog_previews = missing("preview_unverified");
             if !missing("last_id") && missing("last_sender_id") && missing("last_reply_to_id") {
                 backfills.push(FILL_DIALOG_ORIGIN);
             }
@@ -609,9 +612,11 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
             if !missing("pinned") && missing("server_pinned") {
                 backfills.push(FILL_SERVER_PIN);
             }
-        } else if table == "local_channels" && !missing("last_msg_id") && missing("initial_synced")
-        {
-            backfills.push(FILL_CHANNEL_SYNCED);
+        } else if table == "local_channels" {
+            repair_channel_previews = missing("preview_unverified");
+            if !missing("last_msg_id") && missing("initial_synced") {
+                backfills.push(FILL_CHANNEL_SYNCED);
+            }
         }
         let quoted = quoted_columns(&columns);
         let marks = vec!["?"; column_count].join(", ");
@@ -678,6 +683,9 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
     for sql in backfills {
         tx.execute_batch(sql)?;
     }
+    // Legacy preview rows arrive after the target's normal migration; only
+    // repair tables that did not have explicit v53 privacy metadata.
+    chats::migrate_legacy_spoiler_previews(&tx, repair_dialog_previews, repair_channel_previews)?;
     tx.commit()
 }
 
@@ -1425,7 +1433,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 ))?;
             }
         }
-        chats::migrate_legacy_spoiler_previews(&tx)?;
+        chats::migrate_legacy_spoiler_previews(&tx, true, true)?;
     }
     if version < 54 {
         // Snapshot watermarks with no dialog row must survive restart without
@@ -2226,6 +2234,64 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(texts, ["first", "последнее"]);
+    }
+
+    #[test]
+    fn persistence_salvage_applies_missing_spoiler_metadata_after_copying_rows() {
+        for (old_dialogs, old_channels) in [(true, true), (true, false), (false, true)] {
+            let source = open(":memory:").unwrap();
+            let conn = source.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO dialogs (position, peer_id, kind, title, last_text, last_date, last_outgoing,
+                    unread, pinned, archived, read_outbox, unread_reactions, last_id, muted, contact, bot)
+                 VALUES (0, 7, 'user', 'known', 'sealed SECRET', 1, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0),
+                        (1, 8, 'user', 'unknown', 'kept on disk', 1, 0, 3, 0, 0, 0, 0, 1, 0, 0, 0);
+                 INSERT INTO local_channels (peer_id, access_hash, username, title, added_at,
+                    last_msg_id, last_text, last_date)
+                 VALUES (9001, 123, 'known', 'Known', 1, 1, 'sealed SECRET', 1),
+                        (9002, 123, 'unknown', 'Unknown', 1, 1, 'kept on disk', 1);",
+            ).unwrap();
+            for peer in [7, 9001] {
+                conn.execute(
+                    "INSERT INTO messages (peer_id, id, sender_name, date, text, kind, outgoing, edited,
+                        image_w, image_h, file_name, file_size, playable, reactions, entities, duration,
+                        ephemeral, deleted, media_path)
+                     VALUES (?1, 1, '', 1, 'sealed SECRET', 'text', 0, 0, 0, 0, '', 0, 0, '[]', ?2, 0, 0, 0, '/kept')",
+                    rusqlite::params![peer, r#"[{"kind":"spoiler","offset":7,"length":6}]"#],
+                ).unwrap();
+            }
+            // Current schemas have an explicit trusted preview and a retained,
+            // unverified excerpt; salvage must preserve both.
+            for (table, old, known, unknown) in [
+                ("dialogs", old_dialogs, 7, 8),
+                ("local_channels", old_channels, 9001, 9002),
+            ] {
+                if old {
+                    conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN preview_unverified;")).unwrap();
+                } else {
+                    conn.execute(&format!("UPDATE {table} SET last_text = 'already verified' WHERE peer_id = ?1"), [known]).unwrap();
+                    conn.execute(&format!("UPDATE {table} SET preview_unverified = 1 WHERE peer_id = ?1"), [unknown]).unwrap();
+                }
+            }
+            if old_dialogs && old_channels {
+                conn.execute_batch("DROP TABLE outbox_watermarks; PRAGMA user_version = 52;").unwrap();
+            }
+            let mut target = Connection::open_in_memory().unwrap();
+            migrate(&mut target).unwrap();
+            salvage_into(&conn, &mut target).unwrap();
+            for (table, old, known, unknown) in [
+                ("dialogs", old_dialogs, 7, 8),
+                ("local_channels", old_channels, 9001, 9002),
+            ] {
+                let read = |id| target.query_row(
+                    &format!("SELECT last_text, preview_unverified FROM {table} WHERE peer_id = ?1"),
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                ).unwrap();
+                assert_eq!(read(known), (if old { "sealed ••••••" } else { "already verified" }.to_owned(), 0));
+                assert_eq!(read(unknown), ("kept on disk".to_owned(), 1));
+            }
+        }
     }
 
     #[test]

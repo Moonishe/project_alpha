@@ -675,8 +675,7 @@ pub fn ensure_live_dialog_inner(
         )?
         .query_row(params![peer_id, message_id], |row| {
             let raw_text = row_str(row, 0)?;
-            let entities = decode_entities(row_str(row, 1)?);
-            Ok(mask_spoiler_text(raw_text, &entities))
+            Ok(mask_cached_preview(raw_text, row_str(row, 1)?))
         })
         .optional()?
     else {
@@ -2496,8 +2495,7 @@ fn refresh_local_channel_preview(conn: &Connection, peer_id: i64) -> rusqlite::R
             let raw_text = row_str(r, 0)?;
             let kind: String = r.get(1)?;
             let date: i64 = r.get(2)?;
-            let entities = decode_entities(row_str(r, 3)?);
-            Ok((mask_spoiler_text(raw_text, &entities), kind, date))
+            Ok((mask_cached_preview(raw_text, row_str(r, 3)?), kind, date))
         })
         .optional()?;
     if let Some((text, kind, date)) = latest_live {
@@ -2541,6 +2539,14 @@ fn decode_entities(raw: &str) -> Vec<Entity> {
         return Vec::new();
     }
     serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// Cached metadata may be malformed even when SQLite's page checks pass.
+/// Preview-only projections must not mistake invalid metadata for no spoilers.
+fn mask_cached_preview(text: &str, raw_entities: &str) -> String {
+    serde_json::from_str::<Vec<Entity>>(raw_entities)
+        .map(|entities| mask_spoiler_text(text, &entities))
+        .unwrap_or_else(|_| "Сообщение".to_owned())
 }
 
 #[cfg(test)]
@@ -4743,15 +4749,17 @@ fn fallback_deleted_preview_text(text: String, kind: &str, file_name: String) ->
 /// v53: pre-spoiler clients persisted unmasked materialized previews. Repair
 /// only the matching preview; retain unmatched excerpts in place but mark
 /// them unverified so IPC never displays them before a fresh write.
-pub(crate) fn migrate_legacy_spoiler_previews(conn: &Connection) -> rusqlite::Result<()> {
-    for (table, sql) in [
-        ("dialogs",
+pub(crate) fn migrate_legacy_spoiler_previews(
+    conn: &Connection, repair_dialogs: bool, repair_channels: bool,
+) -> rusqlite::Result<()> {
+    for (repair, table, sql) in [
+        (repair_dialogs, "dialogs",
          "SELECT d.peer_id, d.last_text, m.text, m.entities, m.kind, m.file_name
           FROM dialogs d
           LEFT JOIN messages m ON m.peer_id = d.peer_id AND m.id = d.last_id
              AND m.date = d.last_date AND m.deleted = 0
           WHERE d.last_text != ''"),
-        ("local_channels",
+        (repair_channels, "local_channels",
          "SELECT lc.peer_id, lc.last_text, m.text, m.entities, m.kind, m.file_name
           FROM local_channels lc
           LEFT JOIN messages m ON m.peer_id = lc.peer_id AND m.deleted = 0
@@ -4760,15 +4768,18 @@ pub(crate) fn migrate_legacy_spoiler_previews(conn: &Connection) -> rusqlite::Re
                            AND deleted = 0 ORDER BY id DESC LIMIT 1)
           WHERE lc.last_text != ''"),
     ] {
+        if !repair { continue; }
         let repairs: Vec<(i64, Option<String>)> = {
             let mut select = conn.prepare(sql)?;
             let mapped = select.query_map([], |row| {
                 let peer: i64 = row.get(0)?;
-                let old: String = row.get(1)?;
-                let raw: Option<String> = row.get(2)?;
-                let json: Option<String> = row.get(3)?;
-                let kind: Option<String> = row.get(4)?;
-                let file: Option<String> = row.get(5)?;
+                // Recovery may have salvaged ill-typed text values. Keep
+                // those rows unverified rather than failing the DB recovery.
+                let Ok(old) = row.get::<_, String>(1) else { return Ok((peer, None)); };
+                let raw = row.get::<_, Option<String>>(2).ok().flatten();
+                let json = row.get::<_, Option<String>>(3).ok().flatten();
+                let kind = row.get::<_, Option<String>>(4).ok().flatten();
+                let file = row.get::<_, Option<String>>(5).ok().flatten();
                 let verified = raw.zip(json).zip(kind).and_then(|((raw, json), kind)| {
                     // Unknown/damaged metadata is not an explicit empty entity list.
                     let entities: Vec<Entity> = serde_json::from_str(&json).ok()?;
@@ -4885,8 +4896,7 @@ pub(crate) fn refresh_deleted_previews(
             .query_row([peer_id], |row| {
                 let kind: String = row.get(2)?;
                 let raw_text: String = row.get(1)?;
-                let entities = decode_entities(row_str(row, 8)?);
-                let masked = mask_spoiler_text(&raw_text, &entities);
+                let masked = mask_cached_preview(&raw_text, row_str(row, 8)?);
                 Ok((
                     row.get::<_, i32>(0)?,
                     fallback_deleted_preview_text(masked, &kind, row.get(3)?),
@@ -5523,7 +5533,7 @@ pub fn load_quote_previews(
             sender_id: row.get(1)?,
             sender_name: row.get(2)?,
             outgoing: row.get(3)?,
-            text: compact_quote_text(&mask_spoiler_text(&raw_text, &decode_entities(row_str(row, 7)?))),
+            text: compact_quote_text(&mask_cached_preview(&raw_text, row_str(row, 7)?)),
             kind: row.get(5)?,
             deleted: row.get(6)?,
         })
@@ -12091,6 +12101,30 @@ mod tests {
             assert_eq!(load_dialogs(&conn).unwrap().iter().find(|row| row.id == 8).unwrap().last_text,
                        "legacy unmatched");
         }
+    }
+
+    #[test]
+    fn malformed_cached_entities_cannot_unmask_quote_or_channel_preview() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let cid = local_channel_fixture(&conn).peer_id;
+        save_messages(&mut conn, &[MessageRow {
+            peer_id: cid, text: "sealed SECRET".into(), ..message(1)
+        }]).unwrap();
+        conn.execute("UPDATE messages SET entities = '[' WHERE peer_id = ?1", [cid]).unwrap();
+        let quotes = load_quote_previews(&conn, cid, &[1]).unwrap();
+        assert_eq!(quotes[0].text, "Сообщение");
+        refresh_local_channel_preview(&conn, cid).unwrap();
+        let read = || conn.query_row("SELECT last_text FROM local_channels WHERE peer_id = ?1",
+             [cid], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(read(), "Сообщение");
+        let raw: String = conn.query_row("SELECT text FROM messages WHERE peer_id = ?1",
+            [cid], |r| r.get(0)).unwrap();
+        assert_eq!(raw, "sealed SECRET");
+        conn.execute("UPDATE messages SET entities = '[]' WHERE peer_id = ?1", [cid]).unwrap();
+        assert_eq!(load_quote_previews(&conn, cid, &[1]).unwrap()[0].text, "sealed SECRET");
+        refresh_local_channel_preview(&conn, cid).unwrap();
+        assert_eq!(read(), "sealed SECRET");
     }
 
     #[test]

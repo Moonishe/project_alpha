@@ -246,6 +246,46 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     expect(infoText).toContain("Реакции (1)");
   });
 
+  it("only offers Instant View for visible links or standalone webpages", async () => {
+    const hidden = "https://example.com/hidden-w4";
+    const publicUrl = "https://example.com/public";
+    const standalone = "https://example.com/standalone";
+    const web = (url: string) => ({ url, title: "", description: "", site: "" });
+    stubCommand("load_instant_view", () => null);
+    mountChat({
+      slot: "111",
+      cached: [
+        makeMessage(1, { text: "Open private", entities: [
+          { kind: "textUrl", offset: 5, length: 7, target: hidden },
+          { kind: "spoiler", offset: 5, length: 7 },
+        ] }),
+        makeMessage(2, { text: hidden, web: web(hidden), entities: [
+          { kind: "spoiler", offset: 8, length: 7 },
+        ] }),
+        makeMessage(3, { text: "private public", web: web(hidden), entities: [
+          { kind: "textUrl", offset: 0, length: 7, target: hidden },
+          { kind: "spoiler", offset: 0, length: 7 },
+          { kind: "textUrl", offset: 8, length: 6, target: publicUrl },
+        ] }),
+        makeMessage(4, { text: "", web: web(standalone) }),
+      ],
+    });
+    await settle();
+
+    for (const id of [1, 2]) {
+      openContextMenu(messageElement(id));
+      expect(contextMenu.items.some(i => i.label === "Instant View")).toBe(false);
+    }
+    openContextMenu(messageElement(3));
+    runMenuAction("Instant View");
+    await vi.waitFor(() => expect(callsOf("load_instant_view").length).toBe(1));
+    expect(JSON.stringify(callsOf("load_instant_view"))).toContain(publicUrl);
+    expect(JSON.stringify(callsOf("load_instant_view"))).not.toContain(hidden);
+    openContextMenu(messageElement(4));
+    runMenuAction("Instant View");
+    await vi.waitFor(() => expect(JSON.stringify(callsOf("load_instant_view"))).toContain(standalone));
+  });
+
   it("#13 renders special media cards and respects invertMedia ordering", async () => {
     mountChat({
       slot: "111",
