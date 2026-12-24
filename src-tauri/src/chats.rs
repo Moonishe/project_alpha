@@ -834,11 +834,11 @@ async fn server_read_outbox(client: &grammers_client::Client, peer: &PeerRef) ->
 /// the max if a live update arrives after this releases the DB lock.
 fn publish_read_outbox(db: &Db, ui: &crate::updates::UiSink, peer_id: i64, server: i32) {
     let max_id = match with_db(db, |conn| {
-        let cached = cache::dialog_read_outbox(conn, peer_id)?.unwrap_or(0);
-        if server > cached {
+        let floor = cache::read_outbox_floor(conn, peer_id)?;
+        if server > floor || cache::dialog_read_outbox(conn, peer_id)?.is_some_and(|cached| cached < floor) {
             cache::set_read_outbox(conn, peer_id, server)?;
         }
-        Ok(server.max(cached))
+        Ok(server.max(floor))
     }) {
         Ok(value) if value > 0 => value,
         _ => return,
@@ -9507,7 +9507,7 @@ mod read_outbox_tests {
                 Ok(())
             },
         ));
-        for snapshot in [7, 3] {
+        for snapshot in [7, 3, 0] {
             publish_read_outbox(&db, &ui, 1, snapshot);
             assert_eq!(
                 received.try_recv().ok(),
@@ -9530,10 +9530,28 @@ mod read_outbox_tests {
         // UPDATE touches zero rows (not an error) and the event still goes
         // out to fix that stub.
         publish_read_outbox(&db, &ui, 9, 4);
-        assert_eq!(
-            cache::dialog_read_outbox(&db.lock().unwrap(), 9).unwrap(),
-            None
-        );
+        let (sent, received) = std::sync::mpsc::channel();
+        ui.attach(tauri::ipc::Channel::<Vec<UiEventEnvelope>>::new(
+            move |body| {
+                sent.send(body.deserialize::<serde_json::Value>().unwrap())
+                    .unwrap();
+                Ok(())
+            },
+        ));
+        for (snapshot, expected) in [(3, 4), (0, 4), (12, 12)] {
+            publish_read_outbox(&db, &ui, 9, snapshot);
+            assert_eq!(
+                received.try_recv().ok(),
+                Some(serde_json::json!([{
+                    "account": "0",
+                    "event": { "type": "readOutbox", "peerId": 9, "maxId": expected, "source": "snapshot" }
+                }]))
+            );
+        }
+        let conn = db.lock().unwrap();
+        assert_eq!(cache::dialog_read_outbox(&conn, 9).unwrap(), None);
+        assert_eq!(cache::read_outbox_floor(&conn, 9).unwrap(), 12);
+        assert!(cache::read_receipts(&conn, 9, 1).unwrap().is_empty());
     }
 
     #[test]

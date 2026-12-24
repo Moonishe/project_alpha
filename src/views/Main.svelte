@@ -1845,8 +1845,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   let navGen = 0;
 
   /** Opens a chat from a mention or a t.me link, adding it to the list if needed. */
-  async function openChat(target: { username?: string; id?: number; messageId?: number; topicId?: number; title?: string; kind?: Dialog["kind"]; photoId?: string | null }) {
-    const job = startAccountJob(activeSlot);
+  async function openChat(target: { username?: string; id?: number; messageId?: number; topicId?: number; title?: string; kind?: Dialog["kind"]; photoId?: string | null; resolveKind?: boolean }) {
+    const requestSlot = activeSlot;
+    const job = startAccountJob(requestSlot);
     const nav = ++navGen;
     try {
       let found: FoundChat | null = null;
@@ -1870,7 +1871,19 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         showToast("Тема недоступна");
         return;
       }
-      const known = findDialog(dialogs, id) ?? localDialogFor(id);
+      let known = findDialog(dialogs, id) ?? localDialogFor(id);
+      if (!known && target.resolveKind && !found && !target.kind) {
+        // Cached activity may refer to a peer outside the resident dialog
+        // pages. Ask for its actual metadata instead of inventing a DM/group.
+        const peer = await api.peerInfo(id, requestSlot);
+        if (destroyed || surfaceLocked || !accountJobIsCurrent(job) || nav !== navGen) return;
+        if (!peer || peer.id !== id || !["user", "saved", "group", "channel"].includes(peer.kind)) {
+          showToast("Не удалось определить тип чата", "error");
+          return;
+        }
+        found = { id, kind: peer.kind, title: peer.title, photoId: peer.photoId };
+        known = findDialog(dialogs, id) ?? localDialogFor(id);
+      }
       closeContacts(false);
       if (known) {
         open(known, target.messageId, target.topicId);
@@ -1885,7 +1898,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       if (stub.kind === "channel") publicChannelStubs.add(stub);
       open(stub, target.messageId, target.topicId);
     } catch (err) {
-      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      if (!destroyed && nav === navGen && accountJobIsCurrent(job)) showToast(describeError(err), "error");
     }
   }
 

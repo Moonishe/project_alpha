@@ -261,7 +261,7 @@
     onresizewidth?: (nextWidth: number) => void;
     /** Notifications for the chat were switched on or off here. */
     onmuted?: (muted: boolean) => void;
-    onopenchat?: (target: { id: number; kind?: PeerInfo["kind"]; messageId?: number; topicId?: number; title?: string; photoId?: string | null }) => void;
+    onopenchat?: (target: { id: number; kind?: PeerInfo["kind"]; messageId?: number; topicId?: number; title?: string; photoId?: string | null; resolveKind?: boolean }) => void;
     ondeletechat?: () => void;
     /** Nested senders share the original panel's navigation, limiting live profiles to two. */
     onopensender?: (id: number) => void;
@@ -990,6 +990,8 @@
     source: string;
     peerId?: number;
     chatTitle?: string;
+    peerKind?: PeerInfo["kind"];
+    fromCache?: boolean;
     messageId?: number;
     topicId?: number;
     emoji?: string;
@@ -1002,7 +1004,9 @@
   function openActivitySource(row: ActivityEvidenceRow) {
     if (masked || !profileIsCurrent() || row.slot !== accountSlot || !row.peerId || !onopenchat) return;
     if (!Number.isSafeInteger(row.peerId)) return;
-    const target: { id: number; messageId?: number; topicId?: number; title?: string } = { id: row.peerId };
+    const target: Parameters<NonNullable<typeof onopenchat>>[0] = { id: row.peerId };
+    if (row.peerKind) target.kind = row.peerKind;
+    else if (row.fromCache || row.topicId) target.resolveKind = true;
     if (row.messageId && Number.isSafeInteger(row.messageId) && row.messageId > 0) target.messageId = row.messageId;
     if (row.topicId && Number.isSafeInteger(row.topicId) && row.topicId > 0) target.topicId = row.topicId;
     if (row.chatTitle) target.title = row.chatTitle;
@@ -1051,19 +1055,25 @@
       const chat = event.source === "dm" ? "Личная переписка" : chatTitle ? `«${chatTitle}»` : "Общая группа";
       const sourcePeer = event.peerId ?? undefined;
       const sourceMessage = event.messageId ?? undefined;
-      const sameLive = rows.some(r => r.action === "message" && (
+      const sameLive = rows.find(r => r.action === "message" && (
         sourcePeer && sourceMessage
           ? r.peerId === sourcePeer && r.messageId === sourceMessage
           : r.at === event.at && r.source.endsWith(`· ${chat}`)
       ));
-      if (!sameLive) add({
-        at: event.at, action: "message", source: chat, peerId: sourcePeer,
-        messageId: sourceMessage, topicId: event.topicId ?? undefined,
+      const peerKind = event.peerKind === "user" || event.peerKind === "saved" ||
+        event.peerKind === "group" || event.peerKind === "channel" ? event.peerKind : undefined;
+      if (sameLive) {
+        sameLive.peerKind = peerKind;
+        sameLive.topicId ??= event.topicId ?? undefined;
+        sameLive.fromCache = true;
+      } else add({
+        at: event.at, action: "message", source: chat, peerId: sourcePeer, peerKind,
+        fromCache: true, messageId: sourceMessage, topicId: event.topicId ?? undefined,
         chatTitle, slot: accountSlot,
       }, "cache");
     } else if (event?.source === "read") add({
       at: event.at, action: "read", source: "Отметка о прочтении в личном чате",
-      peerId: event.peerId ?? undefined, slot: accountSlot,
+      peerId: event.peerId ?? undefined, peerKind: "user", fromCache: true, slot: accountSlot,
     }, "cache");
     rows.sort((a, b) => b.at - a.at);
     return rows.filter((row, i) => row.action !== "status" || i === rows.findIndex(r => r.action === "status"));

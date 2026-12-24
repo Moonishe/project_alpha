@@ -545,3 +545,44 @@ it("forum message history source retains known message/topic across Main and Inf
     expect(onopenchat).toHaveBeenCalledWith(expect.objectContaining({id:peerId,messageId:731,topicId:21}));
   } finally {clearLookerSlot("42"); settings.theLookerEnabled=was;}
 });
+
+it.each(["group", null])("opens a cached activity source outside resident dialog pages (kind %s)", async (peerKind) => {
+  const dialogs = [makeDialog({ id: 7, kind: "user", title: "Сосед" })];
+  stubCommand("cached_dialogs", dialogs);
+  stubCommand("load_dialogs", { dialogs, done: true, start: 0, resync_id: 1 });
+  stubCommand("folders", []);
+  stubCommand("accounts_list", []);
+  stubCommand("set_active_chat", undefined);
+  stubCommand("set_unread", undefined);
+  stubCommand("peer_info", (args: unknown[]) => {
+    const id = (args[0] as { peerId: number }).peerId;
+    return {
+      id, kind: id === peerId ? "group" : "user", title: id === peerId ? "Проект" : "Сосед",
+      photoId: null, username: null, phone: null, about: "", members: null, online: null,
+      birthday: null, commonChats: null, inviteLink: null, muted: false, media: [], telegramWarnings: null,
+    } satisfies PeerInfo;
+  });
+  stubCommand("user_approx_activity", {
+    at: Math.floor(Date.now() / 1000) - 5, source: "group", chatTitle: "Проект",
+    peerId, peerKind, messageId: 74, topicId: 21,
+  });
+  stubCommand("forum_topics", base);
+  stubCommand("forum_topic_history", (args: unknown[]) => ({
+    messages: (args[0] as { aroundId?: number }).aroundId === 74
+      ? [makeMessage(74, { peerId, topicId: 21, text: "Сообщение из кеша" })] : [],
+    nextBeforeId: null,
+  }));
+  const view = render(Main, { props: { me, onstate: vi.fn() } });
+  await settle();
+  render(ContextMenu);
+  expect(view.container.querySelector('[data-dialog-id="' + peerId + '"]')).toBeNull();
+  await fireEvent.contextMenu(view.container.querySelector('[data-dialog-id="7"]')!);
+  await fireEvent.click(await view.findByRole("menuitem", { name: "Информация" }));
+  await fireEvent.click(await view.findByRole("button", { name: /^Подробности активности:/ }));
+  await fireEvent.click(await view.findByRole("button", { name: "Открыть источник активности: Проект" }));
+  await waitFor(() => expect(callsOf("forum_topic_history").at(-1)?.args[0]).toMatchObject({
+    slot: "42", peerId, topicId: 21, aroundId: 74,
+  }));
+  expect(callsOf("peer_info").filter(({ args }) => (args[0] as { peerId: number }).peerId === peerId)).toHaveLength(peerKind === null ? 1 : 0);
+  expect(await view.findByText("Сообщение из кеша")).toBeTruthy();
+});

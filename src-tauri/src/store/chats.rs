@@ -3173,6 +3173,10 @@ pub struct ApproxActivity {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub topic_id: Option<i32>,
+    // Actual cached dialog kind, not the broad activity source category.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub peer_kind: Option<String>,
 }
 
 /// Return the freshest observation, preserving the existing chat subtitle
@@ -3237,6 +3241,7 @@ fn approximate_user_activity_inner(
             peer_id: Some(peer_id),
             message_id: Some(message_id),
             topic_id,
+            peer_kind: kind.or_else(|| (peer_id == user_id).then(|| "user".to_owned())),
         });
     }
 
@@ -3251,6 +3256,7 @@ fn approximate_user_activity_inner(
             peer_id: Some(user_id),
             message_id: None,
             topic_id: None,
+            peer_kind: Some("user".into()),
         });
     }
 
@@ -3267,6 +3273,7 @@ fn approximate_user_activity_inner(
                 peer_id: None,
                 message_id: None,
                 topic_id: None,
+                peer_kind: None,
             });
         }
     }
@@ -8579,6 +8586,7 @@ mod tests {
         assert_eq!(act.source, "group");
         assert_eq!(act.chat_title.as_deref(), Some("Dev Chat"));
         assert_eq!((act.peer_id, act.message_id, act.topic_id), (Some(-100), Some(1), Some(21)));
+        assert_eq!(act.peer_kind.as_deref(), Some("group"));
 
         // Newer read receipt wins.
         log_read_receipt(&conn, uid, 5, 1500).unwrap();
@@ -8595,6 +8603,7 @@ mod tests {
         assert_eq!(act.chat_title, None);
         let action = approximate_user_action(&conn, uid).unwrap().unwrap();
         assert_eq!((action.at, action.source.as_str(), action.peer_id), (1500, "read", Some(uid)));
+        assert_eq!(action.peer_kind.as_deref(), Some("user"));
 
         // Even newer group message wins again.
         let mut msg2 = message(2);
@@ -8606,6 +8615,31 @@ mod tests {
         assert_eq!(act.at, 2500);
         assert_eq!(act.source, "group");
         assert_eq!(act.chat_title.as_deref(), Some("Dev Chat"));
+    }
+
+    #[test]
+    fn approximate_activity_does_not_guess_kind_of_unlisted_chat() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let mut msg = message(1);
+        msg.peer_id = -1_000_000_000_088;
+        msg.sender_id = Some(42);
+        msg.topic_id = Some(21);
+        save_messages(&mut conn, &[msg]).unwrap();
+        let act = approximate_user_action(&conn, 42).unwrap().unwrap();
+        assert_eq!(act.peer_kind, None);
+        assert_eq!(act.topic_id, Some(21));
+        // A broadcast source is not classified as a group for navigation.
+        let mut broadcast = dialog(-1_000_000_000_089, "Channel");
+        broadcast.kind = "channel".into();
+        save_dialogs(&mut conn, 0, &[broadcast], false).unwrap();
+        let mut msg = message(2);
+        msg.peer_id = -1_000_000_000_089;
+        msg.sender_id = Some(42);
+        msg.date = 2000;
+        save_messages(&mut conn, &[msg]).unwrap();
+        let act = approximate_user_action(&conn, 42).unwrap().unwrap();
+        assert_eq!(act.peer_kind.as_deref(), Some("channel"));
     }
 
     #[test]
