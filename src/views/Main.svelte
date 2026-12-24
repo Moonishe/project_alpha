@@ -4015,7 +4015,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     const initial = snapshot === dialogs ? byId : new DialogUpdates(snapshot);
     const merged = new Map<number, Dialog>();
     for (const raw of page) {
-      const row = applyPendingDialogFlags(raw);
+      const row = applyPendingDialogFlags(raw, !authoritative);
       const result = changes.merge(
         row, merged.get(row.id) ?? byId.get(row.id), initial.get(row.id),
         outboxMutations.isDeleted(row.id, row.lastId),
@@ -4632,7 +4632,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   const pendingInboxReads = new Map<number, number>();
   let locallyViewedByPeer = $state<Record<number, number>>({});
 
-  function applyPendingDialogFlags(dialog: Dialog): Dialog {
+  function applyPendingDialogFlags(dialog: Dialog, applyMuted = true): Dialog {
     const pending = pendingDialogFlags.get(dialog.id);
     const unread = pendingInboxReads.get(dialog.id);
     if (unread !== undefined) {
@@ -4644,7 +4644,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     return {
       ...dialog,
       archived: pending.archived ?? dialog.archived,
-      muted: pending.muted ?? dialog.muted,
+      muted: applyMuted ? (pending.muted ?? dialog.muted) : dialog.muted,
     };
   }
 

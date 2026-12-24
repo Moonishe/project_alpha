@@ -223,6 +223,7 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
   node.addEventListener("pointerdown", onInterrupt, { passive: true });
   node.addEventListener("touchstart", onInterrupt, { passive: true });
   node.addEventListener("keydown", onKeyDown, { passive: true });
+  smoothStopHandlers.set(node, stop);
   smoothShiftHandlers.set(node, (appliedDelta: number) => {
     if (!rafId) return;
     // Do not mask an external programmatic jump (e.g. jump-to-message) that occurred

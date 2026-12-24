@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { smoothWheel, notifySmoothScrollShift } from "../smoothScroll";
+import { smoothWheel, notifySmoothScrollShift, stopSmoothScroll } from "../smoothScroll";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -78,4 +78,23 @@ it("preserves anchor compensation but yields to a jump and cancels on destroy", 
   action.destroy();
   expect(wheel()).toBe(true);
   expect(frames.size).toBe(0);
+});
+
+it("stopSmoothScroll halts active wheel momentum before explicit navigation", () => {
+  const { action, frames, node, wheel } = setup();
+  try {
+    expect(wheel()).toBe(false);
+    expect(frames.size).toBe(1);
+    stopSmoothScroll(node);
+    expect(frames.size).toBe(0);
+    expect(node.scrollTop).toBe(0);
+    // Re-engaging wheel after stop works, and destroy removes the stop handler cleanly.
+    expect(wheel()).toBe(false);
+    expect(frames.size).toBe(1);
+    action.destroy();
+    expect(frames.size).toBe(0);
+    expect(() => stopSmoothScroll(node)).not.toThrow();
+  } finally {
+    action.destroy();
+  }
 });

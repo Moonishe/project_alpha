@@ -62,3 +62,36 @@ it.each([false, true])("nonresident profile's muted state survives Write, real l
   expect(status()).toBe("false");
   expect(document.querySelector('[data-dialog-id="55"] .muted-icon')).not.toBeNull();
 });
+
+it("does not let stale nonresident pending muted flag override a newer authoritative load_dialogs page", async () => {
+  await resize(1440);
+  const initialDialogs = [makeDialog({ id: -7, title: "Group", kind: "group" })];
+  const refreshedDialogs = [
+    makeDialog({ id: -7, title: "Group", kind: "group" }),
+    makeDialog({ id: 55, title: "Sender", kind: "user", muted: false }),
+  ];
+  let loadCount = 0;
+  stubCommand("cached_dialogs", initialDialogs);
+  stubCommand("load_dialogs", () => ({
+    dialogs: ++loadCount === 1 ? initialDialogs : refreshedDialogs,
+    done: true,
+    start: 0,
+    resync_id: loadCount,
+  }));
+  stubCommand("folders", []);
+  stubCommand("accounts_list", []);
+  render(Main, { props: { me: { id: 42, name: "Me", username: null, phone: null, photoId: null }, onstate: vi.fn() } });
+  render(ContextMenu);
+  await settle();
+  const ch = (callsOf("subscribe")[0].args[0] as { onEvent: MockChannel }).onEvent;
+  // Earlier mute observation for a nonresident peer lands in pendingDialogFlags.
+  ch.onmessage?.([{ account: "42", event: { type: "dialogMuted", peerId: 55, muted: true } }]);
+  flushSync();
+  await settle();
+  // A subsequent authoritative resync returns peer 55 with fresher server muted=false.
+  ch.onmessage?.([{ account: "42", event: { type: "resyncRequired" } }]);
+  flushSync();
+  await settle();
+  expect(document.querySelector('[data-dialog-id="55"]')).not.toBeNull();
+  expect(document.querySelector('[data-dialog-id="55"] .muted-icon')).toBeNull();
+});
