@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.1.0" }));
 
 import { settle } from "../../lib/test-setup/chat";
 import { localToday } from "../../lib/activityCalendar";
+import { clearLookerSlot } from "../../lib/theLooker.svelte";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 import { callsOf, deferredInvoke, stubCommand, type MockChannel } from "../../lib/test-setup/tauri";
 import type { ForumTopic } from "../../lib/forum";
@@ -19,6 +20,9 @@ const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null }
 
 afterEach(() => {
   cleanup();
+  // Main reuses slot "42" in these fixtures. Live typing/reaction history
+  // is deliberately retained across component mounts, but not across tests.
+  clearLookerSlot();
   localStorage.removeItem("project_alpha.drafts");
 });
 
@@ -578,7 +582,8 @@ it.each(["group", null])("opens a cached activity source outside resident dialog
   expect(view.container.querySelector('[data-dialog-id="' + peerId + '"]')).toBeNull();
   await fireEvent.contextMenu(view.container.querySelector('[data-dialog-id="7"]')!);
   await fireEvent.click(await view.findByRole("menuitem", { name: "Информация" }));
-  await fireEvent.click(await view.findByRole("button", { name: /^Подробности активности:/ }));
+  // Wait for the cached message, not unrelated live activity with the same title.
+  await fireEvent.click(await view.findByRole("button", { name: /^Подробности активности: Сообщение,/ }));
   await fireEvent.click(await view.findByRole("button", { name: "Открыть источник активности: Проект" }));
   await waitFor(() => expect(callsOf("forum_topic_history").at(-1)?.args[0]).toMatchObject({
     slot: "42", peerId, topicId: 21, aroundId: 74,
