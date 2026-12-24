@@ -1,9 +1,12 @@
+import { maskMessageSpoilers, type SpoilerEntityLike } from "./spoilerPreview";
+
 export type DeletedReplyTarget = {
   id: number;
   deleted?: boolean;
   senderName?: string;
   text?: string;
   kind?: string;
+  entities?: readonly SpoilerEntityLike[];
 };
 
 const MEDIA_LABELS: Record<string, string> = {
@@ -18,7 +21,7 @@ const MEDIA_LABELS: Record<string, string> = {
 };
 
 function compactSnippet(msg: DeletedReplyTarget, maxLen = 100): string {
-  const clean = (msg.text ?? "").replace(/\s+/g, " ").trim();
+  const clean = maskMessageSpoilers({ text: msg.text ?? "", entities: msg.entities }).replace(/\s+/g, " ").trim();
   if (clean.length > 0) {
     if (clean.length <= maxLen) return clean;
     return `${clean.slice(0, maxLen - 1).trimEnd()}…`;

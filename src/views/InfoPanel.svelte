@@ -41,6 +41,7 @@
   import { formatMaskedPhone } from "../lib/phoneMask";
   import { resolvePhoneRegion } from "../lib/phoneRegion";
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
+  import { maskMessageSpoilers } from "../lib/spoilerPreview";
   import { allowedLinkHref } from "../lib/richText";
   import { fallbackPeerTint } from "../lib/peerTint";
   import { formatLookerReactionLabel, getLookerHistory, subscribePeerActivitySignal, type LookerAction } from "../lib/theLooker.svelte";
@@ -2404,8 +2405,8 @@
         {:else if active === "link"}
           <ul class="list">
             {#each shared.visible as message (message.id)}
-              {@const links = extractUrlsFromTextAndEntities(message.text, message.entities)}
-              {@const excerpt = linkExcerpt(message.text, links)}
+              {@const links = extractUrlsFromTextAndEntities(message.text, message.entities, true)}
+              {@const excerpt = linkExcerpt(maskMessageSpoilers(message), links)}
               <li class="item">
                 <span class="ico small"><Icon name="link" size={18} /></span>
                 <div class="grow">

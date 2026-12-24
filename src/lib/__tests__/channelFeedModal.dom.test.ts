@@ -51,6 +51,26 @@ function makePost(overrides: Partial<FeedPost> & { id: number }): FeedPost {
 }
 
 describe("ChannelFeedModal", () => {
+  it("masks feed spoilers and renders typed checklists instead of the flattened cache", async () => {
+    const ordinary = makePost({ id: 401 });
+    Object.assign(ordinary.message, { text: "PIN 1234", entities: [{ kind: "spoiler", offset: 4, length: 4 }] });
+    const check = makePost({ id: 402 });
+    Object.assign(check.message, { kind: "todo", text: "", fileName: "Plan PRIVATE_TITLE\n☐ Code PRIVATE_TASK", todo: {
+      title: "Plan PRIVATE_TITLE", titleEntities: [{ kind: "spoiler", offset: 5, length: 13 }],
+      items: [{ id: 1, text: "Code PRIVATE_TASK", entities: [{ kind: "spoiler", offset: 5, length: 12 }], completed: false }],
+    } });
+    const old = makePost({ id: 403 });
+    Object.assign(old.message, { kind: "todo", text: "", fileName: "Legacy private content" });
+    stubCommand("channel_feed", () => [ordinary, check, old]);
+    const onopenpost = vi.fn();
+    render(ChannelFeedModal, { props: { accountSlot: "0", onopenpost, onclose: vi.fn() } });
+    await screen.findByText("PIN ••••");
+    const bodies = Array.from(document.querySelectorAll(".feed-card-body"), el => el.textContent?.trim());
+    expect(bodies).toEqual(["PIN ••••", "Plan •••••••••••••\n☐ Code ••••••••••••", "Список дел"]);
+    expect(document.body.textContent).not.toContain("PRIVATE_TASK");
+    await fireEvent.click(screen.getByText("PIN ••••"));
+    expect(onopenpost).toHaveBeenCalledWith(ordinary);
+  });
   it("clears filters and unfinished category selections across accounts", async () => {
     stubCommand("channel_feed", (args: unknown[]) => [(args[0] as { slot: string }).slot === "0"
       ? makePost({ id: 1 }) : makePost({ id: 2, peerId: -10020, peerTitle: "Other" })]);

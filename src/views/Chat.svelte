@@ -1166,6 +1166,10 @@
   let saves = $state<Record<number, { path: string; busy: boolean; error: string }>>({});
   /** Keep long checklist cards compact until the person asks to expand them. */
   const collapsedTodoIds = new SvelteSet<number>();
+  // Legacy flattened checklists have no entity ranges. Explicitly reveal only
+  // this revision, in this mounted account/peer/topic, and re-cover on mask.
+  const legacyTodoReveals = new SvelteMap<number, string>();
+  $effect(() => { if (masked) legacyTodoReveals.clear(); });
   /** Attachment kinds that are a file one can keep. */
   const SAVABLE = new Set(["photo", "video", "gif", "round", "voice", "audio", "document", "sticker"]);
   /** Special message kinds rendered as informative cards instead of broken file downloads. */
@@ -5169,7 +5173,7 @@
     // inside that handler could not have prevented the toggle.
     if (
       (event.target as Element | null)?.closest(
-        ".edited-btn, .spam-badge, .spam-collapse, .todo-toggle, .transcript-btn, .transcript-copy, .msg-avatar-btn, .client-badge",
+        ".edited-btn, .spam-badge, .spam-collapse, .todo-toggle, .todo-legacy-reveal, .transcript-btn, .transcript-copy, .msg-avatar-btn, .client-badge",
       )
     ) {
       return;
@@ -6242,20 +6246,7 @@
     const seenMessageLinks = new Set<string>();
     const messageLinks: LinkOpenRequest[] = [];
     for (const part of item.parts) {
-      const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
-      const hasConcealedSpoiler = spoilerRanges.length > 0;
-      const safeText = hasConcealedSpoiler
-        ? maskTextSpoilers(part, " ", { preserveUtf16Length: true })
-        : part.text;
-      const safeEntities = hasConcealedSpoiler
-        ? part.entities.filter(
-            (e) =>
-              !spoilerRanges.some(
-                (sp) => e.offset < sp.offset + sp.length && sp.offset < e.offset + e.length,
-              ),
-          )
-        : part.entities;
-      for (const req of extractUrlsFromTextAndEntities(safeText, safeEntities)) {
+      for (const req of extractUrlsFromTextAndEntities(part.text, part.entities, true)) {
         const key = `${req.href}\0${req.label ?? ""}`;
         if (!seenMessageLinks.has(key)) {
           seenMessageLinks.add(key);
@@ -11099,7 +11090,8 @@
                 <div class="special-media" class:todo-special={file.kind === "todo"} class:todo-collapsed={file.kind === "todo" && collapsedTodoIds.has(message.id)}>
                   {#if file.kind === "todo"}
                     {@const structuredTodo = file.todo}
-                    {@const legacyLines = structuredTodo ? [] : (file.fileName ?? "").split("\n")}
+                    {@const legacyRevealed = !structuredTodo && !masked && legacyTodoReveals.get(message.id) === file.fileName}
+                    {@const legacyLines = legacyRevealed ? (file.fileName ?? "").split("\n") : []}
                     {@const explicitTitle = !structuredTodo && Boolean(legacyLines[0]?.startsWith("\u2060"))}
                     {@const rawLegacyTitle = legacyLines[0]?.replace(/^\u2060/, "") ?? ""}
                     {@const hasLegacyTitle = Boolean(rawLegacyTitle.trim()) && (explicitTitle || !/^[☑☐]\s*/.test(legacyLines[0]))}
@@ -11141,6 +11133,18 @@
                       </button>
                       {/if}
                     </div>
+                    {#if !structuredTodo && file.fileName}
+                      <div class="todo-legacy-notice">
+                        <span>В старой копии скрытая разметка неизвестна.</span>
+                        <button type="button" class="todo-legacy-reveal" aria-pressed={legacyRevealed}
+                          onclick={(event) => {
+                            event.stopPropagation();
+                            if (masked) return;
+                            if (legacyRevealed) legacyTodoReveals.delete(message.id);
+                            else legacyTodoReveals.set(message.id, file.fileName);
+                          }}>{legacyRevealed ? "Скрыть старую копию" : "Показать старую копию"}</button>
+                      </div>
+                    {/if}
                     {#if todoItems.length}
                     <div class="todo-body" aria-hidden={collapsedTodoIds.has(message.id)} inert={collapsedTodoIds.has(message.id)}>
                       <div class="todo-items">
@@ -16571,6 +16575,19 @@
   }
   .todo-toggle:hover { background: color-mix(in srgb, var(--accent) 19%, transparent); }
   .todo-toggle:active { transform: scale(.96); }
+  .todo-legacy-notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    font-size: 0.9em;
+  }
+  .todo-legacy-reveal {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
   .todo-body {
     display: grid;
     grid-template-rows: 1fr;

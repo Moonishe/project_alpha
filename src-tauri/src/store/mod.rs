@@ -1413,6 +1413,20 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch("ALTER TABLE messages ADD COLUMN todo_json TEXT;")?;
         }
     }
+    if version < 53 {
+        for table in ["dialogs", "local_channels"] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'preview_unverified')",
+                [table], |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN preview_unverified INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
+        }
+        chats::migrate_legacy_spoiler_previews(&tx)?;
+    }
     if version < 54 {
         // Snapshot watermarks with no dialog row must survive restart without
         // masquerading as a time-stamped live read receipt.

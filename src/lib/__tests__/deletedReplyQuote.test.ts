@@ -36,3 +36,12 @@ describe("applyDeletedReplyQuote", () => {
     expect(res.text).toBe("> [Голосовое сообщение]\n\nЖаль");
   });
 });
+
+it("masks before compacting multiline snippets without changing normal replies", () => {
+  const target = { id: 99, deleted: true, senderName: "One", text: "🎲\r\nsealed W3CODE and public",
+    entities: [{ kind: "spoiler", offset: 11, length: 6 }] };
+  expect(applyDeletedReplyQuote("new", target, true)).toEqual({
+    text: "> **One**\n> 🎲 sealed •••••• and public\n\nnew", replyToId: null, quotedDeleted: true,
+  });
+  expect(applyDeletedReplyQuote("new", { ...target, deleted: false }, true).replyToId).toBe(99);
+});

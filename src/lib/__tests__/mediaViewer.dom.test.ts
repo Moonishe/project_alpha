@@ -451,3 +451,21 @@ describe("MediaViewer error and loading exclusivity", () => {
     }
   });
 });
+
+it.each([true, false])("masks media captions, supports explicit reveal, and re-covers on item change (video=%s)", async (video) => {
+  const message = makeMessage(456, { kind: video ? "video" : "photo", text: "Photo W3PHOTO", entities: [{ kind: "spoiler", offset: 6, length: 7 }] });
+  const viewer = { video, src: "blob:sample", loading: false, error: "", size: 5, message };
+  const onclose = vi.fn();
+  const view = render(MediaViewer, { props: { viewer, onclose } });
+  const caption = () => view.container.querySelector(".viewer-caption")!;
+  expect(caption().textContent).toContain("Photo •••••••");
+  expect(caption().textContent).not.toContain("W3PHOTO");
+  await fireEvent.click(screen.getByText("Показать спойлер"));
+  expect(caption().textContent).toContain("W3PHOTO");
+  await view.rerender({ viewer: { ...viewer, message: { ...message, id: 457 } }, onclose });
+  expect(caption().textContent).toContain("Photo •••••••");
+  expect(caption().textContent).not.toContain("W3PHOTO");
+  await fireEvent.click(screen.getByText("Показать спойлер"));
+  await view.rerender({ viewer: { ...viewer, message: { ...message, id: 457, text: "Plain text", entities: [] } }, onclose });
+  expect(caption().textContent?.trim()).toBe("Plain text");
+});

@@ -945,6 +945,7 @@ fn save_dialog_row(
              kind = excluded.kind,
              title = excluded.title,
              last_text = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.last_text ELSE dialogs.last_text END,
+             preview_unverified = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN 0 ELSE dialogs.preview_unverified END,
              last_date = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.last_date ELSE dialogs.last_date END,
              last_outgoing = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.last_outgoing ELSE dialogs.last_outgoing END,
              unread = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.unread ELSE dialogs.unread END,
@@ -974,6 +975,7 @@ fn save_dialog_row(
             IS NOT (excluded.position, excluded.kind, excluded.title, excluded.photo_id,
                     excluded.contact, excluded.bot, 0, 0)
             OR dialogs.read_inbox_max_id < excluded.read_inbox_max_id
+            OR ((?18 = 1 OR dialogs.live_rev = ?24) AND dialogs.preview_unverified != 0)
             OR ((?18 = 1 OR dialogs.live_rev = ?24 OR excluded.last_id = dialogs.last_id)
                 AND (dialogs.last_sender_id, dialogs.last_reply_to_id)
                     IS NOT (excluded.last_sender_id, excluded.last_reply_to_id))
@@ -1909,7 +1911,7 @@ pub struct LocalChannelRow {
 pub fn list_local_channels(conn: &Connection) -> rusqlite::Result<Vec<LocalChannelRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT lc.peer_id, lc.access_hash, lc.username, lc.title, lc.photo_id, lc.last_msg_id,
-                lc.unread_count, lc.last_text, lc.last_date, lc.added_at,
+                lc.unread_count, CASE WHEN lc.preview_unverified != 0 THEN 'Сообщение' ELSE lc.last_text END, lc.last_date, lc.added_at,
                 lower(hex(lc.subscription_id)),
                 MAX(lc.last_msg_id, COALESCE((SELECT MAX(message_id) FROM local_channel_unread
                                               WHERE peer_id = lc.peer_id), 0))
@@ -1953,6 +1955,7 @@ pub fn upsert_local_channel(conn: &Connection, row: &LocalChannelRow) -> rusqlit
             photo_id = excluded.photo_id,
             last_msg_id = MAX(local_channels.last_msg_id, excluded.last_msg_id),
             last_text = CASE WHEN excluded.last_msg_id >= local_channels.last_msg_id AND excluded.last_text != '' THEN excluded.last_text ELSE local_channels.last_text END,
+            preview_unverified = CASE WHEN excluded.last_msg_id >= local_channels.last_msg_id AND excluded.last_text != '' THEN 0 ELSE local_channels.preview_unverified END,
             last_date = MAX(local_channels.last_date, excluded.last_date),
             initial_synced = MAX(local_channels.initial_synced, excluded.initial_synced)",
     )?
@@ -2152,6 +2155,7 @@ pub fn update_local_channel_sync_in_tx(
                      last_msg_id = MAX(last_msg_id, COALESCE(?3, last_msg_id)),
                      unread_count = unread_count + ?4,
                      last_text = CASE WHEN ?3 >= last_msg_id AND ?5 != '' THEN ?5 ELSE last_text END,
+                     preview_unverified = CASE WHEN ?3 >= last_msg_id AND ?5 != '' THEN 0 ELSE preview_unverified END,
                      last_date = CASE WHEN ?3 >= last_msg_id THEN MAX(last_date, ?6) ELSE last_date END,
                      initial_synced = 1
                  WHERE peer_id = ?1",
@@ -2170,6 +2174,7 @@ pub fn update_local_channel_sync_in_tx(
                  SET last_msg_id = MAX(last_msg_id, COALESCE(?2, last_msg_id)),
                      unread_count = unread_count + ?3,
                      last_text = CASE WHEN ?2 >= last_msg_id AND ?4 != '' THEN ?4 ELSE last_text END,
+                     preview_unverified = CASE WHEN ?2 >= last_msg_id AND ?4 != '' THEN 0 ELSE preview_unverified END,
                      last_date = CASE WHEN ?2 >= last_msg_id THEN MAX(last_date, ?5) ELSE last_date END,
                      initial_synced = 1
                  WHERE peer_id = ?1",
@@ -2187,6 +2192,7 @@ pub fn update_local_channel_sync_in_tx(
             "UPDATE local_channels
              SET unread_count = unread_count + ?3,
                  last_text = CASE WHEN ?2 >= last_msg_id AND ?5 > last_date AND ?4 != '' THEN ?4 ELSE last_text END,
+                     preview_unverified = CASE WHEN ?2 >= last_msg_id AND ?5 > last_date AND ?4 != '' THEN 0 ELSE preview_unverified END,
                  last_date = CASE WHEN ?2 >= last_msg_id AND ?5 > last_date THEN ?5 ELSE last_date END
              WHERE peer_id = ?1",
         )?
@@ -2497,12 +2503,12 @@ fn refresh_local_channel_preview(conn: &Connection, peer_id: i64) -> rusqlite::R
     if let Some((text, kind, date)) = latest_live {
         let preview = if text.is_empty() { kind } else { text };
         conn.prepare_cached(
-            "UPDATE local_channels SET last_text = ?2, last_date = ?3 WHERE peer_id = ?1",
+            "UPDATE local_channels SET last_text = ?2, preview_unverified = 0, last_date = ?3 WHERE peer_id = ?1",
         )?
         .execute(params![peer_id, preview, date])?;
     } else {
         conn.prepare_cached(
-            "UPDATE local_channels SET last_text = '', last_date = 0 WHERE peer_id = ?1",
+            "UPDATE local_channels SET last_text = '', preview_unverified = 0, last_date = 0 WHERE peer_id = ?1",
         )?
         .execute([peer_id])?;
     }
@@ -2704,7 +2710,7 @@ fn map_dialog_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DialogRow> {
 }
 
 const DIALOG_COLUMNS: &str =
-    "peer_id, kind, title, last_text, last_date, last_outgoing, unread, pinned, archived, photo_id,
+    "peer_id, kind, title, CASE WHEN preview_unverified != 0 THEN 'Сообщение' ELSE last_text END, last_date, last_outgoing, unread, pinned, archived, photo_id,
      read_outbox, unread_reactions, last_id, muted, contact, bot, local_pin_order, last_sender_id,
      last_reply_to_id,
      CASE
@@ -4734,6 +4740,87 @@ fn fallback_deleted_preview_text(text: String, kind: &str, file_name: String) ->
     }
 }
 
+/// v53: pre-spoiler clients persisted unmasked materialized previews. Repair
+/// only the matching preview; retain unmatched excerpts in place but mark
+/// them unverified so IPC never displays them before a fresh write.
+pub(crate) fn migrate_legacy_spoiler_previews(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, sql) in [
+        ("dialogs",
+         "SELECT d.peer_id, d.last_text, m.text, m.entities, m.kind, m.file_name
+          FROM dialogs d
+          LEFT JOIN messages m ON m.peer_id = d.peer_id AND m.id = d.last_id
+             AND m.date = d.last_date AND m.deleted = 0
+          WHERE d.last_text != ''"),
+        ("local_channels",
+         "SELECT lc.peer_id, lc.last_text, m.text, m.entities, m.kind, m.file_name
+          FROM local_channels lc
+          LEFT JOIN messages m ON m.peer_id = lc.peer_id AND m.deleted = 0
+             AND m.date = lc.last_date
+             AND m.id = (SELECT id FROM messages WHERE peer_id = lc.peer_id
+                           AND deleted = 0 ORDER BY id DESC LIMIT 1)
+          WHERE lc.last_text != ''"),
+    ] {
+        let repairs: Vec<(i64, Option<String>)> = {
+            let mut select = conn.prepare(sql)?;
+            let mapped = select.query_map([], |row| {
+                let peer: i64 = row.get(0)?;
+                let old: String = row.get(1)?;
+                let raw: Option<String> = row.get(2)?;
+                let json: Option<String> = row.get(3)?;
+                let kind: Option<String> = row.get(4)?;
+                let file: Option<String> = row.get(5)?;
+                let verified = raw.zip(json).zip(kind).and_then(|((raw, json), kind)| {
+                    // Unknown/damaged metadata is not an explicit empty entity list.
+                    let entities: Vec<Entity> = serde_json::from_str(&json).ok()?;
+                    let masked = mask_spoiler_text(&raw, &entities);
+                    if !masked.trim().is_empty() {
+                        let compact = |text: &str| text.chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .take(120).collect::<String>();
+                        if old == compact(&raw) {
+                            return Some(compact(&masked));
+                        }
+                        // A channel's last_msg_id is a watermark, not always the
+                        // source of its excerpt. Require the candidate to match.
+                        if table == "local_channels" && old != raw && old != masked && old != compact(&masked) {
+                            return None;
+                        }
+                        return Some(masked);
+                    }
+                    if kind == "todo" {
+                        return Some("Список дел".to_owned());
+                    }
+                    let safe = if table == "local_channels" {
+                        kind
+                    } else {
+                        fallback_deleted_preview_text(masked, &kind, file.unwrap_or_default())
+                    };
+                    if table == "local_channels" && safe != old {
+                        return None;
+                    }
+                    Some(if safe.is_empty() { "Сообщение".to_owned() } else { safe })
+                });
+                Ok((peer, verified))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut verified = conn.prepare(&format!(
+            "UPDATE {table} SET last_text = ?2, preview_unverified = 0 WHERE peer_id = ?1"
+        ))?;
+        let mut unknown = conn.prepare(&format!(
+            "UPDATE {table} SET preview_unverified = 1 WHERE peer_id = ?1"
+        ))?;
+        for (peer, repair) in repairs {
+            if let Some(text) = repair {
+                verified.execute(params![peer, text])?;
+            } else {
+                unknown.execute([peer])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// If a deletion removed the current preview, select the newest remaining
 /// live cached row. Preserved anti-delete/burn rows are not live successors.
 /// An empty result is represented by last_id = 0 and an empty preview, the
@@ -4789,7 +4876,7 @@ pub(crate) fn refresh_deleted_previews(
          WHERE peer_id = ?1 AND deleted = 0 ORDER BY id DESC LIMIT 1",
     )?;
     let mut update = conn.prepare_cached(
-        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+        "UPDATE dialogs SET last_text = ?2, preview_unverified = 0, last_date = ?3, last_outgoing = ?4, last_id = ?5,
                             last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
          WHERE peer_id = ?1",
     )?;
@@ -5425,7 +5512,7 @@ pub fn load_quote_previews(
     }
     let encoded = to_json(&unique);
     let mut stmt = conn.prepare_cached(
-        "SELECT id, sender_id, sender_name, outgoing, text, kind, deleted
+        "SELECT id, sender_id, sender_name, outgoing, text, kind, deleted, entities
          FROM messages
          WHERE peer_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
     )?;
@@ -5436,7 +5523,7 @@ pub fn load_quote_previews(
             sender_id: row.get(1)?,
             sender_name: row.get(2)?,
             outgoing: row.get(3)?,
-            text: compact_quote_text(&raw_text),
+            text: compact_quote_text(&mask_spoiler_text(&raw_text, &decode_entities(row_str(row, 7)?))),
             kind: row.get(5)?,
             deleted: row.get(6)?,
         })
@@ -5588,7 +5675,7 @@ pub(crate) fn apply_own_media_edit(
             params![row.peer_id, row.id, row.stripped],
         )?;
         let preview_text = mask_spoiler_text(&row.text, &row.entities);
-        conn.execute("UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, live_rev = live_rev + 1 WHERE peer_id = ?1 AND last_id = ?4",
+        conn.execute("UPDATE dialogs SET last_text = ?2, preview_unverified = 0, last_date = ?3, last_outgoing = 1, live_rev = live_rev + 1 WHERE peer_id = ?1 AND last_id = ?4",
             params![row.peer_id, preview_text, row.date, row.id])?;
         Ok(())
     })
@@ -5700,7 +5787,7 @@ pub(crate) fn apply_own_edit(
         // outgoing flag (an own edit is always outgoing).
         let preview_text = mask_spoiler_text(new_text, new_entities);
         conn.prepare_cached(
-            "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = 1, last_id = ?4, live_rev = live_rev + 1
+            "UPDATE dialogs SET last_text = ?2, preview_unverified = 0, last_date = ?3, last_outgoing = 1, last_id = ?4, live_rev = live_rev + 1
              WHERE peer_id = ?1 AND last_id <= ?4",
         )?
         .execute(params![peer_id, preview_text, old_date, message_id])?;
@@ -5848,6 +5935,7 @@ mod tests {
                 0,
                 &[DialogRow {
                     last_id: 2,
+                    last_date: 1002,
                     last_text: "latest".into(),
                     ..dialog(1, "group")
                 }],
@@ -5867,6 +5955,7 @@ mod tests {
                         peer_id: 1,
                         sender_id: Some(222),
                         outgoing: false,
+                        text: "latest".into(),
                         reply_to_id: Some(1),
                         ..message(2)
                     },
@@ -11952,6 +12041,69 @@ mod tests {
         assert_eq!(feed.len(), 1);
         assert_eq!(feed[0].peer_id, pure_local);
         assert!(feed[0].is_local);
+    }
+
+    #[test]
+    fn v53_preview_migration_masks_old_projections_and_preserves_unmatched_data() {
+        for version in [51, 52] {
+            let db = store::open(":memory:").unwrap();
+            let mut conn = db.lock().unwrap();
+            let secret = "🎲 code W3CODE";
+            let entities = vec![Entity {
+                kind: "spoiler".into(), offset: 8, length: 6, target: None,
+            }];
+            let cid = local_channel_fixture(&conn).peer_id;
+            save_messages(&mut conn, &[
+                MessageRow { text: secret.into(), entities: entities.clone(), ..message(4) },
+                MessageRow { peer_id: cid, text: secret.into(), entities: entities.clone(), ..message(4) },
+                MessageRow { peer_id: 77, text: "trusted public".into(), ..message(5) },
+            ]).unwrap();
+            save_dialogs(&mut conn, 0, &[
+                DialogRow { last_id: 4, last_date: 1004, last_text: secret.into(), ..dialog(7, "Known") },
+                DialogRow { last_id: 5, last_date: 1005, last_text: "legacy unmatched".into(), unread: 9, ..dialog(8, "Sparse") },
+                DialogRow { last_id: 5, last_date: 1005, last_text: "trusted public".into(), ..dialog(77, "Public") },
+            ], false).unwrap();
+            conn.execute("UPDATE local_channels SET last_msg_id = 99, last_date = 1004, last_text = ?2 WHERE peer_id = ?1",
+                params![cid, secret]).unwrap();
+            conn.execute_batch("ALTER TABLE dialogs DROP COLUMN preview_unverified;
+                                ALTER TABLE local_channels DROP COLUMN preview_unverified;").unwrap();
+            if version == 51 {
+                conn.execute_batch("ALTER TABLE messages DROP COLUMN todo_json;").unwrap();
+            }
+            conn.pragma_update(None, "user_version", version).unwrap();
+            store::migrate(&mut conn).unwrap();
+            let projected = load_dialogs(&conn).unwrap();
+            let at = |peer| projected.iter().find(|row| row.id == peer).unwrap();
+            assert_eq!(at(7).last_text, "🎲 code ••••••");
+            assert_eq!(at(8).last_text, "Сообщение");
+            assert_eq!((at(8).last_id, at(8).unread), (5, 9));
+            assert_eq!(at(77).last_text, "trusted public");
+            let cached = list_local_channels(&conn).unwrap();
+            let ch = cached.iter().find(|row| row.peer_id == cid).unwrap();
+            assert_eq!(ch.last_text, "🎲 code ••••••");
+            assert_eq!(ch.last_msg_id, 99);
+            let raw: String = conn.query_row("SELECT last_text FROM dialogs WHERE peer_id = 8", [], |row| row.get(0)).unwrap();
+            assert_eq!(raw, "legacy unmatched");
+            assert_eq!(get_message(&conn, 7, 4).unwrap().text, secret);
+            save_dialogs(&mut conn, 0, &[
+                DialogRow { last_id: 5, last_date: 1005, last_text: "legacy unmatched".into(), unread: 9, ..dialog(8, "Sparse") },
+            ], false).unwrap();
+            assert_eq!(load_dialogs(&conn).unwrap().iter().find(|row| row.id == 8).unwrap().last_text,
+                       "legacy unmatched");
+        }
+    }
+
+    #[test]
+    fn compact_quote_masks_before_crlf_normalization_and_truncation() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let row = MessageRow { text: "🎲\r\nsealed W3CODE public".into(),
+            entities: vec![Entity { kind: "spoiler".into(), offset: 11, length: 6, target: None }],
+            ..message(1)
+        };
+        save_messages(&mut conn, &[row]).unwrap();
+        let q = load_quote_previews(&conn, 7, &[1]).unwrap();
+        assert_eq!(q[0].text, "🎲 sealed •••••• public");
     }
 
     #[test]

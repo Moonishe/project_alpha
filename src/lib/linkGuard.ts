@@ -1038,7 +1038,12 @@ export function cleanTextWithEntities(
 export function extractUrlsFromTextAndEntities(
   text: string,
   entities: readonly Entity[],
+  excludeSpoilers = false,
 ): LinkOpenRequest[] {
+  const spoilers = excludeSpoilers ? entities.filter((e) => e.kind === "spoiler" && e.length > 0) : [];
+  const hidden = (start: number, end: number) => spoilers.some(
+    (e) => start < e.offset + e.length && e.offset < end,
+  );
   const items: Array<{ offset: number; request: LinkOpenRequest }> = [];
   const coveredSpans: Array<{ start: number; end: number }> = [];
 
@@ -1046,6 +1051,11 @@ export function extractUrlsFromTextAndEntities(
     if (entity.kind !== "url" && entity.kind !== "textUrl") continue;
     const start = Math.max(0, Math.min(text.length, entity.offset));
     const end = Math.max(start, Math.min(text.length, entity.offset + entity.length));
+    // Keep hidden explicit spans covered; do not synthesize a replacement link.
+    if (hidden(start, end)) {
+      coveredSpans.push({ start, end });
+      continue;
+    }
     const whole = text.slice(start, end);
     const href = entity.kind === "textUrl" ? (entity.target ?? whole) : (entity.target ?? whole);
     if (!href.trim()) continue;
@@ -1060,7 +1070,7 @@ export function extractUrlsFromTextAndEntities(
     const start = auto.offset;
     const end = auto.offset + auto.length;
     const overlaps = coveredSpans.some((span) => start < span.end && end > span.start);
-    if (overlaps) continue;
+    if (overlaps || hidden(start, end)) continue;
     const whole = text.slice(start, end);
     items.push({
       offset: start,

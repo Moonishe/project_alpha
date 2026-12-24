@@ -1296,6 +1296,22 @@ describe("InfoPanel shared content privacy", () => {
     return view;
   }
 
+  it("shows public links and masks private snippets/labels/targets", async () => {
+    const hide = { kind: "spoiler", offset: 0, length: 11 };
+    stubCommand("shared_media", [
+      makeMessage(20, { text: "PRIVATE_TAG https://example.test/ok", entities: [hide] }),
+      makeMessage(21, { text: "Hidden link", entities: [{ kind: "textUrl", offset: 0, length: 11, target: "https://example.test/private" }, hide] }),
+    ]);
+    const view = mountShared("837", disable, "link");
+    await settle(); buttonContaining(view.container, "Ссылки").click(); await settle();
+    expect(view.container.querySelector(".snippet")?.textContent?.trim()).toBe("•••••••••••");
+    expect(view.container.querySelector(".link-target")).toBeNull();
+    expect(view.container.textContent).not.toContain("Hidden link");
+    expect(view.container.textContent).not.toContain("PRIVATE_TAG");
+    expect(view.container.textContent).not.toContain("https://example.test/private");
+    expect(view.container.querySelector(".link-entry button")?.textContent?.trim()).toBe("https://example.test/ok");
+  });
+
   it("silences shared video on the screen mask without enabling autoplay on return", async () => {
     const old = settings.streamerMode;
     stubCommand("shared_media", [makeMessage(18, {

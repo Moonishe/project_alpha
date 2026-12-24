@@ -110,3 +110,14 @@ describe("spoilerPreview", () => {
     expect(/[\uD800-\uDFFF]/.test(misaligned)).toBe(false);
   });
 });
+
+it("suppresses an entire overlapping detected or explicit URL, preserving adjacent links", () => {
+  const text = "🎲 https://example.com/private https://example.com/public";
+  const offset = text.indexOf("/private");
+  const links = extractUrlsFromTextAndEntities(text, [{ kind: "spoiler", offset, length: 8 }], true);
+  expect(links.map((link) => link.href)).toEqual(["https://example.com/public"]);
+  expect(extractUrlsFromTextAndEntities("public-label", [
+    { kind: "textUrl", offset: 0, length: 12, target: "https://example.com/hidden" },
+    { kind: "spoiler", offset: 6, length: 1 },
+  ], true)).toEqual([]);
+});

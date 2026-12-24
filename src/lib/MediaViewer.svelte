@@ -17,6 +17,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import Progress from "./Progress.svelte";
+  import { maskMessageSpoilers } from "./spoilerPreview";
   import { formatFileSize } from "./ipc";
   import { liquidGlass, squish } from "./liquidGlass";
   import { stopChatPlayback } from "./chatPlayback";
@@ -102,6 +103,15 @@
   let outroing = $state(false);
   let mayAutoplay = $state(true);
   const autoplayItem = $derived(`${viewer.message.peerId}:${viewer.message.id}`);
+  const captionMasked = $derived(maskMessageSpoilers(viewer.message));
+  const hasCaptionSpoiler = $derived(captionMasked !== viewer.message.text);
+  const captionIdentity = $derived(JSON.stringify([autoplayItem, viewer.message.text, captionMasked]));
+  let revealedCaption = $state<string | null>(null);
+  const captionRevealed = $derived(!masked && revealedCaption === captionIdentity);
+  $effect(() => {
+    void captionIdentity;
+    if (masked || untrack(() => revealedCaption !== captionIdentity)) revealedCaption = null;
+  });
   $effect(() => {
     // Once interrupted, only navigating to a different media item can restore
     // automatic playback. A late URL for the same item must stay paused.
@@ -872,7 +882,14 @@
       class="viewer-caption glass-surface"
       in:viewerChromeTransition|global={{ y: 8 }}
       out:viewerChromeTransition|global={{ y: 6, exit: true }}
-    >{viewer.message.text}</div>
+    >
+      {masked || !captionRevealed ? captionMasked : viewer.message.text}{#if hasCaptionSpoiler}
+        <button type="button" class="caption-reveal" aria-pressed={captionRevealed}
+          onclick={() => { if (!masked) revealedCaption = captionRevealed ? null : captionIdentity; }}>
+          {captionRevealed ? "Скрыть спойлер" : "Показать спойлер"}
+        </button>
+      {/if}
+    </div>
   {/if}
 
   <button
@@ -1279,6 +1296,15 @@
     line-height: 1.4;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .caption-reveal {
+    display: block;
+    margin-top: 6px;
+    min-height: 28px;
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
 
   :global(:root[data-reduced-motion="true"]) .viewer-tool,

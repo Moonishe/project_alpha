@@ -9,6 +9,7 @@
   import { scrollStripWithWheel } from "./smoothScroll";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { saveSettingsOnly, settings, settingsStorage, type FeedCategory } from "./settings.svelte";
+  import { maskMessageSpoilers } from "./spoilerPreview";
   import { sanitizeDisplayLabel, stripZalgo } from "./textSanitize";
 
   let {
@@ -183,6 +184,21 @@
     unreadFeedChannels.reduce((acc, d) => acc + d.unread, 0) +
       unreadLocalChannels.reduce((acc, lc) => acc + lc.unreadCount, 0),
   );
+
+  // Cards are previews, not consent to reveal a post's spoilers.
+  function feedCardText(message: FeedPost["message"]): string {
+    let text = maskMessageSpoilers(message);
+    if (!text && message.kind === "todo") {
+      const todo = message.todo;
+      text = todo ? [
+        maskMessageSpoilers({ text: todo.title, entities: todo.titleEntities }),
+        ...todo.items.map((item) => (item.completed ? "☑ " : "☐ ") + maskMessageSpoilers(item)),
+      ].filter((line) => line.trim()).join("\n") : "Список дел";
+      if (!text) text = "Список дел";
+    }
+    const display = settings.zalgoFilter ? stripZalgo(text) : text;
+    return display || (message.kind === "todo" ? "Список дел" : message.fileName) || "Медиасообщение";
+  }
 
   const visiblePosts = $derived.by(() => {
     const q = normalizeListQuery(searchQuery);
@@ -944,7 +960,7 @@
               <span class="media-badge"><Icon name={badge.icon} size={12} />{badge.label}</span>
             {/if}
             <p class="feed-card-body">
-              {(settings.zalgoFilter ? stripZalgo(post.message.text) : post.message.text) || post.message.fileName || "Медиасообщение"}
+              {feedCardText(post.message)}
             </p>
             <div class="feed-card-foot">
               <span class="open-hint">Открыть пост</span>

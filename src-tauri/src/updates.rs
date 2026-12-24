@@ -4031,12 +4031,12 @@ fn update_dialog_previews(
         return Ok(());
     }
     let mut newer = conn.prepare_cached(
-        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+        "UPDATE dialogs SET last_text = ?2, preview_unverified = 0, last_date = ?3, last_outgoing = ?4, last_id = ?5,
                             last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
          WHERE peer_id = ?1 AND last_id < ?5",
     )?;
     let mut edit = conn.prepare_cached(
-        "UPDATE dialogs SET last_text = ?2, last_date = ?3, last_outgoing = ?4, last_id = ?5,
+        "UPDATE dialogs SET last_text = ?2, preview_unverified = 0, last_date = ?3, last_outgoing = ?4, last_id = ?5,
                             last_sender_id = ?6, last_reply_to_id = ?7, live_rev = live_rev + 1
          WHERE peer_id = ?1 AND last_id <= ?5",
     )?;

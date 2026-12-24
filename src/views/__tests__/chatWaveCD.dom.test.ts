@@ -266,6 +266,10 @@ describe("Chat Stage 2 (Wave C & D)", () => {
 
     expect(messageElement(1).querySelector(".special-media")?.textContent).toContain("Платный контент");
     expect(messageElement(1).querySelector(".special-media")?.textContent).toContain("100 Stars");
+    expect(messageElement(2).querySelector(".todo-title")?.textContent).toContain("Список дел");
+    expect(messageElement(2).querySelector(".todo-title")?.textContent).not.toContain("Buy milk");
+    messageElement(2).querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click();
+    await settle();
     expect(messageElement(2).querySelector(".todo-title")?.textContent).toContain("Buy milk");
     expect(messageElement(2).querySelector(".todo-item")?.textContent).toContain("Write tests");
     expect(messageElement(3).querySelector(".special-media")?.textContent).toContain("Розыгрыш");
@@ -288,6 +292,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await settle();
 
     const message = messageElement(9);
+    message.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click(); await settle();
     const toggle = message.querySelector<HTMLButtonElement>(".todo-toggle");
     const card = message.querySelector<HTMLElement>(".todo-special");
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
@@ -317,6 +322,11 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     await settle();
     const list = messageElement(11);
     expect(list.querySelector(".todo-title")?.textContent).toContain("Список дел");
+    expect(list.querySelectorAll(".todo-item")).toHaveLength(0);
+    expect(list.textContent).not.toContain("First");
+    list.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click();
+    messageElement(12).querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click();
+    await settle();
     const items = list.querySelectorAll(".todo-item");
     expect(items).toHaveLength(2);
     expect(items[0].textContent).toContain("First");
@@ -337,6 +347,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     });
     await settle();
     const list = messageElement(13);
+    list.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click(); await settle();
     expect(list.querySelector(".todo-title")?.textContent).toContain("☐ Release");
     const items = list.querySelectorAll(".todo-item");
     expect(items).toHaveLength(2);
@@ -349,6 +360,7 @@ describe("Chat Stage 2 (Wave C & D)", () => {
     mountChat({ slot: "111", cached: [makeMessage(10, { kind: "todo", text: "", fileName: `Checklist\n${items}` })] });
     await settle();
     const message = messageElement(10);
+    message.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click(); await settle();
     expect(message.querySelectorAll(".todo-item")).toHaveLength(100);
     expect(message.querySelector(".todo-item:last-child")?.textContent).toContain("Item 100");
     expect(chatSource).toMatch(/\.todo-body\s*\{[^}]*grid-template-rows:\s*1fr/);

@@ -34,6 +34,21 @@ describe("Chat & modal audit regression fixes", () => {
     vi.useRealTimers();
   });
 
+  it("does not export hidden local deleted quote text into outgoing text", async () => {
+    const row = makeMessage(223, { deleted: true, deletedAt: 1_700_000_001, text: "Public 🎲 W3EXPORT ok",
+      entities: [{ kind: "spoiler", offset: 10, length: 8 }] });
+    const v = mountChat({ cached: [row] });
+    await settle(); messageMenuAction(223, "Ответить"); await settle();
+    const input = v.target.querySelector<HTMLTextAreaElement>("textarea")!;
+    input.value = "my ordinary reply"; input.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    v.target.querySelector<HTMLButtonElement>(".send-btn, button[aria-label='Отправить']")!.click();
+    await settle();
+    const calls = callsOf("submit_outgoing");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args[0]).toMatchObject({ replyTo: null, submission: { body: "> Public 🎲 •••••••• ok\n\nmy ordinary reply" } });
+  });
+
   it("masks spoilers in reply quotes and pinned banners via shared helper (#10)", async () => {
     const secret = makeMessage(1, {
       text: "Code 1234",
@@ -290,6 +305,8 @@ describe("Chat & modal audit regression fixes", () => {
     mountChat({ cached: [todo, plain] });
     await settle();
 
+    document.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click();
+    await settle();
     // Whitespace-only item must be ignored (Swarm P3f).
     expect(document.querySelectorAll(".todo-item")).toHaveLength(2);
 
@@ -319,6 +336,9 @@ describe("Chat & modal audit regression fixes", () => {
     });
     mountChat({ cached: [todo] });
     await settle();
+    expect(document.querySelector(".todo-title")?.textContent?.trim()).toBe("Список дел");
+    expect(document.querySelectorAll(".todo-item")).toHaveLength(0);
+    document.querySelector<HTMLButtonElement>(".todo-legacy-reveal")!.click(); await settle();
     expect(document.querySelector(".todo-title")?.textContent?.trim()).toBe("Список дел");
     expect(document.querySelectorAll(".todo-item")).toHaveLength(1);
   });
