@@ -880,3 +880,107 @@ describe("FolderManagerModal", () => {
     expect(proceedsDirty).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("folder editor concurrent state", () => {
+  it("does not retarget a confirmed deletion across an observed missing ID", async () => {
+    const view = mountModal({ initialFolderId: 2 });
+    await settle();
+    await fireEvent.click(view.getByRole("button", { name: "Удалить папку «Работа»" }));
+    const oldConfirm = view.getByRole("button", { name: "Подтвердить удаление папки «Работа»" });
+    await view.rerender({ folders: [] });
+    await settle();
+    await view.rerender({ folders: [makeFolder(2, { title: "Новая", channels: true })] });
+    await settle();
+    expect(oldConfirm.isConnected).toBe(false);
+    expect(view.queryByRole("button", { name: /Подтвердить удаление папки/ })).toBeNull();
+    expect((view.getByRole("button", { name: "Удалить папку «Новая»" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(lastCallOf("delete_folder")).toBeUndefined();
+  });
+
+  it("preserves an orphaned draft without saving to a missing or reused ID; explicit copy uses a new ID", async () => {
+    const view = mountModal({ initialFolderId: 2 });
+    await settle();
+    await fireEvent.input(view.getByPlaceholderText("Название папки"), { target: { value: "Edited" } });
+    await view.rerender({ folders: [] });
+    await settle();
+    expect((view.getByRole("button", { name: "Сохранить" }) as HTMLButtonElement).disabled).toBe(true);
+    const replacement = makeFolder(2, { title: "Новая", channels: true, include: [103] });
+    await view.rerender({ folders: [replacement] });
+    await settle();
+    expect((view.getByRole("button", { name: "Сохранить" }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.submit(view.container.querySelector("form")!);
+    expect(lastCallOf("save_folder")).toBeUndefined();
+    await fireEvent.click(view.getByRole("button", { name: "Использовать черновик для новой папки" }));
+    expect((view.getByPlaceholderText("Название папки") as HTMLInputElement).value).toBe("Edited");
+    stubCommand("save_folder", [replacement, makeFolder(3, { title: "Edited" })]);
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    expect(lastCallOf("save_folder")?.args[0]).toMatchObject({ input: { id: null, title: "Edited", channels: false, groups: true } });
+  });
+
+  it.each(["success", "failure", "cancel", "account"] as const)("navigation waits for in-flight save (%s)", async mode => {
+    const view = mountModal({ initialFolderId: 2 });
+    await settle();
+    await fireEvent.input(view.getByPlaceholderText("Название папки"), { target: { value: "Edited" } });
+    const gate = deferredInvoke("save_folder");
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    await settle();
+    const proceed = vi.fn(), canceled = vi.fn();
+    expect(view.component.requestCloseWith(proceed, canceled)).toBe(true);
+    await settle();
+    expect(view.queryByRole("alertdialog")).toBeNull();
+    expect(view.getByText("Переход после завершения текущей операции.")).toBeTruthy();
+    expect(view.onclose).not.toHaveBeenCalled();
+    if (mode === "cancel") await fireEvent.click(view.getByRole("button", { name: "Отменить переход" }));
+    if (mode === "account") {
+      await view.rerender({ slot: "acc2" }); await settle();
+      await view.rerender({ slot: "acc1" }); await settle();
+    }
+    if (mode === "failure" || mode === "account") gate.reject(new Error("offline"));
+    else gate.resolve([makeFolder(2, { title: "Edited" })]);
+    await settle();
+    expect(proceed).toHaveBeenCalledTimes(mode === "success" ? 1 : 0);
+    expect(canceled).toHaveBeenCalledTimes(mode === "success" ? 0 : 1);
+    expect(view.onclose).toHaveBeenCalledTimes(mode === "success" ? 1 : 0);
+    if (mode === "failure") {
+      expect(view.getByRole("alert").textContent).toContain("offline");
+      expect((view.getByPlaceholderText("Название папки") as HTMLInputElement).value).toBe("Edited");
+    }
+    if (mode === "account") expect(view.queryByRole("alert")).toBeNull();
+  });
+
+  it("settles external navigation when the surface is locked or unmounted", async () => {
+    const view = mountModal({ initialFolderId: 2 });
+    await settle();
+    await fireEvent.input(view.getByPlaceholderText("Название папки"), { target: { value: "Edited" } });
+    const proceed = vi.fn(), canceled = vi.fn();
+    expect(view.component.requestCloseWith(proceed, canceled)).toBe(true);
+    await settle();
+    view.component.cancelExternalNavigation();
+    await settle();
+    expect(view.queryByRole("alertdialog")).toBeNull();
+    expect(canceled).toHaveBeenCalledOnce();
+    expect(proceed).not.toHaveBeenCalled();
+    expect((view.getByPlaceholderText("Название папки") as HTMLInputElement).value).toBe("Edited");
+    expect(view.component.requestCloseWith(proceed, canceled)).toBe(true);
+    await settle();
+    view.unmount();
+    expect(canceled).toHaveBeenCalledTimes(2);
+    expect(proceed).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("restoring inclusion is semantically clean (initially pinned: %s)", async pinned => {
+    const original = makeFolder(2, { title: "Работа", include: [101], pinnedPeers: pinned ? [101] : [] });
+    const view = mountModal({ folders: [original], initialFolderId: 2 });
+    await settle();
+    const includeBtn = view.getByRole("button", { name: "Включить чат «Алиса»" });
+    await fireEvent.click(includeBtn);
+    expect(view.component.requestCloseWith(vi.fn())).toBe(true);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await fireEvent.click(includeBtn);
+    await settle();
+    expect(view.component.requestCloseWith(vi.fn())).toBe(false);
+    stubCommand("save_folder", [original]);
+    await fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+    expect(lastCallOf("save_folder")?.args[0]).toMatchObject({ input: { include: [101], pinnedPeers: pinned ? [101] : [] } });
+  });
+});

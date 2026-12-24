@@ -269,16 +269,16 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     // Keep ownership of the FIFO while retrying a transient IPC failure.
     for (const delay of [0, 250, 750]) {
       if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+      if (destroyed || !passcodeReady || surfaceLocked || switchingAccount) return false;
       if (await loadAccounts()) return true;
     }
     return false;
   }
 
   async function executeShellActionAsync(action: import("../lib/ipc").ShellActionEvent): Promise<boolean> {
-    if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+    if (destroyed || !passcodeReady || surfaceLocked || switchingAccount) return false;
     if (action.kind === "open_saved") {
-      openSaved();
+      await openSaved();
       return true;
     }
     if (action.kind === "toggle_ghost") {
@@ -293,7 +293,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       let found = accounts.find((a) => a.slot === action.slot);
       if (!found) {
         const loaded = await reloadShellAccounts();
-        if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+        if (destroyed || !passcodeReady || surfaceLocked || switchingAccount) return false;
         if (!loaded) {
           showToast("Не удалось загрузить список аккаунтов. Повторите действие.", "error");
           return true;
@@ -310,7 +310,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         let found = accounts.find((a) => a.slot === action.slot);
         if (!found) {
           const loaded = await reloadShellAccounts();
-          if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+          if (destroyed || !passcodeReady || surfaceLocked || switchingAccount) return false;
           if (!loaded) {
             showToast("Не удалось загрузить список аккаунтов. Повторите действие.", "error");
             return true;
@@ -319,7 +319,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         }
         if (found) {
           await switchAccount(found);
-          if (destroyed || !passcodeReady || appLocked || switchingAccount) return false;
+          if (destroyed || !passcodeReady || surfaceLocked || switchingAccount) return false;
         }
       }
       // A removed account or a failed switch cannot be fixed by retrying the head
@@ -346,10 +346,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       tryAcquireShellActionDrain,
       releaseShellActionDrain,
     } = await import("../lib/ipc");
-    if (destroyed || !passcodeReady || appLocked || switchingAccount || pendingShellActionsQueue.length === 0) return;
+    if (destroyed || !passcodeReady || surfaceLocked || switchingAccount || pendingShellActionsQueue.length === 0) return;
     if (!tryAcquireShellActionDrain()) return;
     try {
-      while (!destroyed && passcodeReady && !appLocked && !switchingAccount && pendingShellActionsQueue.length > 0) {
+      while (!destroyed && passcodeReady && !surfaceLocked && !switchingAccount && pendingShellActionsQueue.length > 0) {
         const next = pendingShellActionsQueue.shift()!;
         const ran = await executeShellActionAsync(next);
         if (!ran) {
@@ -366,7 +366,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   $effect(() => {
     void shellQueueTick;
-    if (passcodeReady && !appLocked && !switchingAccount) {
+    if (passcodeReady && !surfaceLocked && !switchingAccount) {
       void runSerializedShellActions();
     }
   });
@@ -980,6 +980,40 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   let showArchive = $state(false);
   let contactsOpen = $state(false);
+  let contactsFallbackEl = $state<HTMLDivElement>();
+  let contactsRequest = 0;
+  let contactsInvoker: HTMLElement | null = null;
+
+  function openContacts(invoker: HTMLElement | null = document.querySelector<HTMLElement>(".menu-trigger-btn")) {
+    contactsInvoker = invoker;
+    contactsOpen = true;
+    const generation = ++contactsRequest;
+    void ContactsLazy.load().then(mod => {
+      if (!mod && ContactsLazy.error && !destroyed && contactsOpen && generation === contactsRequest) {
+        closeContacts();
+        showToast("Не удалось загрузить контакты", "error");
+      }
+    });
+  }
+
+  function closeContacts(restoreFocus = true) {
+    ++contactsRequest;
+    contactsOpen = false;
+    const ret = contactsInvoker;
+    contactsInvoker = null;
+    if (restoreFocus && ret?.isConnected) void tick().then(() => {
+      if (!destroyed && !surfaceLocked && ret.isConnected && !contactsOpen && !modalOpen() && !ret.closest("[inert]")) {
+        ret.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  $effect(() => {
+    if (contactsOpen && !ContactsLazy.current && contactsFallbackEl && !surfaceLocked &&
+        !overlayAboveDrawerOpen(contactsFallbackEl)) {
+      (contactsFallbackEl.querySelector<HTMLButtonElement>("button") ?? contactsFallbackEl).focus({ preventScroll: true });
+    }
+  });
   let groupMentionsOpen = $state(false);
 
   async function copyDrawerPhone(e: MouseEvent) {
@@ -1362,6 +1396,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     if (surfaceLocked) {
       closeMenu();
       closeHoldDescription();
+      untrack(() => folderManagerModal?.cancelExternalNavigation());
+      if (contactsOpen && !ContactsLazy.current) closeContacts(false);
     }
   });
   $effect(() => {
@@ -1760,7 +1796,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   /** Opens the private chat with a contact, even one with no messages yet. */
   function openContact(contact: Contact) {
-    contactsOpen = false;
+    closeContacts(false);
     showArchive = false;
     const known = findDialog(dialogs, contact.id);
     if (known) open(known);
@@ -1834,7 +1870,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         return;
       }
       const known = findDialog(dialogs, id) ?? localDialogFor(id);
-      contactsOpen = false;
+      closeContacts(false);
       if (known) {
         open(known, target.messageId, target.topicId);
         return;
@@ -1912,14 +1948,6 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         () => panelPeerId !== null,
         closeInfoPanel,
         "Не удалось загрузить панель информации",
-      );
-    }
-    if (contactsOpen) {
-      loadOverlayOrReset(
-        ContactsLazy,
-        () => contactsOpen,
-        () => { contactsOpen = false; },
-        "Не удалось загрузить контакты",
       );
     }
     if (settings || saver) {
@@ -5827,7 +5855,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     cancelDrawerHold();
     settings = false;
     saver = false;
-    contactsOpen = false;
+    closeContacts(false);
+    folderManagerModal?.cancelExternalNavigation();
     closeHiddenUnlockModal();
     folderManagerOpen = false;
     folderManagerEditId = undefined;
@@ -5858,19 +5887,32 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     open(list[next]);
   }
 
-  function openSaved() {
-    const goSaved = () => {
+  let savedNavigationPending: Promise<void> | null = null;
+  function openSaved(): Promise<void> {
+    if (savedNavigationPending) return savedNavigationPending;
+    const job = startAccountJob(activeSlot);
+    const permitted = () => !destroyed && !surfaceLocked && !switchingAccount && accountJobIsCurrent(job);
+    const completion = (async () => {
+      const confirmed = await new Promise<boolean>(resolve => {
+        if (folderManagerOpen && folderManagerModal?.requestCloseWith?.(
+          () => resolve(true), () => resolve(false),
+        )) {
+          drawer = false;
+          quickSwitcherOpen = false;
+        } else resolve(true);
+      });
+      if (!confirmed || !permitted()) return;
       closeOverlays();
       const saved = dialogs.find((dialog) => dialog.kind === "saved");
       if (saved) open(saved);
-      else void openChat({ id: me.id, title: "Избранное", kind: "saved" });
-    };
-    if (folderManagerOpen && folderManagerModal?.requestCloseWith?.(goSaved)) {
-      drawer = false;
-      quickSwitcherOpen = false;
-      return;
-    }
-    goSaved();
+      else await openChat({ id: me.id, title: "Избранное", kind: "saved" });
+      // Commit the navigation before the next queued native action.
+      await tick();
+    })().finally(() => {
+      if (savedNavigationPending === completion) savedNavigationPending = null;
+    });
+    savedNavigationPending = completion;
+    return completion;
   }
 
   /**
@@ -5976,6 +6018,20 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       }
       event.stopImmediatePropagation();
       return;
+    }
+    if (contactsOpen && !ContactsLazy.current && contactsFallbackEl &&
+        !overlayAboveDrawerOpen(contactsFallbackEl)) {
+      if (event.key === "Tab") {
+        trapFocusInContainer(event, contactsFallbackEl);
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (event.key === "Escape" && !event.repeat) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeContacts();
+        return;
+      }
     }
     if (
       quickSwitcherOpen &&
@@ -7313,7 +7369,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           use:squish={{ scale: 0.97 }}
           onclick={() => {
             closeOverlays();
-            contactsOpen = true;
+            openContacts();
           }}
         >
           <Icon name="users" size={20} strokeWidth={1.8} class="menu-ico" />
@@ -7518,7 +7574,25 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
 {#if contactsOpen && ContactsLazy.current}
   {@const Contacts = ContactsLazy.current}
-  <Contacts {now} slot={activeSlot} onpick={openContact} onclose={() => (contactsOpen = false)} />
+  <Contacts {now} slot={activeSlot} onpick={openContact} onclose={closeContacts} />
+{:else if contactsOpen}
+  <div class="qs-fallback-backdrop" onclick={() => closeContacts()} role="presentation">
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+    <div
+      class="modal qs-fallback-card glass-panel-static glass-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Контакты"
+      tabindex="-1"
+      bind:this={contactsFallbackEl}
+      onclick={(event) => event.stopPropagation()}
+    >
+      <p role="status">Загрузка контактов…</p>
+      <div class="whats-new-err-actions">
+        <button type="button" onclick={() => closeContacts()}>Отмена</button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 {#if (settings || saver) && SettingsModalLazy.current}
@@ -7736,7 +7810,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     }}
     onopencontacts={() => {
       quickSwitcherOpen = false;
-      contactsOpen = true;
+      openContacts(quickSwitcherInvoker);
     }}
     onopencleaner={() => {
       quickSwitcherOpen = false;
@@ -7864,6 +7938,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     {folders}
     initialFolderId={folderManagerEditId}
     waitingForWrite={folderWritePending}
+    getFolderRevision={() => foldersGen}
+    onrefreshneeded={() => void loadFolders()}
     {dialogs}
     selfId={me.id}
     slot={activeSlot}

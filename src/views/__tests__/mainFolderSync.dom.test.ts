@@ -400,3 +400,106 @@ it("filters readOutbox activity signals to non-self non-bot users (Swarm P3e) an
   expect(aliceRow?.textContent).toContain("Hello ••••••!");
   expect(aliceRow?.textContent).not.toContain("SECRET");
 });
+
+it.each(["save", "delete"])("%s old ACK reconciles rather than replacing newer list", async (mode) => {
+  const ui = await mountFolders();
+  await fireEvent.contextMenu(ui.tab(2));
+  await vi.dynamicImportSettled();
+  await settle();
+  const modal = document.querySelector<HTMLElement>(".fm-modal")!;
+  const gate = deferredInvoke<Folder[]>(mode + "_folder");
+  if (mode === "save") {
+    await fireEvent.input(modal.querySelector<HTMLInputElement>("input[placeholder='Название папки']")!, {
+      target: { value: "Edited" },
+    });
+    await fireEvent.submit(modal.querySelector("form")!);
+  } else {
+    await fireEvent.click(modal.querySelector<HTMLButtonElement>('[data-delete-id="2"]')!);
+    await settle();
+    await fireEvent.click(modal.querySelector<HTMLButtonElement>('button[aria-label^="Подтвердить удаление"]')!);
+  }
+  await settle();
+  expect(callsOf(mode + "_folder")).toHaveLength(1);
+  const live = mode === "save" ? [folder(2), folder(4)] : [folder(4)];
+  stubCommand("folders", live);
+  ui.refresh();
+  await settle();
+  expect(ui.tab(3)).toBeNull();
+  expect(ui.tab(4)).toBeTruthy();
+  gate.resolve(mode === "save" ? [{ ...folder(2), title: "Edited" }, folder(3)] : [folder(3)]);
+  await settle();
+  expect(ui.tab(4)).toBeTruthy();
+  expect(ui.tab(3)).toBeNull();
+});
+
+it("reconciles an editor save when a newer refresh started but has not resolved", async () => {
+  const ui = await mountFolders();
+  await fireEvent.contextMenu(ui.tab(2));
+  await vi.dynamicImportSettled();
+  await settle();
+  const modal = document.querySelector<HTMLElement>(".fm-modal")!;
+  const save = deferredInvoke<Folder[]>("save_folder");
+  await fireEvent.input(modal.querySelector<HTMLInputElement>("input[placeholder='Название папки']")!, {
+    target: { value: "Edited" },
+  });
+  await fireEvent.submit(modal.querySelector("form")!);
+  const olderRefresh = deferredInvoke<Folder[]>("folders");
+  const count = callsOf("folders").length;
+  ui.refresh();
+  await settle();
+  const updated = [{ ...folder(2), title: "Edited" }, folder(4)];
+  stubCommand("folders", updated);
+  save.resolve([{ ...folder(2), title: "Edited" }, folder(3)]);
+  await settle();
+  expect(callsOf("folders")).toHaveLength(count + 2);
+  expect(ui.tab(4)).toBeTruthy();
+  expect(ui.tab(3)).toBeNull();
+  olderRefresh.resolve([folder(2), folder(3)]);
+  await settle();
+  expect(ui.tab(4)).toBeTruthy();
+  expect(ui.tab(3)).toBeNull();
+});
+
+it.each(["discard", "stay"])("drains native navigation in FIFO order after discard decision = %s", async (decision) => {
+  const { enqueueShellActions, pendingShellActionsQueue } = await import("../../lib/ipc");
+  stubCommand("app_passcode_status", {
+    enabled: false, hasPanicCode: false, autoLockMinutes: 0,
+    failedAttempts: 0, cooldownRemainingSec: 0, corrupt: false,
+  });
+  stubCommand("take_pending_shell_action", []);
+  stubCommand("history", []);
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+  try {
+    const ui = await mountFolders();
+    await fireEvent.contextMenu(ui.tab(2));
+    await vi.dynamicImportSettled();
+    await settle();
+    const modal = document.querySelector<HTMLElement>(".fm-modal")!;
+    await fireEvent.input(modal.querySelector<HTMLInputElement>("input[placeholder='Название папки']")!, {
+      target: { value: "Edited" },
+    });
+    const sequence = () => callsOf("history").map(c => (c.args[0] as { peerId: number }).peerId);
+    const before = sequence().length;
+    enqueueShellActions([{ kind: "open_saved" }, { kind: "open_peer", peerId: 9, slot: "42" }]);
+    await settle(30);
+    expect(pendingShellActionsQueue.length).toBe(1);
+    expect(sequence().slice(before)).toEqual([]);
+    expect(document.querySelector('[role="alertdialog"]')).toBeTruthy();
+    if (decision === "discard") {
+      const discard = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+        .find(x => x.textContent?.includes("Не сохранять"))!;
+      await fireEvent.click(discard);
+    } else await fireEvent.keyDown(window, { key: "Escape" });
+    await settle(30);
+    const requested = sequence().slice(before);
+    expect(requested.at(-1)).toBe(9);
+    expect(requested.slice(requested.indexOf(9) + 1)).not.toContain(42);
+    // The Saved stub proves this action took effect before the later peer.
+    // The chat can coalesce history loads in consecutive navigation.
+    expect(!!document.querySelector('[data-dialog-id="42"]')).toBe(decision === "discard");
+    expect(!!document.querySelector(".fm-modal")).toBe(decision === "stay");
+  } finally {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    pendingShellActionsQueue.length = 0;
+  }
+});

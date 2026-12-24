@@ -44,6 +44,8 @@
     slot,
     initialFolderId,
     waitingForWrite = false,
+    getFolderRevision,
+    onrefreshneeded,
     onupdated,
     onclose,
   }: {
@@ -53,6 +55,8 @@
     slot: string;
     initialFolderId?: number;
     waitingForWrite?: boolean;
+    getFolderRevision?: () => number;
+    onrefreshneeded?: () => void;
     onupdated: (next: Folder[]) => void;
     onclose: () => void;
   } = $props();
@@ -79,8 +83,9 @@
       if (view === "edit") cancelEdit();
       confirmDeleteId = null;
       confirmDiscard = null;
-      pendingDiscardAction = null;
+      cancelExternalNavigation();
       initialEditFolder = null;
+      orphanedDraft = false;
       extraDialogs = [];
       cachedSearchActive = false;
       orderAnnouncement = "";
@@ -117,7 +122,8 @@
   let initialEditFolder = $state<Folder | null>(null);
   let confirmDeleteId = $state<number | null>(null);
   let confirmDiscard = $state<"list" | "close" | "action" | null>(null);
-  let pendingDiscardAction: (() => void) | null = null;
+  let pendingDiscardAction = $state<{ proceed: () => void; cancel: () => void } | null>(null);
+  let orphanedDraft = $state(false);
   let initialDraftSnapshot = $state("");
   let writing = $state(false);
   let exiting = $state(false);
@@ -196,12 +202,31 @@
       draftExcludeMuted,
       draftExcludeRead,
       draftExcludeArchived,
-      [...draftInclude].sort((a, b) => a - b),
-      [...draftPinnedPeers].sort((a, b) => a - b),
+      [...includedSet].sort((a, b) => a - b),
       [...draftExclude].sort((a, b) => a - b),
     ]);
   }
   const isDraftDirty = $derived(view === "edit" && draftSnapshot() !== initialDraftSnapshot);
+  const targetMissing = $derived(editingFolderId !== null && !folders.some(f => f.id === editingFolderId));
+  // Once an authoritative list omitted the target, a later reuse of that
+  // numeric ID does not make the old editing session valid again.
+  $effect(() => {
+    if (slot === loadedSlot && view === "edit" && targetMissing && !orphanedDraft) {
+      orphanedDraft = true;
+      if (!writing && confirmDeleteId !== null) void cancelDelete();
+    }
+  });
+
+  function useDraftAsNewFolder() {
+    if (busy || !orphanedDraft) return;
+    editingFolderId = null;
+    initialEditFolder = null;
+    initialDraftSnapshot = ""; // creating a copy is an unsaved operation
+    orphanedDraft = false;
+    confirmDeleteId = null;
+    errorText = "";
+    void tick().then(() => titleInputEl?.focus());
+  }
 
   function mergeExtraDialogs(found: Dialog[]) {
     if (!found.length) return;
@@ -322,6 +347,7 @@
   let modalDestroyed = false;
   onDestroy(() => {
     modalDestroyed = true;
+    cancelExternalNavigation();
     stopDrag(false);
     cancelVisualMotions();
   });
@@ -424,6 +450,7 @@
 
   function beginExit() {
     exiting = true;
+    cancelExternalNavigation();
     slotGen += 1;
     writing = false;
     stopDrag(false);
@@ -448,8 +475,20 @@
     if (!overlayAboveDrawerOpen()) box?.focus({ preventScroll: true });
     writing = true;
     errorText = "";
-    return async () => {
+    return async (succeeded: boolean) => {
       writing = false;
+      const navigation = pendingDiscardAction;
+      if (navigation) {
+        pendingDiscardAction = null;
+        if (succeeded) {
+          onclose();
+          navigation.proceed();
+          return;
+        }
+        // Keep the failed write's draft and error in place.
+        navigation.cancel();
+      }
+      if (orphanedDraft && confirmDeleteId !== null) void cancelDelete();
       await tick();
       if (modalDestroyed || busy || document.activeElement !== box || overlayAboveDrawerOpen()) return;
       if (previous instanceof HTMLElement && box?.contains(previous) && !previous.matches(":disabled")) {
@@ -470,7 +509,7 @@
   function closeIfIdle() {
     if (writing || exiting || confirmDiscard !== null) return;
     if (view === "edit" && isDraftDirty) {
-      pendingDiscardAction = null;
+      cancelExternalNavigation();
       confirmDiscard = "close";
       return;
     }
@@ -479,13 +518,22 @@
     onclose();
   }
 
-  /**
-   * Guards external navigation (e.g. Saved Messages) when the folder editor has
-   * unsaved edits. Returns true when a discard confirmation is now pending.
-   */
-  export function requestCloseWith(next: () => void): boolean {
+  /** Settles every deferred navigation on confirmation, rejection or teardown. */
+  export function cancelExternalNavigation() {
+    const pending = pendingDiscardAction;
+    pendingDiscardAction = null;
+    if (confirmDiscard === "action") confirmDiscard = null;
+    pending?.cancel();
+  }
+
+  export function requestCloseWith(next: () => void, cancel: () => void = () => {}): boolean {
+    cancelExternalNavigation();
+    if (writing) {
+      pendingDiscardAction = { proceed: next, cancel };
+      return true;
+    }
     if (view === "edit" && isDraftDirty) {
-      pendingDiscardAction = next;
+      pendingDiscardAction = { proceed: next, cancel };
       confirmDiscard = "action";
       return true;
     }
@@ -551,7 +599,10 @@
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      if (writing) return;
+      if (writing) {
+        if (pendingDiscardAction) cancelExternalNavigation();
+        return;
+      }
       if (dragFolderId !== null) {
         stopDrag(false);
         return;
@@ -632,9 +683,10 @@
     stopDrag(false);
     editingFolderId = null;
     initialEditFolder = null;
+    orphanedDraft = false;
     confirmDeleteId = null;
+    cancelExternalNavigation();
     confirmDiscard = null;
-    pendingDiscardAction = null;
     resetDraft();
     initialDraftSnapshot = draftSnapshot();
     view = "edit";
@@ -645,6 +697,7 @@
   async function startEdit(folder: Folder) {
     stopDrag(false);
     editingFolderId = folder.id;
+    orphanedDraft = false;
     initialEditFolder = {
       ...folder,
       include: [...folder.include],
@@ -652,8 +705,8 @@
       exclude: [...folder.exclude],
     };
     confirmDeleteId = null;
+    cancelExternalNavigation();
     confirmDiscard = null;
-    pendingDiscardAction = null;
     draftTitle = sanitizeDisplayLabel(folder.title);
     draftEmoticon = folder.emoticon && folder.emoticon.trim() ? folder.emoticon : null;
     draftContacts = folder.contacts;
@@ -680,9 +733,10 @@
     view = "list";
     editingFolderId = null;
     initialEditFolder = null;
+    orphanedDraft = false;
     confirmDeleteId = null;
+    cancelExternalNavigation();
     confirmDiscard = null;
-    pendingDiscardAction = null;
     errorText = "";
     void tick().then(() => {
       if (modalDestroyed || overlayAboveDrawerOpen()) return;
@@ -738,7 +792,7 @@
   }
 
   async function requestDelete() {
-    if (busy || editingFolderId === null) return;
+    if (busy || editingFolderId === null || orphanedDraft || targetMissing) return;
     confirmDeleteId = editingFolderId;
     await tick();
     if (!modalDestroyed && !overlayAboveDrawerOpen()) {
@@ -757,6 +811,7 @@
     orderIds = nextOrder;
     savingOrder = true;
     const finishWrite = beginWrite();
+    let succeeded = false;
     try {
       if (positions) {
         await tick();
@@ -767,6 +822,7 @@
       if (!live()) return false;
       saveFolderOrder(opSlot, nextOrder);
       onupdated(folders === before ? next : applyFolderOrder(folders, nextOrder));
+      succeeded = true;
       return true;
     } catch (err) {
       if (!live()) return false;
@@ -780,7 +836,7 @@
       return false;
     } finally {
       savingOrder = false;
-      if (live()) await finishWrite();
+      if (live()) await finishWrite(succeeded);
     }
   }
 
@@ -1006,19 +1062,35 @@
     return 0;
   }
 
+  // Full responses may have been produced before a newer refresh was started
+  // or displayed. Keep the current list/order and reconcile with a fresh read.
+  function publishFolderWrite(next: Folder[], before: Folder[], revision: number | undefined, deletedId?: number) {
+    if (folders !== before || getFolderRevision?.() !== revision) {
+      onrefreshneeded?.();
+      return;
+    }
+    const nextOrder = deletedId === undefined
+      ? applyFolderOrder(next, orderIds).map(f => f.id)
+      : orderIds.filter(id => id !== deletedId);
+    orderIds = nextOrder;
+    saveFolderOrder(slot, nextOrder);
+    onupdated(next);
+  }
+
   async function confirmDelete(folderId: number) {
-    if (busy) return;
+    if (busy || orphanedDraft || targetMissing) return;
     const reqSlot = slot;
     const reqGen = slotGen;
+    const before = folders;
+    const revision = getFolderRevision?.();
     const finishWrite = beginWrite();
+    let succeeded = false;
     try {
       const next = await api.deleteFolder(selfId, folderId, reqSlot);
       if (modalDestroyed || slot !== reqSlot || slotGen !== reqGen) return;
-      const nextOrder = orderIds.filter((id) => id !== folderId);
-      orderIds = nextOrder;
-      saveFolderOrder(reqSlot, nextOrder);
       confirmDeleteId = null;
-      onupdated(next);
+      publishFolderWrite(next, before, revision, folderId);
+      succeeded = true;
       view = "list";
       editingFolderId = null;
     } catch (err) {
@@ -1026,7 +1098,7 @@
         errorText = describeError(err);
       }
     } finally {
-      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) await finishWrite();
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) await finishWrite(succeeded);
     }
   }
 
@@ -1080,7 +1152,7 @@
 
   async function saveFolder(event: SubmitEvent) {
     event.preventDefault();
-    if (busy || confirmDeleteId !== null || confirmDiscard !== null) return;
+    if (busy || orphanedDraft || targetMissing || confirmDeleteId !== null || confirmDiscard !== null) return;
     const trimmed = Array.from(draftTitle.trim()).slice(0, 12).join("");
     if (!trimmed) {
       errorText = "Название папки не может быть пустым";
@@ -1110,14 +1182,15 @@
 
     const reqSlot = slot;
     const reqGen = slotGen;
+    const before = folders;
+    const revision = getFolderRevision?.();
     const finishWrite = beginWrite();
+    let succeeded = false;
     try {
       const next = await api.saveFolder(selfId, input, reqSlot);
       if (modalDestroyed || slot !== reqSlot || slotGen !== reqGen) return;
-      const nextOrder = applyFolderOrder(next, orderIds).map((f) => f.id);
-      orderIds = nextOrder;
-      saveFolderOrder(reqSlot, nextOrder);
-      onupdated(next);
+      publishFolderWrite(next, before, revision);
+      succeeded = true;
       view = "list";
       editingFolderId = null;
       initialEditFolder = null;
@@ -1126,7 +1199,7 @@
         errorText = describeError(err);
       }
     } finally {
-      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) await finishWrite();
+      if (!modalDestroyed && slot === reqSlot && slotGen === reqGen) await finishWrite(succeeded);
     }
   }
 </script>
@@ -1205,6 +1278,18 @@
       </div>
     </header>
 
+    {#if writing && pendingDiscardAction && confirmDiscard === null}
+      <div class="navigation-banner">
+        <p role="status">Переход после завершения текущей операции.</p>
+        <button type="button" class="ghost" onclick={cancelExternalNavigation}>Отменить переход</button>
+      </div>
+    {/if}
+    {#if orphanedDraft && view === "edit"}
+      <div class="error-banner orphaned-draft">
+        <p role="status">Исходная папка больше недоступна. Настройки черновика можно сохранить как новую папку.</p>
+        <button type="button" class="ghost" disabled={busy} onclick={useDraftAsNewFolder}>Использовать черновик для новой папки</button>
+      </div>
+    {/if}
     {#if busy && view === "list"}
       <p class="saving-banner" role="status">{savingOrder ? "Сохраняем порядок…" : "Сохраняем изменения…"}</p>
     {:else if errorText}
@@ -1625,13 +1710,13 @@
               <span class="dim">Чаты и сообщения останутся на месте.</span>
             </div>
             <button type="button" class="ghost" disabled={busy} data-cancel-delete onclick={cancelDelete}>Отмена</button>
-            <button type="button" class="danger" disabled={busy}
+            <button type="button" class="danger" disabled={busy || orphanedDraft || targetMissing}
               aria-label={`Подтвердить удаление папки «${deleteLabel}»`}
               onclick={() => confirmDelete(confirmDeleteId!)}>{busy ? "Удаление…" : "Удалить"}</button>
           {:else}
           {#if editingFolderId !== null}
             <button type="button" class="ghost danger-text delete-folder-btn" data-delete-id={editingFolderId} title="Удалить папку"
-              disabled={busy} aria-label={`Удалить папку «${deleteLabel}»`}
+              disabled={busy || orphanedDraft || targetMissing} aria-label={`Удалить папку «${deleteLabel}»`}
               onclick={requestDelete}>
               <Icon name="delete" size={16} /><span>Удалить папку</span>
             </button>
@@ -1647,7 +1732,7 @@
           </button>
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || orphanedDraft || targetMissing}
             use:squish={{ dragPull: true, scale: 0.95 }}
           >
             {busy ? "Сохранение…" : "Сохранить"}
@@ -1674,7 +1759,7 @@
         initialEditFolder = null;
         view = "list";
         onclose();
-        nextAction?.();
+        nextAction?.proceed();
       } else if (scope === "close") {
         editingFolderId = null;
         initialEditFolder = null;
@@ -1685,7 +1770,7 @@
     }}
     oncancel={() => {
       confirmDiscard = null;
-      pendingDiscardAction = null;
+      cancelExternalNavigation();
     }}
   />
 {/if}
@@ -1794,6 +1879,33 @@
     line-height: 1.4;
     pointer-events: none;
     color: var(--text-secondary, var(--text));
+  }
+
+  .navigation-banner,
+  .orphaned-draft {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .navigation-banner {
+    margin: 10px 20px 0;
+    padding: 8px 12px;
+    color: var(--text-secondary, var(--text));
+    font-size: calc(13px * var(--text-scale, 1));
+  }
+  .navigation-banner p,
+  .orphaned-draft p {
+    margin: 0;
+  }
+  .navigation-banner button,
+  .orphaned-draft button {
+    max-width: 100%;
+    white-space: normal;
+    text-align: start;
+    overflow-wrap: anywhere;
   }
 
   .error-banner {

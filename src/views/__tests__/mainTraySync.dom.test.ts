@@ -13,7 +13,7 @@ vi.mock("../../lib/lazy.svelte", async (importOriginal) => {
     ...actual,
     lazyComponent: (importer: Parameters<typeof actual.lazyComponent>[0]) => {
       if (lazyGate.component && importer.toString().includes(lazyGate.component)) {
-        return { current: null, loading: true, error: false, load: async () => null };
+        return { current: null, loading: true, error: false, load: () => new Promise<null>(() => {}) };
       }
       return actual.lazyComponent(importer);
     },
@@ -102,6 +102,13 @@ describe("Windows notification view sync", () => {
     await flush();
     expect(document.querySelector(".drawer")).toBeNull();
     expect(view()).toMatchObject({ peerId: null, secondaryPeerId: null });
+    const loading = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Контакты"]')!;
+    expect(loading.textContent).toContain("Загрузка контактов");
+    expect(loading.contains(document.activeElement)).toBe(true);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await flush();
+    expect(loading.isConnected).toBe(false);
+    expect(view()).toMatchObject({ peerId: 7 });
   });
 
   it("keeps action order across delayed native replies and merges concurrent drains", async () => {
