@@ -334,4 +334,77 @@ describe("Chat & modal audit regression fixes", () => {
 
     expect(textarea.value).toBe(`hi [${emoji}](https://example.com) bye`);
   });
+
+  it("preserves UTF-16 URL offsets after an astral-emoji spoiler in link audit", async () => {
+    const text = "🔥 secret https://example.com";
+    const msg = makeMessage(1, {
+      text,
+      entities: [
+        { kind: "spoiler", offset: 0, length: 9 },
+        { kind: "url", offset: 10, length: 19 },
+      ],
+    });
+    mountChat({ cached: [msg] });
+    await settle();
+
+    messageMenuAction(1, "Проверить ссылки");
+    await settle();
+
+    const dialog = document.querySelector<HTMLElement>('[aria-label="Проверка ссылок"]');
+    expect(dialog).not.toBeNull();
+    const urls = [...dialog!.querySelectorAll(".link-audit-row .revision-text")].map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(urls).toEqual(["https://example.com"]);
+  });
+
+  it("falls back to online info.lastSeen when dialog presence is null in MessageInfoModal", () => {
+    const now = 2_000_000;
+    const msg = makeMessage(7, { outgoing: true, date: now - 100 });
+    const info: MessageInfoViewState = {
+      message: msg,
+      readAt: null,
+      lastSeen: { kind: "online", at: now + 300 },
+      participants: [],
+      reactions: [],
+      reactionsTotal: 0,
+      reactionsNextOffset: null,
+      reactionsLoadingMore: false,
+      reactionsError: "",
+      reactionsPartial: false,
+      loadingExtra: false,
+      techOpen: false,
+      techLoading: false,
+      techError: "",
+      techDetails: null,
+      exportBusy: false,
+    };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const comp = mount(MessageInfoModal, {
+      target: host,
+      props: {
+        info,
+        peerId: 7,
+        dialogKind: "user",
+        presence: null,
+        now,
+        readOutboxMax: 0,
+        deletedAtLabel: "Удалено",
+        resolvePeerTitle: () => "User",
+        onclose: () => {},
+        oncopy: () => {},
+        onloadmorereactions: () => {},
+        ontoggletech: () => {},
+        oncopyjson: () => {},
+      },
+    });
+    onTestCleanup(() => {
+      void unmount(comp);
+      host.remove();
+    });
+    flushSync();
+
+    expect(host.textContent).toContain("Не прочитано (сейчас в сети)");
+  });
 });

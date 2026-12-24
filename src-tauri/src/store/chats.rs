@@ -669,6 +669,19 @@ pub fn ensure_live_dialog_inner(
     };
     // Only the committed, still-live message can introduce a dialog. A late
     // delivery may have been suppressed or stored as a retained deletion.
+    let Some(masked_text) = conn
+        .prepare_cached(
+            "SELECT text, entities FROM messages WHERE peer_id = ?1 AND id = ?2 AND deleted = 0",
+        )?
+        .query_row(params![peer_id, message_id], |row| {
+            let raw_text = row_str(row, 0)?;
+            let entities = decode_entities(row_str(row, 1)?);
+            Ok(mask_spoiler_text(raw_text, &entities))
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
     conn.prepare_cached(
         "INSERT OR IGNORE INTO dialogs
             (position, peer_id, kind, title, last_text, last_date, last_outgoing,
@@ -677,11 +690,19 @@ pub fn ensure_live_dialog_inner(
              last_id, muted, mute_until, contact, bot, last_sender_id, last_reply_to_id,
              removed, ghost_read, local_pin_order, live_rev)
          SELECT ?1, ?2, ?3, CASE WHEN ?4 = '' AND ?2 > 0 THEN sender_name ELSE ?4 END,
-                text, date, outgoing, 0, 0, 0, 0, 0, 0, ?5, 0, 0, 0,
+                ?7, date, outgoing, 0, 0, 0, 0, 0, 0, ?5, 0, 0, 0,
                 id, 0, 0, 0, 0, sender_id, reply_to_id, 0, 0, 0, 1
          FROM messages WHERE peer_id = ?2 AND id = ?6 AND deleted = 0",
     )?
-    .execute(params![pos, peer_id, kind_val, title, photo_id, message_id])?;
+    .execute(params![
+        pos,
+        peer_id,
+        kind_val,
+        title,
+        photo_id,
+        message_id,
+        masked_text
+    ])?;
     Ok(())
 }
 
@@ -2460,11 +2481,17 @@ fn refresh_local_channel_after_deletions(
 fn refresh_local_channel_preview(conn: &Connection, peer_id: i64) -> rusqlite::Result<()> {
     let latest_live: Option<(String, String, i64)> = conn
         .prepare_cached(
-            "SELECT text, kind, date FROM messages
+            "SELECT text, kind, date, entities FROM messages
              WHERE peer_id = ?1 AND deleted = 0
              ORDER BY id DESC LIMIT 1",
         )?
-        .query_row([peer_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([peer_id], |r| {
+            let raw_text = row_str(r, 0)?;
+            let kind: String = r.get(1)?;
+            let date: i64 = r.get(2)?;
+            let entities = decode_entities(row_str(r, 3)?);
+            Ok((mask_spoiler_text(raw_text, &entities), kind, date))
+        })
         .optional()?;
     if let Some((text, kind, date)) = latest_live {
         let preview = if text.is_empty() { kind } else { text };
@@ -9824,6 +9851,109 @@ mod tests {
         let _ = apply_deletion_inner(&mut conn, false, Some(7), &[2]).unwrap();
         let fallback_text: String = conn
             .query_row("SELECT last_text FROM dialogs WHERE peer_id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fallback_text, "Old ••••••");
+    }
+
+    #[test]
+    fn ensure_live_dialog_masks_spoiler_entities() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer_id = 4242;
+        let msg = MessageRow {
+            peer_id,
+            id: 10,
+            text: "Code: 123456".into(),
+            entities: vec![Entity {
+                kind: "spoiler".into(),
+                offset: 6,
+                length: 6,
+                target: None,
+            }],
+            ..message(10)
+        };
+        save_messages(&mut conn, &[msg]).unwrap();
+        ensure_live_dialog_inner(&conn, peer_id, "user", "Alice", None, 10).unwrap();
+        let last_text: String = conn
+            .query_row(
+                "SELECT last_text FROM dialogs WHERE peer_id = ?1",
+                [peer_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_text, "Code: ••••••");
+
+        // A deleted message must not introduce a new dialog.
+        let deleted_peer = 4243;
+        let mut deleted_msg = MessageRow {
+            peer_id: deleted_peer,
+            id: 11,
+            text: "Hidden secret".into(),
+            entities: vec![Entity {
+                kind: "spoiler".into(),
+                offset: 7,
+                length: 6,
+                target: None,
+            }],
+            ..message(11)
+        };
+        deleted_msg.deleted = true;
+        save_messages(&mut conn, &[deleted_msg]).unwrap();
+        ensure_live_dialog_inner(&conn, deleted_peer, "user", "Bob", None, 11).unwrap();
+        assert!(dialog_position(&conn, deleted_peer).unwrap().is_none());
+    }
+
+    #[test]
+    fn refresh_local_channel_preview_masks_spoiler_entities() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let channel = local_channel_fixture(&conn);
+        let peer_id = channel.peer_id;
+        let spoiler = |offset, length| Entity {
+            kind: "spoiler".into(),
+            offset,
+            length,
+            target: None,
+        };
+        let older = MessageRow {
+            peer_id,
+            id: 11,
+            text: "Old secret".into(),
+            entities: vec![spoiler(4, 6)],
+            date: 110,
+            ..message(11)
+        };
+        let latest = MessageRow {
+            peer_id,
+            id: 12,
+            text: "Pin: 9876".into(),
+            entities: vec![spoiler(5, 4)],
+            date: 120,
+            ..message(12)
+        };
+        save_local_channel_page_in_tx(&conn, peer_id, None, None, &[older, latest], true).unwrap();
+        let last_text: String = conn
+            .query_row(
+                "SELECT last_text FROM local_channels WHERE peer_id = ?1",
+                [peer_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(last_text, "Pin: ••••");
+
+        // Deleting the latest post falls back to the older post with spoilers masked.
+        conn.execute(
+            "UPDATE messages SET deleted = 1 WHERE peer_id = ?1 AND id = 12",
+            [peer_id],
+        )
+        .unwrap();
+        refresh_local_channel_preview(&conn, peer_id).unwrap();
+        let fallback_text: String = conn
+            .query_row(
+                "SELECT last_text FROM local_channels WHERE peer_id = ?1",
+                [peer_id],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(fallback_text, "Old ••••••");
     }

@@ -271,7 +271,14 @@ fn topic_page(raw: tl::types::messages::ForumTopics, previous: ForumCursor) -> F
         .into_iter()
         .filter_map(|message| match message {
             tl::enums::Message::Message(message) => {
-                Some((message.id, (message.date, message.message)))
+                let preview = match message.entities.as_deref() {
+                    Some(raw_entities) => {
+                        let ents = crate::chats::entities(raw_entities);
+                        cache::mask_spoiler_text(&message.message, &ents)
+                    }
+                    None => message.message,
+                };
+                Some((message.id, (message.date, preview)))
             }
             tl::enums::Message::Service(message) => {
                 Some((message.id, (message.date, String::new())))
@@ -1078,5 +1085,131 @@ mod tests {
             merge_topic_page_with_deleted(&conn, 42, 7, Vec::new(), Some(900), Some(50), None, 20)
                 .unwrap();
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn topic_page_masks_spoiler_entities_in_preview() {
+        let peer = tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 10 });
+        let make_msg = |id: i32,
+                        text: &str,
+                        entities: Option<Vec<tl::enums::MessageEntity>>| {
+            tl::enums::Message::Message(tl::types::Message {
+                out: false,
+                mentioned: false,
+                media_unread: false,
+                silent: false,
+                post: false,
+                from_scheduled: false,
+                legacy: false,
+                edit_hide: false,
+                pinned: false,
+                noforwards: false,
+                invert_media: false,
+                offline: false,
+                video_processing_pending: false,
+                paid_suggested_post_stars: false,
+                paid_suggested_post_ton: false,
+                guestchat_via_from: None,
+                id,
+                from_id: None,
+                from_boosts_applied: None,
+                from_rank: None,
+                peer_id: peer.clone(),
+                saved_peer_id: None,
+                fwd_from: None,
+                via_bot_id: None,
+                via_business_bot_id: None,
+                reply_to: None,
+                date: 1_700_000_000 + id,
+                message: text.to_owned(),
+                media: None,
+                reply_markup: None,
+                entities,
+                views: None,
+                forwards: None,
+                replies: None,
+                edit_date: None,
+                post_author: None,
+                grouped_id: None,
+                reactions: None,
+                restriction_reason: None,
+                ttl_period: None,
+                quick_reply_shortcut_id: None,
+                effect: None,
+                factcheck: None,
+                report_delivery_until_date: None,
+                paid_message_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                summary_from_language: None,
+                rich_message: None,
+            })
+        };
+        let make_topic = |id: i32, title: &str, top_message: i32| {
+            tl::enums::ForumTopic::Topic(tl::types::ForumTopic {
+                my: false,
+                closed: false,
+                pinned: false,
+                short: false,
+                hidden: false,
+                title_missing: false,
+                id,
+                date: 1_700_000_000,
+                peer: peer.clone(),
+                title: title.to_owned(),
+                icon_color: 0,
+                icon_emoji_id: None,
+                top_message,
+                read_inbox_max_id: 0,
+                read_outbox_max_id: 0,
+                unread_count: 0,
+                unread_mentions_count: 0,
+                unread_reactions_count: 0,
+                unread_poll_votes_count: 0,
+                from_id: peer.clone(),
+                notify_settings: tl::enums::PeerNotifySettings::Settings(
+                    tl::types::PeerNotifySettings {
+                        show_previews: None,
+                        silent: None,
+                        mute_until: None,
+                        ios_sound: None,
+                        android_sound: None,
+                        other_sound: None,
+                        stories_muted: None,
+                        stories_hide_sender: None,
+                        stories_ios_sound: None,
+                        stories_android_sound: None,
+                        stories_other_sound: None,
+                    },
+                ),
+                draft: None,
+            })
+        };
+        let raw = tl::types::messages::ForumTopics {
+            order_by_create_date: false,
+            count: 2,
+            topics: vec![make_topic(10, "Spoilers", 101), make_topic(20, "Plain", 201)],
+            messages: vec![
+                make_msg(
+                    101,
+                    "Ending: Darth is father",
+                    Some(vec![tl::enums::MessageEntity::Spoiler(
+                        tl::types::MessageEntitySpoiler {
+                            offset: 8,
+                            length: 15,
+                        },
+                    )]),
+                ),
+                make_msg(201, "Regular topic preview", None),
+            ],
+            chats: Vec::new(),
+            users: Vec::new(),
+            pts: 1,
+        };
+
+        let page = topic_page(raw, ForumCursor::default());
+        assert_eq!(page.topics.len(), 2);
+        assert_eq!(page.topics[0].preview, "Ending: ••••• •• ••••••");
+        assert_eq!(page.topics[1].preview, "Regular topic preview");
     }
 }

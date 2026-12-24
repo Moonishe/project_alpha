@@ -110,7 +110,7 @@
   const infoMsg = $derived(info.message);
   const effectiveNow = $derived(now ?? Math.floor(Date.now() / 1000));
   const liveOnline = $derived(
-    presence !== undefined
+    presence != null
       ? isOnline(presence, effectiveNow)
       : info.lastSeen?.kind === "online" && info.lastSeen.at > effectiveNow,
   );

@@ -6241,7 +6241,9 @@
     for (const part of item.parts) {
       const spoilerRanges = part.entities.filter((e) => e.kind === "spoiler");
       const hasConcealedSpoiler = spoilerRanges.length > 0;
-      const safeText = hasConcealedSpoiler ? maskTextSpoilers(part, " ") : part.text;
+      const safeText = hasConcealedSpoiler
+        ? maskTextSpoilers(part, " ", { preserveUtf16Length: true })
+        : part.text;
       const safeEntities = hasConcealedSpoiler
         ? part.entities.filter(
             (e) =>

@@ -11,7 +11,7 @@ import {
   saveSettingsPreset,
   selectLatestBackupCandidate,
 } from "../settingsPresets";
-import { importSettingsJson, settings } from "../settings.svelte";
+import { exportSettingsJson, importSettingsJson, settings } from "../settings.svelte";
 
 describe("settingsPresets & Saved Messages backup", () => {
   beforeEach(() => {
@@ -304,5 +304,129 @@ describe("settingsPresets & Saved Messages backup", () => {
     expect(preview.themeChange).toEqual({ from: "light", to: "dark" });
     expect(preview.changes).toEqual([{ key: "atmosphere", from: "aurora", to: "amber" }]);
     expect(settings.atmosphere).toBe("aurora");
+  });
+
+  it("skips preserved security keys and excluded appearance keys in restore diff preview", () => {
+    const originalSecurity = {
+      pluginProtectionLevel: settings.pluginProtectionLevel,
+      pluginBlockedHashes: [...settings.pluginBlockedHashes],
+      adBlockEnabled: settings.adBlockEnabled,
+      hideBotsInBlacklist: settings.hideBotsInBlacklist,
+      linkGuardMode: settings.linkGuardMode,
+      linkGuardAllowlist: [...settings.linkGuardAllowlist],
+      scamRegistryEnabled: settings.scamRegistryEnabled,
+      hidePhoneMode: settings.hidePhoneMode,
+      streamerMode: settings.streamerMode,
+      zalgoFilter: settings.zalgoFilter,
+    };
+    try {
+      settings.atmosphere = "aurora";
+      settings.stickerSizePx = 168;
+      settings.doubleTapIncoming = "reply";
+      settings.pluginProtectionLevel = "maximum";
+      settings.pluginBlockedHashes = [];
+      settings.adBlockEnabled = true;
+      settings.hideBotsInBlacklist = false;
+      settings.linkGuardMode = "warn";
+      settings.linkGuardAllowlist = [];
+      settings.scamRegistryEnabled = false;
+      settings.hidePhoneMode = "off";
+      settings.streamerMode = false;
+      settings.zalgoFilter = true;
+
+      const securityPatch = {
+        pluginProtectionLevel: "standard",
+        pluginBlockedHashes: ["deadbeef"],
+        adBlockEnabled: false,
+        hideBotsInBlacklist: true,
+        linkGuardMode: "off",
+        linkGuardAllowlist: ["example.com"],
+        scamRegistryEnabled: true,
+        hidePhoneMode: "hidden",
+        streamerMode: true,
+        zalgoFilter: false,
+      };
+      const appearanceWithThemeExcluded = JSON.stringify({
+        schemaVersion: 1,
+        themeIncluded: false,
+        theme: "dark",
+        settings: {
+          ...securityPatch,
+          atmosphere: "amber",
+          stickerSizePx: 240,
+          textScalePct: 125,
+          chatWallpaperPattern: "doodles",
+          doubleTapIncoming: "copy",
+        },
+      });
+
+      const defaultPreview = previewSettingsChanges(appearanceWithThemeExcluded, {
+        theme: "light",
+        slot: "A",
+      });
+      expect(defaultPreview.themeChange).toBeNull();
+      expect(defaultPreview.changes).toEqual([
+        { key: "doubleTapIncoming", from: "reply", to: "copy" },
+      ]);
+
+      // Verify parity with every appearance key omitted by exportSettingsJson(false).
+      const fullKeys = Object.keys(JSON.parse(exportSettingsJson(true, "dark", "A")).settings);
+      const noThemeKeys = new Set(Object.keys(JSON.parse(exportSettingsJson(false, "dark", "A")).settings));
+      const exportedAppearanceKeys = fullKeys.filter((k) => !noThemeKeys.has(k));
+      expect(exportedAppearanceKeys.length).toBeGreaterThan(20);
+      const allAppearancePayload: Record<string, unknown> = {};
+      for (const key of exportedAppearanceKeys) allAppearancePayload[key] = "__changed__";
+      const allAppearancePreview = previewSettingsChanges(
+        JSON.stringify({
+          schemaVersion: 1,
+          themeIncluded: false,
+          settings: allAppearancePayload,
+        }),
+        { theme: "light", slot: "A" },
+      );
+      expect(allAppearancePreview.changes).toEqual([]);
+
+      // Opting into security import reveals the security diffs while still excluding appearance when themeIncluded is false.
+      const withSecurity = previewSettingsChanges(appearanceWithThemeExcluded, {
+        theme: "light",
+        slot: "A",
+        includeSecurity: true,
+      });
+      expect(withSecurity.changes.map((c) => c.key).sort()).toEqual([
+        "adBlockEnabled",
+        "doubleTapIncoming",
+        "hideBotsInBlacklist",
+        "hidePhoneMode",
+        "linkGuardAllowlist",
+        "linkGuardMode",
+        "pluginBlockedHashes",
+        "pluginProtectionLevel",
+        "scamRegistryEnabled",
+        "streamerMode",
+        "zalgoFilter",
+      ]);
+
+      // When themeIncluded is true, appearance keys are shown while security keys remain skipped by default.
+      const withThemeIncluded = previewSettingsChanges(
+        JSON.stringify({
+          schemaVersion: 1,
+          themeIncluded: true,
+          theme: "dark",
+          settings: {
+            ...securityPatch,
+            atmosphere: "amber",
+            doubleTapIncoming: "copy",
+          },
+        }),
+        { theme: "light", slot: "A" },
+      );
+      expect(withThemeIncluded.themeChange).toEqual({ from: "light", to: "dark" });
+      expect(withThemeIncluded.changes.map((c) => c.key).sort()).toEqual([
+        "atmosphere",
+        "doubleTapIncoming",
+      ]);
+    } finally {
+      Object.assign(settings, originalSecurity);
+    }
   });
 });

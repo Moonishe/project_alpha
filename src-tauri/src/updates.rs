@@ -1915,24 +1915,26 @@ fn commit_batch_with_media_edits(
         }
     }
     for peer_id in touched_outbox {
-        match cache::dialog_read_outbox(&tx, peer_id) {
-            Ok(Some(prev)) => {
-                ctx.outbox_floor.insert(peer_id, prev);
+        let dialog_prev = match cache::dialog_read_outbox(&tx, peer_id) {
+            Ok(prev) => prev,
+            Err(err) => {
+                tracing::warn!("read_outbox lookup failed; batch rolled back: {err}");
+                return (false, Vec::new());
             }
-            Ok(None) => match cache::latest_receipt_max_id(&tx, peer_id) {
-                Ok(Some(prev)) => {
-                    ctx.outbox_floor.insert(peer_id, prev);
-                }
-                Ok(None) => {}
+        };
+        let floor = match dialog_prev {
+            Some(prev) if prev > 0 => Some(prev),
+            opt_prev => match cache::latest_receipt_max_id(&tx, peer_id) {
+                Ok(Some(receipt_max)) => Some(opt_prev.unwrap_or(0).max(receipt_max)),
+                Ok(None) => opt_prev,
                 Err(err) => {
                     tracing::warn!("read_receipts floor lookup failed; batch rolled back: {err}");
                     return (false, Vec::new());
                 }
             },
-            Err(err) => {
-                tracing::warn!("read_outbox lookup failed; batch rolled back: {err}");
-                return (false, Vec::new());
-            }
+        };
+        if let Some(prev) = floor {
+            ctx.outbox_floor.insert(peer_id, prev);
         }
     }
     for op in merged {
@@ -4584,6 +4586,85 @@ mod tests {
         assert!(commit_batch(&mut conn, stub_ops3, &[], &mut stub_events3));
         assert_eq!(cache::read_receipts(&conn, 99, 10).unwrap().len(), 2);
         assert_eq!(stub_events3.len(), 1);
+    }
+
+    #[test]
+    fn read_outbox_stub_to_dialog_transition_does_not_duplicate_receipt_or_event() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer_id = 199;
+
+        // 1. Stub peer logs a receipt before any `dialogs` row exists.
+        let mut ev1 = vec![UiEvent::ReadOutbox {
+            peer_id,
+            max_id: 10,
+            source: ReadOutboxSource::Live,
+        }];
+        let ops1 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 10 },
+            CacheOp::Receipt { peer_id, max_id: 10, at: 500 },
+        ]);
+        assert!(commit_batch(&mut conn, ops1, &[], &mut ev1));
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(cache::read_receipts(&conn, peer_id, 10).unwrap().len(), 1);
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), None);
+
+        // 2. Live message creates a `dialogs` row via EnsureDialog with `read_outbox = 0`.
+        let mut msg = row(11, "Hello");
+        msg.peer_id = peer_id;
+        let peer = PeerSummary {
+            kind: "user".into(),
+            title: "Stub Peer".into(),
+            photo_id: None,
+        };
+        let mut ev_msg = Vec::new();
+        assert!(commit_batch(
+            &mut conn,
+            vec![
+                CacheOp::Save(vec![msg]),
+                CacheOp::EnsureDialog {
+                    peer_id,
+                    peer,
+                    message_id: 11,
+                },
+            ],
+            &[],
+            &mut ev_msg,
+        ));
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(0));
+
+        // 3. Repeated watermark (10) after stub-to-dialog transition must NOT emit
+        // a duplicate event or receipt, while syncing `dialogs.read_outbox` to 10.
+        let mut ev2 = vec![UiEvent::ReadOutbox {
+            peer_id,
+            max_id: 10,
+            source: ReadOutboxSource::Live,
+        }];
+        let ops2 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 10 },
+            CacheOp::Receipt { peer_id, max_id: 10, at: 501 },
+        ]);
+        assert!(commit_batch(&mut conn, ops2, &[], &mut ev2));
+        assert!(ev2.is_empty(), "repeated watermark must not re-emit ReadOutbox");
+        let receipts = cache::read_receipts(&conn, peer_id, 10).unwrap();
+        assert_eq!(receipts.len(), 1, "repeated watermark must not log duplicate receipt");
+        assert_eq!(receipts[0].at, 500);
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(10));
+
+        // 4. Advancing watermark (11) still emits and logs normally.
+        let mut ev3 = vec![UiEvent::ReadOutbox {
+            peer_id,
+            max_id: 11,
+            source: ReadOutboxSource::Live,
+        }];
+        let ops3 = coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 11 },
+            CacheOp::Receipt { peer_id, max_id: 11, at: 502 },
+        ]);
+        assert!(commit_batch(&mut conn, ops3, &[], &mut ev3));
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(cache::read_receipts(&conn, peer_id, 10).unwrap().len(), 2);
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(11));
     }
 
     #[test]

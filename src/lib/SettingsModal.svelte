@@ -2073,7 +2073,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   const pendingSavedDate = $derived(pendingSavedRestore ? formatBackupDate(pendingSavedRestore.date) : "");
   const pendingSavedPreview = $derived(
     pendingSavedRestore
-      ? previewSettingsChanges(pendingSavedRestore.json, { theme, slot: backupSlot })
+      ? previewSettingsChanges(pendingSavedRestore.json, {
+          theme,
+          slot: backupSlot,
+          includeSecurity: false,
+        })
       : null,
   );
   const canContinueSavedSearch = $derived(

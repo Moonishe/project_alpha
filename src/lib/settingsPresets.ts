@@ -356,13 +356,41 @@ export function formatBackupDate(unixSeconds: number | undefined): string {
 
 const PREVIEW_SKIP_KEYS = new Set(["groqApiKey", "photoPickerCustomFolders", "chatWallpaperCustom"]);
 
+// Must match the security keys preserved by `importSettingsJson` when `includeSecurity` is false/unset.
+const PREVIEW_SECURITY_KEYS = new Set([
+  "pluginProtectionLevel",
+  "pluginBlockedHashes",
+  "adBlockEnabled",
+  "hideBotsInBlacklist",
+  "linkGuardMode",
+  "linkGuardAllowlist",
+  "scamRegistryEnabled",
+  "hidePhoneMode",
+  "streamerMode",
+  "zalgoFilter",
+]);
+
+// Must match `BACKUP_APPEARANCE_KEYS` preserved by `importSettingsJson` when `themeIncluded === false`.
+const PREVIEW_APPEARANCE_KEYS = new Set([
+  "textSize", "textScalePct", "highQuality", "glassTier", "glassTransparency", "atmosphere",
+  "chatWallpaperPattern", "chatWallpaperOpacity", "chatWallpaperCustom",
+  "glassGlareEnabled", "glassGlareIntensity", "pressStyle", "animSpeed", "glassTouchShine",
+  "glassSelectionFrame", "peerTintedGlass", "profileAccentBackground", "pauseAnimationsOnScroll",
+  "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint", "iconGradients",
+  "bubbleRadius", "bubbleRadiusPct", "listDensity", "listDensityPct", "avatarRadiusPct",
+  "hideBubbleTails", "chatHeaderStyle", "chatHeaderUnreadBadge", "chatEnterAnim",
+  "overscrollPreset", "overscrollBounce", "overscrollZoom", "roundVideoSize", "stickerSizePx",
+  "systemAccentSync", "neuralTyping", "touchRippleFx", "wideChannelPosts", "replaceEditedWithIcon",
+  "smoothWheelScroll", "smoothWheelSpeed", "photoPickerDatePill", "photoPickerPlus",
+]);
+
 /**
  * Computes a read-only preview of settings that would change if `rawJson` were
  * restored right now (without mutating settings, storage, or theme).
  */
 export function previewSettingsChanges(
   rawJson: string,
-  options?: { theme?: Theme; slot?: string },
+  options?: { theme?: Theme; slot?: string; includeSecurity?: boolean },
 ): { themeChange: { from: Theme; to: Theme } | null; changes: BackupSettingChange[] } {
   let parsed: { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown };
   try {
@@ -373,11 +401,17 @@ export function previewSettingsChanges(
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { themeChange: null, changes: [] };
   }
-  const payload =
-    parsed.schemaVersion === 1 && parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)
-      ? (parsed.settings as Record<string, unknown>)
-      : (parsed as Record<string, unknown>);
-  const themeIncluded = parsed.schemaVersion === 1 ? parsed.themeIncluded !== false : false;
+  const wrapped =
+    parsed.schemaVersion === 1 &&
+    Boolean(parsed.settings) &&
+    typeof parsed.settings === "object" &&
+    !Array.isArray(parsed.settings);
+  const payload = wrapped
+    ? (parsed.settings as Record<string, unknown>)
+    : (parsed as Record<string, unknown>);
+  const themeIncluded = wrapped ? parsed.themeIncluded !== false : false;
+  const excludeAppearance = wrapped && parsed.themeIncluded === false;
+  const includeSecurity = options?.includeSecurity === true;
   const targetTheme: Theme | undefined =
     themeIncluded && (parsed.theme === "dark" || parsed.theme === "light")
       ? parsed.theme
@@ -391,6 +425,8 @@ export function previewSettingsChanges(
   const changes: BackupSettingChange[] = [];
   for (const [key, nextVal] of Object.entries(payload)) {
     if (PREVIEW_SKIP_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(current, key)) continue;
+    if (!includeSecurity && PREVIEW_SECURITY_KEYS.has(key)) continue;
+    if (excludeAppearance && PREVIEW_APPEARANCE_KEYS.has(key)) continue;
     const prevVal = current[key];
     if (key === "quickChatsBarPeersBySlot" && options?.slot) {
       const nextSlotPeers = (nextVal as Record<string, unknown> | null)?.[options.slot];

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { extractUrlsFromTextAndEntities } from "./linkGuard";
 import { maskMessageSpoilers, safeSpoilerPreview } from "./spoilerPreview";
 
 describe("spoilerPreview", () => {
@@ -58,5 +59,54 @@ describe("spoilerPreview", () => {
     });
     expect(masked).toBe("A•B");
     expect(/[\uD800-\uDFFF]/.test(masked)).toBe(false);
+  });
+
+  it("preserves UTF-16 code-unit length for surrogate pairs when preserveUtf16Length is enabled", () => {
+    const text = "🔥 secret https://example.com";
+    const safeText = maskMessageSpoilers(
+      {
+        text,
+        entities: [{ kind: "spoiler", offset: 0, length: 9 }],
+      },
+      " ",
+      { preserveUtf16Length: true },
+    );
+    expect(safeText.length).toBe(text.length);
+    expect(safeText).toBe("          https://example.com");
+    expect(
+      extractUrlsFromTextAndEntities(safeText, [
+        { kind: "url", offset: 10, length: 19 },
+      ]),
+    ).toEqual([{ href: "https://example.com", label: "https://example.com" }]);
+
+    // Compound ZWJ emoji inside a spoiler keeps subsequent textUrl label aligned.
+    const zwjText = "👩‍💻 secret click";
+    const safeZwj = maskMessageSpoilers(
+      {
+        text: zwjText,
+        entities: [{ kind: "spoiler", offset: 0, length: 12 }],
+      },
+      " ",
+      { preserveUtf16Length: true },
+    );
+    expect(safeZwj.length).toBe(zwjText.length);
+    expect(
+      extractUrlsFromTextAndEntities(safeZwj, [
+        { kind: "textUrl", offset: 13, length: 5, target: "https://example.com" },
+      ]),
+    ).toEqual([{ href: "https://example.com", label: "click" }]);
+
+    // Misaligned offset inside an astral emoji still preserves UTF-16 length without lone surrogates.
+    const misaligned = maskMessageSpoilers(
+      {
+        text: "A🔒B",
+        entities: [{ kind: "spoiler", offset: 2, length: 1 }],
+      },
+      " ",
+      { preserveUtf16Length: true },
+    );
+    expect(misaligned).toBe("A  B");
+    expect(misaligned.length).toBe("A🔒B".length);
+    expect(/[\uD800-\uDFFF]/.test(misaligned)).toBe(false);
   });
 });

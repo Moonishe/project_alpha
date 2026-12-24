@@ -13,6 +13,15 @@ export type SpoilerMaskableText = {
 
 export const SPOILER_MASK_CHAR = "•";
 
+export type MaskMessageSpoilersOptions = {
+  /**
+   * When true, emit `maskChar.repeat(step)` for masked code points so astral
+   * surrogate pairs keep 2 UTF-16 code units and original UTF-16 entity
+   * offsets stay aligned with the returned string.
+   */
+  preserveUtf16Length?: boolean;
+};
+
 /**
  * Replaces every `kind === "spoiler"` entity range (UTF-16 offsets) in
  * `part.text` with `maskChar`, stepping by Unicode code point so surrogate
@@ -22,6 +31,7 @@ export const SPOILER_MASK_CHAR = "•";
 export function maskMessageSpoilers(
   part: SpoilerMaskableText,
   maskChar = SPOILER_MASK_CHAR,
+  options?: MaskMessageSpoilersOptions,
 ): string {
   const entities = part.entities;
   const text = part.text;
@@ -47,6 +57,7 @@ export function maskMessageSpoilers(
     }
   }
 
+  const preserveUtf16Length = options?.preserveUtf16Length === true;
   let out = "";
   let r = 0;
   let i = 0;
@@ -57,7 +68,7 @@ export function maskMessageSpoilers(
     while (r < merged.length && merged[r][1] <= i) r++;
     const inSpoiler = r < merged.length && i < merged[r][1] && next > merged[r][0];
     if (inSpoiler && cp !== 0x0a && cp !== 0x0d) {
-      out += maskChar;
+      out += preserveUtf16Length ? maskChar.repeat(step) : maskChar;
     } else {
       out += text.slice(i, next);
     }
