@@ -43,11 +43,14 @@ describe("safeInitial", () => {
     vi.resetModules();
     vi.stubGlobal("Intl", { Segmenter: undefined });
     try {
-      const { safeInitial: fallbackSafeInitial } = await import("../textSanitize");
+      const { safeInitial: fallbackSafeInitial, splitGraphemes } = await import("../textSanitize");
       expect(fallbackSafeInitial("👩‍💻 Dev")).toBe("👩‍💻");
       expect(fallbackSafeInitial("🇷🇺 Russia")).toBe("🇷🇺");
       expect(fallbackSafeInitial("👍🏽 Done")).toBe("👍🏽");
       expect(fallbackSafeInitial("е\u0308жик")).toBe("Е\u0308");
+      expect(splitGraphemes("न्‍दन्दب‍ت👩‍🔬")).toEqual(["न्‍द", "न्द", "ب‍", "ت", "👩‍🔬"]);
+      expect(splitGraphemes("न्‌द")).toEqual(["न्‌", "द"]);
+      expect(splitGraphemes("न्‍a")).toEqual(["न्‍", "a"]);
     } finally {
       vi.unstubAllGlobals();
       vi.resetModules();

@@ -1,3 +1,4 @@
+import { INCB_CONSONANT, INCB_EXTEND, INCB_LINKER } from "../indicConjunctData";
 import type { PluginPermission, PluginSettingItem } from "./types";
 
 export type BuiltinPluginDef = {
@@ -144,15 +145,15 @@ return {
 };
 `.trim();
 
-type TextToolsVariant = "legacy-1.0.0" | "legacy-1.1.0-naive" | "legacy-1.1.0-joinnext" | "current";
+type TextToolsVariant = "legacy-1.0.0" | "legacy-1.1.0-naive" | "legacy-1.1.0-joinnext" | "legacy-1.1.1" | "current";
 
 // Preserve exact previous factory versions for matching persisted built-ins.
 // Custom or user-modified plugins with the same id keep their own source,
 // settings and grants.
 function textToolsSource(variant: TextToolsVariant): string {
   const legacy = variant === "legacy-1.0.0";
-  const version = legacy ? "1.0.0" : variant === "current" ? "1.1.1" : "1.1.0";
-  const graphemeHelper =
+  const version = legacy ? "1.0.0" : variant === "current" ? "1.1.2" : variant === "legacy-1.1.1" ? "1.1.1" : "1.1.0";
+  let graphemeHelper =
     variant === "legacy-1.1.0-naive"
       ? `function graphemes(text) {
   if (typeof Intl.Segmenter !== "function") return [...text];
@@ -194,6 +195,16 @@ function textToolsSource(variant: TextToolsVariant): string {
   }
   return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);
 }`;
+  if (variant === "current") {
+    // Change only the current factory text, keeping the previous exact source
+    // byte-for-byte matchable during migrations.
+    graphemeHelper = graphemeHelper
+      .replace("let prevCp = -1;", `let prevCp = -1; let incbState = 0;
+    const consonantRe = /${INCB_CONSONANT}/u, linkerRe = /${INCB_LINKER}/u, extendRe = /${INCB_EXTEND}/u;`)
+      .replace("const extend = ", "const consonant = consonantRe.test(part), linker = linkerRe.test(part), incbExtend = extendRe.test(part);\n      const extend = (incbExtend && cp !== 0x200d) || linker || ")
+      .replace("(extPicState === 2 && extPic) || ", "(extPicState === 2 && extPic) || (incbState === 2 && consonant) || ")
+      .replace("if (ri) regional++; else regional = 0;", "if (consonant) incbState = 1; else if (linker) incbState = incbState ? 2 : 0; else if (!incbExtend) incbState = 0;\n      if (ri) regional++; else regional = 0;");
+  }
   return `
 // @id text-tools
 // @name Текстовые команды и каомодзи
@@ -371,8 +382,10 @@ return {
 
 const LEGACY_TEXT_TOOLS_SOURCES = new Set([
   textToolsSource("legacy-1.0.0"),
+  textToolsSource("legacy-1.0.0").replace("// @author project_alpha", "// @author kyus"),
   textToolsSource("legacy-1.1.0-naive"),
   textToolsSource("legacy-1.1.0-joinnext"),
+  textToolsSource("legacy-1.1.1"),
 ]);
 const LEGACY_MSG_STATS = messageStatsSource(true);
 
@@ -394,7 +407,7 @@ export const BUILTIN_PLUGINS: readonly BuiltinPluginDef[] = [
   {
     id: "text-tools",
     name: "Текстовые команды и каомодзи",
-    version: "1.1.1",
+    version: "1.1.2",
     author: "project_alpha",
     description: "Команды .shrug, .lenny, .flip, .mock, .wide, .spoiler и пункт меню очистки текста.",
     permissions: ["ui", "messages.send", "menus"],

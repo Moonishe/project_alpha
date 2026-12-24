@@ -178,6 +178,10 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
         slot: "1",
       });
       expect(zwjPlain).toEqual({ action: "modify", text: "c👨\u200Dba\u200D", toast: undefined });
+      const conjunct = await pluginEngine.runSendMessage({
+        peerId: 1, chatKind: "user", text: ".wide न्‍दन्दب‍ت", slot: "1",
+      });
+      expect(conjunct).toEqual({ action: "modify", text: "न्‍द न्द ب‍ ت", toast: undefined });
     } finally {
       vi.unstubAllGlobals();
       pluginEngine.reset();
@@ -187,25 +191,14 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
   it("migrates exact legacy text-tools factory versions without touching modified copies (#4)", async () => {
     const { BUILTIN_PLUGINS, isLegacyBuiltin } = await import("../builtins");
     const current = BUILTIN_PLUGINS.find((p) => p.id === "text-tools")!;
-    expect(current.version).toBe("1.1.1");
-
-    const v110Naive = current.source
-      .replace("// @version 1.1.1", "// @version 1.1.0")
-      .replace(
-        /function graphemes\(text\) \{[\s\S]*?\n\}/,
-        `function graphemes(text) {\n  if (typeof Intl.Segmenter !== "function") return [...text];\n  return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);\n}`,
-      );
-    const v110JoinNext = current.source
-      .replace("// @version 1.1.1", "// @version 1.1.0")
-      .replace(
-        /function graphemes\(text\) \{[\s\S]*?\n\}/,
-        `function graphemes(text) {\n  if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") {\n    const parts = [...text]; const out = []; let regional = 0; let joinNext = false;\n    for (const part of parts) {\n      const cp = part.codePointAt(0); const ri = cp >= 0x1f1e6 && cp <= 0x1f1ff;\n      const extend = /\\p{M}/u.test(part) || (cp >= 0x1f3fb && cp <= 0x1f3ff) || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || cp === 0x20e3;\n      if (out.length && (extend || joinNext || cp === 0x200d || (ri && regional % 2 === 1))) out[out.length - 1] += part;\n      else out.push(part);\n      if (cp === 0x200d) joinNext = true; else if (joinNext) joinNext = false;\n      if (ri) regional++; else if (!extend) regional = 0;\n    }\n    return out;\n  }\n  return Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), (part) => part.segment);\n}`,
-      );
-
-    expect(isLegacyBuiltin({ id: "text-tools", source: v110Naive })).toBe(true);
-    expect(isLegacyBuiltin({ id: "text-tools", source: v110JoinNext })).toBe(true);
-    expect(isLegacyBuiltin({ id: "text-tools", source: v110JoinNext + "\n// user edit" })).toBe(false);
-    expect(isLegacyBuiltin({ id: "custom-tools", source: v110JoinNext })).toBe(false);
+    expect(current.version).toBe("1.1.2");
+    const { default: historical } = await import("./textToolsHistory.json");
+    for (const source of Object.values(historical)) {
+      expect(isLegacyBuiltin({ id: "text-tools", source })).toBe(true);
+      expect(isLegacyBuiltin({ id: "text-tools", source: source + "\n// custom" })).toBe(false);
+      expect(isLegacyBuiltin({ id: "custom-tools", source })).toBe(false);
+    }
+    const v110JoinNext = historical["233401e"];
     expect(isLegacyBuiltin({ id: "text-tools", source: current.source })).toBe(false);
 
     stubCommand("plugins_list", () => ({
@@ -233,7 +226,7 @@ describe("pluginEngine sandbox, builtins, watchdog & safeMode", () => {
     await pluginEngine.init();
     const migrated = pluginEngine.plugins.find((p) => p.id === "text-tools")!;
     expect(migrated.source).toBe(current.source);
-    expect(migrated.version).toBe("1.1.1");
+    expect(migrated.version).toBe("1.1.2");
     expect(migrated.settings).toEqual({ customKey: "keep" });
     expect(migrated.enabled).toBe(true);
   });

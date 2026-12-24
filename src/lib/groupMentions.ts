@@ -210,6 +210,12 @@ export function protectedMentionRanges(text: string): TextRange[] {
   let nextCloseBracketCache = -1;
   let noMoreCloseBrackets = false;
 
+  // Formatting can cross quote boundaries; protect quote lines without
+  // skipping their delimiters in the scan below.
+  for (const match of text.matchAll(/^>[^\n]*/gm)) {
+    ranges.push([match.index, match.index + match[0].length]);
+  }
+
   while (i < len) {
     // Fenced code blocks ```...``` or ~~~...~~~ (unclosed fence protects through EOF).
     if (text.startsWith("```", i) || text.startsWith("~~~", i)) {
@@ -251,7 +257,13 @@ export function protectedMentionRanges(text: string): TextRange[] {
     // Cache next `]` position so long runs of `[` never scan quadratically.
     if (text[i] === "[") {
       if (!noMoreCloseBrackets && nextCloseBracketCache <= i) {
-        nextCloseBracketCache = text.indexOf("]", i + 1);
+        // Generated link labels escape brackets and backslashes.
+        let j = i + 1;
+        while (j < len && text[j] !== "]") {
+          if (text[j] === "\\" && j + 1 < len && /[\[\]\\]/.test(text[j + 1])) j += 2;
+          else j += 1;
+        }
+        nextCloseBracketCache = j < len ? j : -1;
         if (nextCloseBracketCache === -1) noMoreCloseBrackets = true;
       }
       const closeBracket = noMoreCloseBrackets ? -1 : nextCloseBracketCache;
@@ -274,11 +286,11 @@ export function protectedMentionRanges(text: string): TextRange[] {
         }
       }
     }
-    // Paired two-character formatting delimiters (**bold**, __italic__, ~~strike~~, ||spoiler||).
+    // Paired two-character formatting delimiters (**bold**, __italic__, ++underline++, ~~strike~~, ||spoiler||).
     const two = text.slice(i, i + 2);
-    if (two === "**" || two === "__" || two === "~~" || two === "||") {
+    if (two === "**" || two === "__" || two === "++" || two === "~~" || two === "||") {
       const close = text.indexOf(two, i + 2);
-      if (close > i + 2 && !text.slice(i + 2, close).includes("\n")) {
+      if (close > i + 2) {
         const end = close + 2;
         ranges.push([i, end]);
         i = end;
@@ -376,6 +388,32 @@ export function findCooldownTriggerWait(
     }
   }
   return maxWait;
+}
+
+// A reservation lasts only through the pending send or Undo countdown.
+// Never persist it as a cooldown or reuse it across account generations.
+const pendingMentions = new Map<string, Set<() => boolean>>();
+export function groupMentionPending(id: string): boolean {
+  const leases = pendingMentions.get(id);
+  if (!leases) return false;
+  for (const live of leases) if (!live()) leases.delete(live);
+  if (!leases.size) pendingMentions.delete(id);
+  return leases.size > 0;
+}
+export function reserveGroupMentionIds(ids: readonly string[], isCurrent: () => boolean): () => void {
+  const live = () => isCurrent();
+  for (const id of ids) {
+    const leases = pendingMentions.get(id) ?? new Set();
+    leases.add(live);
+    pendingMentions.set(id, leases);
+  }
+  return () => {
+    for (const id of ids) {
+      const leases = pendingMentions.get(id);
+      leases?.delete(live);
+      if (leases?.size === 0) pendingMentions.delete(id);
+    }
+  };
 }
 
 /**

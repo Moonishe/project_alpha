@@ -276,6 +276,8 @@
     commitGroupMentionCooldown,
     expandGroupMentions,
     findCooldownTriggerWait,
+    groupMentionPending,
+    reserveGroupMentionIds,
     hasUnprotectedAllMention,
     loadGroupMentions,
     replaceUnprotectedAllMentions,
@@ -1715,7 +1717,8 @@
     source: string;
     sentIds: number[];
     linkPreview?: LinkPreviewOptions;
-    onaccepted?: () => void;
+    mentionIds?: readonly string[];
+    releaseMentions?: () => void;
     remainingMs: number;
     totalMs: number;
   } | null>(null);
@@ -7025,6 +7028,7 @@
       clearInterval(undoSendTimer);
       undoSendTimer = null;
     }
+    undoSendJob?.releaseMentions?.();
     undoSendJob = null;
     openLinkSeq += 1;
     resolveLinkGuard(false);
@@ -7955,8 +7959,16 @@
   let uploads = $state<{ token: string; name: string; size: number; done: number }[]>([]);
 
   type FileEntry = { file: File; token: string; asPhoto: boolean; video: string; spoiler?: boolean };
+  type MentionSendPlan = {
+    mentionIds?: readonly string[];
+    // Only the not-yet-attempted tail of one explicit @all, never accepted parts.
+    remainingBatches?: readonly string[];
+    batchIndex?: number;
+    batchTotal?: number;
+    targetCount?: number;
+  };
   type OutgoingPayload =
-    | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions } }
+    | { kind: "text"; text: string; reply: Message | null; sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions }; plan?: MentionSendPlan }
     | { kind: "voice"; blob: Blob; reply: Message | null }
     | {
         kind: "files";
@@ -7967,6 +7979,7 @@
         /** Null until metadata probing. A local staging failure keeps all groups. */
         groups: FileEntry[][] | null;
         itemSpoilers?: boolean[];
+        mentionIds?: readonly string[];
       };
   type FailedOutgoing = FailedOutgoingRecord<OutgoingPayload>;
   // Keep editor ownership local to this mount. The durable retry record may
@@ -8045,7 +8058,12 @@
   }
 
   function outgoingLabel(payload: OutgoingPayload): string {
-    if (payload.kind === "text") return payload.text;
+    if (payload.kind === "text") {
+      const plan = payload.plan;
+      return plan && plan.batchTotal && plan.batchTotal > 1
+        ? `@all: часть ${plan.batchIndex ?? 1} из ${plan.batchTotal} — ${payload.text}`
+        : payload.text;
+    }
     if (payload.kind === "voice") return "Голосовое сообщение";
     const count = payload.groups?.flat().length ?? payload.files.length;
     return count === 1 ? (payload.files[0]?.name || "Файл") : `Файлы: ${count}`;
@@ -8064,27 +8082,29 @@
     picked = picked ? [...picked, ...list] : list;
   }
 
-  function expandMentionsForSend(raw: string): { text: string; commitCooldown: () => void } {
-    if (!raw) return { text: raw, commitCooldown: () => {} };
+  function expandMentionsForSend(raw: string): { text: string; mentionIds: readonly string[]; release: () => void } {
     const config = loadGroupMentions();
     const nowMs = Date.now();
-    const res = expandGroupMentions(raw, dialog.kind, config, nowMs);
-    if (res.expanded) {
-      let committed = false;
-      return {
-        text: res.text,
-        commitCooldown: () => {
-          if (committed) return;
-          committed = true;
-          commitGroupMentionCooldown(res.triggeredIds, nowMs);
-        },
-      };
+    const eligible = { ...config, groups: config.groups.filter(g => g.cooldownSec <= 0 || !groupMentionPending(g.id)) };
+    const res = expandGroupMentions(raw, dialog.kind, eligible, nowMs);
+    if (!res.expanded) {
+      const maxWait = findCooldownTriggerWait(raw, dialog.kind, config, nowMs);
+      if (maxWait > 0) showToast(`Кулдаун упоминания: подождите ${maxWait} сек.`);
     }
-    const maxWait = findCooldownTriggerWait(raw, dialog.kind, config, nowMs);
-    if (maxWait > 0) {
-      showToast(`Кулдаун упоминания: подождите ${maxWait} сек.`);
+    const job = startAccountJob(accountSlot);
+    if (eligible.groups.length !== config.groups.length &&
+        expandGroupMentions(raw, dialog.kind, config, nowMs).triggeredIds.some(groupMentionPending)) {
+      showToast("Предыдущее упоминание ещё отправляется");
     }
-    return { text: raw, commitCooldown: () => {} };
+    return { text: res.text, mentionIds: res.triggeredIds, release: reserveGroupMentionIds(res.triggeredIds, () => accountJobIsCurrent(job)) };
+  }
+
+  function acceptMentionIds(job: AccountJob, ids?: readonly string[], failedId?: number) {
+    // Durable acceptance is independent of mounting a Chat or displaying a toast.
+    // The account epoch and a still-existing retry record fence wipe/relogin.
+    if (ids?.length && accountJobIsCurrent(job) && (failedId === undefined || findFailedOutgoing(failedId))) {
+      commitGroupMentionCooldown(ids, Date.now());
+    }
   }
 
   async function handleSendFiles(
@@ -8128,18 +8148,19 @@
     const scope = outgoingScope();
     const job = startAccountJob(scope.slot);
     const mentionExpansion = expandMentionsForSend(caption);
-    let expandedCaption = cleanOutgoingText(mentionExpansion.text);
     try {
+      let expandedCaption = cleanOutgoingText(mentionExpansion.text);
       if (typeof expandedCaption !== "string") expandedCaption = await expandedCaption;
       if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
       await sendFilePayload(
-        { kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null, itemSpoilers },
+        { kind: "files", files, caption: expandedCaption, asPhoto, reply, groups: null, itemSpoilers, mentionIds: mentionExpansion.mentionIds },
         undefined,
         scope,
-        mentionExpansion.commitCooldown,
       );
     } catch (err) {
       if (jobLive(job)) error = describeError(err);
+    } finally {
+      mentionExpansion.release();
     }
   }
 
@@ -8240,7 +8261,6 @@
     payload: Extract<OutgoingPayload, { kind: "files" }>,
     failedId?: number,
     scopeOverride?: OutgoingScope,
-    onaccepted?: () => void,
   ) {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
@@ -8308,7 +8328,7 @@
     try {
       const receipt = await outboxApi.files(scope, effectiveReplyToId, groups, text);
       accepted = true;
-      onaccepted?.();
+      acceptMentionIds(job, payload.mentionIds, failedId);
       if (failedId !== undefined) removeFailedOutgoing(failedId);
       if (!jobLive(job)) return;
       if (scopeMatchesCurrent(scope)) {
@@ -8757,8 +8777,11 @@
     if (!job || job.mode !== "delayed") return;
     clearUndoSendTimer();
     undoSendJob = null;
-    const sent = await sendTextPayload(job.text, job.reply, null, undefined, { linkPreview: job.linkPreview });
-    if (sent) job.onaccepted?.();
+    try {
+      await sendTextPayload(job.text, job.reply, null, undefined, { linkPreview: job.linkPreview }, undefined, undefined, { mentionIds: job.mentionIds });
+    } finally {
+      job.releaseMentions?.();
+    }
   }
 
   async function cancelUndoSend() {
@@ -8766,6 +8789,7 @@
     if (!job) return;
     clearUndoSendTimer();
     undoSendJob = null;
+    job.releaseMentions?.();
     if (job.mode === "delayed") {
       if (editing) {
         savedDraft = mergeDrafts(job.source, savedDraft);
@@ -8797,7 +8821,7 @@
 
   function startUndoSendCountdown(
     mode: "delayed" | "revoke",
-    payload: { text: string; reply: Message | null; source: string; sentIds: number[]; linkPreview?: LinkPreviewOptions; onaccepted?: () => void },
+    payload: { text: string; reply: Message | null; source: string; sentIds: number[]; linkPreview?: LinkPreviewOptions; mentionIds?: readonly string[]; releaseMentions?: () => void },
   ) {
     clearUndoSendTimer();
     const totalMs = Math.max(1, Math.min(60, prefs.undoSendSeconds || 5)) * 1000;
@@ -8875,6 +8899,7 @@
     sendOpts?: { silent?: boolean; scheduleDate?: number | null; raw?: boolean; linkPreview?: LinkPreviewOptions },
     scopeOverride?: ReturnType<typeof outgoingScope>,
     startedInComposerOverride?: boolean,
+    plan?: MentionSendPlan,
   ): Promise<Message | "queued" | null> {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
@@ -8917,6 +8942,7 @@
         ? await api.sendMessage(scope.peerId, outgoingText, effectiveReplyToId, scope.slot, sendOpts)
         : await forumApi.send(scope.slot, scope.peerId, scope.topicId, outgoingText, effectiveReplyToId, sendOpts);
       accepted = true;
+      acceptMentionIds(job, plan?.mentionIds, failedId);
       // IDs are unique across slots. Retire the accepted retry even if its Chat is gone.
       if (failedId !== undefined) removeFailedOutgoing(failedId);
       if (!jobLive(job)) {
@@ -8934,7 +8960,7 @@
       }
     } catch (err) {
       if (!accepted && !isScheduled && (failedId !== undefined || accountJobIsCurrent(job))) {
-        const payload = { kind: "text" as const, text: outgoingText, reply: effectiveReplyToId === null ? null : reply, sendOpts };
+        const payload = { kind: "text" as const, text: outgoingText, reply: effectiveReplyToId === null ? null : reply, sendOpts, plan };
         if (clearDraft) failedTextDrafts.set(payload, clearDraft);
         failOutgoing(payload, err, scope, failedId);
       } else if (jobLive(job) && isScheduled) {
@@ -9012,7 +9038,7 @@
     clearDraft: DraftSnapshot | null,
     scopeOverride?: ReturnType<typeof outgoingScope>,
     sendOpts?: { silent?: boolean; scheduleDate?: number | null; linkPreview?: LinkPreviewOptions },
-    onaccepted?: () => void,
+    mentionIds?: readonly string[],
   ): Promise<Message | "queued" | null> {
     const scope = scopeOverride ?? outgoingScope();
     const job = startAccountJob(scope.slot);
@@ -9042,38 +9068,46 @@
     }
     const firstBatch = batches[0].join(" ");
     const firstText = replaceUnprotectedAllMentions(rawText, firstBatch);
-    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, sendOpts, scope);
+    const plan: MentionSendPlan = {
+      mentionIds, remainingBatches: batches.slice(1).map(batch => batch.join(" ")),
+      batchIndex: 1, batchTotal: batches.length, targetCount: targets.length,
+    };
+    const firstSent = await sendTextPayload(firstText, reply, clearDraft, undefined, sendOpts, scope, undefined, plan);
     if (!firstSent) return null;
-    onaccepted?.();
-    let accepted = 1;
-    let queued = firstSent === "queued";
-    for (let i = 1; i < batches.length; i++) {
-      if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) {
-        if (!destroyed && jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${batches.length}`, "error");
-        return firstSent;
-      }
-      sending = true;
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      if (!jobLive(job) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) {
-        if (!destroyed && jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${batches.length}`, "error");
-        return firstSent;
-      }
-      const batchSent = await sendTextPayload(batches[i].join(" "), null, null, undefined, sendOpts, scope);
-      if (!batchSent) {
-        if (!destroyed && jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${batches.length}`, "error");
-        return firstSent;
-      }
-      accepted += 1;
-      queued ||= batchSent === "queued";
-    }
-    if (!destroyed && jobLive(job)) {
-      if (sendOpts?.scheduleDate != null) {
-        showToast(`Запланировано упоминаний: ${targets.length}`);
-      } else {
-        showToast(queued ? "Упоминания добавлены в очередь" : `Упомянуто участников: ${targets.length}`);
-      }
-    }
+    await continueAllMention(plan, scope, job, sendOpts, firstSent === "queued");
     return firstSent;
+  }
+
+  async function continueAllMention(
+    plan: MentionSendPlan,
+    scope: OutgoingScope,
+    job: AccountJob,
+    sendOpts?: { silent?: boolean; scheduleDate?: number | null; linkPreview?: LinkPreviewOptions },
+    queued = false,
+  ) {
+    const tail = plan.remainingBatches ?? [];
+    let accepted = plan.batchIndex ?? 1;
+    const total = plan.batchTotal ?? accepted;
+    for (let i = 0; i < tail.length; i++) {
+      if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
+      sending = true;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      if (!jobLive(job) || !scopeMatchesCurrent(scope)) return;
+      const nextPlan: MentionSendPlan = {
+        remainingBatches: tail.slice(i + 1), batchIndex: accepted + 1, batchTotal: total, targetCount: plan.targetCount,
+      };
+      const sent = await sendTextPayload(tail[i], null, null, undefined, sendOpts, scope, undefined, nextPlan);
+      if (!sent) {
+        if (jobLive(job)) showToast(`Принято частей @all: ${accepted} из ${total}`, "error");
+        return;
+      }
+      accepted++;
+      queued ||= sent === "queued";
+    }
+    if (jobLive(job)) {
+      showToast(sendOpts?.scheduleDate != null ? `Запланировано упоминаний: ${plan.targetCount}`
+        : queued ? "Упоминания добавлены в очередь" : `Упомянуто участников: ${plan.targetCount}`);
+    }
   }
 
   async function sendP2pKeyOffer() {
@@ -9157,105 +9191,111 @@
       const scope = outgoingScope();
       const capturedReply = replyTo;
       const capturedRevision = draftRevision;
+      if (undoSendJob?.mode === "delayed") {
+        const job = startAccountJob(scope.slot);
+        await flushUndoSendNow();
+        if (!jobLive(job) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing) return;
+      }
       const mentionExpansion = expandMentionsForSend(text);
-      let baseText = cleanOutgoingText(mentionExpansion.text);
-      if (typeof baseText !== "string") {
-        const cleanJob = startAccountJob(scope.slot);
-        sending = true;
-        try {
-          baseText = await baseText;
-          if (!jobLive(cleanJob) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing || forumTopic?.closed) return;
-        } catch (err) {
-          if (jobLive(cleanJob)) error = describeError(err);
-          return;
-        } finally {
-          if (jobLive(cleanJob)) sending = false;
+      let keepMentionReservation = false;
+      try {
+        let baseText = cleanOutgoingText(mentionExpansion.text);
+        if (typeof baseText !== "string") {
+          const cleanJob = startAccountJob(scope.slot);
+          sending = true;
+          try {
+            baseText = await baseText;
+            if (!jobLive(cleanJob) || !scopeMatchesCurrent(scope) || draftRevision !== capturedRevision || draft !== source || editing || forumTopic?.closed) return;
+          } catch (err) {
+            if (jobLive(cleanJob)) error = describeError(err);
+            return;
+          } finally {
+            if (jobLive(cleanJob)) sending = false;
+          }
         }
-      }
-      let expandedText =
-        prefs.betterPreviews && skipBetterPreviewDraft !== source
-          ? rewriteBetterPreviewLinks(baseText).text
-          : baseText;
-      if (skipBetterPreviewDraft === source) {
-        skipBetterPreviewDraft = null;
-      }
-      if (pluginEngine.hasSendHooks) {
-        const pluginJob = startAccountJob(scope.slot);
-        if (!jobLive(pluginJob)) return;
-        sending = true;
-        try {
-          const pluginRes = await pluginEngine.runSendMessage({
-            peerId: scope.peerId,
-            chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
-            text: expandedText,
-            slot: scope.slot,
-          });
-          if (!jobLive(pluginJob) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
-          if (pluginRes.toast) showToast(pluginRes.toast);
-          if (pluginRes.action === "cancel") {
-            consumeDraft({ source, revision: capturedRevision });
+        let expandedText =
+          prefs.betterPreviews && skipBetterPreviewDraft !== source
+            ? rewriteBetterPreviewLinks(baseText).text
+            : baseText;
+        if (skipBetterPreviewDraft === source) {
+          skipBetterPreviewDraft = null;
+        }
+        if (pluginEngine.hasSendHooks) {
+          const pluginJob = startAccountJob(scope.slot);
+          if (!jobLive(pluginJob)) return;
+          sending = true;
+          try {
+            const pluginRes = await pluginEngine.runSendMessage({
+              peerId: scope.peerId,
+              chatKind: dialog.kind === "saved" ? "user" : dialog.kind,
+              text: expandedText,
+              slot: scope.slot,
+            });
+            if (!jobLive(pluginJob) || peerId !== scope.peerId || (topicId ?? null) !== (scope.topicId ?? null)) return;
+            if (pluginRes.toast) showToast(pluginRes.toast);
+            if (pluginRes.action === "cancel") {
+              consumeDraft({ source, revision: capturedRevision });
+              return;
+            }
+            if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
+              expandedText = pluginRes.text;
+            }
+          } finally {
+            if (jobLive(pluginJob)) sending = false;
+          }
+        }
+        if (dialog.kind === "group" && hasUnprotectedAllMention(expandedText)) {
+          const allJob = startAccountJob(scope.slot);
+          sending = true;
+          try {
+            await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope, sendOpts, mentionExpansion.mentionIds);
+          } finally {
+            if (jobLive(allJob)) sending = false;
+          }
+          return;
+        }
+        if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
+          await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer, { mentionIds: mentionExpansion.mentionIds });
+          return;
+        }
+        if (prefs.undoSendEnabled) {
+          const job = startAccountJob(scope.slot);
+          const reply = capturedReply;
+          const revision = capturedRevision;
+          if (undoSendJob?.mode === "revoke") {
+            clearUndoSendTimer();
+            undoSendJob = null;
+          }
+          if (prefs.undoSendMode === "delayed") {
+            if (consumeDraft({ source, revision }) && replyTo === reply) replyTo = null;
+            startUndoSendCountdown("delayed", {
+              text: expandedText,
+              reply,
+              source,
+              sentIds: [],
+              linkPreview: previewForText(expandedText, capturedPreview ?? null),
+              mentionIds: mentionExpansion.mentionIds,
+              releaseMentions: mentionExpansion.release,
+            });
+            keepMentionReservation = true;
             return;
           }
-          if (pluginRes.action === "modify" && typeof pluginRes.text === "string") {
-            expandedText = pluginRes.text;
+          const sent = await sendTextPayload(expandedText, reply, { source, revision }, undefined, sendOpts, scope, startedInComposer, { mentionIds: mentionExpansion.mentionIds });
+          if (sent && sent !== "queued" && sent.id > 0 && jobLive(job)) {
+            startUndoSendCountdown("revoke", {
+              text: expandedText,
+              reply,
+              source,
+              sentIds: [sent.id],
+            });
           }
-        } finally {
-          if (jobLive(pluginJob)) sending = false;
-        }
-      }
-      if (dialog.kind === "group" && hasUnprotectedAllMention(expandedText)) {
-        const allJob = startAccountJob(scope.slot);
-        sending = true;
-        try {
-          await sendWithAllMention(expandedText, capturedReply, { source, revision: capturedRevision }, scope, sendOpts, mentionExpansion.commitCooldown);
-        } finally {
-          if (jobLive(allJob)) sending = false;
-        }
-        return;
-      }
-      if (sendOpts?.silent || sendOpts?.scheduleDate != null) {
-        const sent = await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
-        if (sent) mentionExpansion.commitCooldown();
-        return;
-      }
-      if (prefs.undoSendEnabled) {
-        const job = startAccountJob(scope.slot);
-        const reply = capturedReply;
-        const revision = capturedRevision;
-        if (undoSendJob?.mode === "delayed") {
-          await flushUndoSendNow();
-          if (!jobLive(job)) return;
-        } else if (undoSendJob?.mode === "revoke") {
-          clearUndoSendTimer();
-          undoSendJob = null;
-        }
-        if (prefs.undoSendMode === "delayed") {
-          if (consumeDraft({ source, revision }) && replyTo === reply) replyTo = null;
-          startUndoSendCountdown("delayed", {
-            text: expandedText,
-            reply,
-            source,
-            sentIds: [],
-            linkPreview: previewForText(expandedText, capturedPreview ?? null),
-            onaccepted: mentionExpansion.commitCooldown,
-          });
           return;
         }
-        const sent = await sendTextPayload(expandedText, reply, { source, revision }, undefined, sendOpts, scope, startedInComposer);
-        if (sent) mentionExpansion.commitCooldown();
-        if (sent && sent !== "queued" && sent.id > 0 && jobLive(job)) {
-          startUndoSendCountdown("revoke", {
-            text: expandedText,
-            reply,
-            source,
-            sentIds: [sent.id],
-          });
-        }
+        await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer, { mentionIds: mentionExpansion.mentionIds });
         return;
+      } finally {
+        if (!keepMentionReservation) mentionExpansion.release();
       }
-      const sent = await sendTextPayload(expandedText, capturedReply, { source, revision: capturedRevision }, undefined, sendOpts, scope, startedInComposer);
-      if (sent) mentionExpansion.commitCooldown();
-      return;
     }
 
     const job = startAccountJob(accountSlot);
@@ -9539,15 +9579,22 @@
   async function retryOutgoing(failure: FailedOutgoing) {
     const id = failure.id;
     if (destroyed || !beginOutgoingRetry(id, outgoingScope())) return;
+    const payload = failure.payload;
+    const job = startAccountJob(failure.scope.slot);
+    const release = reserveGroupMentionIds(payload.kind === "text" ? payload.plan?.mentionIds ?? [] : payload.kind === "files" ? payload.mentionIds ?? [] : [], () => accountJobIsCurrent(job));
     try {
-      const payload = failure.payload;
       if (payload.kind === "text") {
-        await sendTextPayload(payload.text, payload.reply, failedTextDrafts.get(payload) ?? null, id, payload.sendOpts, failure.scope);
+        const sent = await sendTextPayload(payload.text, payload.reply, failedTextDrafts.get(payload) ?? null, id, payload.sendOpts, failure.scope, undefined, payload.plan);
+        if (sent && payload.plan?.batchTotal && jobLive(job) && scopeMatchesCurrent(failure.scope)) {
+          await continueAllMention(payload.plan, failure.scope, job, payload.sendOpts, sent === "queued");
+        }
       } else if (payload.kind === "voice") {
         if (updater.editingPausedForInstall) return;
         await updater.withVoiceTask(() => sendVoicePayload(payload.blob, payload.reply, id, failure.scope));
       } else await sendFilePayload(payload, id, failure.scope);
     } finally {
+      release();
+      if (jobLive(job) && payload.kind === "text" && payload.plan?.batchTotal) sending = false;
       endOutgoingRetry(id);
     }
   }

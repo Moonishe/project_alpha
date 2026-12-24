@@ -1,0 +1,183 @@
+import { beforeEach, it, expect, vi } from "vitest";
+vi.mock("@tauri-apps/api/core", async () => (await import("../../lib/test-setup/tauri")).tauriCoreMock());
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0" }));
+import { fireEvent, screen } from "@testing-library/svelte";
+import { settings, saveSettings } from "../../lib/settings.svelte";
+import { loadGroupMentions, saveGroupMentions, hasUnprotectedAllMention, expandGroupMentions } from "../../lib/groupMentions";
+import { activateAccount } from "../../lib/ipc";
+import { mountChat, settle } from "../../lib/test-setup/chat";
+import { stubCommand, callsOf, deferredInvoke } from "../../lib/test-setup/tauri";
+
+const button = (name: string) => screen.getByRole("button", { name });
+async function click(name: string) {
+  await fireEvent.click(button(name));
+  await settle(12);
+}
+async function compose(body: string) {
+  await fireEvent.input(document.querySelector("textarea")!, { target: { value: body } });
+  await click("Отправить");
+}
+function bodies() {
+  return callsOf("submit_outgoing").map(c => {
+    const { submission } = c.args[0] as { submission: { payload?: { body: string }; body?: string } };
+    return submission.payload?.body ?? submission.body;
+  });
+}
+const stamp = () => loadGroupMentions().groups[0].lastUsedAt;
+function members(count = 37) {
+  stubCommand("group_members", () => Array.from({ length: count }, (_, i) => ({
+    id: i + 1000, username: "unituser" + i, firstName: "Unit", lastName: "", isSelf: false, isBot: false,
+  })));
+}
+async function mountGroup() {
+  const view = mountChat({ dialog: { kind: "group" } });
+  await settle(12);
+  return view;
+}
+beforeEach(() => {
+  localStorage.clear();
+  settings.undoSendEnabled = false;
+  settings.undoSendMode = "delayed";
+  settings.undoSendSeconds = 45;
+  saveSettings();
+  saveGroupMentions({
+    enabled: true, groupsOnly: true,
+    groups: [{ id: "g0", trigger: "team", enabled: true, cooldownSec: 120, usernames: ["w3name"] }],
+  });
+  stubCommand("submit_outgoing", () => ({ queued: true, messages: [] }));
+  members();
+});
+
+it("protected markup keeps both @all and custom triggers literal", async () => {
+  expect(hasUnprotectedAllMention("обычное @all")).toBe(true);
+  for (const text of [
+    "`@all`", "[a @all](https://site.test)", "++@all++", "> @all",
+    "||one\ntwo @all||", String.raw`[a \] b @all](https://site.test)`,
+  ]) {
+    expect(hasUnprotectedAllMention(text), text).toBe(false);
+    const custom = text.replace("@all", "team");
+    expect(expandGroupMentions(custom, "group", loadGroupMentions()).text).toBe(custom);
+  }
+  await mountGroup();
+  await compose("||тест\n@all||");
+  expect(bodies()).toEqual(["||тест\n@all||"]);
+  expect(callsOf("group_members")).toHaveLength(0);
+});
+
+it("accepted failed-banner retry begins cooldown at receipt", async () => {
+  let down = true;
+  stubCommand("submit_outgoing", () => {
+    if (down) throw { code: "NETWORK", message: "test" };
+    return { queued: true, messages: [] };
+  });
+  await mountGroup();
+  await compose("один team");
+  expect(stamp()).toBeUndefined();
+  await click("Повторить");
+  expect(stamp()).toBeUndefined();
+  down = false;
+  await click("Повторить");
+  expect(stamp()).toBeTypeOf("number");
+  await compose("два team");
+  expect(bodies()).toEqual(["один @w3name", "один @w3name", "один @w3name", "два team"]);
+});
+
+it("closing the chat does not suppress durable acceptance", async () => {
+  const deferred = deferredInvoke("submit_outgoing");
+  const chat = await mountGroup();
+  await compose("текст team");
+  expect(bodies()).toEqual(["текст @w3name"]);
+  chat.unmount();
+  deferred.resolve({ queued: true, messages: [] });
+  await settle(12);
+  expect(stamp()).toBeTypeOf("number");
+});
+
+it("an invalidated account generation cannot stamp its late acceptance", async () => {
+  const deferred = deferredInvoke("submit_outgoing");
+  const chat = await mountGroup();
+  await compose("текст team");
+  expect(bodies()).toEqual(["текст @w3name"]);
+  chat.unmount();
+  activateAccount("");
+  activateAccount(chat.slot);
+  deferred.resolve({ queued: true, messages: [] });
+  await settle(12);
+  expect(stamp()).toBeUndefined();
+});
+
+it("second undo plan respects cooldown of flushed predecessor", async () => {
+  settings.undoSendEnabled = true; saveSettings();
+  await mountGroup();
+  await compose("один team");
+  expect(bodies()).toHaveLength(0);
+  await compose("два team");
+  expect(stamp()).toBeTypeOf("number");
+  await click("Отправить сейчас");
+  expect(bodies()).toEqual(["один @w3name", "два team"]);
+});
+
+it("accepted cooldown begins at receipt, not undo preparation", async () => {
+  settings.undoSendEnabled = true; saveSettings();
+  let time = 1880000000000;
+  const now = vi.spyOn(Date, "now").mockImplementation(() => time);
+  try {
+    await mountGroup();
+    await compose("один team");
+    time += 15000;
+    await click("Отправить сейчас");
+    expect(stamp()).toBe(time);
+  } finally { now.mockRestore(); }
+});
+
+it("retry resumes only the unsent tail of one explicit @all", async () => {
+  let attempts = 0;
+  stubCommand("submit_outgoing", () => {
+    if (++attempts === 1) throw { code: "NETWORK", message: "failed" };
+    return { queued: true, messages: [] };
+  });
+  await mountGroup();
+  await compose("@all");
+  await click("Повторить");
+  await new Promise(resolve => setTimeout(resolve, 725));
+  await settle(12);
+  expect(bodies()).toHaveLength(3);
+  expect(bodies()[0]).toBe(bodies()[1]);
+  expect(bodies()[1]).toMatch(/@unituser34$/);
+  expect(bodies()[2]).toBe("@unituser35 @unituser36");
+  expect(screen.queryByRole("button", { name: "Повторить" })).toBeNull();
+});
+
+it("a failed middle part resumes its tail without resending the accepted first part", async () => {
+  let attempts = 0;
+  members(72);
+  stubCommand("submit_outgoing", () => {
+    if (++attempts === 2) throw { code: "NETWORK", message: "failed middle" };
+    return { queued: true, messages: [] };
+  });
+  await mountGroup();
+  await compose("@all");
+  await new Promise(resolve => setTimeout(resolve, 400));
+  await settle(12);
+  expect(bodies()).toHaveLength(2);
+  await click("Повторить");
+  await new Promise(resolve => setTimeout(resolve, 725));
+  await settle(12);
+  expect(bodies()).toHaveLength(4);
+  expect(bodies()[0]).toMatch(/@unituser34$/);
+  expect(bodies()[1]).toBe(bodies()[2]);
+  expect(bodies()[2]).toMatch(/@unituser69$/);
+  expect(bodies()[3]).toBe("@unituser70 @unituser71");
+});
+
+it("canceling an unsent undo countdown releases its reservation without stamping", async () => {
+  settings.undoSendEnabled = true; saveSettings();
+  await mountGroup();
+  await compose("один team");
+  await click("Отменить");
+  expect(stamp()).toBeUndefined();
+  expect(bodies()).toHaveLength(0);
+  await compose("два team");
+  await click("Отправить сейчас");
+  expect(bodies()).toEqual(["два @w3name"]);
+});

@@ -1,3 +1,5 @@
+import { INCB_CONSONANT, INCB_EXTEND, INCB_LINKER } from "./indicConjunctData";
+
 const BIDI_CONTROL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const NON_SPACE_ASCII_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const TAB_NEWLINE_RE = /[\u0009\u000A\u000D\u2028\u2029]+/g;
@@ -280,6 +282,10 @@ function hasLoneSurrogate(segment: string): boolean {
   return false;
 }
 
+const INCB_CONSONANT_RE = new RegExp(INCB_CONSONANT, "u");
+const INCB_EXTEND_RE = new RegExp(INCB_EXTEND, "u");
+const INCB_LINKER_RE = new RegExp(INCB_LINKER, "u");
+
 const GRAPHEME_SEGMENTER =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
@@ -295,13 +301,20 @@ export function splitGraphemes(text: string): string[] {
   let regionalIndicators = 0;
   // GB11 state: 0 = none, 1 = Extended_Pictographic Extend*, 2 = Extended_Pictographic Extend* ZWJ
   let extPicState = 0;
+  // GB9c: 1 = consonant, 2 = consonant followed by at least one linker.
+  let incbState = 0;
   let prevCp = -1;
   for (const point of points) {
     const cp = point.codePointAt(0)!;
     const isRegionalIndicator = cp >= 0x1f1e6 && cp <= 0x1f1ff;
     const isEmojiModifier = cp >= 0x1f3fb && cp <= 0x1f3ff;
     const isTag = cp >= 0xe0020 && cp <= 0xe007f;
+    const incbConsonant = INCB_CONSONANT_RE.test(point);
+    const incbLinker = INCB_LINKER_RE.test(point);
+    const incbExtend = INCB_EXTEND_RE.test(point);
     const isExtend =
+      (incbExtend && cp !== 0x200d) ||
+      incbLinker ||
       COMBINING_MARK_RE.test(point) ||
       isEmojiModifier ||
       isTag ||
@@ -318,6 +331,7 @@ export function splitGraphemes(text: string): string[] {
         isExtend ||
         isZwj ||
         (extPicState === 2 && isExtPic) ||
+        (incbState === 2 && incbConsonant) ||
         (isRegionalIndicator && regionalIndicators % 2 === 1))
     ) {
       graphemes[graphemes.length - 1] += point;
@@ -328,6 +342,9 @@ export function splitGraphemes(text: string): string[] {
     else if (isExtend) extPicState = extPicState === 1 ? 1 : 0;
     else if (isZwj) extPicState = extPicState === 1 ? 2 : 0;
     else extPicState = 0;
+    if (incbConsonant) incbState = 1;
+    else if (incbLinker) incbState = incbState ? 2 : 0;
+    else if (!incbExtend) incbState = 0;
     if (isRegionalIndicator) regionalIndicators += 1;
     else regionalIndicators = 0;
     prevCp = cp;
