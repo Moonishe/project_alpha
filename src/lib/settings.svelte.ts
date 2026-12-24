@@ -1661,6 +1661,7 @@ let pendingMirroredGroqKey: string | null = null;
 let secretsHydrated = false;
 let groqKeyGen = 0;
 let secretChain: Promise<void> = Promise.resolve();
+let vaultHydration: Promise<void> | null = null;
 
 export const groqKeyVaultState = $state<{ error: string | null; saving: boolean }>({
   error: null,
@@ -1739,6 +1740,7 @@ function mirrorGroqKeyToVault(keyVal: string, explicit = false): Promise<boolean
 /** Hydrates groqApiKey from the DPAPI-encrypted Rust vault and scrubs any legacy plaintext localStorage copy. */
 export async function hydrateSettingsSecretsFromVault(): Promise<void> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+  if (vaultHydration) return vaultHydration;
   try {
     localStorage.removeItem(`${KEY}.corrupt`);
   } catch {
@@ -1756,6 +1758,7 @@ export async function hydrateSettingsSecretsFromVault(): Promise<void> {
         pendingMirroredGroqKey = null;
         secretsHydrated = true;
         settings.groqApiKey = vaulted;
+        if (settingsStorage.status === "deferred") persistSettingsNow();
       } else if (!vaulted && inMem) {
         await api.secretSet("groq_api_key", inMem);
         if (startGen !== groqKeyGen) return;
@@ -1774,13 +1777,19 @@ export async function hydrateSettingsSecretsFromVault(): Promise<void> {
         confirmedMirroredGroqKey = "";
         pendingMirroredGroqKey = null;
         secretsHydrated = true;
+        if (settingsStorage.status === "deferred") persistSettingsNow();
       }
     })
     .catch(() => {
       // Vault unavailable: leave `secretsHydrated = false` so unrelated saves never wipe it.
     });
   secretChain = run;
-  await run;
+  vaultHydration = run;
+  try {
+    await run;
+  } finally {
+    if (vaultHydration === run) vaultHydration = null;
+  }
 }
 
 /** Resets secret hydration tracking and returns the pending queue (tests only). */
@@ -1792,15 +1801,15 @@ export function _resetSettingsSecretsForTest(): void {
   secretsHydrated = false;
   groqKeyGen = 0;
   secretChain = Promise.resolve();
+  vaultHydration = null;
 }
 
 export function _flushSettingsSecretsForTest(): Promise<void> {
   return secretChain;
 }
 
-export const settingsStorage = $state({ failed: false });
-
 export type PersistStatus = "written" | "deferred" | "failed";
+export const settingsStorage = $state<{ failed: boolean; status: PersistStatus }>({ failed: false, status: "written" });
 
 function persistSettingsNow(): PersistStatus {
   persistTimer.cancel();
@@ -1814,7 +1823,10 @@ function persistSettingsNow(): PersistStatus {
       mirrorGroqKeyToVault(settings.groqApiKey);
       // Do not rewrite a legacy plaintext record until a durable copy exists.
       // No new plaintext copy is created. A successful migration flushes the pending preferences.
-      if (!secretsHydrated && JSON.parse(localStorage.getItem(KEY) ?? "{}")?.groqApiKey) return "deferred";
+      if (!secretsHydrated && JSON.parse(localStorage.getItem(KEY) ?? "{}")?.groqApiKey) {
+        settingsStorage.status = "deferred";
+        return "deferred";
+      }
       const { groqApiKey: _redacted, ...safeCopy } = settingsCopy;
       localStorage.setItem(KEY, JSON.stringify(safeCopy));
     } else {
@@ -1826,9 +1838,11 @@ function persistSettingsNow(): PersistStatus {
       // Ignore cleanup failures after the main settings record is safely written.
     }
     settingsStorage.failed = false;
+    settingsStorage.status = "written";
     return "written";
   } catch {
     settingsStorage.failed = true;
+    settingsStorage.status = "failed";
     return "failed";
   }
 }
@@ -1919,7 +1933,13 @@ function saveSettingsWithTheme(themeOverride?: "dark" | "light") {
 }
 
 /** Retry writing the current settings without applying an older backup again. */
-export function retrySettingsPersistence(): PersistStatus {
+export async function retrySettingsPersistence(): Promise<PersistStatus> {
+  const status = persistSettingsNow();
+  if (status !== "deferred") return status;
+  // Read the authoritative vault instead of overwriting it with the legacy key.
+  // Concurrent calls share the in-flight hydration; a later explicit retry can
+  // recover from a transient startup failure.
+  await hydrateSettingsSecretsFromVault();
   return persistSettingsNow();
 }
 
@@ -2198,10 +2218,18 @@ export function importSettingsJson(
   return importSettingsJsonWithStatus(rawJson, options).theme;
 }
 
+export type WallpaperImportOutcome =
+  | { kind: "written" | "failed"; persistence: PersistStatus }
+  | { kind: "superseded" };
+export type WallpaperImport = {
+  completion: Promise<WallpaperImportOutcome>;
+  retry: () => Promise<WallpaperImportOutcome>;
+};
+
 export function importSettingsJsonWithStatus(
   rawJson: string,
   options?: { includeSecurity?: boolean; slot?: string },
-): { theme: "dark" | "light" | undefined; persistence: PersistStatus } {
+): { theme: "dark" | "light" | undefined; persistence: PersistStatus; wallpaper: WallpaperImport | null } {
   const { next, importedTheme, preserveWallpaperHydration, wallpaperChanged, importedWallpaper,
     importedWallpaperPattern, preservedWallpaperCustom, preservedWallpaperPattern } = buildSettingsImportPlan(rawJson, options);
   const revision = preserveWallpaperHydration ? wallpaperStorageRevision : cancelPendingWallpaperPersistence();
@@ -2210,23 +2238,29 @@ export function importSettingsJsonWithStatus(
     next.chatWallpaperPattern = preservedWallpaperPattern;
   }
   Object.assign(settings, next);
+  let wallpaper: WallpaperImport | null = null;
   if (wallpaperChanged) {
-    const write = storeCustomWallpaperAsset(importedWallpaper, revision);
-    void write.then((stored) => {
-      if (revision !== wallpaperStorageRevision) return;
-      settings.chatWallpaperCustom = stored;
-      settings.chatWallpaperPattern = importedWallpaperPattern;
-      applyVisualSettings(importedTheme);
-      persistSettingsNow();
-    }).catch(() => {
-      if (revision !== wallpaperStorageRevision) return;
-      settings.chatWallpaperCustom = preservedWallpaperCustom;
-      settings.chatWallpaperPattern = preservedWallpaperPattern;
-      applyVisualSettings(importedTheme);
-      persistSettingsNow();
-    });
+    const attempt = async (): Promise<WallpaperImportOutcome> => {
+      if (revision !== wallpaperStorageRevision) return { kind: "superseded" };
+      try {
+        const stored = await storeCustomWallpaperAsset(importedWallpaper, revision);
+        if (revision !== wallpaperStorageRevision) return { kind: "superseded" };
+        settings.chatWallpaperCustom = stored;
+        settings.chatWallpaperPattern = importedWallpaperPattern;
+        // The user may have changed theme since the asynchronous import began.
+        applyVisualSettings();
+        return { kind: "written", persistence: persistSettingsNow() };
+      } catch {
+        if (revision !== wallpaperStorageRevision) return { kind: "superseded" };
+        settings.chatWallpaperCustom = preservedWallpaperCustom;
+        settings.chatWallpaperPattern = preservedWallpaperPattern;
+        applyVisualSettings();
+        return { kind: "failed", persistence: persistSettingsNow() };
+      }
+    };
+    wallpaper = { completion: attempt(), retry: attempt };
   }
-  return { theme: importedTheme, persistence: saveSettingsWithTheme(importedTheme) };
+  return { theme: importedTheme, persistence: saveSettingsWithTheme(importedTheme), wallpaper };
 }
 
 /** Checks backup structure without changing settings, storage or theme. */

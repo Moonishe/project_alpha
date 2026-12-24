@@ -113,6 +113,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     importSettingsJsonWithStatus,
     retrySettingsPersistence,
     type PersistStatus,
+    type WallpaperImportOutcome,
     validateSettingsJson,
     SETTINGS_BACKUP_MAX_BYTES,
     BACKUP_SIZE_ERROR,
@@ -168,6 +169,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     previewSettingsChanges,
     savedSearchCooldownUntil,
     rememberSavedSearchCooldown,
+    subscribeSavedSearchCooldown,
     SAVED_PRESET_TAG,
     SAVED_SEARCH_MAX_PAGES,
     SAVED_SEARCH_PAGE_CAP,
@@ -2026,6 +2028,24 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let backupFileInput = $state<HTMLInputElement>();
   let backupStatus = $state("");
   let backupPersistence = $state<PersistStatus | null>(null);
+  let backupPersistenceBusy = $state(false);
+  let backupWallpaperState = $state<"pending" | "failed" | "superseded" | null>(null);
+  let backupWallpaperRetry: (() => Promise<WallpaperImportOutcome>) | null = null;
+  let backupAppliedLabels: { success: string; applied: string; toast: string } | null = null;
+
+  $effect(() => {
+    const expected = backupPersistence;
+    const actual = settingsStorage.status;
+    if ((expected === "deferred" || expected === "failed") && actual !== expected) {
+      // A late vault hydration or later preference save may commit the latest
+      // state without another click. Update this notice, not old backup data.
+      untrack(() => {
+        if (!backupAppliedLabels) return;
+        backupPersistence = actual;
+        renderBackupApplied(false);
+      });
+    }
+  });
   let includeBackupTheme = $state(true);
   $effect(() => {
     void me.id;
@@ -2120,19 +2140,75 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   function notePresetFloodCooldown(slot: string, meId: number, waitSec: number) {
     rememberSavedSearchCooldown(slot, meId, waitSec);
-    if (modalAlive && backupSlot === slot && me.id === meId) syncPresetFloodCooldown();
+  }
+
+  function renderBackupApplied(notify: boolean) {
+    const labels = backupAppliedLabels;
+    if (!labels || !backupPersistence) return;
+    const { success, applied, toast } = labels;
+    if (backupWallpaperState) {
+      const wallpaperNote = backupWallpaperState === "pending" ? "сохраняем узор фона"
+        : backupWallpaperState === "failed" ? "не удалось сохранить узор фона, оставлен предыдущий"
+        : "узор фона из копии не применён: настройки узора изменились";
+      const other = backupPersistence === "written" ? "Остальные настройки сохранены"
+        : backupPersistence === "deferred" ? "Остальные настройки применены, ожидается сохранение на диск"
+        : "Остальные настройки применены, но не сохранены";
+      backupStatus = `${other}; ${wallpaperNote}`;
+      if (notify) showToast(backupStatus, "warn");
+      return;
+    }
+    backupStatus = backupPersistence === "written" ? success
+      : backupPersistence === "deferred" ? `${applied}, ожидается сохранение на диск`
+      : applied.startsWith("Пресет") ? `${applied}, но не сохранён на диск` : `${applied}, но не сохранены`;
+    if (notify) showToast(backupPersistence === "written" ? toast : backupStatus, backupPersistence === "written" ? "ok" : "warn");
   }
 
   function recordBackupApplied(persistence: PersistStatus, success: string, applied: string, toast = success) {
+    backupAppliedLabels = { success, applied, toast };
     backupPersistence = persistence;
-    backupStatus = persistence === "written" ? success
-      : persistence === "deferred" ? `${applied}, ожидается сохранение на диск`
-      : applied.startsWith("Пресет") ? `${applied}, но не сохранён на диск` : `${applied}, но не сохранены`;
-    showToast(persistence === "written" ? toast : backupStatus, persistence === "written" ? "ok" : "warn");
+    renderBackupApplied(true);
   }
 
-  function retryBackupPersistence() {
-    recordBackupApplied(retrySettingsPersistence(), "Настройки сохранены", "Текущие настройки применены");
+  function clearBackupPersistence() {
+    backupPersistence = null;
+    backupPersistenceBusy = false;
+    backupAppliedLabels = null;
+    backupWallpaperState = null;
+    backupWallpaperRetry = null;
+  }
+
+  async function retryBackupPersistence() {
+    if (backupPersistenceBusy) return;
+    const gen = backupGeneration;
+    backupPersistenceBusy = true;
+    try {
+      const persistence = await retrySettingsPersistence();
+      if (!currentBackup(gen)) return;
+      if (!backupWallpaperState) {
+        recordBackupApplied(persistence, "Настройки сохранены", "Текущие настройки применены");
+      } else {
+        backupPersistence = persistence;
+        renderBackupApplied(true);
+      }
+    } finally {
+      if (currentBackup(gen)) backupPersistenceBusy = false;
+    }
+  }
+
+  async function finishBackupWallpaper(gen: number, completion: Promise<WallpaperImportOutcome>) {
+    const outcome = await completion;
+    if (!currentBackup(gen)) return;
+    backupWallpaperState = outcome.kind === "written" ? null : outcome.kind;
+    if (outcome.kind !== "failed") backupWallpaperRetry = null;
+    if (outcome.kind !== "superseded") backupPersistence = outcome.persistence;
+    renderBackupApplied(true);
+  }
+
+  function retryBackupWallpaper() {
+    if (!backupWallpaperRetry || backupWallpaperState !== "failed") return;
+    backupWallpaperState = "pending";
+    renderBackupApplied(true);
+    void finishBackupWallpaper(backupGeneration, backupWallpaperRetry());
   }
 
   function releaseSavedContinuation() {
@@ -2152,7 +2228,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     releaseSavedContinuation();
     if (pendingSavedRestore) pendingSavedRestore = null;
     backupStatus = "";
-    backupPersistence = null;
+    clearBackupPersistence();
     if (savedBackupBusy === "load") savedBackupBusy = null;
     return ++backupGeneration;
   }
@@ -2243,10 +2319,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   function handleImportSettingsBackup(raw = backupDraft) {
-    startBackupAction();
+    const gen = startBackupAction();
     try {
       const restored = importSettingsJsonWithStatus(raw, { slot: backupSlot });
       applyBackupTheme(restored.theme);
+      if (restored.wallpaper) {
+        backupWallpaperState = "pending";
+        backupWallpaperRetry = restored.wallpaper.retry;
+        void finishBackupWallpaper(gen, restored.wallpaper.completion);
+      }
       recordBackupApplied(restored.persistence, "Настройки импортированы", "Настройки применены");
     } catch (err) {
       backupStatus = err instanceof Error ? err.message : "Ошибка импорта настроек";
@@ -2279,7 +2360,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       releaseSavedContinuation();
       clearPresetFloodTimer();
       syncPresetFloodCooldown();
-      backupPersistence = null;
+      clearBackupPersistence();
       pendingSavedRestore = null;
       savedRequest++;
       savedBackupBusy = null;
@@ -2346,8 +2427,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   let modalAlive = true;
+  const unsubscribePresetCooldown = subscribeSavedSearchCooldown((slot, meId) => {
+    if (modalAlive && backupSlot === slot && me.id === meId) syncPresetFloodCooldown();
+  });
   onDestroy(() => {
     modalAlive = false;
+    unsubscribePresetCooldown();
     presetSearch?.abort();
     releaseSavedContinuation();
     clearPresetFloodTimer();
@@ -2404,7 +2489,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       presetSearch?.abort();
       if (pendingSavedRestore) pendingSavedRestore = null;
       backupStatus = "";
-      backupPersistence = null;
+      clearBackupPersistence();
     }
     const gen = prevContinuation ? ++backupGeneration : startBackupAction();
     const request = ++savedRequest;
@@ -8349,7 +8434,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <span class="pref-note" role="status">{backupStatus}</span>
                   {/if}
                   {#if backupPersistence === "deferred" || backupPersistence === "failed"}
-                    <button type="button" class="ghost" onclick={retryBackupPersistence}>Повторить сохранение настроек</button>
+                    <button type="button" class="ghost" disabled={backupPersistenceBusy} onclick={retryBackupPersistence}>
+                      {backupPersistenceBusy ? "Сохраняем настройки…" : "Повторить сохранение настроек"}
+                    </button>
+                  {/if}
+                  {#if backupWallpaperState === "failed"}
+                    <button type="button" class="ghost" onclick={retryBackupWallpaper}>Повторить сохранение узора</button>
                   {/if}
                   {#if presetFloodWaitSec > 0}
                     <span class="pref-note" data-testid="preset-flood-wait" role="alert">

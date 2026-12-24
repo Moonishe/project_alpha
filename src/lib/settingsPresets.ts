@@ -378,6 +378,13 @@ export function previewSettingsChanges(
 // In-memory per-account/method deadline: remounting settings must not bypass
 // the last Telegram wait. No writes containing account identifiers to disk.
 const savedSearchCooldowns = new Map<string, number>();
+const savedSearchCooldownListeners = new Set<(slot: string, meId: number) => void>();
+
+export function subscribeSavedSearchCooldown(listener: (slot: string, meId: number) => void): () => void {
+  savedSearchCooldownListeners.add(listener);
+  return () => { savedSearchCooldownListeners.delete(listener); };
+}
+
 function cooldownKey(slot: string, meId: number) {
   return JSON.stringify([slot, meId]);
 }
@@ -388,8 +395,12 @@ export function savedSearchCooldownUntil(slot: string, meId: number, now = Date.
   return savedSearchCooldowns.get(cooldownKey(slot, meId)) ?? null;
 }
 export function rememberSavedSearchCooldown(slot: string, meId: number, waitSec: number, now = Date.now()): number {
-  const until = Math.max(savedSearchCooldownUntil(slot, meId, now) ?? 0, now + Math.max(1, Math.ceil(waitSec)) * 1000);
+  const current = savedSearchCooldownUntil(slot, meId, now);
+  const until = Math.max(current ?? 0, now + Math.max(1, Math.ceil(waitSec)) * 1000);
   savedSearchCooldowns.set(cooldownKey(slot, meId), until);
+  if (until !== current) {
+    for (const listener of savedSearchCooldownListeners) listener(slot, meId);
+  }
   return until;
 }
 export function _resetSavedSearchCooldownsForTest(): void {

@@ -1168,6 +1168,156 @@ describe("SettingsModal", () => {
       } finally { search.mockRestore(); release.mockRestore(); vi.useRealTimers(); }
     });
 
+    it("shows a wait received after closing and reopening settings without an extra search", async () => {
+      vi.useFakeTimers();
+      const original = await mountBackup();
+      let reject!: (e: unknown) => void;
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) =>
+        tag === "#kyus_preset" ? { messages: [], nextCursor: null, hasMore: false }
+          : await new Promise((_, no) => { reject = no; }));
+      try {
+        await fireEvent.click(original.getByText("Загрузить из «Избранного»"));
+        await settle();
+        original.unmount();
+        const reopened = await mountBackup();
+        reject({ code: "FLOOD_WAIT", message: "FLOOD_WAIT_73", waitSeconds: 73 });
+        await settle();
+        expect(reopened.container.querySelector('[data-testid="preset-flood-wait"]')).not.toBeNull();
+        expect(reopened.getByText(/Повторить через 73 с/).hasAttribute("disabled")).toBe(true);
+        expect(search).toHaveBeenCalledTimes(2);
+        await reopened.rerender({ accountSlot: "B" });
+        await settle();
+        expect(reopened.container.querySelector('[data-testid="preset-flood-wait"]')).toBeNull();
+      } finally { search.mockRestore(); vi.useRealTimers(); }
+    });
+
+    it("recovers a temporarily unavailable legacy vault from the offered retry without exposing or replacing the key", async () => {
+      const { hydrateSettingsSecretsFromVault, _resetSettingsSecretsForTest, _flushSettingsSecretsForTest } = await import("../settings.svelte");
+      const view = await mountBackup();
+      const orig = Object.getOwnPropertyDescriptor(window, "__TAURI_INTERNALS__");
+      const key = "project_alpha.settings";
+      const prev = settings.groqApiKey;
+      Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+      settings.groqApiKey = "fixture-local";
+      settings.textScalePct = 130;
+      localStorage.setItem(key, JSON.stringify({ groqApiKey: "fixture-local", textScalePct: 130 }));
+      _resetSettingsSecretsForTest();
+      // The vault has a different authoritative key: do not overwrite it.
+      const read = vi.spyOn(api, "secretGet").mockRejectedValueOnce(Error("offline")).mockResolvedValue("fixture-vaulted");
+      const write = vi.spyOn(api, "secretSet").mockResolvedValue(undefined);
+      try {
+        await hydrateSettingsSecretsFromVault();
+        await fireEvent.input(view.getByLabelText("JSON настроек"), { target: { value: '{"textScalePct":155}' } });
+        await fireEvent.click(view.getByText("Применить JSON"));
+        expect(view.container.textContent).toContain("ожидается сохранение на диск");
+        settings.textScalePct = 166; // preserve newer edits while saving current prefs
+        await fireEvent.click(view.getByText("Повторить сохранение настроек"));
+        await waitFor(() => expect(view.container.textContent).toContain("Настройки сохранены"));
+        await _flushSettingsSecretsForTest();
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(write).not.toHaveBeenCalled();
+        expect(settings.groqApiKey).toBe("fixture-vaulted");
+        expect(JSON.parse(localStorage.getItem(key)!).textScalePct).toBe(166);
+        expect(JSON.parse(localStorage.getItem(key)!)).not.toHaveProperty("groqApiKey");
+        expect(view.queryByText("Повторить сохранение настроек")).toBeNull();
+      } finally {
+        read.mockRestore(); write.mockRestore(); settings.groqApiKey = prev; _resetSettingsSecretsForTest();
+        if (orig) Object.defineProperty(window, "__TAURI_INTERNALS__", orig); else delete (window as any).__TAURI_INTERNALS__;
+      }
+    });
+
+    it("updates a deferred import notice on the eventual startup migration and shares the pending vault read", async () => {
+      const { hydrateSettingsSecretsFromVault, _resetSettingsSecretsForTest } = await import("../settings.svelte");
+      const view = await mountBackup();
+      const orig = Object.getOwnPropertyDescriptor(window, "__TAURI_INTERNALS__");
+      const key = "project_alpha.settings";
+      const prev = settings.groqApiKey;
+      Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+      settings.groqApiKey = "fixture-local";
+      settings.textScalePct = 130;
+      localStorage.setItem(key, JSON.stringify({ groqApiKey: "fixture-local", textScalePct: 130 }));
+      _resetSettingsSecretsForTest();
+      let resolveRead!: (value: string | null) => void;
+      const read = vi.spyOn(api, "secretGet").mockImplementation(() => new Promise(resolve => { resolveRead = resolve; }));
+      const write = vi.spyOn(api, "secretSet").mockResolvedValue(undefined);
+      try {
+        const startup = hydrateSettingsSecretsFromVault();
+        await settle();
+        await fireEvent.input(view.getByLabelText("JSON настроек"), { target: { value: '{"textScalePct":155}' } });
+        await fireEvent.click(view.getByText("Применить JSON"));
+        expect(view.container.textContent).toContain("ожидается сохранение на диск");
+        const joined = hydrateSettingsSecretsFromVault();
+        resolveRead(null);
+        await Promise.all([startup, joined]);
+        await waitFor(() => expect(view.container.textContent).toContain("Настройки импортированы"));
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(write).toHaveBeenCalledExactlyOnceWith("groq_api_key", "fixture-local");
+        expect(JSON.parse(localStorage.getItem(key)!).textScalePct).toBe(155);
+        expect(JSON.parse(localStorage.getItem(key)!)).not.toHaveProperty("groqApiKey");
+        expect(view.queryByText("Повторить сохранение настроек")).toBeNull();
+      } finally {
+        resolveRead?.(null); read.mockRestore(); write.mockRestore();
+        settings.groqApiKey = prev; _resetSettingsSecretsForTest();
+        if (orig) Object.defineProperty(window, "__TAURI_INTERNALS__", orig); else delete (window as any).__TAURI_INTERNALS__;
+      }
+    });
+
+    it.each([false, true])("reports asynchronous wallpaper failure and retries only a current wallpaper (superseded=%s)", async (superseded) => {
+      const { wallpaperIndexedDbMock } = await import("../test-setup/wallpaper");
+      const { normalizeWallpaperCustom } = await import("../wallpaperUpload");
+      const { cancelPendingWallpaperPersistence } = await import("../settings.svelte");
+      const storage = wallpaperIndexedDbMock();
+      let rejectWrite!: (e: Error) => void;
+      storage.beforeWrite = () => new Promise<void>((_, no) => { rejectWrite = no; });
+      vi.stubGlobal("indexedDB", storage.indexedDB);
+      const view = await mountBackup();
+      const previous = { pattern: settings.chatWallpaperPattern, asset: settings.chatWallpaperCustom };
+      settings.chatWallpaperPattern = "waves";
+      settings.chatWallpaperCustom = "";
+      const svg = normalizeWallpaperCustom("data:image/svg+xml," + encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='5'/></svg>"));
+      try {
+        const raw = JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: svg, textScalePct: 175 } });
+        await fireEvent.input(view.getByLabelText("JSON настроек"), { target: { value: raw } });
+        await fireEvent.click(view.getByText("Применить JSON"));
+        await waitFor(() => expect(storage.writes).toHaveLength(1));
+        expect(toastState.kind).toBe("warn");
+        expect(view.container.textContent).toContain("сохраняем узор фона");
+        rejectWrite(Error("quota"));
+        await waitFor(() => expect(view.container.textContent).toContain("не удалось сохранить узор фона"));
+        expect(settings.textScalePct).toBe(175);
+        expect(settings.chatWallpaperPattern).toBe("waves");
+        expect(storage.values.has("custom")).toBe(false);
+        expect(toastState.kind).toBe("warn");
+        settings.textScalePct = 177;
+        if (superseded) {
+          cancelPendingWallpaperPersistence();
+          settings.chatWallpaperPattern = "stars";
+        }
+        storage.beforeWrite = undefined;
+        await fireEvent.click(view.getByText("Повторить сохранение узора"));
+        if (superseded) {
+          await waitFor(() => expect(view.container.textContent).toContain("настройки узора изменились"));
+          expect(storage.writes).toHaveLength(1);
+          expect(settings.chatWallpaperPattern).toBe("stars");
+        } else {
+          await waitFor(() => expect(view.container.textContent).toContain("Настройки импортированы"));
+          expect(storage.writes).toHaveLength(2);
+          expect(storage.values.get("custom")).toBe(svg);
+          expect(settings.chatWallpaperPattern).toBe("custom");
+          expect(toastState.kind).toBe("ok");
+        }
+        expect(settings.textScalePct).toBe(177);
+        expect(JSON.parse(localStorage.getItem("project_alpha.settings")!)).not.toHaveProperty("chatWallpaperCustom");
+        expect(view.queryByText("Повторить сохранение узора")).toBeNull();
+      } finally {
+        rejectWrite?.(Error("cancelled fixture"));
+        cancelPendingWallpaperPersistence();
+        settings.chatWallpaperPattern = previous.pattern;
+        settings.chatWallpaperCustom = previous.asset;
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("reports failed local preset storage and retries writing the current settings", async () => {
       settings.textScalePct = 155;
       saveSettingsPreset("local", "light", "A");
