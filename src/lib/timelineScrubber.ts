@@ -1,17 +1,27 @@
-export type TimelineMarker = {
-  ratio: number;
-  kind: "pin" | "deleted" | "edited" | "reaction";
+export type TimelineMarkerKind = "deleted" | "edited" | "pin" | "reaction";
+
+// A retained deletion is red even if it was also edited or pinned; an edit
+// is yellow even if it carries reactions. Keep all other annotations in the
+// accessible label instead of creating several competing targets for one ID.
+export type TimelineMarkerRow = {
   index: number;
   messageId: number;
+  date: number;
+  kind: TimelineMarkerKind;
+  kinds: readonly TimelineMarkerKind[];
 };
 
-type TimelineMarkerRow = { index: number; messageId: number };
-type TimelineMarkerRows = {
-  pins: TimelineMarkerRow[];
-  deleted: TimelineMarkerRow[];
-  edited: TimelineMarkerRow[];
-  reactions: TimelineMarkerRow[];
+export type TimelineMarker = TimelineMarkerRow & { ratio: number };
+export type TimelineMarkerGroup = {
+  ratio: number;
+  kind: TimelineMarkerKind;
+  kinds: TimelineMarkerKind[];
+  markers: TimelineMarker[];
 };
+
+const KINDS: readonly TimelineMarkerKind[] = ["deleted", "edited", "pin", "reaction"];
+export const TIMELINE_MARKER_TARGET_PX = 28;
+export const TIMELINE_RAIL_INSET_PX = TIMELINE_MARKER_TARGET_PX / 2;
 
 export type TimelineItemLike = {
   first: {
@@ -24,81 +34,89 @@ export type TimelineItemLike = {
   parts?: readonly TimelineItemLike["first"][];
 };
 
-// Marker membership changes with the messages or pins, independently of row
-// measurements. Keep only indices so this snapshot never retains messages.
+// Membership changes with the messages/pins, independently of row sizes.
+// Retain only primitive metadata, never whole messages or media objects.
 export function timelineMarkerRows(
   items: readonly TimelineItemLike[],
   pinnedId: number | null,
   localPinIds: ReadonlySet<number>,
-) {
-  const pins: TimelineMarkerRow[] = [];
-  const deleted: TimelineMarkerRow[] = [];
-  const edited: TimelineMarkerRow[] = [];
-  const reactions: TimelineMarkerRow[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
+): TimelineMarkerRow[] {
+  const rows: TimelineMarkerRow[] = [];
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
     const parts = item.parts?.length ? item.parts : [item.first];
     for (const message of parts) {
-      if (message.id === pinnedId || localPinIds.has(message.id)) pins.push({ index: i, messageId: message.id });
-      if (message.deleted) deleted.push({ index: i, messageId: message.id });
-      if (message.edited) edited.push({ index: i, messageId: message.id });
-      if (message.reactions?.length) reactions.push({ index: i, messageId: message.id });
+      const kinds: TimelineMarkerKind[] = [];
+      if (message.deleted) kinds.push("deleted");
+      if (message.edited) kinds.push("edited");
+      if (message.id === pinnedId || localPinIds.has(message.id)) kinds.push("pin");
+      if (message.reactions?.length) kinds.push("reaction");
+      if (kinds.length) rows.push({ index, messageId: message.id, date: message.date, kind: kinds[0], kinds });
     }
   }
-  return { pins, deleted, edited, reactions };
+  return rows;
+}
+
+function markerRatio(
+  index: number, count: number, cumHeights?: ArrayLike<number>, totalHeight?: number,
+): number {
+  if (cumHeights && cumHeights.length >= count && Number.isFinite(totalHeight) && totalHeight! > 0) {
+    const offset = cumHeights[index];
+    if (Number.isFinite(offset)) return Math.min(1, Math.max(0, offset / totalHeight!));
+  }
+  return count <= 1 ? 1 : index / (count - 1);
 }
 
 export function projectTimelineMarkers(
   items: readonly TimelineItemLike[],
-  rows: TimelineMarkerRows,
+  rows: readonly TimelineMarkerRow[],
   maxMarkers = 32,
   cumHeights?: ArrayLike<number>,
   totalHeight?: number,
 ): TimelineMarker[] {
   const n = items.length;
-  if (n === 0 || maxMarkers <= 0) return [];
-  const useHeights = Boolean(
-    cumHeights && cumHeights.length >= n && Number.isFinite(totalHeight) && totalHeight! > 0,
-  );
+  if (!n || maxMarkers <= 0) return [];
   const out: TimelineMarker[] = [];
-  const accept = (markerRows: TimelineMarkerRow[], kind: TimelineMarker["kind"]) => {
-    for (const row of markerRows) {
+  for (const kind of KINDS) {
+    for (const row of rows) {
       if (out.length >= maxMarkers) break;
-      const index = row.index;
-      if (!Number.isInteger(index) || index < 0 || index >= n) continue;
-      let ratio = useHeights
-        ? Math.min(1, Math.max(0, (cumHeights![index] ?? 0) / totalHeight!))
-        : n <= 1 ? 1 : index / (n - 1);
-      // Keep markers from every category distinct. Pins get first choice, then
-      // retained deletes, edits, and reactions fill the gaps in that order.
-      // Checking the small accepted set is bounded by maxMarkers (32 in the UI).
-      const collision = out.find((marker) => Math.abs(marker.ratio - ratio) < 0.018);
-      if (collision) {
-        // A message may have several marker categories; keep its highest
-        // priority marker only. Album siblings have distinct IDs, so stack
-        // them at a slight offset to preserve exact-message targets.
-        if (out.some((marker) => marker.index === index && marker.messageId === row.messageId)) continue;
-        if (!out.some((marker) => marker.index === index)) continue;
-        const direction = ratio <= 0.5 ? 1 : -1;
-        let placed = false;
-        for (let step = 1; step <= 7; step++) {
-          const candidate = Math.min(1, Math.max(0, ratio + direction * 0.024 * step));
-          if (out.every((marker) => Math.abs(marker.ratio - candidate) >= 0.018)) {
-            ratio = candidate;
-            placed = true;
-            break;
-          }
-        }
-        if (!placed) continue;
-      }
-      out.push({ ratio, kind, index, messageId: row.messageId });
+      if (row.kind !== kind || !Number.isInteger(row.index) || row.index < 0 || row.index >= n) continue;
+      out.push({ ...row, ratio: markerRatio(row.index, n, cumHeights, totalHeight) });
     }
-  };
-  accept(rows.pins, "pin");
-  accept(rows.deleted, "deleted");
-  accept(rows.edited, "edited");
-  accept(rows.reactions, "reaction");
-  return out.sort((a, b) => a.ratio - b.ratio || a.index - b.index);
+    if (out.length >= maxMarkers) break;
+  }
+  return out.sort((a, b) => a.ratio - b.ratio || a.index - b.index || a.messageId - b.messageId);
+}
+
+/** A short rail cannot fit all markers as independent 28px hit targets.
+ * Cluster only occupied intervals, retaining every exact message in the group.
+ * The rendering has at most 32 marker buttons regardless of message count;
+ * no annotation is discarded as a result of a small viewport or an album. */
+export function projectTimelineMarkerGroups(
+  items: readonly TimelineItemLike[],
+  rows: readonly TimelineMarkerRow[],
+  railHeight: number,
+  cumHeights?: ArrayLike<number>,
+  totalHeight?: number,
+): TimelineMarkerGroup[] {
+  if (!items.length || !rows.length) return [];
+  const usable = Math.max(0, (Number.isFinite(railHeight) && railHeight > 0 ? railHeight : 600) - 2 * TIMELINE_RAIL_INSET_PX);
+  const minGap = usable > 0 ? Math.max(TIMELINE_MARKER_TARGET_PX / usable, 1 / 31) : Infinity;
+  const groups: TimelineMarkerGroup[] = [];
+  for (const row of rows) {
+    if (!Number.isInteger(row.index) || row.index < 0 || row.index >= items.length) continue;
+    const ratio = markerRatio(row.index, items.length, cumHeights, totalHeight);
+    const marker: TimelineMarker = { ...row, ratio };
+    const previous = groups.at(-1);
+    if (previous && ratio - previous.ratio < minGap - 1e-8) {
+      previous.markers.push(marker);
+      for (const kind of marker.kinds) if (!previous.kinds.includes(kind)) previous.kinds.push(kind);
+      if (KINDS.indexOf(marker.kind) < KINDS.indexOf(previous.kind)) previous.kind = marker.kind;
+    } else {
+      groups.push({ ratio, kind: marker.kind, kinds: [...marker.kinds], markers: [marker] });
+    }
+  }
+  return groups;
 }
 
 export function buildTimelineMarkers(

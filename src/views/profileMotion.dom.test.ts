@@ -142,14 +142,13 @@ describe("profile and contacts presence", () => {
     }
   });
 
-  it("keeps V1 narrow horizontal nav below 480px container width and gentle docked content entrance with reduced-motion fade", () => {
+  it("sizes navigation to its own rail and keeps the reduced-motion docked content fade", () => {
     const infoCss = componentCss(infoPanelSource);
     const navCss = componentCss(profileNavSource);
 
-    expect(infoCss).toContain("@container profile-panel (max-width: 479.98px)");
-    expect(navCss).toContain("@container profile-panel (max-width: 479.98px)");
-    expect(navCss).toContain("@container profile-panel (min-width: 480px)");
-    expect(navCss).not.toContain("@container profile-panel (min-width: 480px) and (min-width: 31em)");
+    expect(infoCss).toMatch(/@container profile-panel \(width < 480px\) or \(width < 28\.5em\)\s*\{\s*\.profile-workspace\s*\{\s*flex-direction: column;\s*\}\s*\.profile-scroll\.shared\s*\{\s*flex: none;\s*max-height: 55%;/);
+    expect(navCss).toContain("container: nav / inline-size");
+    expect(navCss).toMatch(/@container nav \(width >= 268px\) and \(width >= 20em\)/);
 
     expect(infoCss).toContain("animation: docked-panel-content-in calc(200ms * var(--anim-speed-scale, 1))");
     expect(infoCss).toMatch(/@keyframes docked-panel-content-in\s*\{[\s\S]*translate3d\(14px,\s*0,\s*0\)/);

@@ -107,8 +107,10 @@
     <dt>
       <button bind:this={trigger} class="trigger" type="button" aria-expanded={open} aria-controls={listId} onclick={toggle}>
         <span class="symbol"><Icon name="users" size={18} /></span>
-        <span class="name">Общие группы</span>
-        <span class="count">{formatCount(count)}</span>
+        <span class="summary">
+          <span class="name">Общие группы</span>
+          <span class="count">{formatCount(count)}</span>
+        </span>
         <span class="arrow" class:open><Icon name="chevron-right" size={16} /></span>
       </button>
     </dt>
@@ -141,26 +143,46 @@
     display: flex;
     width: 100%;
     align-items: center;
-    gap: 10px;
+    gap: var(--profile-row-gap, 10px);
     min-width: 0;
     cursor: pointer;
-    transition: background-color var(--dur-ui) var(--ease-ui);
     text-align: left;
     font: inherit;
     color: var(--text);
     border: 0;
     background: transparent;
-    padding: 7px 12px;
+    padding: 7px var(--profile-row-inset, 10px);
     border-radius: var(--radius-sm, 10px);
   }
   button:hover:not([aria-disabled="true"]) { background: var(--hover-quiet, var(--field-bg)); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .symbol, .arrow { display: grid; place-items: center; color: var(--text-dim); }
-  .symbol { flex: 0 0 23px; height: 25px; }
+  .symbol {
+    flex: 0 0 var(--profile-row-icon-size, 29px);
+    height: var(--profile-row-icon-size, 29px);
+    border-radius: var(--radius-sm, 10px);
+    background: var(--profile-row-icon-bg, var(--hover-quiet));
+    color: var(--profile-row-icon-fg, var(--text-dim));
+  }
+  .trigger { align-items: flex-start; }
+  .trigger .symbol { margin-top: var(--profile-row-icon-offset, 0px); }
+  .summary {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    gap: 1px;
+    min-width: 0;
+    padding-top: var(--profile-row-text-offset, 0px);
+    font-size: var(--fs-md);
+    line-height: 1.32;
+  }
+  .summary .count { font-size: var(--fs-xs); }
   .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .arrow { margin-left: -6px; transition: transform var(--dur-ui) var(--ease-ui); }
+  .arrow { align-self: center; flex: none; }
   .arrow.open { transform: rotate(90deg); }
-  .trigger[aria-expanded="true"] .symbol, .more { color: var(--accent); }
+  .trigger[aria-expanded="true"] .symbol,
+  .trigger:hover .symbol { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+  .more { color: var(--accent); }
   .count, p, .more[aria-disabled="true"] { color: var(--text-dim); }
   .count { font-variant-numeric: tabular-nums; }
   .group { padding: 5px 12px 5px 10px; gap: 7px; }
@@ -168,13 +190,28 @@
   .more, p { margin: 0; padding: 8px 12px 8px 45px; font-size: .93em; overflow-wrap: anywhere; }
   .more[aria-disabled="true"] { cursor: progress; }
   @container profile-panel (max-width: 16em) {
-    .trigger { gap: 6px; padding-inline: 8px; }
-    .arrow { margin-left: -3px; }
     .more, p { padding-inline: 8px; }
   }
   @media (prefers-reduced-motion: no-preference) {
-    dd:not([hidden]) { transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui); }
-    @starting-style { dd:not([hidden]) { opacity: 0; transform: translateY(-3px); } }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) button {
+      transition: background-color var(--dur-ui) var(--ease-ui), scale var(--dur-press) ease-out;
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) button:not([aria-disabled="true"]):active {
+      scale: var(--press-scale-lg, 1);
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .symbol {
+      transition: background-color var(--dur-ui) var(--ease-ui), color var(--dur-ui) var(--ease-ui);
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .arrow {
+      transition: transform var(--dur-ui) var(--ease-ui);
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) dd:not([hidden]) {
+      transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui);
+    }
+    @starting-style {
+      :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) dd:not([hidden]) {
+        opacity: 0; transform: translateY(-3px);
+      }
+    }
   }
-  @media (prefers-reduced-motion: reduce) { .arrow, button { transition: none; } }
 </style>

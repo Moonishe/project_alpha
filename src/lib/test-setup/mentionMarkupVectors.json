@@ -1,0 +1,17 @@
+[
+  {"raw": "`пример @all``", "protected": [true]},
+  {"raw": "`пример @all`` отдельно @all", "protected": [true, false]},
+  {"raw": "`a @all``b @all`", "protected": [true, true]},
+  {"raw": "😀 ```lang\n@all``` @all", "protected": [true, false]},
+  {"raw": "`незакрытый @all", "protected": [false]},
+  {"raw": "||секрет `||` @all|| @all", "protected": [true, false]},
+  {"raw": "[клавиша `]` @all](https://example.org) @all", "protected": [true, false]},
+  {"raw": "[пояснение](не ссылка `) @all ` отдельно @all", "protected": [true, false]},
+  {"raw": "[пояснение](url`) @all `", "protected": [true]},
+  {"raw": "[текст\n[> @all", "protected": [true]},
+  {"raw": "[> @all", "protected": [true]},
+  {"raw": "**> @all\nобычное @all", "protected": [true, false]},
+  {"raw": "слово > @all", "protected": [false]},
+  {"raw": "слово [> @all", "protected": [false]},
+  {"raw": "обычное @all", "protected": [false]}
+]

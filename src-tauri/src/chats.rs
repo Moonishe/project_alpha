@@ -867,15 +867,14 @@ pub async fn shared_media(
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
-    use tl::enums::MessagesFilter as F;
-    let filter = match kind {
-        "media" => F::InputMessagesFilterPhotoVideo,
-        "file" => F::InputMessagesFilterDocument,
-        "link" => F::InputMessagesFilterUrl,
-        "voice" => F::InputMessagesFilterRoundVoice,
-        "audio" => F::InputMessagesFilterMusic,
-        "pinned" => F::InputMessagesFilterPinned,
-        _ => return Err(UiError::new("BAD_REQUEST", "unknown media kind")),
+    let filter = if kind == "pinned" {
+        tl::enums::MessagesFilter::InputMessagesFilterPinned
+    } else {
+        MEDIA_FILTERS
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .map(|(_, filter)| filter.clone())
+            .ok_or_else(|| UiError::new("BAD_REQUEST", "unknown media kind"))?
     };
     let handles = crate::actions::handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
@@ -4303,6 +4302,9 @@ pub struct PeerInfo {
     pub muted: bool,
     /// Shared media, files and links in the chat, non-zero counts only.
     pub media: Vec<MediaCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub media_unavailable: Option<bool>,
     /// Official Telegram scam/fake flags on the matched user or channel.
     pub telegram_warnings: Option<TelegramPeerWarnings>,
     /// Linked supergroup that this account can resolve, for a broadcast channel.
@@ -4368,25 +4370,27 @@ pub struct PeerTechnicalInfo {
 #[ts(export)]
 pub struct MediaCount {
     // Closed value set: the MEDIA_FILTERS keys below.
-    #[ts(type = "\"photo\" | \"video\" | \"file\" | \"audio\" | \"link\" | \"voice\" | \"gif\"")]
+    #[ts(type = "\"media\" | \"file\" | \"audio\" | \"link\" | \"voice\" | \"gif\"")]
     pub kind: &'static str,
     pub count: i32,
 }
 
 /// The shared-media sections of a profile, in Telegram's order.
-const MEDIA_FILTERS: [(&str, tl::enums::MessagesFilter); 7] = [
+const MEDIA_FILTERS: [(&str, tl::enums::MessagesFilter); 6] = [
     (
-        "photo",
-        tl::enums::MessagesFilter::InputMessagesFilterPhotos,
+        "media",
+        tl::enums::MessagesFilter::InputMessagesFilterPhotoVideo,
     ),
-    ("video", tl::enums::MessagesFilter::InputMessagesFilterVideo),
     (
         "file",
         tl::enums::MessagesFilter::InputMessagesFilterDocument,
     ),
     ("audio", tl::enums::MessagesFilter::InputMessagesFilterMusic),
     ("link", tl::enums::MessagesFilter::InputMessagesFilterUrl),
-    ("voice", tl::enums::MessagesFilter::InputMessagesFilterVoice),
+    (
+        "voice",
+        tl::enums::MessagesFilter::InputMessagesFilterRoundVoice,
+    ),
     ("gif", tl::enums::MessagesFilter::InputMessagesFilterGif),
 ];
 
@@ -4690,6 +4694,48 @@ fn peer_technical_info(peer: &Peer, id: PeerId) -> Option<PeerTechnicalInfo> {
     })
 }
 
+fn media_counter(filter: &tl::enums::MessagesFilter, count: i32) -> Option<MediaCount> {
+    let kind = MEDIA_FILTERS.iter().find_map(|(name, candidate)| {
+        (std::mem::discriminant(candidate) == std::mem::discriminant(filter)).then_some(*name)
+    })?;
+    (count > 0).then_some(MediaCount { kind, count })
+}
+
+async fn fetch_media_counts(
+    client: &grammers_client::Client,
+    peer_ref: PeerRef,
+) -> Result<Vec<MediaCount>, UiError> {
+    let request = tl::functions::messages::GetSearchCounters {
+        peer: (&peer_ref).into(),
+        saved_peer_id: None,
+        top_msg_id: None,
+        filters: MEDIA_FILTERS
+            .iter()
+            .map(|(_, filter)| filter.clone())
+            .collect(),
+    };
+    let found = client.invoke(&request).await?;
+    // Use the returned filter, not its position in the response.
+    Ok(found
+        .into_iter()
+        .filter_map(|tl::enums::messages::SearchCounter::Counter(counter)| {
+            media_counter(&counter.filter, counter.count)
+        })
+        .collect())
+}
+
+pub async fn peer_media_counts(
+    tg: &Telegram,
+    slot: Option<&str>,
+    peer_id: i64,
+) -> Result<Vec<MediaCount>, UiError> {
+    let handles = crate::actions::handles_for_action(tg, slot).await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let counts = fetch_media_counts(&handles.client, peer).await?;
+    media::ensure_account_current(tg, &handles.slot, handles.generation)?;
+    Ok(counts)
+}
+
 pub async fn peer_info(
     tg: &Telegram,
     profile_media: &crate::profile_media::ProfileMedia,
@@ -4716,19 +4762,8 @@ pub async fn peer_info(
     use tl::enums::ChatFull;
     let mut extra = Extra::default();
     let mut showcase = None;
-    // Counters are a nicety: a failure leaves the sections out. The request
-    // is issued before the match so it flies out in parallel with the
-    // full-info fetch below — one round trip saved on every profile open.
-    let counters = tl::functions::messages::GetSearchCounters {
-        peer: (&peer_ref).into(),
-        saved_peer_id: None,
-        top_msg_id: None,
-        filters: MEDIA_FILTERS
-            .iter()
-            .map(|(_, filter)| filter.clone())
-            .collect(),
-    };
-    let counters_fut = handles.client.invoke(&counters);
+    // Keep counters independent of full profile availability and retry them separately.
+    let counters_fut = fetch_media_counts(&handles.client, peer_ref);
     let (about, members, counters) = match peer_ref.id.kind() {
         PeerKind::User => {
             let request = tl::functions::users::GetFullUser {
@@ -4862,20 +4897,9 @@ pub async fn peer_info(
         }
     };
 
-    let media = match counters {
-        Ok(found) => MEDIA_FILTERS
-            .iter()
-            .zip(found)
-            .filter_map(
-                |((kind, _), tl::enums::messages::SearchCounter::Counter(counter))| {
-                    (counter.count > 0).then_some(MediaCount {
-                        kind,
-                        count: counter.count,
-                    })
-                },
-            )
-            .collect(),
-        Err(_) => Vec::new(),
+    let (media, media_unavailable) = match counters {
+        Ok(counts) => (counts, None),
+        Err(_) => (Vec::new(), Some(true)),
     };
 
     media::ensure_account_current(tg, &handles.slot, handles.generation)?;
@@ -4899,6 +4923,7 @@ pub async fn peer_info(
         invite_link: extra.invite_link,
         muted: extra.muted,
         media,
+        media_unavailable,
         telegram_warnings: extra.telegram_warnings,
         linked_discussion: extra.linked_discussion,
         technical: peer_technical_info(&peer, peer_ref.id),
@@ -11645,6 +11670,21 @@ mod dialog_cursor_tests {
     }
 
     #[test]
+    fn profile_counters_identify_the_returned_filter_and_match_the_page_kind() {
+        use grammers_client::tl::enums::MessagesFilter as F;
+        for (filter, kind) in [
+            (F::InputMessagesFilterGif, "gif"),
+            (F::InputMessagesFilterRoundVoice, "voice"),
+            (F::InputMessagesFilterPhotoVideo, "media"),
+        ] {
+            let count = super::media_counter(&filter, 5).unwrap();
+            assert_eq!((count.kind, count.count), (kind, 5));
+            assert!(super::media_counter(&filter, 0).is_none());
+        }
+        assert!(super::media_counter(&F::InputMessagesFilterVoice, 1).is_none());
+    }
+
+    #[test]
     fn shared_media_omits_stripped_for_non_media_kinds_and_preserves_media_and_pinned() {
         for kind in ["file", "link", "voice", "audio"] {
             let mut row = super::read_outbox_tests::base_cached_row(-1001, 42);
@@ -11656,7 +11696,7 @@ mod dialog_cursor_tests {
             assert_eq!(row.export_protected, Some(true));
             assert!(row.ephemeral);
         }
-        for kind in ["media", "pinned"] {
+        for kind in ["media", "gif", "pinned"] {
             let mut row = super::read_outbox_tests::base_cached_row(-1001, 42);
             row.stripped = Some("data:image/jpeg;base64,abc".into());
             super::apply_shared_media_stripped_policy(kind, &mut row);

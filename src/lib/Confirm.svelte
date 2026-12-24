@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { floatingWindow } from "./floatingWindow";
   import { squish } from "./liquidGlass";
@@ -9,6 +9,10 @@
     title,
     text = "",
     checkbox = "",
+    checkboxChecked = true,
+    checkedConfirmLabel = "",
+    busyLabel = "",
+    error = "",
     secondCheckbox = "",
     secondChecked = false,
     confirmLabel,
@@ -20,8 +24,13 @@
   }: {
     title: string;
     text?: string;
-    /** Label of an optional checkbox (checked by default). */
+    /** Label of an optional checkbox (checked by default for existing callers). */
     checkbox?: string;
+    checkboxChecked?: boolean;
+    /** A single confirm changes label with this explicit scope checkbox. */
+    checkedConfirmLabel?: string;
+    busyLabel?: string;
+    error?: string;
     /** Label of an optional secondary checkbox. */
     secondCheckbox?: string;
     /** Initial state for the secondary checkbox. */
@@ -35,7 +44,9 @@
     oncancel: () => void;
   } = $props();
 
-  let checked = $state(true);
+  let checked = $state(untrack(() => checkboxChecked));
+  $effect(() => { checked = checkboxChecked; });
+  const scopeChoice = $derived(Boolean(checkbox && checkedConfirmLabel));
   let secondState = $state(false);
   $effect(() => {
     secondState = secondChecked;
@@ -43,6 +54,7 @@
   const descriptionId = $props.id();
   let body = $state<HTMLDivElement>();
   let busy = $state(false);
+  const actionLabel = $derived(busy && busyLabel ? busyLabel : scopeChoice && checked ? checkedConfirmLabel : confirmLabel);
   let box = $state<HTMLDivElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let invoker: HTMLElement | null = null;
@@ -125,6 +137,7 @@
   <button type="button" class="backdrop" onclick={cancel} disabled={busy} tabindex="-1" aria-hidden="true"></button>
   <div
     class="box glass-panel-static"
+    class:scope-box={scopeChoice}
     role="alertdialog"
     aria-modal="true"
     aria-label={title}
@@ -147,10 +160,10 @@
         <Icon name="close" size={16} />
       </button>
     </header>
-    {#if text || checkbox || secondCheckbox}
+    {#if text || (checkbox && !scopeChoice) || secondCheckbox || error}
       <div class="confirm-body" bind:this={body}>
         {#if text}<p id={descriptionId}>{text}</p>{/if}
-        {#if checkbox}
+        {#if checkbox && !scopeChoice}
           <label class="check">
             <span class="check-label">{checkbox}</span>
             <input type="checkbox" class="sr-only-input" bind:checked disabled={busy} />
@@ -164,9 +177,16 @@
             <span class="os-switch compact" class:on={secondState} aria-hidden="true"></span>
           </label>
         {/if}
+        {#if error}<p class="confirm-error" role="alert">{error}</p>{/if}
       </div>
     {/if}
-    <div class="actions">
+    {#if scopeChoice}
+      <label class="check scope-check">
+        <input type="checkbox" class="scope-input" bind:checked disabled={busy} />
+        <span class="check-label">{checkbox}</span>
+      </label>
+    {/if}
+    <div class="actions" class:scope-actions={scopeChoice}>
       <button
         type="button"
         class="ghost"
@@ -192,7 +212,7 @@
         disabled={busy}
         aria-busy={busy}
         use:squish={{ dragPull: true, scale: 0.94 }}
-      >{confirmLabel}</button>
+      >{actionLabel}</button>
     </div>
   </div>
 </div>
@@ -309,8 +329,29 @@
   .check-label {
     flex: 1;
     min-width: 0;
-    min-width: 0;
   }
+
+  .scope-box h2 {
+    overflow: visible;
+    max-height: none;
+  }
+
+  .scope-check {
+    flex: none;
+    justify-content: flex-start;
+    min-height: 44px;
+    line-height: 1.35;
+  }
+
+  .scope-input {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--danger);
+    cursor: inherit;
+  }
+
+  .scope-check:has(:disabled) { cursor: default; }
+  .confirm-error { color: var(--danger); }
 
   .check .os-switch {
     flex: none;
@@ -329,6 +370,20 @@
     margin-top: 4px;
   }
 
+  .scope-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+  }
+
+  .scope-actions button {
+    min-height: 44px;
+  }
+
+  @container confirm (max-width: 220px) {
+    .scope-actions { grid-template-columns: minmax(0, 1fr); }
+  }
+
   .actions button {
     min-width: 0;
     white-space: normal;
@@ -342,6 +397,11 @@
   }
   @media (max-height: 520px) {
     .box { padding: 14px; gap: 10px; }
+  }
+  @media (max-height: 380px) {
+    .scope-box { padding: 10px; gap: 6px; }
+    .scope-check { padding: 6px 10px; }
+    .scope-actions { margin-top: 0; }
   }
   .secondary-action {
     border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--contour-edge));
@@ -365,9 +425,9 @@
     color: var(--accent-text);
   }
 
-  :global(:root[data-reduced-motion="true"]) .backdrop,
-  :global(:root[data-reduced-motion="true"]) .box,
-  :global(:root[data-reduced-motion="true"]) button {
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .backdrop,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .box,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) button {
     animation: none;
     transition: none;
   }

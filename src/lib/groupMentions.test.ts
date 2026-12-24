@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import mentionMarkupVectors from "./test-setup/mentionMarkupVectors.json";
 import {
+  protectedMentionRanges,
   commitGroupMentionCooldown,
   expandGroupMentions,
   findCooldownTriggerWait,
@@ -25,6 +27,20 @@ describe("groupMentions", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps outgoing markup entities protected (shared native/parser vectors)", () => {
+    for (const { raw, protected: expected } of mentionMarkupVectors) {
+      const ranges = protectedMentionRanges(raw);
+      const actual = [...raw.matchAll(/@all/g)].map(({ index }) =>
+        ranges.some(([from, to]) => from <= index && index + 4 <= to),
+      );
+      expect(actual, raw).toEqual(expected);
+    }
+    // Additional protection the composer has historically offered.
+    for (const text of ["``literal @all``", "~~~\n@all\n~~~", "```\n@all"]) {
+      expect(hasUnprotectedAllMention(text), text).toBe(false);
+    }
   });
 
   it("distinguishes denied storage from a successfully saved default configuration", () => {

@@ -12,8 +12,9 @@ import Main from "../Main.svelte";
 import ContextMenu from "../../lib/ContextMenu.svelte";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 import { messageElement, messageMenuAction, mountChat, settle } from "../../lib/test-setup/chat";
-import { callsOf, stubCommand } from "../../lib/test-setup/tauri";
+import { callsOf, deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
 import { modalOpen } from "../../lib/overlay";
+import { activateAccount } from "../../lib/ipc";
 
 const me = { id: 42, name: "Alice", username: null, phone: null, photoId: null };
 
@@ -151,6 +152,111 @@ describe("modal overlays own the keyboard", () => {
     } else {
       expect(remove).toBeNull();
     }
+    expect(callsOf("delete_chat")).toHaveLength(0);
+  });
+
+  it.each([false, true])("uses one safe scope checkbox and waits for the selected delete RPC (revoke: %s)", async (revoke) => {
+    const pending = deferredInvoke<void>("delete_chat");
+    mountMain();
+    await settle();
+    await runRowMenuItem("Alice", "Удалить чат");
+    const modal = screen.getByRole("alertdialog", { name: "Удалить чат" });
+    const checkbox = screen.getByRole("checkbox", { name: "Также удалить у собеседника" }) as HTMLInputElement;
+    const cancel = screen.getByRole("button", { name: "Отмена" });
+    expect(checkbox.checked).toBe(false);
+    expect(document.activeElement).toBe(cancel);
+    expect(modal.querySelectorAll(".actions button")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Удалить у всех" })).toBeNull();
+    if (revoke) await fireEvent.click(checkbox);
+    const action = screen.getByRole("button", { name: revoke ? "Удалить у всех" : "Удалить у себя" });
+    await fireEvent.click(action);
+    await settle();
+    expect(callsOf("delete_chat")).toHaveLength(1);
+    expect(callsOf("delete_chat")[0].args[0]).toEqual({ slot: "42", peerId: 7, revoke });
+    expect(checkbox.disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Удаление…" }).hasAttribute("disabled")).toBe(true);
+    expect(dialogRow("Alice")).not.toBeNull();
+    await fireEvent.click(action);
+    pressKey({ key: "Escape" });
+    await settle();
+    expect(callsOf("delete_chat")).toHaveLength(1);
+    expect(screen.queryByRole("alertdialog", { name: "Удалить чат" })).not.toBeNull();
+    pending.resolve(undefined);
+    await settle();
+    expect(screen.queryByRole("alertdialog", { name: "Удалить чат" })).toBeNull();
+    expect(document.querySelector('[data-dialog-id="7"]')).toBeNull();
+  });
+
+  it("cancels the checked scope and reopens at local-only without calling delete", async () => {
+    mountMain();
+    await settle();
+    await runRowMenuItem("Alice", "Удалить чат");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "Также удалить у собеседника" }));
+    expect(screen.getByRole("button", { name: "Удалить у всех" })).not.toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+    await runRowMenuItem("Bob", "Удалить чат");
+    const checkbox = screen.getByRole("checkbox", { name: "Также удалить у собеседника" }) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Удалить у себя" })).not.toBeNull();
+    expect(callsOf("delete_chat")).toHaveLength(0);
+  });
+
+  it("keeps the dialog after a rejected deletion and displays the reason, not success", async () => {
+    const failed = deferredInvoke<void>("delete_chat");
+    mountMain();
+    await settle();
+    await runRowMenuItem("Alice", "Удалить чат");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "Также удалить у собеседника" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Удалить у всех" }));
+    failed.reject({ code: "DELETE_REVOKE_UNAVAILABLE", message: "Удаление у собеседника недоступно для этого чата", waitSeconds: null });
+    await settle();
+    const modal = screen.getByRole("alertdialog", { name: "Удалить чат" });
+    expect(modal.querySelector('[role="alert"]')?.textContent).toContain("Удаление у собеседника недоступно");
+    expect(dialogRow("Alice")).not.toBeNull();
+    expect((screen.getByRole("checkbox", { name: "Также удалить у собеседника" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("button", { name: "Удалить у всех" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each([
+    [42, "saved", "Избранное", "Удалить чат", "Удалить"],
+    [-7, "group", "Group", "Покинуть группу", "Покинуть"],
+    [-1000000000007, "channel", "Channel", "Покинуть канал", "Покинуть"],
+  ] as const)("does not offer revoke for %s (%s)", async (id, kind, title, menuLabel, confirmLabel) => {
+    stubCommand("delete_chat", () => undefined);
+    mountMain([makeDialog({ id, kind, title })]);
+    await settle();
+    await runRowMenuItem(title, menuLabel);
+    const modal = screen.getByRole("alertdialog");
+    expect(modal.querySelectorAll(".actions button")).toHaveLength(2);
+    expect(modal.querySelector('input[type="checkbox"]')).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: confirmLabel }));
+    await settle();
+    expect(callsOf("delete_chat")).toHaveLength(1);
+    expect(callsOf("delete_chat")[0].args[0]).toEqual({ slot: "42", peerId: id });
+  });
+
+  it("never applies a checked delete intent after an account round trip", async () => {
+    mountMain();
+    await settle();
+    await runRowMenuItem("Alice", "Удалить чат");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "Также удалить у собеседника" }));
+    activateAccount("99");
+    activateAccount("42");
+    await fireEvent.click(screen.getByRole("button", { name: "Удалить у всех" }));
+    await settle();
+    expect(callsOf("delete_chat")).toHaveLength(0);
+    expect(dialogRow("Alice")).not.toBeNull();
+  });
+
+  it("keeps Clear History separate from delete scope selection", async () => {
+    stubCommand("clear_history", () => undefined);
+    mountMain();
+    await settle();
+    await runRowMenuItem("Alice", "Очистить историю");
+    expect(screen.getByRole("alertdialog", { name: "Очистить историю" }).querySelector('input[type="checkbox"]')).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Очистить" }));
+    await settle();
+    expect(callsOf("clear_history")[0].args[0]).toEqual({ slot: "42", peerId: 7 });
     expect(callsOf("delete_chat")).toHaveLength(0);
   });
 

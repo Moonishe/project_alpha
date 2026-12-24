@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { getVersion } from "@tauri-apps/api/app";
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import {
@@ -1790,7 +1791,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       id, kind, title, photoId,
       lastText: "", lastDate: 0, lastOutgoing: false, lastId: 0,
       unread: 0, pinned: false, localPinOrder: 0, archived: false,
-      readOutbox: 0, unreadReactions: 0, muted: false,
+      readOutbox: 0, unreadReactions: 0, muted: currentPeerMuted(id) ?? false,
       contact: false, bot: false, presence: null,
     };
   }
@@ -1805,7 +1806,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       const stub = dialogStub(contact.id, "user", contact.title, contact.photoId);
       stub.contact = true;
       stub.presence = contact.presence;
-      dialogs = insertUnpinnedByDate(dialogs, stub);
+      dialogs = insertUnpinnedByDate(dialogs, applyPendingDialogFlags(stub));
       open(stub);
     }
     const generation = navGen;
@@ -1844,6 +1845,49 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   let navGen = 0;
 
+  type ProfileFocus = {
+    id: number; visit: number; job: ReturnType<typeof startAccountJob>; cancel: () => void;
+  };
+  let profileFocus = $state.raw<ProfileFocus | null>(null);
+  function openProfileConversation(target: { id: number; kind?: Dialog["kind"]; title?: string; photoId?: string | null }) {
+    if (chatObscured) return;
+    profileFocus?.cancel();
+    const job = startAccountJob(activeSlot);
+    // The known-ID route updates navGen and activeId synchronously.
+    void openChat(target);
+    const cancel = () => {
+      window.removeEventListener("pointerdown", cancel, true);
+      window.removeEventListener("keydown", cancel, true);
+      if (profileFocus === request) profileFocus = null;
+    };
+    const request: ProfileFocus = { id: target.id, visit: navGen, job, cancel };
+    profileFocus = request;
+    // Ignore programmatic return-focus from the retiring sheet; respect the
+    // next actual user gesture, including during delayed forum discovery.
+    window.addEventListener("pointerdown", cancel, true);
+    window.addEventListener("keydown", cancel, true);
+  }
+  onDestroy(() => profileFocus?.cancel());
+
+  $effect(() => {
+    const request = profileFocus;
+    if (!request) return;
+    const ownsDestination = () => !destroyed && !chatObscured && activeSlot === request.job.slot &&
+      accountJobIsCurrent(request.job) && activeId === request.id && navGen === request.visit;
+    if (!ownsDestination() || ChatLazy.error || activeForum?.mode === "error") { request.cancel(); return; }
+    // A group can wait on forum_topics before its pane exists. React to the
+    // actual destination mount rather than guessing how many ticks it takes.
+    if (!mainChatVisible || !chat) return;
+    const pane = chat;
+    let valid = true;
+    void tick().then(() => {
+      if (!valid || profileFocus !== request) return;
+      request.cancel();
+      if (ownsDestination() && mainChatVisible && chat === pane && !overlayAboveDrawerOpen()) pane.focusConversation();
+    });
+    return () => { valid = false; };
+  });
+
   /** Opens a chat from a mention or a t.me link, adding it to the list if needed. */
   async function openChat(target: { username?: string; id?: number; messageId?: number; topicId?: number; title?: string; kind?: Dialog["kind"]; photoId?: string | null; resolveKind?: boolean }) {
     const requestSlot = activeSlot;
@@ -1876,14 +1920,20 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         // Cached activity may refer to a peer outside the resident dialog
         // pages. Ask for its actual metadata instead of inventing a DM/group.
         if (surfaceLocked || isStreamerActive()) return;
-        const peer = await api.peerInfo(id, requestSlot);
-        if (destroyed || surfaceLocked || isStreamerActive() || !accountJobIsCurrent(job) || nav !== navGen) return;
-        if (!peer || peer.id !== id || !["user", "saved", "group", "channel"].includes(peer.kind)) {
-          showToast("Не удалось определить тип чата", "error");
-          return;
+        const finishMuteRead = beginProfileMuteRead(id);
+        try {
+          const peer = await api.peerInfo(id, requestSlot);
+          if (destroyed || surfaceLocked || isStreamerActive() || !accountJobIsCurrent(job) || nav !== navGen) return;
+          if (!peer || peer.id !== id || !["user", "saved", "group", "channel"].includes(peer.kind)) {
+            showToast("Не удалось определить тип чата", "error");
+            return;
+          }
+          finishMuteRead(peer.kind === "saved" ? undefined : peer.muted);
+          found = { id, kind: peer.kind, title: peer.title, photoId: peer.photoId };
+          known = findDialog(dialogs, id) ?? localDialogFor(id);
+        } finally {
+          finishMuteRead();
         }
-        found = { id, kind: peer.kind, title: peer.title, photoId: peer.photoId };
-        known = findDialog(dialogs, id) ?? localDialogFor(id);
       }
       closeContacts(false);
       if (known) {
@@ -3605,11 +3655,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     } catch {
       // ignore
     }
-    if (infoHorizontal && infoWidth < INFO_HORIZ_W) {
-      persistInfoWidth(INFO_HORIZ_W);
-    } else if (!infoHorizontal && infoWidth >= 480) {
-      persistInfoWidth(DOCK_W);
-    }
+    // A first-use sheet displays 560px even though the unsaved dock width
+    // starts at 340px. Switching modes must commit the selected target.
+    persistInfoWidth(infoHorizontal ? Math.max(infoWidth, INFO_HORIZ_W) : DOCK_W);
   }
 
   const wide = $derived(winW >= DOCK_MIN_WINDOW);
@@ -3618,7 +3666,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   const ownProfileOverlay = $derived(infoId !== null && infoProfile);
   /** What the docked column shows, or null when there is none. */
   const dockId = $derived(
-    !wide || ownProfileOverlay
+    !wide || ownProfileOverlay || !dockWanted
       ? null
       : (infoId ??
           (dockWanted && active && active.kind !== "saved" ? active.id : null)),
@@ -3687,6 +3735,12 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     } catch {
       // Not persisted; ignore.
     }
+  }
+
+  function setProfilePinned(peer: number, pinned: boolean) {
+    if (!wide || ownProfileOverlay || panelPeerId !== peer || chatObscured) return;
+    infoId = pinned && active?.id === peer && active.kind !== "saved" ? null : peer;
+    setDock(pinned);
   }
 
   /** The chat header was clicked: toggle the column, or open the overlay. */
@@ -3955,17 +4009,28 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
 
   // Keep the immutable list itself while a page is in flight. Only index a
   // second list if live updates actually arrived before the response.
-  function mergePage(page: Dialog[], snapshot: Dialog[], changes: DialogPageChanges) {
+  function mergePage(page: Dialog[], snapshot: Dialog[], changes: DialogPageChanges, authoritative = false) {
     const byId = new Map<number, Dialog>();
     for (const row of dialogs) byId.set(row.id, row);
     const initial = snapshot === dialogs ? byId : new DialogUpdates(snapshot);
     const merged = new Map<number, Dialog>();
     for (const raw of page) {
       const row = applyPendingDialogFlags(raw);
-      merged.set(row.id, changes.merge(
+      const result = changes.merge(
         row, merged.get(row.id) ?? byId.get(row.id), initial.get(row.id),
         outboxMutations.isDeleted(row.id, row.lastId),
-      ));
+      );
+      merged.set(row.id, result);
+      if (authoritative && !changes.hasMutedObservation(row.id)) {
+        // The first accepted authoritative observation since a request began
+        // fences its competing snapshot. A cache-only page cannot retire a
+        // fresh profile read, and a live/profile/ACK observation in this page's
+        // ledger has already superseded the page's raw mute value.
+        profileMuteReads.delete(row.id);
+        for (const other of dialogPages) {
+          if (other !== changes) other.observeMuted(row.id, result.muted);
+        }
+      }
     }
     return { byId, merged, initial };
   }
@@ -4053,7 +4118,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       // Pages UPSERT into the current list: pins and the old tail survive
       // until the full generation is done. Only its canonical snapshot may
       // replace the whole list, never a lone page 1 or a retry's last page.
-      const { byId, merged, initial } = mergePage(page.dialogs, snapshot, changes);
+      const { byId, merged, initial } = mergePage(page.dialogs, snapshot, changes, true);
       const previousDepth = dialogs.length;
       if (pendingResyncId !== 0 && page.resync_id === pendingResyncId) {
         for (const id of merged.keys()) pendingResyncIds.add(id);
@@ -4403,6 +4468,10 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     if (editorCovered || modalOpen() || stepNavHistory(event.button === 3 ? -1 : 1)) event.preventDefault();
   }
 
+  // Only the most recent visit may publish its snapshot; a live status
+  // received after that request also supersedes it, even for the same peer.
+  let pendingOpenPresence: { peerId: number } | null = null;
+
   function open(dialog: Dialog, messageId?: number, topicId?: number) {
     if (topicId != null && (!isPossibleForum(dialog) || !Number.isSafeInteger(topicId) ||
         topicId < GENERAL_TOPIC_ID || topicId > 0x7fffffff ||
@@ -4414,7 +4483,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       if (dialog.kind === "channel" && localDialogFor(dialog.id)) {
         rememberLocalPreview(dialog);
       } else {
-        dialogs = insertUnpinnedByDate(dialogs, dialog);
+        dialogs = insertUnpinnedByDate(dialogs, applyPendingDialogFlags(dialog));
       }
     }
     if (parkedMainChat && (
@@ -4444,16 +4513,21 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     infoId = null;
     infoProfile = false;
     // The list's status may be minutes old; ask for the current one.
+    pendingOpenPresence = null;
     if (dialog.kind === "user") {
       const job = startAccountJob(activeSlot);
-      api.peerPresence(dialog.id, activeSlot).then(
+      const request = { peerId: dialog.id };
+      pendingOpenPresence = request;
+      api.peerPresence(dialog.id, job.slot).then(
         (presence) => {
-          if (presence && !destroyed && accountJobIsCurrent(job)) {
+          if (presence && pendingOpenPresence === request && !destroyed && accountJobIsCurrent(job) &&
+              (online || presence.kind !== "online")) {
+            for (const changes of dialogPages) changes.observePresence(dialog.id, presence);
             patch(dialog.id, { presence });
           }
         },
         () => {},
-      );
+      ).finally(() => { if (pendingOpenPresence === request) pendingOpenPresence = null; });
     }
   }
 
@@ -4476,7 +4550,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
    * Forces Chat to remount when a cached history refresh or gap change invalidates
    * the currently mounted window.
    */
-  let pendingDelete = $state<{ kind: "clear" | "delete"; dialog: Dialog } | null>(null);
+  let pendingDelete = $state.raw<{ kind: "clear" | "delete"; dialog: Dialog; job: ReturnType<typeof startAccountJob>; canRevoke: boolean } | null>(null);
+  let pendingDeleteError = $state("");
   let forwarding = $state<{
     from: number;
     ids: number[];
@@ -4507,7 +4582,51 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     return { ...event, messages };
   }
 
-  const pendingDialogFlags = new Map<number, { archived?: boolean; muted?: boolean }>();
+  const pendingDialogFlags = new SvelteMap<number, { archived?: boolean; muted?: boolean }>();
+  function rememberPendingDialogFlags(id: number, observed: { archived?: boolean; muted?: boolean }) {
+    const previous = pendingDialogFlags.get(id);
+    pendingDialogFlags.delete(id);
+    pendingDialogFlags.set(id, { ...previous, ...observed });
+    // Read-only profiles may visit peers well beyond the resident dialog list.
+    // Keep a bounded, account-local observation cache for those missing rows.
+    if (pendingDialogFlags.size > 2000) {
+      const oldest = pendingDialogFlags.keys().next().value;
+      if (oldest !== undefined) pendingDialogFlags.delete(oldest);
+    }
+  }
+
+  // Only jobs still in flight are retained. Identical concurrent user intents
+  // share one result; a later live observation invalidates a delayed ACK.
+  type MuteWrite = { muted: boolean; job: ReturnType<typeof startAccountJob>; promise: Promise<boolean | undefined> };
+  const muteWrites = new Map<number, MuteWrite>();
+  const profileMuteReads = new Map<number, symbol>();
+
+  function observePeerMuted(id: number, muted: boolean) {
+    for (const changes of dialogPages) changes.observeMuted(id, muted);
+    if (findDialog(dialogs, id)) patch(id, { muted });
+    else rememberPendingDialogFlags(id, { muted });
+    patchStoryMeta(id, { muted });
+  }
+
+  // A freshly fetched profile outranks the cache, but not an intervening
+  // authoritative page, local write or live event (even one with no row change).
+  function beginProfileMuteRead(id: number): (muted?: boolean) => boolean | undefined {
+    const job = startAccountJob(activeSlot);
+    const token = Symbol();
+    const writing = muteWrites.has(id);
+    profileMuteReads.set(id, token);
+    const owner = () => !destroyed && accountJobIsCurrent(job) && activeSlot === job.slot;
+    return (muted) => {
+      if (profileMuteReads.get(id) !== token) return owner() ? currentPeerMuted(id) : undefined;
+      profileMuteReads.delete(id);
+      if (!owner()) return undefined;
+      if (typeof muted === "boolean" && !writing) observePeerMuted(id, muted);
+      return currentPeerMuted(id);
+    };
+  }
+  function currentPeerMuted(id: number) {
+    return findDialog(dialogs, id)?.muted ?? pendingDialogFlags.get(id)?.muted;
+  }
   // A read can precede the first row, including a peer on the next page.
   // Keep only the latest count per missing peer, up to the paging budget.
   const pendingInboxReads = new Map<number, number>();
@@ -4562,6 +4681,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     invalidateDialogPages();
     pendingInboxReads.clear();
     pendingDialogFlags.clear();
+    muteWrites.clear();
+    profileMuteReads.clear();
+    pendingOpenPresence = null;
     locallyViewedByPeer = {};
     localChannelRows = [];
     localListLoaded = false;
@@ -4682,18 +4804,41 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     }
   }
 
-  async function toggleMute(dialog: Dialog) {
+  function setPeerMuted(id: number, muted: boolean): Promise<boolean | undefined> {
+    const previous = muteWrites.get(id);
+    if (previous?.muted === muted && !destroyed && accountJobIsCurrent(previous.job)) return previous.promise;
+
     const job = startAccountJob(activeSlot);
-    try {
-      const nextMuted = !dialog.muted;
-      await api.setMuted(dialog.id, nextMuted, activeSlot);
-      if (destroyed || !accountJobIsCurrent(job)) return;
-      patch(dialog.id, { muted: nextMuted });
-      pendingDialogFlags.delete(dialog.id);
-      patchStoryMeta(dialog.id, { muted: nextMuted });
-    } catch (err) {
-      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
-    }
+    profileMuteReads.delete(id);
+    const owner = () => !destroyed && accountJobIsCurrent(job) && activeSlot === job.slot;
+    const current = () => owner() && muteWrites.get(id) === write;
+    const write: MuteWrite = {
+      muted, job,
+      promise: Promise.resolve().then(async () => {
+        try {
+          if (!current()) return owner() ? currentPeerMuted(id) : undefined;
+          await api.setMuted(id, muted, job.slot);
+          if (!current()) return owner() ? currentPeerMuted(id) : undefined;
+          // Even an ACK matching the visible value fences a pending page.
+          observePeerMuted(id, muted);
+          return muted;
+        } catch (err) {
+          if (current()) throw err;
+          return owner() ? currentPeerMuted(id) : undefined;
+        } finally {
+          if (muteWrites.get(id) === write) muteWrites.delete(id);
+        }
+      }),
+    };
+    muteWrites.set(id, write);
+    return write.promise;
+  }
+
+  async function toggleMute(dialog: Dialog) {
+    // The row-menu label was built from this snapshot. If an ACK arrives
+    // while the menu is open, still perform the action the user actually chose.
+    try { await setPeerMuted(dialog.id, !dialog.muted); }
+    catch (err) { showToast(describeError(err), "error"); }
   }
 
   // Keep Rust's suppression filter aligned with the latest visible messages.
@@ -5046,15 +5191,53 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     }, mins * 60_000);
   });
 
+  function canRevokeDialog(dialog: Dialog): boolean {
+    return dialog.kind === "user" && Number.isSafeInteger(dialog.id) && dialog.id > 0 && dialog.id !== me.id;
+  }
+
+  function verifiedPanelDeletionPeer(id: number, slot: string) {
+    return panelPeerId === id && activeSlot === slot ? infoPanel?.verifiedDeletionPeer(id, slot) : null;
+  }
+
+  function requestDialogDeletion(kind: "clear" | "delete", dialog: Dialog, verified?: Pick<Dialog, "id" | "kind" | "title">) {
+    const job = startAccountJob(activeSlot);
+    const liveDialog = findDialog(dialogs, dialog.id);
+    if (!accountJobIsCurrent(job) || !liveDialog) return;
+    const profilePeer = verifiedPanelDeletionPeer(dialog.id, job.slot);
+    if (liveDialog.kind !== dialog.kind ||
+        (verified && (verified.id !== liveDialog.id || verified.kind !== liveDialog.kind)) ||
+        (profilePeer && profilePeer.kind !== liveDialog.kind)) {
+      showToast("Тип чата изменился. Обновите список чатов перед удалением или выходом.", "error");
+      return;
+    }
+    const currentProfile = profilePeer ?? verified;
+    const target = currentProfile ? { ...liveDialog, title: currentProfile.title } : liveDialog;
+    pendingDeleteError = "";
+    pendingDelete = { kind, dialog: target, job, canRevoke: kind === "delete" && canRevokeDialog(target) };
+  }
+
   async function confirmPending(revokeForEveryone = false) {
     const current = pendingDelete;
-    pendingDelete = null;
     if (!current) return;
-    const job = startAccountJob(activeSlot);
-    const { kind, dialog } = current;
+    const { kind, dialog, job } = current;
+    if (destroyed || !accountJobIsCurrent(job)) {
+      pendingDelete = null;
+      return;
+    }
+    const liveDialog = findDialog(dialogs, dialog.id);
+    const profilePeer = verifiedPanelDeletionPeer(dialog.id, job.slot);
+    // A profile may finish loading after the context menu opened its
+    // confirmation. Never execute that stale intent or transform it into a
+    // different operation.
+    if (!liveDialog || liveDialog.kind !== dialog.kind || (profilePeer && profilePeer.kind !== dialog.kind) ||
+        (revokeForEveryone && (!current.canRevoke || !canRevokeDialog(liveDialog)))) {
+      pendingDeleteError = "Чат или доступные действия изменились. Закройте окно и откройте его заново.";
+      return;
+    }
+    pendingDeleteError = "";
     try {
       if (kind === "clear") {
-        await api.clearHistory(dialog.id, activeSlot);
+        await api.clearHistory(dialog.id, job.slot);
         if (destroyed || !accountJobIsCurrent(job)) return;
         chatHistoryChanged(activeSlot, dialog.id, "cleared");
         if (dialog.id === activeId) cancelPrimaryJump();
@@ -5064,14 +5247,19 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       } else {
         await api.deleteChat(
           dialog.id,
-          activeSlot,
+          job.slot,
           dialog.kind === "user" ? revokeForEveryone : undefined,
         );
         if (destroyed || !accountJobIsCurrent(job)) return;
         removeDeletedDialog(dialog.id);
       }
+      if (pendingDelete === current) pendingDelete = null;
     } catch (err) {
-      if (!destroyed && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      if (!destroyed && accountJobIsCurrent(job)) {
+        const reason = describeError(err);
+        if (pendingDelete === current) pendingDeleteError = reason;
+        else showToast(reason, "error");
+      }
     }
   }
 
@@ -5160,17 +5348,20 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         title: "Очистить историю",
         text: `Вся переписка в чате «${name}» будет удалена. Это нельзя отменить.`,
         label: "Очистить",
+        busyLabel: "Очистка…",
       };
     }
     if (dialog.kind === "group" || dialog.kind === "channel") {
       const noun = dialog.kind === "group" ? "группу" : "канал";
-      return { title: `Покинуть ${noun}`, text: `Вы покинете «${name}».`, label: "Покинуть" };
+      return { title: `Покинуть ${noun}`, text: `Вы покинете «${name}».`, label: "Покинуть", busyLabel: "Выход…" };
     }
     return {
       title: "Удалить чат",
-      text: `Удалить чат «${name}» только у себя или у обоих собеседников?`,
-      label: "Удалить у всех",
-      secondaryLabel: "Удалить у себя",
+      text: `Чат «${name}» будет удалён. Это нельзя отменить.`,
+      label: pendingDelete.canRevoke ? "Удалить у себя" : "Удалить",
+      checkbox: pendingDelete.canRevoke ? "Также удалить у собеседника" : "",
+      checkedLabel: pendingDelete.canRevoke ? "Удалить у всех" : "",
+      busyLabel: "Удаление…",
     };
   });
 
@@ -5246,6 +5437,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     if (pendingFlags) pendingDialogFlags.delete(message.peerId);
     const resolvedArchived = pendingFlags?.archived ?? peer?.archived ?? false;
     const resolvedMuted = pendingFlags?.muted ?? peer?.muted ?? false;
+    if (!current && (typeof pendingFlags?.muted === "boolean" || typeof peer?.muted === "boolean")) {
+      for (const changes of dialogPages) changes.observeMuted(message.peerId, resolvedMuted);
+    }
     const base: Dialog = current ?? {
       id: message.peerId,
       kind: peer!.peer.kind,
@@ -5581,11 +5775,13 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           batch.patch(event.peerId, { archived: event.archived });
         }
       } else {
-        const prevFlags = pendingDialogFlags.get(event.peerId);
-        pendingDialogFlags.set(event.peerId, { ...prevFlags, archived: event.archived });
+        rememberPendingDialogFlags(event.peerId, { archived: event.archived });
       }
       patchStoryMeta(event.peerId, { archived: event.archived });
     } else if (event.type === "dialogMuted") {
+      profileMuteReads.delete(event.peerId);
+      muteWrites.delete(event.peerId);
+      for (const changes of dialogPages) changes.observeMuted(event.peerId, event.muted);
       const dialog = batch.get(event.peerId);
       if (dialog) {
         pendingDialogFlags.delete(event.peerId);
@@ -5593,8 +5789,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           batch.patch(event.peerId, { muted: event.muted });
         }
       } else {
-        const prevFlags = pendingDialogFlags.get(event.peerId);
-        pendingDialogFlags.set(event.peerId, { ...prevFlags, muted: event.muted });
+        rememberPendingDialogFlags(event.peerId, { muted: event.muted });
       }
       patchStoryMeta(event.peerId, { muted: event.muted });
     } else if (event.type === "foldersChanged") {
@@ -5663,6 +5858,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
         // not proof that the peer is still online or when they were last seen.
         return;
       }
+      if (pendingOpenPresence?.peerId === event.peerId) pendingOpenPresence = null;
+      for (const changes of dialogPages) changes.observePresence(event.peerId, event.presence);
       const dialog = batch.get(event.peerId);
       if (
         prefs.theLookerEnabled && event.peerId > 0 && event.peerId !== me?.id &&
@@ -6578,8 +6775,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       onunread={markUnread}
       onarchive={setArchiveState}
       onmute={toggleMute}
-      onclear={(dialog) => (pendingDelete = { kind: "clear", dialog })}
-      ondelete={(dialog) => (pendingDelete = { kind: "delete", dialog })}
+      onclear={(dialog) => requestDialogDeletion("clear", dialog)}
+      ondelete={(dialog) => requestDialogDeletion("delete", dialog)}
       onclean={(dialog) => {
         cleanerPeerId = dialog.id;
         cleanerOnlyPeerId = dialog.id;
@@ -6987,18 +7184,22 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
           {now}
           profile={infoId !== null && infoProfile}
           docked={dockId !== null}
+          canpin={wide && !ownProfileOverlay && !chatObscured}
+          onpinchange={(pinned) => setProfilePinned(targetInfoId, pinned)}
           horizontal={infoHorizontal || panelWidth >= 480}
           {panelWidth}
           ontogglehorizontal={toggleInfoHorizontal}
           onresizewidth={resizeInfoOverlay}
           onclose={closeInfoPanel}
-          ondeletechat={profileDialog ? () => {
-            if (panelPeerId === targetInfoId) pendingDelete = { kind: "delete", dialog: profileDialog };
+          ondeletechat={profileDialog ? (verified) => {
+            if (!chatObscured && panelPeerId === targetInfoId && verified.id === targetInfoId) {
+              requestDialogDeletion("delete", profileDialog, verified);
+            }
           } : undefined}
-          onpeermuted={(id, muted) => {
-            patch(id, { muted });
-            patchStoryMeta(id, { muted });
-          }}
+          {beginProfileMuteRead}
+          getMuted={currentPeerMuted}
+          setMuted={setPeerMuted}
+          onmessagechat={openProfileConversation}
           onopenchat={openChat}
         />
       {/key}
@@ -7014,15 +7215,20 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
   aria-hidden={surfaceLocked ? "true" : undefined}
 >
 {#if pendingDelete && pendingTexts}
-  <Confirm
-    title={pendingTexts.title}
-    text={pendingTexts.text}
-    confirmLabel={pendingTexts.label}
-    secondaryConfirmLabel={pendingTexts.secondaryLabel ?? ""}
-    onconfirm={() => confirmPending(true)}
-    onsecondaryconfirm={pendingTexts.secondaryLabel ? () => confirmPending(false) : undefined}
-    oncancel={() => (pendingDelete = null)}
-  />
+  {#key pendingDelete}
+    <Confirm
+      title={pendingTexts.title}
+      text={pendingTexts.text}
+      checkbox={pendingTexts.checkbox ?? ""}
+      checkboxChecked={false}
+      checkedConfirmLabel={pendingTexts.checkedLabel ?? ""}
+      confirmLabel={pendingTexts.label}
+      busyLabel={pendingTexts.busyLabel}
+      error={pendingDeleteError}
+      onconfirm={(checked) => confirmPending(Boolean(pendingTexts?.checkbox && checked))}
+      oncancel={() => (pendingDelete = null)}
+    />
+  {/key}
 {/if}
 
 {#if folderMembershipConfirmation}

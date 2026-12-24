@@ -105,7 +105,7 @@ beforeEach(() => {
 describe("profile navigation and activity", () => {
   it("keeps activity navigation compact and exposes delete beside block actions", async () => {
     const ondeletechat = vi.fn();
-    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 24 }, { kind: "file", count: 6 }, { kind: "link", count: 11 }, { kind: "voice", count: 8 }, { kind: "audio", count: 4 }]));
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "media", count: 24 }, { kind: "file", count: 6 }, { kind: "link", count: 11 }, { kind: "voice", count: 8 }, { kind: "audio", count: 4 }]));
     stubCommand("moderation_blocked_peers", { ready: true, revision: 1, peers: [] });
     const { container } = mountPanel(7, { ondeletechat });
     await settle();
@@ -133,6 +133,30 @@ describe("profile navigation and activity", () => {
     expect(actions.contains(buttonContaining(actions, "Заблокировать"))).toBe(true);
     expect(remove.closest(".media-viewer")).toBeNull();
     remove.click();
+    expect(ondeletechat).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps group management, participants, and leave in one actionable list", async () => {
+    const ondeletechat = vi.fn();
+    const group = makePeerInfo(200, [], { kind: "group", title: "Test group", members: 3 });
+    stubCommand("peer_info", group);
+    stubCommand("group_members", []);
+    const { container } = mountPanel(200, { summary: group, ondeletechat });
+    await settle();
+
+    const card = container.querySelector<HTMLElement>(".profile-action-list")!;
+    expect(card).not.toBeNull();
+    const rights = buttonContaining(card, "Права и управление");
+    const members = buttonContaining(card, "Участники");
+    const leave = buttonContaining(card, "Покинуть группу");
+    expect([rights, members, leave].every(button => !!button.querySelector(".ico"))).toBe(true);
+    expect(members.getAttribute("aria-expanded")).toBe("false");
+    members.click();
+    await settle();
+    expect(members.getAttribute("aria-expanded")).toBe("true");
+    expect(members.textContent).toContain("Скрыть");
+    expect(card.contains(buttonContaining(card, "Обновить список"))).toBe(true);
+    leave.click();
     expect(ondeletechat).toHaveBeenCalledTimes(1);
   });
 
@@ -166,7 +190,7 @@ describe("profile navigation and activity", () => {
       expect(container.querySelector(".presence-evidence")).toBeNull();
       settings.theLookerEnabled = false;
       await settle();
-      expect(button.textContent).toContain("(~");
+      expect(button.textContent).toMatch(/^\([^~]/); // Exact Telegram offline time.
     } finally {
       settings.theLookerEnabled = enabled;
       clearLookerSlot("111");
@@ -738,9 +762,46 @@ describe("profile navigation and activity", () => {
     expect(view.queryByRole("button", { name: /^Написать$/ })).toBeNull();
   });
 
+  it("retries unavailable category counts without reloading the profile or any attachments", async () => {
+    stubCommand("peer_info", makePeerInfo(7, [], { mediaUnavailable: true }));
+    const first = deferredInvoke("peer_media_counts");
+    const { container } = mountPanel();
+    await settle();
+    const retry = buttonContaining(container, "Повторить загрузку разделов");
+    retry.focus(); retry.click(); retry.click();
+    await settle();
+    expect(callsOf("peer_media_counts")).toHaveLength(1);
+    first.reject(new Error("offline"));
+    await settle();
+    expect(retry.getAttribute("aria-disabled")).toBe("false");
+    stubCommand("peer_media_counts", [{ kind: "gif", count: 2 }]);
+    retry.click(); await settle();
+    expect(container.querySelector(".count-failure")).toBeNull();
+    expect(container.querySelector('[aria-label="GIF · 2"]')).toBeTruthy();
+    expect(callsOf("peer_media_counts")[1].args[0]).toEqual({ peerId: 7, slot: "111" });
+    expect(callsOf("peer_info")).toHaveLength(1);
+    expect(callsOf("shared_media")).toHaveLength(0);
+    stubCommand("shared_media", []);
+    buttonContaining(container, "GIF").click(); await settle();
+    expect(callsOf("shared_media")[0].args[0]).toMatchObject({ kind: "gif", peerId: 7 });
+  });
+
+  it("does not apply an old counter retry to a different profile or mark zero as unknown", async () => {
+    stubCommand("peer_info", makePeerInfo(7, [], { mediaUnavailable: true }));
+    const pending = deferredInvoke("peer_media_counts");
+    const view = mountPanel();
+    await settle(); buttonContaining(view.container, "Повторить загрузку разделов").click(); await settle();
+    stubCommand("peer_info", makePeerInfo(8, []));
+    await view.rerender({ peerId: 8 }); await settle();
+    pending.resolve([{ kind: "gif", count: 8 }]); await settle();
+    expect(view.container.querySelector(".count-failure")).toBeNull();
+    expect(view.container.querySelector('[aria-label="GIF · 8"]')).toBeNull();
+    expect(callsOf("shared_media")).toHaveLength(0);
+  });
+
   it("labels each nonempty category and keeps precise counts available without loading attachments", async () => {
     stubCommand("peer_info", makePeerInfo(7, [
-      { kind: "photo", count: 999 }, { kind: "video", count: 15 }, { kind: "gif", count: 4 },
+      { kind: "media", count: 1014 }, { kind: "gif", count: 4 },
       { kind: "link", count: 0 }, { kind: "voice", count: 37_120 }, { kind: "audio", count: 1_200_000 },
     ]));
     const { container } = mountPanel();
@@ -748,17 +809,17 @@ describe("profile navigation and activity", () => {
     const nav = container.querySelector("nav.library")!;
     const tabs = [...nav.querySelectorAll('[role="tab"]')];
     expect([...nav.querySelectorAll(".section-name")].map(el => el.textContent)).toEqual([
-      "Профиль", "Активность", "Медиа", "Голосовые", "Музыка", "Уведомления",
+      "Профиль", "Активность", "Медиа", "GIF", "Голосовые и кружки", "Музыка", "Уведомления",
     ]);
-    expect(tabs.map(t => t.querySelector(".count")?.textContent)).toEqual([formatCount(1018), "37К", "1М"]);
-    expect(tabs[1].getAttribute("aria-label")).toBe("Голосовые · " + formatCount(37_120));
-    expect(tabs[2].getAttribute("title")).toBe("Музыка · " + formatCount(1_200_000));
+    expect(tabs.map(t => t.querySelector(".count")?.textContent)).toEqual([formatCount(1014), "4", "37К", "1М"]);
+    expect(tabs[2].getAttribute("aria-label")).toBe("Голосовые и кружки · " + formatCount(37_120));
+    expect(tabs[3].getAttribute("title")).toBe("Музыка · " + formatCount(1_200_000));
     expect(callsOf("shared_media")).toHaveLength(0);
   });
 
-  it("places actions before the six chat tiles and keeps notifications independent from media", async () => {
+  it("places actions before the attachment list and keeps notifications independent from media", async () => {
     stubCommand("peer_info", makePeerInfo(7, [
-      { kind: "photo", count: 1 }, { kind: "file", count: 2 }, { kind: "link", count: 3 },
+      { kind: "media", count: 1 }, { kind: "file", count: 2 }, { kind: "link", count: 3 },
       { kind: "voice", count: 4 }, { kind: "audio", count: 5 },
     ]));
     const pending = deferredInvoke<void>("set_muted");
@@ -776,7 +837,8 @@ describe("profile navigation and activity", () => {
     await settle();
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(toggle.getAttribute("aria-busy")).toBe("true");
-    expect(toggle.hasAttribute("disabled")).toBe(true);
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    expect(toggle.querySelector(".notification-state")?.textContent).toBe("Ждите");
     pending.resolve(undefined);
     await settle();
     expect(onmuted).toHaveBeenCalledWith(true);
@@ -806,7 +868,7 @@ describe("profile navigation and activity", () => {
     const { container } = mountPanel(7, { docked: true });
     await settle();
     const choices = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(choices.map(choice => choice.getAttribute("aria-label"))).toEqual(["Голосовые · 2", "Музыка · 4"]);
+    expect(choices.map(choice => choice.getAttribute("aria-label"))).toEqual(["Голосовые и кружки · 2", "Музыка · 4"]);
     expect(container.querySelector(".attachments-toggle")).toBeNull();
     expect(callsOf("shared_media")).toHaveLength(0);
 
@@ -817,7 +879,7 @@ describe("profile navigation and activity", () => {
   });
 
   it("keeps keyboard focus on the selected attachment when its layout changes", async () => {
-    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 2 }, { kind: "file", count: 4 }]));
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "media", count: 2 }, { kind: "file", count: 4 }]));
     stubCommand("shared_media", []);
     const { container } = mountPanel(7, { docked: true });
     await settle();
@@ -833,7 +895,7 @@ describe("profile navigation and activity", () => {
       await settle();
     };
     await resize(width);
-    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("vertical");
+    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
 
     files.focus();
     files.click();
@@ -842,7 +904,7 @@ describe("profile navigation and activity", () => {
     expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
     expect(document.activeElement).toBe(files);
     await resize(560);
-    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("vertical");
+    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
     expect(document.activeElement).toBe(files);
     expect(files.getAttribute("aria-selected")).toBe("true");
     home.focus();
@@ -885,7 +947,7 @@ describe("profile navigation and activity", () => {
   });
 
   it("restores the 50th media row with one mounted grid and retains the manual panel width", async () => {
-    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 153 }, { kind: "file", count: 1 }]));
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "media", count: 153 }, { kind: "file", count: 1 }]));
     stubCommand("shared_media", (args: unknown[]) => (args[0] as { kind: string }).kind === "media"
       ? Array.from({ length: 153 }, (_, index) => makeMessage(200 - index, { kind: "photo", peerId: 7 }))
       : [makeMessage(1, { kind: "file", fileName: "file.txt" })]);
@@ -912,7 +974,7 @@ describe("profile navigation and activity", () => {
   });
 
   it("shows a loading skeleton and discards media arriving after a peer switch", async () => {
-    stubCommand("peer_info", (args: unknown[]) => makePeerInfo((args[0] as { peerId: number }).peerId, [{ kind: "photo", count: 1 }]));
+    stubCommand("peer_info", (args: unknown[]) => makePeerInfo((args[0] as { peerId: number }).peerId, [{ kind: "media", count: 1 }]));
     const pending = deferredInvoke("shared_media");
     const view = mountPanel();
     await settle();
@@ -1025,7 +1087,7 @@ describe("profile navigation and activity", () => {
   });
 
   it("keeps the viewer source bound to the selected chat and accepts backdrop clicks", async () => {
-    stubCommand("peer_info", makePeerInfo(-7, [{ kind: "photo", count: 1 }], { kind: "group" }));
+    stubCommand("peer_info", makePeerInfo(-7, [{ kind: "media", count: 1 }], { kind: "group" }));
     stubCommand("shared_media", [makeMessage(31, { peerId: -7, topicId: 24, kind: "photo", imageW: 320, imageH: 320 })]);
     stubCommand("message_file", "C:/fake/picture.jpg");
     const onopenchat = vi.fn();
@@ -1313,6 +1375,83 @@ describe("InfoPanel shared content privacy", () => {
     expect(view.container.querySelector(".link-entry button")?.textContent?.trim()).toBe("https://example.test/ok");
   });
 
+  it("opens only eligible video notes, masks caption spoilers, retries decoder failures and restores focus", async () => {
+    const row = makeMessage(381, {
+      kind: "round", fileSize: 222, playable: true, text: "На фото секрет", entities: [{ kind: "spoiler", offset: 8, length: 6 }],
+    });
+    stubCommand("shared_media", [row, { ...row, id: 382, ephemeral: true }, { ...row, id: 383, exportProtected: true }]);
+    stubCommand("message_file", "C:/fake/unique-round.mp4");
+    const view = mountShared("2881", disable, "voice");
+    await settle(); buttonContaining(view.container, "Голосовые и кружки").click(); await settle();
+    const openers = view.container.querySelectorAll<HTMLButtonElement>(".round-open");
+    expect(openers).toHaveLength(1);
+    expect(view.container.querySelectorAll(".file-item")).toHaveLength(3);
+    expect(callsOf("message_file")).toHaveLength(0);
+    openers[0].focus(); openers[0].click(); await settle();
+    expect(callsOf("message_file")[0].args[0]).toMatchObject({ peerId: 7, slot: "2881", messageId: 381 });
+    expect(callsOf("message_image")).toHaveLength(0);
+    const caption = view.container.querySelector<HTMLElement>(".profile-viewer-caption")!;
+    expect(caption.textContent).toContain("На фото ••••••");
+    expect(caption.textContent).not.toContain("секрет");
+    buttonContaining(caption, "Показать спойлер").click(); await settle();
+    expect(caption.textContent).toContain("На фото секрет");
+    const video = view.container.querySelector<HTMLVideoElement>(".viewer video")!;
+    video.dispatchEvent(new Event("error")); await settle();
+    expect(view.container.querySelector('.viewer [role="alert"]')?.textContent).toContain("Не удалось открыть");
+    stubCommand("message_file", "C:/fake/repaired.mp4");
+    buttonContaining(view.container.querySelector<HTMLElement>(".viewer")!, "Повторить").click(); await settle();
+    const next = view.container.querySelector<HTMLVideoElement>(".viewer video")!;
+    expect(callsOf("message_file")).toHaveLength(2);
+    expect(next.src).toContain("repaired.mp4");
+    expect(next).toBeTruthy(); expect(next).not.toBe(video);
+    video.dispatchEvent(new Event("error")); await settle();
+    expect(view.container.querySelector('.viewer [role="alert"]')).toBeNull();
+    view.container.querySelector<HTMLButtonElement>(".viewer-close")!.click(); await settle();
+    expect(document.activeElement).toBe(openers[0]);
+    expect(callsOf("mark_voice_read")).toHaveLength(0);
+  });
+
+  it("opens a playing GIF at its visible frame and forgets the frame on the next visit", async () => {
+    const old = settings.autoplayGifs;
+    const visible = new Set<() => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      targets = new Set<Element>();
+      fire = () => this.cb([...this.targets].map(target => ({ target, isIntersecting: true }) as IntersectionObserverEntry), this as unknown as IntersectionObserver);
+      constructor(private cb: IntersectionObserverCallback, opts?: IntersectionObserverInit) {
+        if (opts?.rootMargin === "100px") visible.add(this.fire);
+      }
+      observe(el: Element) { this.targets.add(el); }
+      unobserve(el: Element) { this.targets.delete(el); }
+      disconnect() { visible.delete(this.fire); this.targets.clear(); }
+    });
+    try {
+      settings.autoplayGifs = true;
+      const row = makeMessage(691, { kind: "gif", playable: true, imageW: 400, imageH: 240 });
+      stubCommand("shared_media", [row]);
+      stubCommand("message_file", "C:/fake/timeline.mp4");
+      const view = mountShared("7268", disable, "gif");
+      await settle(); buttonContaining(view.container, "GIF").click(); await settle();
+      visible.forEach(fire => fire());
+      await vi.waitFor(() => expect(view.container.querySelector("button.image video")).not.toBeNull());
+      const inline = view.container.querySelector<HTMLVideoElement>("button.image video")!;
+      const tile = view.container.querySelector<HTMLButtonElement>("button.image")!;
+      inline.currentTime = 3.75; tile.click(); await settle();
+      const video = view.container.querySelector<HTMLVideoElement>(".viewer video")!;
+      Object.defineProperties(video, { readyState: { value: 1 }, duration: { value: 6 } });
+      video.dispatchEvent(new Event("loadedmetadata"));
+      expect(video.currentTime).toBe(3.75);
+      video.currentTime = 4;
+      video.dispatchEvent(new Event("canplay"));
+      expect(video.currentTime).toBe(4);
+      view.container.querySelector<HTMLButtonElement>(".viewer-close")!.click(); await settle();
+      inline.currentTime = 0; tile.click(); await settle();
+      const next = view.container.querySelector<HTMLVideoElement>(".viewer video")!;
+      Object.defineProperties(next, { readyState: { value: 1 }, duration: { value: 6 } });
+      next.dispatchEvent(new Event("loadedmetadata"));
+      expect(next.currentTime).toBe(0);
+    } finally { settings.autoplayGifs = old; vi.unstubAllGlobals(); }
+  });
+
   it("silences shared video on the screen mask without enabling autoplay on return", async () => {
     const old = settings.streamerMode;
     stubCommand("shared_media", [makeMessage(18, {
@@ -1320,7 +1459,7 @@ describe("InfoPanel shared content privacy", () => {
     })]);
     stubCommand("message_file", "C:/fake/board.mp4");
     try {
-      const view = mountShared("819", disable, "video");
+      const view = mountShared("819", disable, "media");
       await settle();
       buttonContaining(view.container, "Медиа").click();
       await settle();
@@ -1478,7 +1617,7 @@ describe("InfoPanel overlay resize", () => {
 
 describe("InfoPanel deferred loading", () => {
   it("preserves modified shortcuts and only loads the selected media tab", async () => {
-    stubCommand("peer_info", makePeerInfo(7, [{ kind: "photo", count: 2 }, { kind: "file", count: 1 }]));
+    stubCommand("peer_info", makePeerInfo(7, [{ kind: "media", count: 2 }, { kind: "file", count: 1 }]));
     stubCommand("shared_media", []);
     const view = mountPanel();
     await settle();
@@ -1685,11 +1824,11 @@ describe("InfoPanel stale responses and busy guards", () => {
     const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
     const view = mountPanel();
     await settle();
-    view.container.querySelector<HTMLButtonElement>(".id-chips button")!.click();
-    await settle();
-    expect(copy).toHaveBeenLastCalledWith("7");
     buttonContaining(view.container, "Технические данные").click();
     await settle();
+    view.container.querySelector<HTMLButtonElement>('[aria-label="Скопировать ID 7"]')!.click();
+    await settle();
+    expect(copy).toHaveBeenLastCalledWith("7");
     expect(JSON.parse(view.container.querySelector("pre")!.textContent!).id.raw).toBe("7");
     buttonContaining(view.container, "Копировать сводку").click();
     await settle();
@@ -1932,7 +2071,7 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
     });
   });
 
-  it("displays the numeric profile ID next to the profile name and copies it on click", async () => {
+  it("keeps the numeric profile ID behind technical details and copies it on click", async () => {
     const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
@@ -1945,7 +2084,10 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
       const view = mountPanel(1930060042);
       await settle();
 
-      const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
+      expect(view.container.querySelector('[aria-label="Скопировать ID 1930060042"]')).toBeNull();
+      buttonContaining(view.container, "Технические данные").click();
+      await settle();
+      const pill = view.container.querySelector<HTMLButtonElement>('[aria-label="Скопировать ID 1930060042"]');
       expect(pill).not.toBeNull();
       expect(pill?.textContent?.trim()).toBe("ID1930060042");
       expect(pill?.querySelector("path")?.getAttribute("d")).toBe(ALPHA_SMALL_ICONS.copy?.path ?? ICON_PATHS.copy);
@@ -1987,7 +2129,10 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
       const view = mountPanel(1930060042);
       await settle();
 
-      const pill = view.container.querySelector(".profile-name .hero-id-pill") as HTMLButtonElement | null;
+      expect(view.container.querySelector('[aria-label="Скопировать ID 1930060042"]')).toBeNull();
+      buttonContaining(view.container, "Технические данные").click();
+      await settle();
+      const pill = view.container.querySelector<HTMLButtonElement>('[aria-label="Скопировать ID 1930060042"]');
       expect(pill?.textContent?.trim()).toBe("ID1930060042");
 
       const seqBefore = toastState.seq;
@@ -2125,7 +2270,7 @@ describe("InfoPanel warnings, Scam Registry, and Link Guard", () => {
       return makePeerInfo(
         payload.peerId,
         [
-          { kind: "photo", count: 1 },
+          { kind: "media", count: 1 },
           { kind: "file", count: 1 },
         ],
         { kind: "user", title: `Peer ${payload.peerId}` },

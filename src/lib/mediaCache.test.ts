@@ -19,6 +19,8 @@ vi.mock("@tauri-apps/api/core", () => ({
 import {
   avatarUrl,
   forgetMediaUrls,
+  forgetFailedViewerSource,
+  messageImageUrl,
   invalidateEvictedMessageMedia,
   messageFileUrl,
   pickerMediaThumbUrl,
@@ -46,6 +48,25 @@ beforeEach(() => {
 });
 
 describe("media cache generations", () => {
+  it("decoder failure evicts only that message, slot, kind and exact request", async () => {
+    tauri.invoke.mockResolvedValue("same-asset");
+    const a = messageImageUrl(7, 9, "111");
+    const b = messageImageUrl(7, 9, "222");
+    const neighbor = messageImageUrl(8, 9, "111");
+    await Promise.all([a, b, neighbor]);
+    forgetFailedViewerSource(7, 9, "111", "file", a);
+    expect(messageImageUrl(7, 9, "111")).toBe(a);
+    forgetFailedViewerSource(7, 9, "111", "image", a);
+    const fresh = messageImageUrl(7, 9, "111");
+    await fresh;
+    expect(fresh).not.toBe(a);
+    forgetFailedViewerSource(7, 9, "111", "image", a);
+    expect(messageImageUrl(7, 9, "111")).toBe(fresh);
+    expect(messageImageUrl(7, 9, "222")).toBe(b);
+    expect(messageImageUrl(8, 9, "111")).toBe(neighbor);
+    expect(tauri.invoke).toHaveBeenCalledTimes(4);
+  });
+
   it("an old failure cannot evict the replacement promise after forgetMediaUrls", async () => {
     const old = deferred<string>();
     tauri.invoke

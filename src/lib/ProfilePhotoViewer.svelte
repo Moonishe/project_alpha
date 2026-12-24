@@ -2,17 +2,18 @@
   import { onMount, untrack } from "svelte";
   import { cubicOut } from "svelte/easing";
   import Icon from "./Icon.svelte";
-  import { accountJobIsCurrent, api, avatarUrl, startAccountJob, type ProfilePhoto } from "./ipc";
+  import { accountJobIsCurrent, api, avatarUrl, startAccountJob, type ProfilePhoto, type PeerInfo } from "./ipc";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { portalToOverlays, shouldAnimateViewer, viewerBackdropTransition, viewerChromeTransition, viewerMediaTransition } from "./portal";
   import { screenMask } from "./streamer";
   import { uiMotionDuration } from "./uiMotion";
 
-  let { peerId, photoId, title, slot, onclose }: {
+  let { peerId, photoId, title, slot, kind = "user", onclose }: {
     peerId: number;
     photoId: string;
     title: string;
     slot: string;
+    kind?: PeerInfo["kind"];
     onclose: () => void;
   } = $props();
 
@@ -307,7 +308,7 @@
   class:closing
   use:portalToOverlays
   role="dialog"
-  aria-label="Фотография профиля {title}"
+  aria-label={`Фотография ${kind === "group" ? "группы" : kind === "channel" ? "канала" : "профиля"} ${title}`}
   aria-modal="true"
   tabindex="-1"
   bind:this={root}

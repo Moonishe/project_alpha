@@ -101,6 +101,11 @@ export const TELEGRAM_ERRORS = {
     "en": "The session ended on the server. Sign in again.",
     "category": "auth"
   },
+  "DELETE_REVOKE_UNAVAILABLE": {
+    "ru": "Удаление у собеседника недоступно для этого чата.",
+    "en": "Deleting for the other participant is unavailable in this chat.",
+    "category": "permission"
+  },
   "PEER_UNKNOWN": {
     "ru": "Этот чат пока недоступен. Обновите список диалогов.",
     "en": "This chat is not available yet. Refresh the dialog list.",

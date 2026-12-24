@@ -709,6 +709,26 @@ async fn delete_user_dialog_for_everyone(
     )
 }
 
+/// An explicit request to revoke for everyone may never fall back to a local
+/// delete/leave when the resolved peer has no second private participant.
+fn chat_revoke_scope(
+    revoke: Option<bool>,
+    kind: PeerKind,
+    peer_id: i64,
+    self_id: i64,
+) -> Result<bool, UiError> {
+    if !revoke.unwrap_or(false) {
+        return Ok(false);
+    }
+    if matches!(kind, PeerKind::User) && peer_id > 0 && peer_id != self_id {
+        return Ok(true);
+    }
+    Err(UiError::new(
+        "DELETE_REVOKE_UNAVAILABLE",
+        "Удаление у собеседника недоступно для этого чата",
+    ))
+}
+
 pub(crate) async fn delete_chat_with_outbox(
     tg: &Telegram,
     queue: Option<&crate::outbox::Queue>,
@@ -718,6 +738,7 @@ pub(crate) async fn delete_chat_with_outbox(
 ) -> Result<(), UiError> {
     let handles = handles_for_action(tg, slot).await?;
     let peer = resolve_peer(&handles, peer_id).await?;
+    let revoke_user = chat_revoke_scope(revoke, peer.id.kind(), peer_id, handles.self_id)?;
     let mut suppress = queue.map(|q| q.suppress_peer(&handles.slot, handles.generation, peer_id));
     let peer_mutex = queue.map(|q| q.peer_lock(&handles.slot, handles.generation, peer_id));
     let _peer_guard = match peer_mutex.as_ref() {
@@ -739,7 +760,6 @@ pub(crate) async fn delete_chat_with_outbox(
             return Err(stale);
         }
     }
-    let revoke_user = revoke.unwrap_or(false) && matches!(peer.id.kind(), PeerKind::User);
     let (remote_result, preserve_pending_on_err): (Result<(), UiError>, bool) = if revoke_user {
         delete_user_dialog_for_everyone(tg, &handles, (&peer).into()).await
     } else {
@@ -7750,6 +7770,18 @@ mod tests {
             grammers_session::types::PeerKind::Channel,
             &rpc("FLOOD_WAIT")
         ));
+    }
+
+    #[test]
+    fn chat_revoke_scope_rejects_non_private_and_own_peers_without_local_fallback() {
+        use grammers_session::types::PeerKind;
+        assert!(super::chat_revoke_scope(Some(true), PeerKind::User, 7, 42).unwrap());
+        assert!(!super::chat_revoke_scope(Some(false), PeerKind::User, 7, 42).unwrap());
+        assert!(!super::chat_revoke_scope(None, PeerKind::Channel, -1000000000007, 42).unwrap());
+        for (kind, id) in [(PeerKind::User, 42), (PeerKind::Chat, -7), (PeerKind::Channel, -1000000000007)] {
+            let err = super::chat_revoke_scope(Some(true), kind, id, 42).unwrap_err();
+            assert_eq!(err.code, "DELETE_REVOKE_UNAVAILABLE");
+        }
     }
 
     #[test]

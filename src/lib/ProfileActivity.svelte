@@ -5,7 +5,7 @@
   import { blockedPeersFor } from "./moderation.svelte";
   import { watchChatActivity } from "./chatActivityUpdates";
   import { settings } from "./settings.svelte";
-  import { isEcoOrIdle, subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
+  import { getMotionPolicySnapshot, isEcoOrIdle, subscribeMotionPolicy } from "./liquidGlass/motionPolicy";
   import { activityFilters } from "./adBlock";
   import { api, errorCode, type ChatActivityDay, type PublicActivity, type PublicActivityProvider, type PeerInfo } from "./ipc";
   import { chatDays, localToday, getActivityProfile, humanDuration, normalizeActivityLogin, SERVICES,
@@ -29,6 +29,8 @@
   let today = $state(localToday());
   let verifying = $state(false);
   let refreshing = $state(false);
+  let scanDeferred = $state(false);
+  let foreground = $state(false);
   let refreshButton = $state<HTMLButtonElement>();
   let reload: (() => void) | undefined;
   let localError = $state("");
@@ -81,6 +83,7 @@
     localError = "";
     verifying = false;
     refreshing = false;
+    scanDeferred = false;
     if (filtered || source !== "chat" || !untrack(current)) return;
     const rules = activityFilters({ kind, id }, settings);
     let alive = true;
@@ -93,6 +96,11 @@
     let lastHistoryRefresh = -Infinity;
     const isCurrent = () => alive && account === slot && id === peerId && source === "chat" && !filtered && current();
     const paused = () => isEcoOrIdle();
+    function visibleForManualRead() {
+      const { hidden, bgIdle } = getMotionPolicySnapshot();
+      return !hidden && !bgIdle;
+    }
+    foreground = visibleForManualRead();
     // Give isolated changes a fast response. On busy channels, leave time
     // between annual scans. Deletion checks can bring an existing timer forward.
     function scheduleRefresh(urgent: boolean) {
@@ -107,12 +115,17 @@
         load();
       }, due - now);
     }
-    function load() {
+    function load(manual = false) {
       timer = undefined;
       if (!isCurrent()) return;
       // Large channels can take longer to scan than a notification burst.
       // Queue one trailing read instead of stacking concurrent SQLite scans.
-      if (inFlight || paused()) { requested = true; return; }
+      if (inFlight || (paused() && !(manual && visibleForManualRead()))) {
+        requested = true;
+        if (!inFlight) scanDeferred = true;
+        return;
+      }
+      scanDeferred = false;
       requested = false;
       inFlight = true;
       const ticket = ++sequence;
@@ -131,13 +144,19 @@
           : "Не удалось получить данные из локальной истории.";
       }).finally(() => {
         inFlight = false;
-        if (!alive || !requested || paused()) return;
+        if (!alive) return;
+        // A deletion invalidated a pending read. Do not leave an initial/manual
+        // spinner stuck while automatic reads are paused.
+        if (ticket !== sequence) refreshing = false;
+        if (!requested) return;
+        if (paused()) { scanDeferred = true; return; }
         clearTimeout(timer);
         load();
       });
     }
     // Keep the chart mounted and collapse hidden changes into a single read.
     function syncVisibility() {
+      foreground = visibleForManualRead();
       if (paused()) {
         if (timer !== undefined) {
           clearTimeout(timer);
@@ -175,13 +194,13 @@
     }
     nextDay();
     reload = () => {
-      if (!alive || !current() || filtered || refreshing || (!local && !localError)) return;
+      if (!isCurrent() || inFlight || !visibleForManualRead()) return;
       // Keep the chart mounted during manual refresh so zoom, focus and selected date survive.
       refreshButton?.focus({ preventScroll: true });
       clearTimeout(timer);
       refreshing = true;
       localError = "";
-      load();
+      load(true);
     };
     untrack(load);
     return () => {
@@ -262,7 +281,7 @@
           <h3>За 365 дней<span class="scope">На устройстве</span></h3>
           {#if !filtered}
             <button type="button" class="icon-btn" title="Обновить" aria-label="Обновить активность" bind:this={refreshButton}
-              aria-disabled={refreshing || (!local && !localError)} aria-busy={refreshing} onclick={() => reload?.()}>
+              aria-disabled={!foreground || refreshing || (!local && !localError && !scanDeferred)} aria-busy={refreshing} onclick={() => reload?.()}>
               <Icon name="refresh" size={16} />
             </button>
           {/if}
@@ -272,6 +291,9 @@
         {:else if localError}
           <p role="alert">{localError}</p>
           <button type="button" class="action" onclick={() => reload?.()}>Повторить</button>
+        {:else if !local && scanDeferred}
+          <p role="status">Автоматический расчёт приостановлен. Можно обновить карту вручную.</p>
+          <button type="button" class="action" disabled={!foreground} onclick={() => reload?.()}>Рассчитать активность</button>
         {:else if !local}
           <p role="status">Считаем сообщения…</p>
         {:else if local.length === 0}
@@ -393,6 +415,10 @@
   .language span:nth-child(2) { color: var(--text-dim); }
   .bar { grid-column: 1 / -1; height: 5px; border-radius: 4px; background: color-mix(in srgb, var(--text) 9%, transparent); }
   .bar i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transform: scaleX(var(--fraction)); transform-origin: left; }
+  @media (forced-colors: active) {
+    .sources button[aria-pressed="true"] { border-block-end: 3px solid Highlight; text-decoration: underline; }
+    .sources button:focus-visible { outline: 2px dashed ButtonText; outline-offset: -2px; }
+  }
   @media (prefers-reduced-motion: no-preference) {
     :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .surface { animation: switch-source 190ms ease-out; }
     :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .bar i { animation: show-language 350ms var(--ease-out-expo, ease-out); }

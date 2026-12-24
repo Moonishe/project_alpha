@@ -62,6 +62,12 @@ export function scrollStripWithWheel(event: WheelEvent): void {
 }
 
 const smoothShiftHandlers = new WeakMap<HTMLElement, (appliedDelta: number) => void>();
+const smoothStopHandlers = new WeakMap<HTMLElement, () => void>();
+
+/** A new explicit navigation owns the scroller and supersedes wheel momentum. */
+export function stopSmoothScroll(node: HTMLElement | null | undefined): void {
+  if (node) smoothStopHandlers.get(node)?.();
+}
 
 /**
  * Informs an active `smoothWheel` animation that the container performed a
@@ -239,6 +245,7 @@ export function smoothWheel(node: HTMLElement, initial: SmoothWheelOptions) {
     destroy() {
       stop();
       smoothShiftHandlers.delete(node);
+      smoothStopHandlers.delete(node);
       node.removeEventListener("wheel", onWheel);
       node.removeEventListener("pointerdown", onInterrupt);
       node.removeEventListener("touchstart", onInterrupt);

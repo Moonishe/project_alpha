@@ -138,6 +138,8 @@ cd src-tauri && cargo test               # unit tests
 cd src-tauri && cargo test -- --ignored  # also talks to Telegram's servers
 ```
 
+Updater maintainers and users upgrading from older builds: [signing-key transition and verified manual installation (RU)](docs/updater-key-rotation.ru.md).
+
 **Demo mode** uses sample data and works without signing in to Telegram.
 Run `npm run dev` and open the [chat](http://localhost:1420/demo/), the
 [left menu](http://localhost:1420/demo/?scene=menu) or one of these profiles.

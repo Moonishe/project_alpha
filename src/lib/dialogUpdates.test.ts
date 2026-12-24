@@ -123,6 +123,34 @@ describe("DialogUpdates", () => {
 });
 
 describe("DialogPageChanges", () => {
+  it("preserves identical mute and presence observations, even when the row was absent", () => {
+    const changes = new DialogPageChanges();
+    const offline = { kind: "offline" as const, at: 100 };
+    const initial = makeDialog({ id: 7, muted: false, presence: offline });
+    const stale = makeDialog({ id: 7, muted: true, presence: { kind: "online", at: 200 } });
+    changes.observeMuted(7, false);
+    changes.observePresence(7, offline);
+    expect(changes.merge(stale, initial, initial, false)).toMatchObject({ muted: false, presence: offline });
+    expect(changes.merge(stale, undefined, undefined, false)).toMatchObject({ muted: false, presence: offline });
+    expect(new DialogPageChanges().merge(stale, initial, initial, false)).toBe(stale);
+    changes.observeMuted(7, true);
+    expect(changes.merge(stale, initial, initial, false).muted).toBe(true);
+  });
+
+  it("does not let a new placeholder's default mute overwrite an authoritative page", () => {
+    const page = makeDialog({ id: 7, muted: true });
+    const stub = makeDialog({ id: 7, muted: false });
+    expect(new DialogPageChanges().merge(page, stub, undefined, false).muted).toBe(true);
+  });
+
+  it("deduplicates repeated observations and shares the existing overflow budget", () => {
+    const changes = new DialogPageChanges();
+    for (let i = 0; i < 8192; i++) changes.observeMuted(7, i % 2 === 0);
+    expect(changes.overflow).toBe(false);
+    for (let id = 1; id <= 4096; id++) changes.observePresence(id, null);
+    expect(changes.overflow).toBe(true);
+  });
+
   it("respects channel message namespaces even after outbox eviction", () => {
     const changes = new DialogPageChanges();
     changes.remove(null, [12]);

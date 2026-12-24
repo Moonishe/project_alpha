@@ -137,6 +137,8 @@ cd src-tauri && cargo test               # юнит-тесты
 cd src-tauri && cargo test -- --ignored  # плюс тесты с серверами Telegram
 ```
 
+Для перехода со старой версии: [смена ключа подписи и проверяемая ручная установка](docs/updater-key-rotation.ru.md).
+
 **Демо-режим** показывает интерфейс на вымышленных данных без входа в Telegram.
 Запусти `npm run dev` и открой [чат](http://localhost:1420/demo/),
 [левое меню](http://localhost:1420/demo/?scene=menu) или один из профилей.

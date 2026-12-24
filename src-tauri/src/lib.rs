@@ -583,6 +583,7 @@ pub fn run() {
             signed_gifts::quote_signed_gift,
             signed_gifts::confirm_signed_gift,
             commands::peer_info,
+            commands::peer_media_counts,
             public_activity::public_activity,
             profile_media::photos::profile_photos,
             profile_media::photos::profile_photo,

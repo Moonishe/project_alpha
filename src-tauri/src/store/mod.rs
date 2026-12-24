@@ -205,7 +205,7 @@ where
     .map_err(crate::error::UiError::internal)?
 }
 
-const SCHEMA_VERSION: i64 = 54;
+const SCHEMA_VERSION: i64 = 55;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -1463,6 +1463,18 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 max_id INTEGER NOT NULL);",
         )?;
     }
+    if version < 55 {
+        // Keep the chronological index for history/pruning. MAX(max_id) per
+        // peer needs a separate covering index; max_id need not track time.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS read_receipts (
+                peer_id INTEGER NOT NULL,
+                max_id INTEGER NOT NULL,
+                at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS receipts_by_peer ON read_receipts(peer_id, at);
+             CREATE INDEX IF NOT EXISTS receipts_by_peer_max ON read_receipts(peer_id, max_id);",
+        )?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1669,6 +1681,28 @@ mod tests {
             })
             .unwrap();
         assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn v55_receipt_max_migration_preserves_rows_and_uses_covering_index() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "DROP INDEX receipts_by_peer_max;
+             INSERT INTO read_receipts VALUES (7, 42, 100), (7, 12, 200), (8, 77, 99);
+             PRAGMA user_version = 54;",
+        ).unwrap();
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(chats::read_outbox_floor(&conn, 7).unwrap(), 42);
+        assert_eq!(chats::read_outbox_floor(&conn, 8).unwrap(), 77);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM read_receipts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 3);
+        let plan: String = conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT MAX(max_id) FROM read_receipts WHERE peer_id = ?1",
+            [7], |r| r.get(3),
+        ).unwrap();
+        assert!(plan.contains("COVERING INDEX receipts_by_peer_max"), "{plan}");
     }
 
     #[test]

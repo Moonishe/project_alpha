@@ -693,6 +693,27 @@ mod tests {
     }
 
     #[test]
+    fn mention_protection_vectors_match_outgoing_entities() {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            raw: String,
+            protected: Vec<bool>,
+        }
+        let vectors: Vec<Vector> = serde_json::from_str(include_str!(
+            "../../src/lib/test-setup/mentionMarkupVectors.json"
+        )).unwrap();
+        for vector in vectors {
+            let (plain, spans) = spans(&vector.raw);
+            let actual: Vec<bool> = plain.match_indices("@all").map(|(byte, token)| {
+                let from = plain[..byte].encode_utf16().count() as i32;
+                let to = from + token.len() as i32;
+                spans.iter().any(|(_, start, len)| *start <= from && to <= *start + *len)
+            }).collect();
+            assert_eq!(actual, vector.protected, "{}", vector.raw);
+        }
+    }
+
+    #[test]
     fn plain_text_is_untouched() {
         assert_eq!(spans("привет, мир"), ("привет, мир".into(), vec![]));
     }

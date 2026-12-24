@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, describeError } from "./ipc";
+  import { api, describeError, type PeerInfo } from "./ipc";
   import { decorateProfileQr, type GiftQr } from "./giftQr";
   import { overlayAboveDrawerOpen, trapFocusInContainer } from "./overlay";
   import { squish } from "./liquidGlass/spring";
@@ -25,11 +25,13 @@
   let {
     username,
     displayTitle = "",
+    kind = "user",
     gift = null,
     onclose,
   }: {
     username: string;
     displayTitle?: string;
+    kind?: PeerInfo["kind"];
     gift?: GiftQr | null;
     onclose: () => void;
   } = $props();
@@ -183,7 +185,7 @@
     tabindex="-1"
   >
     <header class="qrp-head">
-      <h2 id="qrp-title">QR-код профиля</h2>
+      <h2 id="qrp-title">QR-код {kind === "group" ? "группы" : kind === "channel" ? "канала" : "профиля"}</h2>
       <button type="button" class="sheet-close-btn" aria-label="Закрыть" onclick={onclose} use:squish>
         <Icon name="close" size={16} />
       </button>
@@ -223,7 +225,7 @@
       </div>
 
       {#if gift}
-        <p class="qrp-target" id="qrp-target">Код ведёт на профиль <bdi>@{cleanUser}</bdi></p>
+        <p class="qrp-target" id="qrp-target">Код ведёт на {kind === "group" ? "группу" : kind === "channel" ? "канал" : "профиль"} <bdi>@{cleanUser}</bdi></p>
       {/if}
       <div
         class="qrp-themes"

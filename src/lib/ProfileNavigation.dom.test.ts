@@ -65,7 +65,39 @@ describe("ProfileNavigation narrow layout", () => {
     expect(toggle).toHaveBeenCalledOnce();
     await rerender({ notifications: { enabled: true, busy: false, error: "", toggle } });
     expect(control.getAttribute("aria-checked")).toBe("true");
-    expect(control.querySelector(".count")?.textContent).toBe("Вкл.");
+    const state = control.querySelector(".notification-state")!;
+    expect(state.textContent).toBe("Вкл.");
+    expect(state.getAttribute("aria-hidden")).toBe("true");
+    expect(control.querySelector("button")).toBeNull();
+    expect(control.querySelector(".os-switch")).toBeNull();
+    expect(control.closest('[role="tablist"]')).toBeNull();
+    control.focus();
+    await rerender({ notifications: { enabled: false, busy: true, error: "", toggle } });
+    expect(state.textContent).toBe("Ждите");
+    expect(control.getAttribute("aria-disabled")).toBe("true");
+    expect(control.getAttribute("aria-busy")).toBe("true");
+    expect(document.activeElement).toBe(control);
+    await fireEvent.click(control);
+    expect(toggle).toHaveBeenCalledOnce();
+    await rerender({ notifications: { enabled: false, busy: false, error: "Не удалось изменить уведомления", toggle } });
+    expect(state.textContent).toBe("Выкл.");
+    expect(control.getAttribute("aria-disabled")).toBe("false");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Не удалось изменить уведомления");
+  });
+
+  it("keeps a solo setting full width and marks odd tile counts for a final full-width row", async () => {
+    const { container, rerender } = render(ProfileNavigation, {
+      props: { tabs: categories.slice(0, 2), active: null, activityOpen: false, loading: false, kind: "group", prefix: "odd",
+        onselect: vi.fn(), onactivity: vi.fn(), notifications: { enabled: true, busy: false, error: "", toggle: vi.fn() } },
+    });
+    const grid = container.querySelector(".tab-strip")!;
+    expect(grid.classList.contains("multiple")).toBe(true);
+    expect(grid.classList.contains("odd")).toBe(true);
+    expect(grid.querySelectorAll("button")).toHaveLength(3);
+    await rerender({ tabs: [] });
+    expect(grid.classList.contains("multiple")).toBe(false);
+    expect(grid.querySelectorAll("button")).toHaveLength(1);
+    expect(grid.querySelector("button")?.getAttribute("role")).toBe("switch");
   });
 
   it("selects the voice category directly and preserves its accessible count", async () => {
@@ -76,57 +108,36 @@ describe("ProfileNavigation narrow layout", () => {
     expect(onselect).toHaveBeenCalledExactlyOnceWith("voice");
   });
 
-  it.each([300, 340, 380, 560])("updates orientation and keyboard selection after an observed resize to %ipx", async (width) => {
-    let notify = () => {};
-    const observe = vi.fn();
-    const disconnect = vi.fn();
-    vi.stubGlobal("ResizeObserver", class {
-      constructor(callback: () => void) { notify = callback; }
-      observe = observe;
-      disconnect = disconnect;
-    });
-    try {
-      const { container, onselect, unmount } = await renderNavigation();
-      expect(observe).toHaveBeenCalled();
-      const panel = container.querySelector<HTMLElement>(".library")?.parentElement;
-      if (panel) panel.getBoundingClientRect = () => ({ width, height: 600, x: 0, y: 0, top: 0, left: 0, right: width, bottom: 600, toJSON: () => ({}) });
-      notify();
-      await tick();
-      expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe(width < 480 ? "horizontal" : "vertical");
-      const media = container.querySelector<HTMLButtonElement>('[data-kind="media"]')!;
-      media.focus();
-      await fireEvent.keyDown(media, { key: "End" });
-      expect(onselect).toHaveBeenLastCalledWith("audio");
-      unmount();
-      expect(disconnect).toHaveBeenCalled();
-    } finally { vi.unstubAllGlobals(); }
+  it.each([200, 300, 340, 380, 560])("keeps focus and keyboard selection after resize to %ipx", async (width) => {
+    const { container, onselect } = await renderNavigation();
+    const panel = container.querySelector<HTMLElement>(".library")?.parentElement;
+    if (panel) panel.getBoundingClientRect = () => ({ width, height: 600, x: 0, y: 0, left: 0, right: width, top: 0, bottom: 600, toJSON: () => ({}) });
+    window.dispatchEvent(new Event("resize"));
+    await tick();
+    expect(container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe(width < 320 ? "vertical" : "horizontal");
+    const media = container.querySelector<HTMLButtonElement>('[data-kind="media"]')!;
+    media.focus();
+    await fireEvent.keyDown(media, { key: "End" });
+    expect(onselect).toHaveBeenLastCalledWith("audio");
+    expect(document.activeElement?.getAttribute("data-kind")).toBe("audio");
   });
 
-  it("keeps the profile header centered through 480px while preserving the two-column layout above it", () => {
-    expect(navigationSource).toContain("@container profile-panel (max-width: 479.98px)");
-    expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
-    expect(navigationSource).not.toContain(".library .notify .section-name { display: none; }");
-    expect(navigationSource).toMatch(/\.library \.notify \.section-name\s*\{[^}]*white-space: normal[^}]*overflow-wrap: anywhere/);
-    expect(navigationSource).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
-    expect(navigationSource).toContain(".tab-strip .count");
-    expect(navigationSource).toContain("@container profile-panel (width < 170px)");
-    expect(navigationSource).not.toContain(".tabs {\n      display: flex;");
-    expect(navigationSource).not.toContain("overflow-x: auto;");
+  it("sizes category and section tracks for their available rail, not the outer profile", () => {
+    expect(navigationSource).toMatch(/container: nav \/ inline-size/);
+    expect(navigationSource).toMatch(/\.sections\s*\{[^}]*repeat\(auto-fit, minmax\(min\(100%, [\d.]+em\), 1fr\)\)/);
+    expect(navigationSource).toMatch(/\.tab-strip\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
+    expect(navigationSource).toMatch(/@container nav \(width >= 268px\) and \(width >= 20em\)\s*\{[^}]*\.tab-strip\.multiple\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+    expect(navigationSource).toMatch(/\.tabs, \.notification-setting\s*\{[^}]*display: contents/);
     expect(infoPanelSource).toMatch(/@container profile-panel \(max-width: 479\.98px\)\s*\{\s*\.hero \{[^}]*justify-items: center; text-align: center;/);
-    expect(navigationSource).toContain("@container profile-panel (min-width: 480px)");
-    const compactRule = navigationSource.match(/@container profile-panel \(max-width: 479\.98px\)/)?.[0];
-    expect(compactRule).toBeTruthy();
-
   });
 
-  it("uses two roomy rows in activity so every shortcut label has space", () => {
-    expect(navigationSource).toContain(".library.activity { grid-template-columns: minmax(0, 1fr); gap: 4px; }");
-    expect(navigationSource).toContain(".library.activity .tab-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }");
-    expect(navigationSource).toContain(".library.activity .tab-strip .section-name { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }");
-    expect(navigationSource).toContain(".library.activity .tab-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }");
+  it("keeps activity and home labels readable at the user's scale, including counts", () => {
+    expect(navigationSource).toMatch(/\.section-name\s*\{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere/);
+    expect(navigationSource).toMatch(/\.count\s*\{[^}]*font-size: [\d.]+em/);
+    expect(navigationSource).not.toMatch(/\.library\.activity[^{}]*\.(?:count|section-name)\s*\{[^}]*font-size: [\d.]+px/);
   });
 
-  it("announces horizontal activity shortcuts even in a wide panel", async () => {
+  it("preserves the two-column shortcuts in a wide activity panel", async () => {
     const view = await renderNavigation();
     const panel = view.container.querySelector<HTMLElement>(".library")!.parentElement!;
     panel.getBoundingClientRect = () => ({ width: 560, height: 160, x: 0, y: 0, top: 0, left: 0, right: 560, bottom: 160, toJSON: () => ({}) });
@@ -135,7 +146,7 @@ describe("ProfileNavigation narrow layout", () => {
     await view.rerender({ activityOpen: true });
     expect(view.container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
     await view.rerender({ activityOpen: false });
-    expect(view.container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("vertical");
+    expect(view.container.querySelector('[role="tablist"]')?.getAttribute("aria-orientation")).toBe("horizontal");
   });
 
   it("caps the intrinsic activity navigation in short panels regardless of media or width", () => {

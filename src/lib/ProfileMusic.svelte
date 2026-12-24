@@ -82,6 +82,8 @@
     return true;
   }
   let panelSummary = $state<HTMLButtonElement>();
+  const componentId = $props.id();
+  const trackDetailsId = componentId + "-track";
 </script>
 
 <section aria-label="Музыка профиля" class="profile-music"
@@ -98,8 +100,8 @@
       </span>
     </button>
     <button bind:this={panelSummary} type="button" class="summary" aria-expanded={expanded} aria-label={expanded ? "Свернуть плейлист" : "Открыть плейлист"}
-      title={title(track) + " · " + artist(track)} onclick={showTracks}>
-      <span class="track-copy">
+      title={title(track) + " · " + artist(track)} aria-describedby={trackDetailsId} onclick={showTracks}>
+      <span class="track-copy" id={trackDetailsId}>
         <strong dir="auto">{title(track)}</strong>
         <span dir="auto">{artist(track)}</span>
       </span>
@@ -147,15 +149,15 @@
     display: grid;
     min-width: 0;
     grid-template-columns: minmax(0, 1fr);
-    margin-block: 4px;
-    width: min(100%, 340px);
-    justify-self: start;
+    margin: 0 var(--info-gutter, 14px) 6px;
+    padding: 3px;
+    align-self: stretch;
+    border-radius: 16px;
+    background: var(--glass-bg-elevated, var(--profile-card, var(--bg-input)));
+    box-shadow: inset 0 0 0 1px var(--contour-edge);
     color: var(--text);
     font-weight: 400;
     letter-spacing: normal;
-  }
-  @container profile-panel (max-width: 479.98px) {
-    .profile-music { justify-self: center; }
   }
   button {
     color: inherit; font: inherit; background: none; border: none;
@@ -166,34 +168,48 @@
     display: flex; align-items: center; min-width: 0; gap: 8px;
   }
   .now-playing {
-    padding: 2px 8px 2px 2px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--ink) 13%, var(--profile-card, var(--bg-input)));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent);
-    transition: padding var(--dur-ui) var(--ease-ui), border-radius var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
+    padding: 7px 10px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
   }
   .cover {
-    flex: none; position: relative; width: 30px; height: 30px; border-radius: 50%;
+    flex: none;
+    position: relative;
+    width: clamp(40px, calc(var(--fs-md) * 1.5), 46px);
+    height: clamp(40px, calc(var(--fs-md) * 1.5), 46px);
+    border-radius: 9px;
+    overflow: hidden;
     background: linear-gradient(140deg, color-mix(in srgb, var(--ink) 45%, var(--bg-hover)), var(--bg-raised));
   }
   .play-glyph {
     display: grid; place-items: center; position: absolute; inset: 0;
-    color: white; background: rgb(0 0 0 / 55%); border-radius: 50%;
-    transition: transform 160ms ease, background-color 160ms;
+    color: white; background: rgb(0 0 0 / 45%); border-radius: inherit;
+    transition: background-color 160ms;
   }
-  .cover:hover .play-glyph, .cover.active .play-glyph { background: rgb(0 0 0 / 72%); }
-  .summary { flex: 1; min-height: 30px; gap: 6px; }
-  .summary .track-copy { display: flex; align-items: baseline; gap: 0; }
-  .summary .track-copy strong { flex: 0 1 auto; max-width: 48%; font-size: var(--fs-sm); }
-  .summary .track-copy span { flex: 1; min-width: 0; }
-  .summary .track-copy span::before { content: " — "; }
-  .now-playing.expanded { padding: 5px 10px 5px 5px; border-radius: 17px; background: color-mix(in srgb, var(--ink) 20%, var(--profile-card, var(--bg-input))); }
-  .now-playing.expanded .cover { width: 38px; height: 38px; }
-  .now-playing.expanded .summary { min-height: 38px; }
-  .now-playing.expanded .summary .track-copy { display: grid; gap: 2px; }
-  .now-playing.expanded .summary .track-copy strong { max-width: 100%; }
-  .now-playing.expanded .summary .track-copy span::before { content: none; }
-  .list-icon { display: grid; color: var(--text-dim); transition: transform var(--dur-ui) var(--ease-ui); }
+  .cover:hover .play-glyph, .cover.active .play-glyph { background: rgb(0 0 0 / 68%); }
+  .summary {
+    flex: 1;
+    min-height: 40px;
+    align-self: stretch;
+    gap: 8px;
+    padding: 2px 0;
+  }
+  .summary .track-copy { display: grid; gap: 2px; }
+  .summary .track-copy strong {
+    font-size: var(--fs-sm);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .summary .track-copy span { font-size: var(--fs-xs); }
+  .summary .track-copy > * {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .list-icon { display: grid; place-items: center; flex: 0 0 20px; height: 24px; color: var(--text-dim); transition: transform var(--dur-ui) var(--ease-ui); }
   .summary[aria-expanded="true"] .list-icon { transform: rotate(180deg); }
   .summary:hover .list-icon { color: var(--text); }
   .track-copy { display: grid; text-align: left; min-width: 0; flex: 1; gap: 2px; }
@@ -221,22 +237,31 @@
   .notice button, .more { color: var(--accent); font-size: var(--fs-sm); font-weight: 600; }
   .more { padding: 10px; }
   @container profile-panel (max-width: 360px) {
-    .now-playing { gap: 6px; }
-    .summary { padding-right: 0; gap: 4px; }
-    .track-copy span { font-size: var(--fs-xs); }
+    .now-playing { gap: 7px; padding-inline: 8px; }
+    .summary { gap: 5px; }
   }
   @container profile-panel (max-width: 330px) or (max-width: 22em) {
     .time { display: none; }
     .now-playing { gap: 7px; }
     .song { gap: 5px; padding-inline: 3px; }
   }
+  @media (pointer: coarse) {
+    .cover { min-width: 44px; min-height: 44px; }
+    .summary, .song { min-height: 44px; }
+  }
   @media (prefers-reduced-motion: no-preference) {
-    .playlist { transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui); }
-    @starting-style { .playlist { opacity: 0; transform: translateY(-3px); } }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .playlist {
+      transition: opacity var(--dur-ui) var(--ease-ui), transform var(--dur-ui) var(--ease-ui);
+    }
+    @starting-style {
+      :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .playlist {
+        opacity: 0; transform: translateY(-3px);
+      }
+    }
   }
   @media (prefers-reduced-motion: reduce) {
     .now-playing, .list-icon, .song { transition: none; }
     .play-glyph, .cover:hover .play-glyph, .cover.active .play-glyph { transition: none; transform: none; }
   }
-  :global(:root:is([data-reduced-motion="true"], [data-eco="true"])) :is(.now-playing, .playlist, .list-icon, .play-glyph, .song) { transition: none; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) :is(.now-playing, .playlist, .list-icon, .play-glyph, .song) { transition: none; }
 </style>

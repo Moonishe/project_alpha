@@ -517,7 +517,7 @@ export type Me = { id: number, name: string, username: string | null, phone: str
  */
 photoId: string | null, };
 
-export type MediaCount = { kind: "photo" | "video" | "file" | "audio" | "link" | "voice" | "gif", count: number, };
+export type MediaCount = { kind: "media" | "file" | "audio" | "link" | "voice" | "gif", count: number, };
 
 /**
  * Metadata of the attachment before an edit. Preserved media paths remain
@@ -642,7 +642,7 @@ inviteLink: string | null, muted: boolean,
 /**
  * Shared media, files and links in the chat, non-zero counts only.
  */
-media: Array<MediaCount>,
+media: Array<MediaCount>, mediaUnavailable?: boolean,
 /**
  * Official Telegram scam/fake flags on the matched user or channel.
  */

@@ -1,3 +1,5 @@
+import { textUrlTargetOk } from "./textUrlTarget";
+
 /**
  * Group mention keyword expansion (e.g. typing "команда" or "all" in a group
  * expands to `@user1 @user2 ...` with per-group cooldown and Unicode boundaries).
@@ -198,39 +200,50 @@ function mergeTextRanges(ranges: TextRange[]): TextRange[] {
   return out;
 }
 
-/**
- * Returns sorted UTF-16 ranges inside `text` that must never be rewritten by
- * group-mention keyword expansion: URLs, fenced/inline code, Markdown links,
- * and paired Markdown formatting spans.
- */
-export function protectedMentionRanges(text: string): TextRange[] {
-  const ranges: TextRange[] = [];
+/** Scan raw composer offsets; formatted spans and link labels may enclose code. */
+function scanMentionMarkup(text: string, ranges: TextRange[], native: boolean): void {
   const len = text.length;
   let i = 0;
   // One pending label, as in the outgoing Rust markup parser.
   let linkStart = -1;
   let linkFormatDepth = -1;
+  // Rust recognizes '>' at the start of the rendered line. An opener
+  // such as '[' or '**' may have consumed input without emitting text.
+  let lineStart = true;
   // Match formatting delimiters during the same scan as opaque code/link
   // spans. A literal ** or || inside inline code cannot close an outer span.
   const openFormats: { marker: string; start: number }[] = [];
 
-  // Formatting can cross quote boundaries; protect quote lines without
-  // skipping their delimiters in the scan below.
-  for (const match of text.matchAll(/^>[^\n]*/gm)) {
-    ranges.push([match.index, match.index + match[0].length]);
-  }
-
   while (i < len) {
-    // Fenced code blocks ```...``` or ~~~...~~~ (unclosed fence protects through EOF).
-    if (text.startsWith("```", i) || text.startsWith("~~~", i)) {
+    if (native && lineStart && text[i] === ">") {
+      const end = text.indexOf("\n", i);
+      ranges.push([i, end < 0 ? len : end]);
+    }
+    // Both recognize triple backticks; the composer also protects tilde fences.
+    if (text.startsWith("```", i) || (!native && text.startsWith("~~~", i))) {
       const fence = text.slice(i, i + 3);
       const close = text.indexOf(fence, i + 3);
+      if (close < 0 && native) {
+        lineStart = false;
+        i += 3; // Rust restores the unclosed delimiter as literal text.
+        continue;
+      }
       const end = close >= 0 ? close + 3 : len;
+      lineStart = close > i + 3 && text[close - 1] === "\n";
       ranges.push([i, end]);
       i = end;
       continue;
     }
-    // Inline code with matching exact backtick-run length (CommonMark rule).
+    // The outgoing Rust parser closes a single backtick at the first next
+    // backtick, even if it is followed by another one. Revisit that suffix.
+    if (native && text[i] === "`") {
+      const close = text.indexOf("`", i + 1);
+      if (close >= 0) ranges.push([i, close + 1]);
+      lineStart = close > i + 1 && text[close - 1] === "\n";
+      i = close >= 0 ? close + 1 : i + 1;
+      continue;
+    }
+    // Preserve the composer's additional exact-run/CommonMark protection.
     if (text[i] === "`") {
       let ticks = 1;
       while (i + ticks < len && text[i + ticks] === "`") ticks += 1;
@@ -260,10 +273,12 @@ export function protectedMentionRanges(text: string): TextRange[] {
     // Find the closing ]( in the same scan that skips opaque code above.
     // A literal ] (even ]( inside code) is not the end of a link label.
     if (linkStart >= 0 && text[i] === "\\" && i + 1 < len && /[\[\]\\]/.test(text[i + 1])) {
+      lineStart = false;
       i += 2;
       continue;
     }
     if (text[i] === "[") {
+      if (linkStart === i - 1 && linkStart >= 0) lineStart = false; // adjacent opens emit a literal
       linkStart = i++;
       linkFormatDepth = openFormats.length;
       continue;
@@ -275,7 +290,11 @@ export function protectedMentionRanges(text: string): TextRange[] {
       let depth = 1;
       let j = i + 2;
       while (j < len && depth > 0) {
-        if (text[j] === "\\" && j + 1 < len) {
+        // A native link rejects whitespace and treats parentheses literally;
+        // it does not skip a backslash-escaped ')'. A rejected destination
+        // is scanned again as ordinary text and may itself contain a code opener.
+        if (native && (/\s/u.test(text[j]) || j - (i + 2) > 2048)) break;
+        if (!native && text[j] === "\\" && j + 1 < len) {
           j += 2;
           continue;
         }
@@ -283,7 +302,7 @@ export function protectedMentionRanges(text: string): TextRange[] {
         else if (text[j] === ")") depth -= 1;
         j += 1;
       }
-      if (depth === 0) {
+      if (depth === 0 && (!native || textUrlTargetOk(text.slice(i + 2, j - 1)))) {
         ranges.push([start, j]);
         i = j;
         continue;
@@ -309,7 +328,27 @@ export function protectedMentionRanges(text: string): TextRange[] {
       i += 2;
       continue;
     }
+    lineStart = text[i] === "\n";
     i += 1;
+  }
+}
+
+/**
+ * Returns sorted UTF-16 ranges inside `text` that must never be rewritten by
+ * group-mention keyword expansion: URLs, fenced/inline code, Markdown links,
+ * and paired Markdown formatting spans.
+ */
+export function protectedMentionRanges(text: string): TextRange[] {
+  const ranges: TextRange[] = [];
+  scanMentionMarkup(text, ranges, true);
+  // Keep the legacy scan when runs or link destinations can diverge.
+  // Never expand a group trigger considered protected by either parser.
+  if (text.includes("``") || text.includes("~~~") || text.includes("](")) scanMentionMarkup(text, ranges, false);
+
+  // Formatting can cross quote boundaries. Protect quote lines separately
+  // so their delimiters still participate in the markup scan.
+  for (const match of text.matchAll(/^>[^\n]*/gm)) {
+    ranges.push([match.index, match.index + match[0].length]);
   }
 
   // Raw URLs (http/https/ftp/tg/project-alpha/mailto/tel/www./t.me/telegram.me; legacy kyus:// accepted).

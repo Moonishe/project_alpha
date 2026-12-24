@@ -71,6 +71,34 @@ it("protected markup keeps both @all and custom triggers literal", async () => {
   expect(callsOf("group_members")).toHaveLength(0);
 });
 
+it("does not fetch or notify 37 members for a native inline code span closed by adjacent backticks", async () => {
+  await mountGroup();
+  const code = "`пример @all``";
+  await compose(code);
+  expect(callsOf("group_members")).toHaveLength(0);
+  expect(bodies()).toEqual([code]);
+  await compose("обычное @all");
+  expect(callsOf("group_members")).toHaveLength(1);
+  // Follow-up mention batches are paced rather than dispatched synchronously.
+  await vi.waitFor(() => expect(bodies()).toHaveLength(3), { timeout: 3000 });
+  const expanded = bodies().slice(1);
+  expect(expanded.join(" ").match(/@unituser\d+/g)).toEqual(
+    Array.from({ length: 37 }, (_, i) => "@unituser" + i),
+  );
+});
+
+it("does not fetch group members or expand keywords in quoted or inline-code examples", async () => {
+  await mountGroup();
+  const examples = ["[a](не ссылка `) @all team `", "**> @all team", "[> @all team"];
+  for (const raw of examples) await compose(raw);
+  expect(callsOf("group_members")).toHaveLength(0);
+  expect(bodies()).toEqual(examples);
+  members(2);
+  await compose("обычное @all");
+  expect(callsOf("group_members")).toHaveLength(1);
+  expect(bodies()).toEqual([...examples, "обычное @unituser0 @unituser1"]);
+});
+
 it("keeps closing brackets inside inline code in link labels literal, but expands an explicit @all", async () => {
   const link = "[клавиша `]` @all](https://example.org)";
   const inner = "[пример `](url)` @all](https://example.org)";

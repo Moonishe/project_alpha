@@ -107,7 +107,9 @@
   import { pluginEngine } from "../lib/plugins/engine.svelte";
   import { progressMotion } from "../lib/progressMotion";
   import { isUiMotionAllowed, uiMotionDuration } from "../lib/uiMotion";
-  import { notifySmoothScrollShift, smoothWheel } from "../lib/smoothScroll";
+  import { notifySmoothScrollShift, smoothWheel, stopSmoothScroll } from "../lib/smoothScroll";
+  import { startTimelineJump } from "../lib/timelineJumpMotion";
+  import { isMotionRestricted } from "../lib/liquidGlass/motionPolicy";
   import { pageVisible } from "../lib/viewport.svelte";
   import { DialogMediaPreloader, mediaPreloadEligible } from "../lib/dialogMediaPreloader";
   import { canReadUnderGhost } from "../lib/ghostReadExceptions.svelte";
@@ -706,6 +708,14 @@
     if (id === null || !Number.isSafeInteger(id) || id === 0) return;
     if (onopenprofile) onopenprofile(id);
     else onopenchat({ id });
+  }
+
+  /** A profile's primary action lands in the editor, or in the read-only timeline. */
+  export function focusConversation() {
+    if (masked || suspended || updater.editingPausedForInstall) return;
+    const writable = !forumTopic?.closed && (dialog.kind !== "channel" || channelStatus?.canPost);
+    const target = writable && input?.isConnected && !input.disabled && !input.readOnly ? input : scroller;
+    if (target && !target.closest("[inert], [aria-hidden=true]")) target.focus({ preventScroll: true });
   }
 
   export function focusComposer() {
@@ -2186,7 +2196,7 @@
   });
   $effect(() => {
     const privacy = effectivePrivacy(appSettings, accountSlot);
-    const enabled = !suspended && appSettings !== null && prefs.autoloadImages && pageVisible() && preloadOnline && Boolean(accountSlot)
+    const enabled = !suspended && !timelineJourneyActive && appSettings !== null && prefs.autoloadImages && pageVisible() && preloadOnline && Boolean(accountSlot)
       && !privacy?.ghostRead && !privacy?.ghostTyping && !privacy?.ghostOnline;
     const before = items.slice(Math.max(0, winStart - 6), winStart).flatMap(row => row.parts).slice(-6).reverse();
     const after = items.slice(winEnd, winEnd + 12).flatMap(row => row.parts).slice(0, 12);
@@ -2517,7 +2527,10 @@
         const before = scroller.scrollTop;
         setScrollTop(scroller, Math.max(0, before + delta));
         const appliedDelta = scroller.scrollTop - before;
-        if (appliedDelta !== 0) notifySmoothScrollShift(scroller, appliedDelta);
+        if (appliedDelta !== 0) {
+          notifySmoothScrollShift(scroller, appliedDelta);
+          timelineMotion?.shift(appliedDelta);
+        }
         winTop = scroller.scrollTop;
       }
     }
@@ -2816,7 +2829,10 @@
           const before = scroller.scrollTop;
           setScrollTop(scroller, Math.max(0, before + deltaTop));
           const appliedDelta = scroller.scrollTop - before;
-          if (appliedDelta !== 0) notifySmoothScrollShift(scroller, appliedDelta);
+          if (appliedDelta !== 0) {
+            notifySmoothScrollShift(scroller, appliedDelta);
+            timelineMotion?.shift(appliedDelta);
+          }
           syncScrollWindow(scroller);
         }
       }
@@ -4252,11 +4268,16 @@
     replyTo = null;
   }
 
-  type RevealState = { target: number | Date; fromPin: boolean; loading: boolean; error: string };
+  type RevealState = { target: number | Date; fromPin: boolean; loading: boolean; error: string; timeline?: boolean };
   let revealState = $state.raw<RevealState | null>(null);
   // The initial viewport can briefly show the tail before a requested jump.
   // Wait for the destination or for the user to dismiss a failed jump.
-  const navigatingHistory = $derived(jumpTo !== null || revealState !== null);
+  let timelineJourneyActive = $state(false);
+  const navigatingHistory = $derived(jumpTo !== null || revealState !== null || timelineJourneyActive);
+  let timelineJumpCovered = $state(false);
+  let timelineRevealSeq: number | null = null;
+  let timelineMotion: ReturnType<typeof startTimelineJump> | null = null;
+  let timelineMotionEl: HTMLElement | null = null;
   let pinReturn = $state.raw<{ anchor: ViewportAnchor; job: AccountJob } | null>(null);
   let revealShowTimer: ReturnType<typeof setTimeout> | null = null;
   let revealSeq = 0;
@@ -4270,49 +4291,192 @@
 
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let flashEl: HTMLElement | null = null;
-  let flashEnterFrame = 0;
 
   function clearMessageFlash() {
     if (flashTimer !== null) {
       clearTimeout(flashTimer);
       flashTimer = null;
     }
-    if (flashEnterFrame) {
-      cancelAnimationFrame(flashEnterFrame);
-      flashEnterFrame = 0;
-    }
-    flashEl?.classList.remove("flash", "jump-reveal", "jump-reveal-entering");
+    flashEl?.classList.remove("flash", "timeline-target-flash", "timeline-target-land");
     flashEl = null;
   }
 
-  function scrollLoadedMessage(id: number, smooth = false, animateReveal = false): boolean {
+  function scrollLoadedMessage(id: number): boolean {
     const target = items[rowIndexOf(id)];
     const element = target && content?.querySelector<HTMLElement>(`[data-key="${target.key}"]`);
     if (!element) return false;
-    // Instant (not smooth): revealMessage re-windows around the post-scroll
-    // scrollTop synchronously; a smooth animation would land against the
-    // model-height layout and then be re-windowed around the pre-scroll position.
-    const reduceMotion = document.documentElement.dataset.reducedMotion === "true" ||
-      document.documentElement.dataset.eco === "true" ||
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     clearMessageFlash();
     flashEl = element;
     element.classList.add("flash");
-    if (animateReveal && !reduceMotion) {
-      element.classList.add("jump-reveal", "jump-reveal-entering");
-      flashEnterFrame = requestAnimationFrame(() => {
-        flashEnterFrame = 0;
-        if (flashEl === element) element.classList.remove("jump-reveal-entering");
-      });
-    }
-    element.scrollIntoView({ block: "center", behavior: smooth && !reduceMotion ? "smooth" : "auto" });
+    element.scrollIntoView({ block: "center", behavior: "auto" });
     flashTimer = setTimeout(() => {
       flashTimer = null;
       flashEl = null;
-      element.classList.remove("flash", "jump-reveal", "jump-reveal-entering");
+      element.classList.remove("flash");
     }, 320);
     return true;
   }
+
+  function cancelTimelineJourney() {
+    if (timelineRevealSeq === null) return;
+    const owned = timelineRevealSeq === revealSeq;
+    timelineRevealSeq = null;
+    const old = timelineMotion;
+    timelineMotion = null;
+    timelineJourneyActive = false;
+    timelineJumpCovered = false;
+    old?.cancel();
+    clearMessageFlash();
+    clearTimelineTargetMotion();
+    if (owned) {
+      revealSeq++;
+      clearRevealShowTimer();
+      revealState = null;
+    }
+  }
+
+  function clearTimelineTargetMotion() {
+    timelineMotionEl?.classList.remove("timeline-target-travel");
+    timelineMotionEl = null;
+  }
+
+  // A grouped row has one key, but the marker's exact Telegram message may be
+  // a later photo or document in that album. Center and flash that cell.
+  function timelineTargetElement(id: number): HTMLElement | null {
+    const target = items[rowIndexOf(id)];
+    if (!target || !content) return null;
+    const row = content.querySelector<HTMLElement>(`[data-row-key="${target.key}"]`);
+    if (!row) return null;
+    return (target.parts.length > 1
+      ? row.querySelector<HTMLElement>(`[data-cache-message-id="${id}"]`)
+      : null) ?? row.querySelector<HTMLElement>(`[data-key="${target.key}"]`) ?? row;
+  }
+
+  function timelineTargetTop(id: number, scroll: HTMLElement): number | null {
+    const index = rowIndexOf(id);
+    if (index < 0) return null;
+    const viewportHeight = scroll.clientHeight || winHeight;
+    const center = topInset + Math.max(0, viewportHeight - topInset - bottomInset) / 2;
+    const target = timelineTargetElement(id)?.getBoundingClientRect();
+    const top = target && target.height > 0
+      ? scroll.scrollTop + target.top - scroll.getBoundingClientRect().top + target.height / 2 - center
+      : layout.cum[index] + topInset + 10 + rowH(items[index].key) / 2 - center;
+    return Math.max(0, Math.min(top, Math.max(0, scroll.scrollHeight - scroll.clientHeight)));
+  }
+
+  function moveTimelineViewport(scroll: HTMLElement, top: number) {
+    setScrollTop(scroll, top);
+    syncScrollWindow(scroll);
+    // Keep the live append and read-to-bottom machinery from stealing the
+    // animation or acknowledging messages flown over during a marker jump.
+    pinnedToBottom = false;
+    const max = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    timelineRatio = max > 0 ? Math.min(1, Math.max(0, scroll.scrollTop / max)) : 1;
+  }
+
+  function landTimelineTarget(id: number, scroll: HTMLElement, current: () => boolean): boolean {
+    const index = rowIndexOf(id);
+    if (index < 0 || !current()) return false;
+    if (!timelineTargetElement(id)) {
+      // Only a bounded destination window is mounted, even with no motion.
+      winTop = Math.max(0, layout.cum[index]);
+      flushSync();
+    }
+    if (!current()) return false;
+    // Replace estimates for the newly mounted destination before precise
+    // positioning, so leading spacers cannot undo the landing.
+    let changed = false;
+    for (const row of content?.querySelectorAll<HTMLElement>("[data-row-key]") ?? []) {
+      if (recordRowHeight(row, row.getBoundingClientRect().height || row.offsetHeight)) changed = true;
+    }
+    if (changed) {
+      rowHeightsRevision++;
+      flushSync();
+    }
+    if (!current()) return false;
+    const element = timelineTargetElement(id);
+    if (!element) return false;
+    const top = timelineTargetTop(id, scroll);
+    if (top !== null) moveTimelineViewport(scroll, top);
+    if (!current()) return false;
+    clearMessageFlash();
+    flashEl = element;
+    element.classList.add("timeline-target-flash");
+    if (!isMotionRestricted()) element.classList.add("timeline-target-land");
+    flashTimer = setTimeout(() => {
+      flashTimer = null;
+      flashEl = null;
+      element.classList.remove("timeline-target-flash", "timeline-target-land");
+    }, 780);
+    return true;
+  }
+
+  function beginTimelineJourney(id: number, seq: number, current: () => boolean, notFound: () => void) {
+    const scroll = scroller;
+    if (!scroll) {
+      cancelTimelineJourney();
+      notFound();
+      return;
+    }
+    resetBottomPin();
+    if (scrollRaf) cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+    stopSmoothScroll(scroll);
+    const owns = () => timelineRevealSeq === seq && current() &&
+      scroll === scroller && scroll.isConnected && !masked && !suspended;
+    const motion = startTimelineJump({
+      top: () => scroll.scrollTop,
+      viewport: () => Math.max(1, scroll.clientHeight || winHeight),
+      target: () => timelineTargetTop(id, scroll),
+      move: top => moveTimelineViewport(scroll, top),
+      current: owns,
+      restricted: isMotionRestricted,
+      veil: covered => { if (timelineRevealSeq === seq) timelineJumpCovered = covered; },
+      approach: () => {
+        if (!owns() || isMotionRestricted()) return;
+        const element = timelineTargetElement(id);
+        if (!element || timelineMotionEl === element) return;
+        clearTimelineTargetMotion();
+        timelineMotionEl = element;
+        element.classList.add("timeline-target-travel");
+      },
+      finish: arrived => {
+        if (timelineRevealSeq !== seq) return;
+        clearTimelineTargetMotion();
+        const live = owns();
+        const landed = arrived && live && landTimelineTarget(id, scroll, owns);
+        // A new navigation may have been started during a synchronous window flush.
+        if (timelineRevealSeq !== seq) return;
+        timelineRevealSeq = null;
+        timelineMotion = null;
+        timelineJourneyActive = false;
+        timelineJumpCovered = false;
+        if (!live || !arrived) {
+          if (current()) {
+            revealSeq++;
+            clearRevealShowTimer();
+            revealState = null;
+            if (live && rowIndexOf(id) < 0) notFound();
+          }
+          if (scroll === scroller && scroll.isConnected) syncScrollWindow(scroll);
+          return;
+        }
+        if (!landed) notFound();
+        else {
+          revealState = null;
+          onscroll();
+        }
+      },
+    });
+    if (timelineRevealSeq === seq) timelineMotion = motion;
+  }
+
+  $effect(() => {
+    if (masked || suspended || paneKey !== mountedPaneKey || slot !== accountSlot ||
+        dialog.id !== peerId || (forumTopic?.id ?? null) !== topicId || !prefs.chatTimelineScrubber) {
+      untrack(cancelTimelineJourney);
+    }
+  });
 
   function capturePinReturn(): ViewportAnchor | null {
     const scroll = scroller;
@@ -4402,7 +4566,8 @@
   }
 
   /** Reveals a loaded message or jumps/pages back to it, with an honest Retry state. */
-  async function revealMessage(target: number | Date, fromPin = false, smooth = false, animateReveal = false) {
+  async function revealMessage(target: number | Date, fromPin = false, timeline = false) {
+    cancelTimelineJourney();
     const offsetDate = typeof target === "number" ? undefined : Math.floor(target.getTime() / 1000);
     let id = typeof target === "number" ? target : 0;
     const job = startAccountJob(accountSlot);
@@ -4411,11 +4576,17 @@
     const origin = fromPin ? pinReturn?.anchor ?? capturePinReturn() : null;
     const seq = ++revealSeq;
     clearRevealShowTimer();
+    if (timeline) {
+      clearMessageFlash();
+      revealState = null;
+      timelineRevealSeq = seq;
+      timelineJourneyActive = true;
+    }
     if (offsetDate !== undefined) {
       clearMessageFlash();
       revealState = null;
     }
-    const state: RevealState = { target, fromPin, loading: true, error: "" };
+    const state: RevealState = { target, fromPin, loading: true, error: "", timeline };
     let bannerShown = false;
     const isCurrent = () => jobLive(job) && seq === revealSeq && (!bannerShown || revealState === state) &&
       paneKey === mountedPaneKey && slot === accountSlot && dialog.id === peerId && (forumTopic?.id ?? null) === topicId;
@@ -4424,14 +4595,24 @@
       // The target can be the 2nd+ photo of an album: the row key is the first
       // part's id, so match any part, not only the key (T3.2).
       const targetIndex = rowIndexOf(id);
-      if (targetIndex < 0) {
+      const notFound = () => {
+        if (timelineRevealSeq === seq) {
+          timelineRevealSeq = null;
+          timelineJourneyActive = false;
+          timelineJumpCovered = false;
+        }
         revealState = { ...state, loading: false, error: "Сообщение не найдено в доступной истории." };
+      };
+      if (targetIndex < 0) {
+        notFound();
         return;
       }
-      // A smooth browser scroll is safe only for an element that is already
-      // mounted in this bounded window. For virtual jumps, mount at the target
-      // and scroll immediately so we never keep an unbounded row range alive.
-      const smoothInWindow = smooth && targetIndex >= winStart && targetIndex < winEnd;
+      if (timeline) {
+        bannerShown = false;
+        revealState = null;
+        beginTimelineJourney(id, seq, isCurrent, notFound);
+        return;
+      }
       // Re-window around the target's model offset so its row mounts without
       // rendering the whole history; scrollLoadedMessage centres the real
       // element and onscroll() re-windows around the live scrollTop.
@@ -4445,11 +4626,8 @@
         winTop = scroller?.scrollTop ?? winTop;
         return;
       }
-      const found = scrollLoadedMessage(id, smoothInWindow, animateReveal);
-      // Smooth scroll dispatches its own scroll events; an immediate window
-      // sync here would re-window around the old scrollTop and remove the
-      // destination before the browser animation has begun.
-      if (!smoothInWindow) onscroll();
+      const found = scrollLoadedMessage(id);
+      onscroll();
       if (found) {
         revealState = null;
         if (fromPin) {
@@ -4571,9 +4749,15 @@
     } catch (err) {
       if (seq === revealSeq) clearRevealShowTimer();
       if (isCurrent()) {
+        if (timelineRevealSeq === seq) {
+          timelineRevealSeq = null;
+          timelineJourneyActive = false;
+          timelineJumpCovered = false;
+        }
         revealState = { ...state, loading: false, error: describeError(err) };
       }
     } finally {
+      if (timelineRevealSeq === seq && !isCurrent()) cancelTimelineJourney();
       if (seq === revealSeq) clearRevealShowTimer();
     }
   }
@@ -6688,6 +6872,7 @@
 
   async function scrollToBottom(job?: AccountJob, live = false) {
     if (destroyed || (job && !jobLive(job))) return;
+    cancelTimelineJourney();
     bottomPinSuppressed = false;
     const token = resetBottomPin(live);
     unreadFrom = null;
@@ -6811,12 +6996,16 @@
       }
     }
     setScrollTop(scroll, Math.max(0, top ?? previousTop));
-    if (top !== null) notifySmoothScrollShift(scroll, scroll.scrollTop - previousTop);
+    if (top !== null) {
+      notifySmoothScrollShift(scroll, scroll.scrollTop - previousTop);
+      timelineMotion?.shift(scroll.scrollTop - previousTop);
+    }
     syncScrollWindow(scroll);
     return top !== null;
   }
 
   async function navigateDown() {
+    cancelTimelineJourney();
     const origin = pinReturn;
     pinReturn = null;
     const job = origin?.job ?? startAccountJob(accountSlot);
@@ -6917,6 +7106,7 @@
       appliedRecordMute = false;
       void setRecordingAudioMute(false).catch(() => {});
     }
+    cancelTimelineJourney();
     timelineHideTimer.cancel();
     scrollPauseTimer.cancel();
     scroller?.removeAttribute("data-scrolling");
@@ -7045,6 +7235,7 @@
     const next = startAccountJob(accountSlot);
     if (!jobLive(next) || jobLive(mountJob)) return;
     mountJob = next;
+    cancelTimelineJourney();
     clearMediaReplacement();
     quoteInFlight.clear();
     quoteRefreshTick++;
@@ -7755,6 +7946,7 @@
   });
 
   function scrubToItemIndex(idx: number) {
+    cancelTimelineJourney();
     if (!scroller || items.length === 0) return;
     resetBottomPin();
     const clamped = Math.max(0, Math.min(items.length - 1, idx));
@@ -7855,6 +8047,9 @@
 
   function scheduleScroll() {
     noteHeadScroll();
+    // The animation updates its virtual window directly. Do not schedule
+    // history gap fetches, bottom pinning or header flips on each travel frame.
+    if (timelineJourneyActive && timelineMotion) return;
     releaseBottomPinOnScroll();
     if (pendingUnreadScroll && scroller && scroller.scrollTop !== winTop) {
       resetBottomPin();
@@ -10612,9 +10807,9 @@
       <div class="reveal-state glass-surface" role={revealState.error ? "alert" : "status"}>
         <span>{revealState.loading ? "Переход к сообщению…" : revealState.error}</span>
         {#if !revealState.loading}
-          <button class="link" onclick={() => revealState && revealMessage(revealState.target, revealState.fromPin)}>Повторить</button>
+          <button class="link" onclick={() => revealState && revealMessage(revealState.target, revealState.fromPin, revealState.timeline)}>Повторить</button>
         {/if}
-        <button class="pin-x ui-hit-target" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => (revealState = null)} aria-label="Закрыть"><Icon name="close" size={14} /></button>
+        <button class="pin-x ui-hit-target" use:squish={{ dragPull: true, scale: 0.93 }} onclick={() => { cancelTimelineJourney(); revealState = null; }} aria-label="Закрыть"><Icon name="close" size={14} /></button>
       </div>
     {/if}
 
@@ -10785,11 +10980,13 @@
     {/if}
     <div
       class="messages"
+      tabindex="-1"
       class:selecting={selecting}
       class:has-scrubber={prefs.chatTimelineScrubber}
       bind:this={scroller}
       onscroll={scheduleScroll}
       onwheelcapture={(e) => {
+        cancelTimelineJourney();
         if (e.deltaY < 0) {
           bottomPinSuppressed = true;
           resetBottomPin();
@@ -10799,7 +10996,16 @@
       }}
       use:smoothWheel={{ enabled: prefs.smoothWheelScroll, speed: prefs.smoothWheelSpeed }}
       onclickcapture={altClick}
-      onpointerdowncapture={dragStart}
+      onpointerdowncapture={(event) => {
+        cancelTimelineJourney();
+        dragStart(event);
+      }}
+      ontouchstartcapture={cancelTimelineJourney}
+      onkeydowncapture={(event) => {
+        if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(event.key)) {
+          cancelTimelineJourney();
+        }
+      }}
     >
       <div class="content" bind:this={content} use:overscroll={{ scroller, allowTop: reachedStart || messages.length === 0 }}>
       {#if messages.length > 0 || loadingOlder}
@@ -11468,6 +11674,10 @@
       </button>
     {/if}
 
+    {#if timelineJourneyActive}
+      <div class="timeline-jump-veil" class:covered={timelineJumpCovered} aria-hidden="true"></div>
+    {/if}
+
     {#if !atBottom || pinReturn}
       <button
         class="to-bottom"
@@ -11503,7 +11713,7 @@
       cumHeights={layout.cum}
       totalHeight={layout.total}
       onscrub={scrubToItemIndex}
-      onjump={(messageId, animated) => void revealMessage(messageId, false, animated, animated)}
+      onjump={(messageId) => void revealMessage(messageId, false, true)}
     />
   {/if}
 
@@ -13614,7 +13824,7 @@
   }
 
   .messages.has-scrubber .content {
-    padding-right: 34px;
+    padding-right: 56px;
   }
 
   /* On a wide window the conversation stays a readable column in the
@@ -15241,17 +15451,68 @@
 
 
 
-  :global(.message.jump-reveal) {
-    filter: blur(0);
-    opacity: 1;
-    transition:
-      filter 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
-      opacity 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  /* Only the bounded viewport is covered during a long virtual seek. The
+     moving content never gets a costly full-chat blur or persistent layer. */
+  .timeline-jump-veil {
+    position: absolute;
+    inset: var(--chat-top-inset, 0px) 0 var(--chat-bottom-inset, 0px);
+    z-index: 4;
+    pointer-events: none;
+    background: var(--chat-bg);
+    opacity: 0;
+    transition: opacity 150ms ease-out;
   }
 
-  :global(.message.jump-reveal-entering) {
-    filter: blur(2px);
-    opacity: 0.78;
+  .timeline-jump-veil.covered {
+    opacity: 0.94;
+    transition-duration: 80ms;
+    transition-timing-function: ease-in;
+    animation: timeline-veil-in 80ms ease-in both;
+  }
+
+  @keyframes timeline-veil-in {
+    from { opacity: 0; }
+    to { opacity: 0.94; }
+  }
+
+  :global(.timeline-target-travel) {
+    filter: blur(1.25px);
+  }
+
+  :global(.timeline-target-flash) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  :global(.timeline-target-land) {
+    animation: timeline-target-motion 120ms ease-out both,
+      timeline-target-ring 740ms ease-out both;
+  }
+
+  @keyframes timeline-target-motion {
+    from { filter: blur(1.25px); }
+    to { filter: none; }
+  }
+
+  @keyframes timeline-target-ring {
+    0%, 42% { outline-color: var(--accent); }
+    100% { outline-color: transparent; }
+  }
+
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"]) .timeline-target-land) {
+    animation: none !important;
+  }
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"]) .timeline-target-travel) {
+    filter: none !important;
+  }
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"], [data-bg-idle="true"])) .timeline-jump-veil {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(.timeline-target-land) { animation: none !important; }
+    :global(.timeline-target-travel) { filter: none !important; }
+    .timeline-jump-veil { display: none; }
   }
 
   :global(.message.flash) {
@@ -16567,7 +16828,7 @@
     font-size: 0.9em;
   }
   .todo-legacy-reveal {
-    color: inherit;
+    color: var(--accent-text);
     text-decoration: underline;
     text-underline-offset: 3px;
   }

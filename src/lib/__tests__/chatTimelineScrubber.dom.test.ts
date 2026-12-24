@@ -1,6 +1,7 @@
 import { fireEvent, render } from "@testing-library/svelte";
 import { expect, it, vi } from "vitest";
 import ChatTimelineScrubber from "../ChatTimelineScrubber.svelte";
+import { contextMenu, closeMenu } from "../menu.svelte";
 
 it("projects new heights without rescanning pins and reactions, then refreshes changed rows", async () => {
   const items = Array.from({ length: 800 }, (_, id) => ({
@@ -50,7 +51,7 @@ it("keeps deleted and edited message points available while idle and jumps to ex
   const deleted = view.getByRole("button", { name: /Удалённое сообщение 3/ });
   await fireEvent.click(edited, { detail: 1 });
   await fireEvent.click(deleted, { detail: 0 });
-  expect(onjump.mock.calls).toEqual([[2, true], [3, false]]);
+  expect(onjump.mock.calls).toEqual([[2, true], [3, true]]);
   view.unmount();
 });
 
@@ -193,4 +194,54 @@ it("coalesces pointermove geometry reads into one rAF and flushes synchronously 
     rafSpy.mockRestore();
     cafSpy.mockRestore();
   }
+});
+
+it("shows semantic precedence and opens a dense group with exact targets instead of overlapping buttons", async () => {
+  const onjump = vi.fn();
+  const items = [{ first: { id: 9, date: 1700000000 }, parts: [
+    { id: 9, date: 1700000000, reactions: [{}], edited: true },
+    { id: 10, date: 1700000001, deleted: true, edited: true },
+    { id: 11, date: 1700000002, reactions: [{}] },
+  ] }];
+  const view = render(ChatTimelineScrubber, { items, pinnedId: 9, onjump, onscrub: vi.fn() });
+  const cluster = view.getByRole("button", { name: /Отметки рядом: 3/ });
+  expect(cluster.classList).toContain("deleted");
+  expect(cluster.getAttribute("aria-haspopup")).toBe("menu");
+  await fireEvent.click(cluster, { detail: 0 });
+  expect(cluster.getAttribute("aria-expanded")).toBe("true");
+  expect(onjump).not.toHaveBeenCalled();
+  expect(contextMenu.items.map(row => row.label)).toEqual([
+    expect.stringMatching(/^Изменённое сообщение 9 .*закреплённое.*с реакцией/),
+    expect.stringMatching(/^Удалённое сообщение 10 .*изменённое/),
+    expect.stringMatching(/^Сообщение с реакцией 11/),
+  ]);
+  const exact = contextMenu.items[1].action;
+  closeMenu(); exact();
+  expect(onjump.mock.calls).toEqual([[10, true]]);
+  await fireEvent.click(cluster, { detail: 1 });
+  const stale = contextMenu.items[0].action;
+  await view.rerender({ items: [{ first: { id: 9, date: 1700001200, edited: true } }] });
+  stale();
+  expect(contextMenu.items).toHaveLength(0);
+  expect(onjump).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+it("paginates an exceptionally crowded group without dropping any album target", async () => {
+  const onjump = vi.fn();
+  const parts = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, date: 1700000000, edited: i % 2 === 0, deleted: i % 2 === 1 }));
+  const view = render(ChatTimelineScrubber, { items: [{ first: parts[0], parts }], onjump, onscrub: vi.fn() });
+  const cluster = view.getByRole("button", { name: /Отметки рядом: 60/ });
+  await fireEvent.click(cluster);
+  expect(contextMenu.items).toHaveLength(25);
+  let next = contextMenu.items.at(-1)!.action;
+  closeMenu(); next();
+  expect(contextMenu.items[0].label).toMatch(/сообщение 25/);
+  next = contextMenu.items.at(-1)!.action;
+  closeMenu(); next();
+  expect(contextMenu.items[11].label).toMatch(/сообщение 60/);
+  const select = contextMenu.items[11].action;
+  closeMenu(); select();
+  expect(onjump).toHaveBeenCalledWith(60, true);
+  view.unmount();
 });

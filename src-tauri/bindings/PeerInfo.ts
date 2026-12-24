@@ -29,7 +29,7 @@ inviteLink: string | null, muted: boolean,
 /**
  * Shared media, files and links in the chat, non-zero counts only.
  */
-media: Array<MediaCount>,
+media: Array<MediaCount>, mediaUnavailable?: boolean,
 /**
  * Official Telegram scam/fake flags on the matched user or channel.
  */

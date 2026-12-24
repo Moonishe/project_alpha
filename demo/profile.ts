@@ -1,6 +1,7 @@
 // Local profile fixtures for the demo only. SVG art and a generated PCM tune
 // let a browser exercise image loading, seeking and track changes offline.
 import type { ProfileGift, ProfileShowcase, ProfileTrack } from "../src/lib/ipc";
+import { demoPersonalChannel } from "./peerInfo";
 
 const svg = (drawing: string) => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">' + drawing + '</svg>',
@@ -91,7 +92,7 @@ const gifts: ProfileGift[] = [
 }));
 export const showcase: ProfileShowcase = {
   music: tracks[0], giftCount: gifts.length,
-  channel: { title: "Линии и формы", id: -1001011, photoId: "design" },
+  channel: demoPersonalChannel,
   accent: "#bd709c", darkAccent: "#c683b3",
 };
 export const demoProfile = {

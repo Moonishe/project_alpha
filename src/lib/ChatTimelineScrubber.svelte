@@ -1,12 +1,17 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     formatScrubberDate,
-    projectTimelineMarkers,
+    projectTimelineMarkerGroups,
+    TIMELINE_RAIL_INSET_PX,
+    type TimelineMarker,
+    type TimelineMarkerGroup,
+    type TimelineMarkerKind,
     ratioToItemIndex,
     timelineMarkerRows,
     type TimelineItemLike,
   } from "./timelineScrubber";
+  import { contextMenu, closeMenuForOwner, openMenu, type MenuItem } from "./menu.svelte";
   import { liquidGlass } from "./liquidGlass";
 
   let {
@@ -31,9 +36,22 @@
     onjump?: (messageId: number, animated: boolean) => void;
   } = $props();
 
-  const THUMB_HALF_PX = 11;
+  const PAGE_SIZE = 24;
+  const MENU_OWNER = Symbol("timeline-markers");
+  const MARKER_NAMES: Record<TimelineMarkerKind, string> = {
+    deleted: "Удалённое", edited: "Изменённое", pin: "Закреплённое", reaction: "С реакцией",
+  };
+  const MARKER_ICONS: Record<TimelineMarkerKind, string> = {
+    deleted: "close", edited: "edit", pin: "pin", reaction: "heart",
+  };
 
   let railEl = $state<HTMLDivElement>();
+  let railHeight = $state(0);
+  let railHover = $state(false);
+  let railFocused = $state(false);
+  let menuGroupId = $state<number | null>(null);
+  let menuFirstAction = $state.raw<(() => void) | null>(null);
+  let destroyed = false;
   let hovering = $state(false);
   let focused = $state(false);
   let dragging = $state(false);
@@ -48,8 +66,9 @@
   const shown = $derived(items.length > 0 && (visible || hovering || focused || dragging));
   const markerRows = $derived(timelineMarkerRows(items, pinnedId, localPinIds));
   const markers = $derived(
-    projectTimelineMarkers(items, markerRows, 32, cumHeights, totalHeight),
+    projectTimelineMarkerGroups(items, markerRows, railHeight, cumHeights, totalHeight),
   );
+  const menuOpen = $derived(menuFirstAction !== null && contextMenu.items[0]?.action === menuFirstAction);
   const activeIdx = $derived(ratioToItemIndex(clampedRatio, items.length, cumHeights, totalHeight));
   const activeDate = $derived(items[activeIdx]?.first.date);
   const dateLabel = $derived(activeDate === undefined ? "" : formatScrubberDate(activeDate));
@@ -57,12 +76,12 @@
   function ratioFromClientY(clientY: number): number {
     if (!railEl) return 1;
     const rect = railEl.getBoundingClientRect();
-    const usable = rect.height - THUMB_HALF_PX * 2;
+    const usable = rect.height - TIMELINE_RAIL_INSET_PX * 2;
     if (usable <= 0) {
       if (rect.height <= 0) return 1;
       return Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
     }
-    return Math.min(1, Math.max(0, (clientY - (rect.top + THUMB_HALF_PX)) / usable));
+    return Math.min(1, Math.max(0, (clientY - (rect.top + TIMELINE_RAIL_INSET_PX)) / usable));
   }
 
   function cancelPendingScrub() {
@@ -128,12 +147,25 @@
     }
   }
 
-  onDestroy(cancelPendingScrub);
+  onDestroy(() => {
+    destroyed = true;
+    closeMenuForOwner(MENU_OWNER);
+    cancelPendingScrub();
+  });
+
+  // A loaded row can vanish or change account/topic while the group is open.
+  // Invalidate that menu's frozen targets as soon as its membership changes.
+  $effect(() => {
+    void markerRows;
+    untrack(() => closeMenuForOwner(MENU_OWNER));
+  });
 
   $effect(() => {
     if (items.length === 0) {
       focused = false;
       hovering = false;
+      railHover = false;
+      railFocused = false;
       return cancelDrag();
     }
     if (!dragging) return;
@@ -160,9 +192,52 @@
     onscrub(idx);
   }
 
-  function jumpToMarker(marker: (typeof markers)[number], animated: boolean) {
-    if (onjump) onjump(marker.messageId, animated);
-    else onscrub(marker.index);
+  function markerTitle(marker: TimelineMarker) {
+    const primary = marker.kind === "reaction" ? "Сообщение с реакцией" : `${MARKER_NAMES[marker.kind]} сообщение`;
+    const extras = marker.kinds.slice(1).map(kind => MARKER_NAMES[kind].toLowerCase());
+    const date = formatScrubberDate(marker.date);
+    return `${primary} ${marker.messageId}${extras.length ? ` (${extras.join(", ")})` : ""}${date ? ` · ${date}` : ""}`;
+  }
+
+  function groupTitle(group: TimelineMarkerGroup) {
+    return `Отметки рядом: ${group.markers.length} · ${group.kinds.map(kind => MARKER_NAMES[kind]).join(", ")}. Выбрать сообщение`;
+  }
+
+  function jumpToMarker(marker: TimelineMarker) {
+    // Menu rows are snapshots; obtain the current index before dispatching.
+    if (destroyed) return;
+    const current = markerRows.find(row => row.messageId === marker.messageId);
+    if (!current) return;
+    if (onjump) onjump(current.messageId, true);
+    else onscrub(current.index);
+  }
+
+  function openMarkerGroup(group: TimelineMarkerGroup, anchor: HTMLButtonElement, page = 0, event?: MouseEvent) {
+    if (destroyed || !anchor.isConnected) return;
+    const currentGroup = markers.find(candidate => candidate.markers[0].messageId === group.markers[0].messageId);
+    if (!currentGroup || currentGroup.markers.length < 2) return;
+    const membership = markerRows;
+    const stillCurrent = () => !destroyed && markerRows === membership;
+    const count = currentGroup.markers.length;
+    const maxPage = Math.ceil(count / PAGE_SIZE) - 1;
+    const currentPage = Math.max(0, Math.min(maxPage, page));
+    const rows: MenuItem[] = currentGroup.markers.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE)
+      .map(marker => ({ label: markerTitle(marker), icon: MARKER_ICONS[marker.kind],
+        danger: marker.kind === "deleted", action: () => { if (stillCurrent()) jumpToMarker(marker); } }));
+    if (currentPage > 0) rows.push({ label: `Назад · ${currentPage} из ${maxPage + 1}`, icon: "chevron-left", separator: true,
+      action: () => { if (stillCurrent()) openMarkerGroup(currentGroup, anchor, currentPage - 1); } });
+    if (currentPage < maxPage) rows.push({ label: `Далее · ${currentPage + 2} из ${maxPage + 1}`, icon: "chevron-right", separator: currentPage === 0,
+      action: () => { if (stillCurrent()) openMarkerGroup(currentGroup, anchor, currentPage + 1); } });
+    menuGroupId = currentGroup.markers[0].messageId;
+    menuFirstAction = rows[0].action;
+    const rect = anchor.getBoundingClientRect();
+    openMenu(event ?? new MouseEvent("click", { clientX: rect.left, clientY: rect.bottom }), rows, null, MENU_OWNER);
+  }
+
+  function activateMarker(group: TimelineMarkerGroup, event: MouseEvent) {
+    event.stopPropagation();
+    if (group.markers.length === 1) jumpToMarker(group.markers[0]);
+    else openMarkerGroup(group, event.currentTarget as HTMLButtonElement, 0, event);
   }
 </script>
 
@@ -182,6 +257,7 @@
   <div
     class="timeline-rail"
     bind:this={railEl}
+    bind:clientHeight={railHeight}
     role="slider"
     tabindex="0"
     aria-orientation="vertical"
@@ -191,36 +267,57 @@
     aria-valuenow={activeIdx}
     aria-valuetext={dateLabel ? `${dateLabel}, ${activeIdx + 1} из ${items.length}` : undefined}
     onkeydown={handleKeydown}
+    onpointerenter={() => (railHover = true)}
+    onpointerleave={() => (railHover = false)}
+    onfocus={() => (railFocused = true)}
+    onblur={() => (railFocused = false)}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={finishDrag}
     onpointercancel={finishDrag}
     onlostpointercapture={finishDrag}
   >
-    <span class="timeline-thumb" style:top="calc(11px + (100% - 22px) * {clampedRatio.toFixed(4)})"></span>
-    {#if (dragging || hovering || focused) && dateLabel}
+    <span class="timeline-thumb" style:top="calc(14px + (100% - 28px) * {clampedRatio.toFixed(4)})"></span>
+    {#if (dragging || railHover || railFocused) && dateLabel && !menuOpen}
       <div
         class="timeline-date-pill glass-surface"
-        style:top="clamp(14px, calc(11px + (100% - 22px) * {clampedRatio.toFixed(4)}), calc(100% - 14px))"
+        style:top="clamp(14px, calc(14px + (100% - 28px) * {clampedRatio.toFixed(4)}), calc(100% - 14px))"
         use:liquidGlass={{ radius: 14, tier: "capsule" }}
       >
         {dateLabel}
       </div>
     {/if}
   </div>
-  {#each markers as marker (`${marker.kind}:${marker.messageId}`)}
+  {#each markers as group (group.markers[0].messageId)}
+    {@const single = group.markers.length === 1}
+    {@const label = single ? `${markerTitle(group.markers[0])}, перейти к сообщению` : groupTitle(group)}
     <button
       type="button"
       class="timeline-marker"
-      class:pin={marker.kind === "pin"}
-      class:deleted={marker.kind === "deleted"}
-      class:edited={marker.kind === "edited"}
-      style:top="calc(11px + (100% - 22px) * {marker.ratio.toFixed(4)})"
-      aria-label={`${marker.kind === "deleted" ? "Удалённое" : marker.kind === "edited" ? "Изменённое" : marker.kind === "pin" ? "Закреплённое" : "С реакцией"} сообщение ${marker.messageId}, перейти к сообщению`}
-      title={`${marker.kind === "deleted" ? "Удалённое" : marker.kind === "edited" ? "Изменённое" : marker.kind === "pin" ? "Закреплённое" : "С реакцией"} сообщение`}
+      class:pin={group.kind === "pin"}
+      class:deleted={group.kind === "deleted"}
+      class:edited={group.kind === "edited"}
+      class:reaction={group.kind === "reaction"}
+      class:cluster={!single}
+      style:top="calc(14px + (100% - 28px) * {group.ratio.toFixed(5)})"
+      aria-label={label}
+      aria-haspopup={single ? undefined : "menu"}
+      aria-expanded={single ? undefined : menuOpen && menuGroupId === group.markers[0].messageId}
+      title={label}
       onpointerdown={(event) => event.stopPropagation()}
-      onclick={(event) => jumpToMarker(marker, event.detail > 0)}
-    ></button>
+      onclick={(event) => activateMarker(group, event)}
+    >
+      {#if !single}
+        <span class="marker-count" class:mixed={group.kinds.length > 1} aria-hidden="true">
+          {group.markers.length > 99 ? "99+" : group.markers.length}
+          {#if group.kinds.length > 1}
+            <span class="marker-kinds">
+              {#each group.kinds as kind (kind)}<i class={kind}></i>{/each}
+            </span>
+          {/if}
+        </span>
+      {/if}
+    </button>
   {/each}
 </div>
 {/if}
@@ -231,27 +328,32 @@
     right: 6px;
     top: calc(var(--chat-top-inset, 68px) + 12px);
     bottom: calc(var(--chat-bottom-inset, 72px) + 124px);
-    width: 30px;
+    width: 48px;
+    --timeline-reaction: #75b8ff;
+    --timeline-edited: #f9cd54;
+    --timeline-deleted: #ff7878;
+    --timeline-pin: #b7adfb;
+    --timeline-marker-outline: #151c27;
+    --timeline-count-text: #111820;
     min-height: 0;
     z-index: 6;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 6px;
-    opacity: 0.56;
-    pointer-events: auto;
-    transition: opacity calc(180ms * var(--anim-speed-scale, 1)) ease;
-  }
-
-  .timeline-scrubber:hover,
-  .timeline-scrubber.shown {
-    opacity: 1;
+    pointer-events: none;
   }
 
   .timeline-rail {
     position: relative;
     flex: 1;
     width: 16px;
+    flex-shrink: 0;
+    align-self: flex-end;
+    margin-right: 2px;
+    opacity: 0.75;
+    transition: opacity calc(180ms * var(--anim-speed-scale, 1)) ease;
+    pointer-events: auto;
     min-height: 0;
     border-radius: 999px;
     background: rgb(255 255 255 / 7%);
@@ -260,11 +362,13 @@
     touch-action: none;
   }
 
-  /* Use the full wrapper width for touch and pen without expanding the track. */
+  .timeline-scrubber:is(.shown, :hover) .timeline-rail { opacity: 1; }
+
+  /* Scrubbing and marker activation have separate hit lanes. */
   .timeline-rail::before {
     content: "";
     position: absolute;
-    inset: 0 -8px;
+    inset: 0 -6px 0 -2px;
     touch-action: none;
   }
 
@@ -274,61 +378,87 @@
   }
 
   .timeline-marker {
+    --marker-color: var(--timeline-reaction);
     position: absolute;
-    left: 50%;
-    width: 16px;
-    height: 16px;
+    left: 14px;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
     padding: 0;
     border: 0;
-    border-radius: 50%;
+    border-radius: 9px;
     transform: translate(-50%, -50%);
     background: transparent;
     cursor: pointer;
+    pointer-events: auto;
     z-index: 2;
   }
 
-  .timeline-marker::after {
+  .timeline-marker:not(.cluster)::after {
     content: "";
-    position: absolute;
-    inset: 5px;
+    display: block;
+    box-sizing: border-box;
+    width: 9px;
+    height: 9px;
     border-radius: 50%;
-    background: var(--accent, #5ea5e8);
-    opacity: 0.8;
-    box-shadow: 0 0 7px color-mix(in srgb, var(--accent, #5ea5e8) 72%, transparent);
-    transition: transform 130ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), opacity 130ms ease;
+    border: 1px solid var(--timeline-marker-outline);
+    background: var(--marker-color);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--marker-color) 45%, transparent);
+    transition: scale calc(120ms * var(--anim-speed-scale, 1)) ease;
   }
 
-  .timeline-marker:focus-visible::after {
-    opacity: 1;
+  .timeline-marker.edited { --marker-color: var(--timeline-edited); }
+  .timeline-marker.deleted { --marker-color: var(--timeline-deleted); }
+  .timeline-marker.pin { --marker-color: var(--timeline-pin); }
+  .timeline-marker.edited:not(.cluster)::after { border-radius: 2px; rotate: 45deg; }
+  .timeline-marker.deleted:not(.cluster)::after { border-radius: 2px; }
+  .timeline-marker.pin:not(.cluster)::after {
+    background: var(--timeline-marker-outline);
+    border: 2px solid var(--marker-color);
+    width: 10px;
+    height: 10px;
   }
+
+  .marker-count {
+    box-sizing: border-box;
+    min-width: 17px;
+    max-width: 26px;
+    min-height: 17px;
+    padding: 1px 3px;
+    border: 1px solid var(--timeline-marker-outline);
+    border-radius: 7px;
+    background: var(--marker-color);
+    color: var(--timeline-count-text);
+    font-weight: 750;
+    font-size: 10px;
+    line-height: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .marker-count.mixed {
+    display: grid;
+    grid-template-rows: auto 4px;
+    gap: 1px;
+    border-color: var(--marker-color);
+    color: var(--text);
+    background: var(--bg-raised);
+  }
+  .marker-kinds { display: flex; gap: 1px; min-width: 13px; }
+  .marker-kinds i { flex: 1; background: var(--timeline-reaction); border-radius: 2px; }
+  .marker-kinds i.deleted { background: var(--timeline-deleted); }
+  .marker-kinds i.edited { background: var(--timeline-edited); }
+  .marker-kinds i.pin { background: var(--timeline-pin); }
 
   @media (hover: hover) and (pointer: fine) {
-    .timeline-marker:hover::after {
-    transform: scale(1.25);
-    opacity: 1;
-    }
+    .timeline-marker:hover { background: color-mix(in srgb, var(--marker-color) 15%, var(--bg-raised)); }
+    .timeline-marker:hover::after { scale: 1.24; }
   }
-
+  .timeline-marker:active { background: color-mix(in srgb, var(--marker-color) 25%, var(--bg-raised)); }
+  .timeline-marker:active::after { scale: 0.90; }
   .timeline-marker:focus-visible {
     outline: 2px solid var(--focus-ring, var(--accent));
-    outline-offset: 1px;
-  }
-
-  .timeline-marker.pin::after {
-    inset: 4px;
-    background: var(--warning-fg, #fbbf24);
-    opacity: 0.96;
-    box-shadow: 0 0 9px color-mix(in srgb, var(--warning-fg, #fbbf24) 82%, transparent);
-  }
-
-  .timeline-marker.deleted::after {
-    background: var(--danger-fg, #ef5350);
-    box-shadow: 0 0 8px color-mix(in srgb, var(--danger-fg, #ef5350) 72%, transparent);
-  }
-
-  .timeline-marker.edited::after {
-    background: var(--info-fg, #38bdf8);
-    box-shadow: 0 0 8px color-mix(in srgb, var(--info-fg, #38bdf8) 72%, transparent);
+    outline-offset: -2px;
   }
 
   .timeline-thumb {
@@ -344,10 +474,6 @@
     transition: transform calc(140ms * var(--anim-speed-scale, 1)) ease, box-shadow calc(140ms * var(--anim-speed-scale, 1)) ease;
   }
 
-  .timeline-scrubber.dragging {
-    opacity: 1;
-  }
-
   .timeline-scrubber.dragging .timeline-thumb {
     transform: translate(-50%, -50%) scale(1.22);
     box-shadow:
@@ -357,7 +483,7 @@
 
   .timeline-date-pill {
     position: absolute;
-    right: 22px;
+    right: 46px;
     transform: translateY(-50%);
     padding: 4px 10px;
     border-radius: 14px;
@@ -374,11 +500,35 @@
     to { opacity: 1; translate: 0 0; scale: 1; }
   }
 
+  :global(:root[data-theme="light"]) .timeline-scrubber {
+    --timeline-reaction: #2768ac;
+    --timeline-edited: #eab832;
+    --timeline-deleted: #b52534;
+    --timeline-pin: #6652ae;
+    --timeline-marker-outline: #634900;
+    --timeline-count-text: #ffffff;
+  }
   :global(:root[data-theme="light"]) .timeline-rail {
     background: rgb(15 23 42 / 7%);
   }
+  :global(:root[data-theme="light"]) .timeline-marker.edited { --timeline-count-text: #241a00; }
+  :global(:root[data-theme="light"]) .marker-kinds i.edited { box-shadow: inset 0 0 0 1px #634900; }
+  :global(:root[data-theme="light"]) .timeline-marker:not(.edited) { --timeline-marker-outline: #f7f9fc; }
 
-  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-scrubber,
+  @media (forced-colors: active) {
+    .timeline-marker:not(.cluster)::after, .marker-count {
+      forced-color-adjust: none;
+      color: ButtonText;
+      background: ButtonFace;
+      border: 2px solid ButtonText;
+      box-shadow: none;
+    }
+    .timeline-marker.reaction:not(.cluster)::after { background: ButtonText; }
+    .timeline-rail { border: 1px solid ButtonText; }
+    .timeline-thumb { background: Highlight; }
+  }
+
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-rail,
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-thumb {
     transition: none;
   }
@@ -387,8 +537,8 @@
     transition: none;
   }
 
-  :global(:root[data-reduced-motion="true"]) .timeline-marker:hover::after {
-    transform: none;
+  :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-marker:is(:hover, :active)::after {
+    scale: none;
   }
 
   :global(:root:is([data-eco="true"], [data-reduced-motion="true"])) .timeline-date-pill {
@@ -400,7 +550,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .timeline-scrubber,
+    .timeline-rail,
     .timeline-thumb {
       transition: none;
     }
@@ -409,8 +559,8 @@
       transition: none;
     }
 
-    .timeline-marker:hover::after {
-      transform: none;
+    .timeline-marker:is(:hover, :active)::after {
+      scale: none;
     }
 
     .timeline-date-pill {

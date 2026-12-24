@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTimelineMarkers, formatScrubberDate, ratioToItemIndex } from "../timelineScrubber";
+import { buildTimelineMarkers, formatScrubberDate, projectTimelineMarkerGroups, ratioToItemIndex, timelineMarkerRows, TIMELINE_MARKER_TARGET_PX } from "../timelineScrubber";
 
 describe("timelineScrubber", () => {
   it("maps ratios to item indices cleanly", () => {
@@ -10,7 +10,7 @@ describe("timelineScrubber", () => {
     expect(ratioToItemIndex(-1, 5)).toBe(0);
   });
 
-  it("prioritizes pins and deduplicates dense markers", () => {
+  it("preserves pins ahead of otherwise dense reaction markers", () => {
     const items = Array.from({ length: 100 }, (_, i) => ({
       first: {
         id: i + 1,
@@ -47,9 +47,37 @@ describe("timelineScrubber", () => {
     }];
     const markers = buildTimelineMarkers(items, 10, new Set(), 10);
     expect(markers.map(({ kind, messageId }) => [kind, messageId])).toEqual([
-      ["edited", 12],
-      ["deleted", 11],
       ["pin", 10],
+      ["deleted", 11],
+      ["edited", 12],
     ]);
+  });
+
+  it("prioritizes genuine delete/edit flags over pin/reaction while preserving secondary annotations", () => {
+    const items = [
+      { first: { id: 8, date: 1, reactions: [{}], edited: true, deleted: true } },
+      { first: { id: 9, date: 2, reactions: [{}], edited: true } },
+      { first: { id: 10, date: 3, reactions: [{}] } },
+    ];
+    const result = buildTimelineMarkers(items, 8, new Set([9, 10]));
+    expect(result.map(marker => [marker.kind, marker.kinds])).toEqual([
+      ["deleted", ["deleted", "edited", "pin", "reaction"]],
+      ["edited", ["edited", "pin", "reaction"]],
+      ["pin", ["pin", "reaction"]],
+    ]);
+  });
+
+  it.each([80, 160, 320, 960])("clusters dense markers on a %dpx rail without dropping exact IDs", height => {
+    const items = Array.from({ length: 300 }, (_, id) => ({
+      first: { id, date: 1_700_000_000 + id, edited: id % 2 === 0, deleted: id % 2 === 1 },
+    }));
+    const rows = timelineMarkerRows(items, 2, new Set());
+    const groups = projectTimelineMarkerGroups(items, rows, height);
+    expect(groups.flatMap(g => g.markers.map(m => m.messageId))).toEqual(items.map(i => i.first.id));
+    expect(groups.length).toBeLessThanOrEqual(32);
+    for (let i = 1; i < groups.length; i++) {
+      expect((groups[i].ratio - groups[i - 1].ratio) * (height - TIMELINE_MARKER_TARGET_PX)).toBeGreaterThanOrEqual(TIMELINE_MARKER_TARGET_PX - 0.001);
+    }
+    expect(groups.some(group => group.kind === "deleted" && group.kinds.includes("edited"))).toBe(true);
   });
 });

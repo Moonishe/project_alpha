@@ -1947,6 +1947,17 @@ pub async fn peer_presence(
 }
 
 #[tauri::command]
+pub async fn peer_media_counts(
+    window: tauri::Window,
+    tg: State<'_, Telegram>,
+    slot: Option<String>,
+    peer_id: i64,
+) -> Result<Vec<chats::MediaCount>, UiError> {
+    ensure_main_window(&window)?;
+    chats::peer_media_counts(&tg, slot.as_deref(), peer_id).await
+}
+
+#[tauri::command]
 pub async fn peer_info(
     window: tauri::Window,
     tg: State<'_, Telegram>,

@@ -4,6 +4,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import pkg from "../package.json";
 import { demoProfile, demoSong, eveningPortrait, portrait, showcase, summerPortrait } from "./profile";
 import { localToday } from "../src/lib/activityCalendar";
+import { demoCommonGroups, demoPeerInfo } from "./peerInfo";
 
 const DEMO_SAMPLE_PDF_TEXT = [
   "%PDF-1.4",
@@ -361,7 +362,7 @@ const info = {
   inviteLink: null,
   muted: false,
   media: [
-    { kind: "photo", count: 24 },
+    { kind: "media", count: 24 },
     { kind: "file", count: 6 },
     { kind: "link", count: 11 },
     { kind: "audio", count: 4 },
@@ -387,6 +388,14 @@ let demoLocalChannels: Row[] = [
     addedAt: now - 3 * day,
   },
 ];
+
+// Keep the identity of explicitly discovered channels after joining/removing
+// their local subscription. A persisted demo route never becomes a fake DM.
+const demoKnownLocalChannels = new Map(demoLocalChannels.map(channel => [channel.peerId, channel]));
+
+function getDemoPeer(id: unknown) {
+  return demoPeerInfo(id, dialogs, [...demoKnownLocalChannels.values()]);
+}
 
 const histories = new Map<number, Row[]>([
   [ANNA, annaChat],
@@ -418,7 +427,7 @@ const paginateDemo = <T>(rows: T[], cursor: unknown, limit: number) => {
 // adding hundreds of old messages to the initial render of the chat.
 const sampleMessages = new Map<number, Row>();
 function sharedExamples(kind: string) {
-  const count = info.media.find(row => row.kind === (kind === "media" ? "photo" : kind))?.count ?? 0;
+  const count = info.media.find(row => row.kind === kind)?.count ?? 0;
   const base = 6000 + ["media", "file", "link", "audio", "voice"].indexOf(kind) * 100;
   return Array.from({ length: count }, (_, i) => {
     const id = base - i;
@@ -528,6 +537,7 @@ mockIPC((cmd, args) => {
         lastDate: now - 10 * min,
         addedAt: now,
       };
+      demoKnownLocalChannels.set(peerId, channel);
       demoLocalChannels = [channel, ...demoLocalChannels];
       return { channel, softWarning: demoLocalChannels.length > 30 };
     }
@@ -547,15 +557,17 @@ mockIPC((cmd, args) => {
       return { refreshed: demoLocalChannels.length, newMessages: 0, floodWaitSec: null };
     case "channel_status": {
       const local = demoLocalChannels.find((c) => c.peerId === a.peerId);
-      return { joined: !local, canPost: false, isPublic: true, username: local?.username ?? "rust_ru", isLocal: !!local };
+      const peer = getDemoPeer(a.peerId);
+      return { joined: !local, canPost: false, isPublic: !!peer?.username, username: local?.username ?? peer?.username ?? null, isLocal: !!local };
     }
     case "join_channel":
+      const peer = getDemoPeer(a.peerId);
       demoLocalChannels = demoLocalChannels.filter((c) => c.peerId !== a.peerId);
-      return { joined: true, canPost: false, isPublic: true, username: "rust_ru", isLocal: false };
+      return { joined: true, canPost: false, isPublic: !!peer?.username, username: peer?.username ?? null, isLocal: false };
     case "contact_last_seen":
       return a.peerId === ANNA ? { kind: "online", at: now + 300 } : null;
     case "profile_common_groups":
-      return { groups: [{ id: -37, title: "Дизайн-ревью", photoId: null }, { id: -1000000000038, title: "Книжный клуб", photoId: null }], nextMaxId: null };
+      return { groups: demoCommonGroups, nextMaxId: null };
     case "profile_gift_collections":
       return ["Космос", "Самоцветы"].map((title, i) => {
         const items = profileGiftItems(i + 1);
@@ -572,20 +584,17 @@ mockIPC((cmd, args) => {
       return a.animation ? demoProfile.animation(String(a.documentId)) : demoProfile.artwork(String(a.documentId));
     case "profile_music_url":
       return demoSong(String(a.documentId));
+    case "peer_media_counts":
+      return a.peerId === ANNA ? info.media : [];
     case "peer_info": {
       if (a.peerId === ANNA) return info;
-      const peer = dialogs.find((d) => d.id === a.peerId);
-      return {
-        id: a.peerId,
-        title: peer?.title || (a.peerId === SAVED ? "Избранное" : "Демо"),
-        kind: peer?.kind ?? "user",
-        photoId: peer?.photoId ?? null,
-        username: a.peerId === 1003 ? "max_kotov" : null,
-        phone: null, about: "", birthday: null, commonChats: null,
-        members: peer?.kind === "group" ? 3 : null,
-        online: null, inviteLink: null, muted: Boolean(peer?.muted),
-        media: [], telegramWarnings: null,
-      };
+      if (a.peerId === ME.id) {
+        const self = getDemoPeer(ME.id)!;
+        return { ...self, title: ME.name, username: ME.username, photoId: ME.photoId, phone: ME.phone };
+      }
+      const peer = getDemoPeer(a.peerId);
+      if (!peer) throw { code: "PEER_UNKNOWN", message: "Демо-профиль недоступен", waitSeconds: null };
+      return peer;
     }
     case "chat_activity": {
       const peer = Number(a.peerId);
@@ -618,7 +627,7 @@ mockIPC((cmd, args) => {
       if (a.kind === "pinned") return [annaChat[4]];
       return !a.beforeId ? sharedExamples(String(a.kind)) : [];
     case "profile_photos": {
-      const current = a.peerId === ME.id ? ME.photoId : dialogs.find((d) => d.id === a.peerId)?.photoId;
+      const current = a.peerId === ME.id ? ME.photoId : getDemoPeer(a.peerId)?.photoId;
       const history = a.peerId === ANNA ? ["summerPortrait", "eveningPortrait"] : ["previous1", "previous2"];
       const photos = current ? [current, ...history, "previous3"].map((id, i) => ({
         id, date: now - (3 + i * 105) * day,
@@ -936,12 +945,9 @@ mockIPC((cmd, args) => {
       const filter = String(a.filter ?? "all").toLowerCase();
       const rows: Row[] = [];
       for (const [pid, history] of histories) {
-        const dialog = dialogs.find((d) => d.id === pid);
-        const peer = {
-          kind: dialog?.kind ?? (pid === ANNA ? "user" : pid < 0 ? "channel" : "group"),
-          title: dialog?.title ?? (pid === ANNA ? "Анна Морозова" : "Демо-чат"),
-          photoId: dialog?.photoId ?? (pid === ANNA ? "p1001" : null),
-        };
+        const profile = getDemoPeer(pid);
+        if (!profile) continue;
+        const peer = { kind: profile.kind, title: profile.title, photoId: profile.photoId };
         if (filter === "channels" && peer.kind !== "channel") continue;
         if (filter === "groups" && peer.kind !== "group") continue;
         if (filter === "users" && peer.kind !== "user" && peer.kind !== "saved") continue;
@@ -1149,7 +1155,7 @@ mockIPC((cmd, args) => {
           tags: ["Важное"],
         },
         {
-          peerId: 1005,
+          peerId: -1001012,
           title: "Архив ссылок",
           kind: "channel",
           hiddenAuthor: false,

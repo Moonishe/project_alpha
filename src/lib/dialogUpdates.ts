@@ -7,7 +7,11 @@ import { sanitizeDisplayLabel } from "./textSanitize";
 export class DialogPageChanges {
   private readonly deleted = new Set<string>();
   private readonly read = new Map<number, number>();
-  get overflow() { return this.deleted.size + this.read.size > 4096; }
+  private readonly muted = new Map<number, boolean>();
+  private readonly presence = new Map<number, Dialog["presence"]>();
+  get overflow() {
+    return this.deleted.size + this.read.size + this.muted.size + this.presence.size > 4096;
+  }
 
   remove(peerId: number | null, ids: number[]) {
     for (const id of ids) {
@@ -20,12 +24,29 @@ export class DialogPageChanges {
     if (!this.overflow) this.read.set(peerId, unread);
   }
 
+  observeMuted(peerId: number, muted: boolean) {
+    if (!this.overflow) this.muted.set(peerId, muted);
+  }
+
+  hasMutedObservation(peerId: number): boolean {
+    return this.muted.has(peerId);
+  }
+
+  observePresence(peerId: number, presence: Dialog["presence"]) {
+    if (!this.overflow) this.presence.set(peerId, presence);
+  }
+
   merge(page: Dialog, current: Dialog | undefined, initial: Dialog | undefined, deleted: boolean) {
     const removed = deleted || this.deleted.has(page.id + ":" + page.lastId) ||
       (!hasOwnMessageIds(page.id) && this.deleted.has("null:" + page.lastId));
     const unread = this.read.get(page.id);
     if (!current && unread !== undefined) page = applyInboxRead(page, unread);
-    return mergeDialogPageRow(page, current, initial, removed, unread !== undefined);
+    const merged = mergeDialogPageRow(page, current, initial, removed, unread !== undefined);
+    // An event that repeats the displayed value is still a newer observation.
+    // Keep it even if no immutable dialog row changed, or no row existed yet.
+    const muted = this.muted.get(page.id) ?? merged.muted;
+    const presence = this.presence.has(page.id) ? this.presence.get(page.id)! : merged.presence;
+    return muted === merged.muted && presence === merged.presence ? merged : { ...merged, muted, presence };
   }
 }
 
@@ -60,7 +81,8 @@ export function mergeDialogPageRow(
     ? current.unread : page.unread;
   const unreadMark = readDuringLoad || deleted || replaced || (live && initial?.unreadMark !== current.unreadMark)
     ? current.unreadMark : page.unreadMark;
-  const muted = live && initial?.muted !== current.muted ? current.muted : page.muted;
+  // A new placeholder's default false is not an authoritative mute observation.
+  const muted = live && initial && initial.muted !== current.muted ? current.muted : page.muted;
   const archived = live && initial?.archived !== current.archived ? current.archived : page.archived;
   // A message can create a placeholder without pin or presence metadata.
   // Only override those fields when we observed a change to an existing row.

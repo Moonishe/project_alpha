@@ -45,19 +45,37 @@ describe("Chat live arrival motion", () => {
   it("bounds simultaneous arrivals in a burst and releases cancelled entrances", async () => {
     const { component } = mountChat();
     await settle();
-    for (let id = 1; id <= 12; id++) {
-      component.receive({ type: "message", peer: makePeer(), message: fresh(id) });
-    }
+    // This spec checks the cap, not elapsed wall time on a busy CI worker.
+    // Keep the 500 ms stale-frame behavior covered independently below.
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+    try {
+      for (let id = 1; id <= 12; id++) {
+        component.receive({ type: "message", peer: makePeer(), message: fresh(id) });
+      }
+      await settle();
+      expect(document.querySelectorAll("[data-arrival]")).toHaveLength(4);
+      expect(arrival(8)).toBeNull();
+      component.receive({ type: "message", peer: makePeer(), message: fresh(13) });
+      await settle();
+      expect(arrival(9)).toBeNull();
+      expect(arrival(13)).not.toBeNull();
+      expect(document.querySelectorAll("[data-arrival]")).toHaveLength(4);
+      arrival(12)!.dispatchEvent(new Event("animationcancel"));
+      expect(arrival(12)).toBeNull();
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([{ age: 499, shown: true }, { age: 500, shown: false }])("honors the live entrance age boundary at $age ms", async ({ age, shown }) => {
+    const { component } = mountChat();
     await settle();
-    expect(document.querySelectorAll("[data-arrival]")).toHaveLength(4);
-    expect(arrival(8)).toBeNull();
-    component.receive({ type: "message", peer: makePeer(), message: fresh(13) });
-    await settle();
-    expect(arrival(9)).toBeNull();
-    expect(arrival(13)).not.toBeNull();
-    expect(document.querySelectorAll("[data-arrival]")).toHaveLength(4);
-    arrival(12)!.dispatchEvent(new Event("animationcancel"));
-    expect(arrival(12)).toBeNull();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+    try {
+      component.receive({ type: "message", peer: makePeer(), message: fresh(1) });
+      clock.mockReturnValue(1000 + age);
+      await settle();
+      expect(document.querySelector('[data-row-key="1"]')).not.toBeNull();
+      expect(arrival(1) !== null).toBe(shown);
+    } finally { clock.mockRestore(); }
   });
 
   it("respects the OS preference and resumes typing for the next live row", async () => {

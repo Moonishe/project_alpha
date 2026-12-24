@@ -886,7 +886,8 @@ pub fn dialog_story_meta(
 /// Existing peers and position owners are moved in two phases, so moving p1
 /// onto p3's occupied position cannot silently delete p3.
 /// `expected_live_rev`: `None` unconditionally refreshes live fields (legacy reset);
-/// `Some(rev)` refreshes live fields iff `dialogs.live_rev = rev` (no concurrent live mutation, #014).
+/// `Some(rev)` refreshes mutable live fields iff `dialogs.live_rev = rev` (#014).
+/// Inbox/outbox read floors are monotonic and may advance across that fence.
 fn save_dialog_row(
     conn: &Connection,
     position: i64,
@@ -924,7 +925,6 @@ fn save_dialog_row(
     let effective_muted = effective_mute_until > unix_now();
     let force_refresh = expected_live_rev.is_none();
     let rev_fence = expected_live_rev.unwrap_or(-1);
-    let read_outbox = row.read_outbox.max(read_outbox_floor(conn, row.id)?);
     let server_pinned = row.server_pinned || row.pinned;
     let server_pin_order = if server_pinned {
         if row.server_pin_order != 0 {
@@ -935,13 +935,19 @@ fn save_dialog_row(
     } else {
         0
     };
+    // Resolve the durable and legacy floors by indexed probes inside the
+    // write. On conflict the current cached row is already available; do not
+    // issue three extra SELECTs for every dialog in a server page.
     conn.prepare_cached(
         "INSERT INTO dialogs
             (position, peer_id, kind, title, last_text, last_date, last_outgoing,
              unread, unread_mark, pinned, server_pinned, server_pin_order, archived, photo_id, read_outbox,
              read_inbox_max_id, unread_reactions, last_id, muted, mute_until, contact, bot,
              last_sender_id, last_reply_to_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?21, ?9, ?9, ?25, ?10, ?11, ?12, ?22, ?13, ?14, ?15, ?23, ?16, ?17, ?19, ?20)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?21, ?9, ?9, ?25, ?10, ?11,
+                 MAX(0, ?12, COALESCE((SELECT max_id FROM outbox_watermarks WHERE peer_id = ?2), 0),
+                     MIN(2147483647, COALESCE((SELECT MAX(max_id) FROM read_receipts WHERE peer_id = ?2), 0))),
+                 ?22, ?13, ?14, ?15, ?23, ?16, ?17, ?19, ?20)
          ON CONFLICT(peer_id) DO UPDATE SET
              position = excluded.position,
              kind = excluded.kind,
@@ -957,7 +963,7 @@ fn save_dialog_row(
              server_pin_order = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.server_pin_order ELSE dialogs.server_pin_order END,
              archived = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.archived ELSE dialogs.archived END,
              photo_id = excluded.photo_id,
-             read_outbox = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN MAX(dialogs.read_outbox, excluded.read_outbox) ELSE dialogs.read_outbox END,
+             read_outbox = MAX(dialogs.read_outbox, excluded.read_outbox),
              read_inbox_max_id = MAX(dialogs.read_inbox_max_id, excluded.read_inbox_max_id),
              unread_reactions = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.unread_reactions ELSE dialogs.unread_reactions END,
              last_id = CASE WHEN (?18 = 1 OR dialogs.live_rev = ?24) THEN excluded.last_id ELSE dialogs.last_id END,
@@ -976,13 +982,13 @@ fn save_dialog_row(
                 dialogs.bot, dialogs.ghost_read, dialogs.local_pin_order)
             IS NOT (excluded.position, excluded.kind, excluded.title, excluded.photo_id,
                     excluded.contact, excluded.bot, 0, 0)
+            OR dialogs.read_outbox < excluded.read_outbox
             OR dialogs.read_inbox_max_id < excluded.read_inbox_max_id
             OR ((?18 = 1 OR dialogs.live_rev = ?24) AND dialogs.preview_unverified != 0)
             OR ((?18 = 1 OR dialogs.live_rev = ?24 OR excluded.last_id = dialogs.last_id)
                 AND (dialogs.last_sender_id, dialogs.last_reply_to_id)
                     IS NOT (excluded.last_sender_id, excluded.last_reply_to_id))
-            OR ((?18 = 1 OR dialogs.live_rev = ?24) AND (
-                dialogs.read_outbox < excluded.read_outbox OR
+            OR ((?18 = 1 OR dialogs.live_rev = ?24) AND
                 (dialogs.last_text, dialogs.last_date, dialogs.last_outgoing, dialogs.last_id,
                  dialogs.unread, dialogs.unread_mark, dialogs.unread_reactions, dialogs.pinned,
                  dialogs.server_pinned, dialogs.server_pin_order, dialogs.archived, dialogs.muted,
@@ -990,7 +996,7 @@ fn save_dialog_row(
                 IS NOT (excluded.last_text, excluded.last_date, excluded.last_outgoing, excluded.last_id,
                         excluded.unread, excluded.unread_mark, excluded.unread_reactions, excluded.pinned,
                         excluded.server_pinned, excluded.server_pin_order, excluded.archived, excluded.muted,
-                        excluded.mute_until, 0)))",
+                        excluded.mute_until, 0))",
     )?
     .execute(params![
         position,
@@ -1004,7 +1010,7 @@ fn save_dialog_row(
         server_pinned,
         row.archived,
         row.photo_id,
-        read_outbox,
+        row.read_outbox,
         row.unread_reactions,
         row.last_id,
         effective_muted,
@@ -2630,29 +2636,17 @@ pub fn set_muted(conn: &Connection, peer_id: i64, muted: bool) -> rusqlite::Resu
     Ok(())
 }
 
-/// Highest logged `read_receipts.max_id` for `peer_id`, used as the outbox
-/// deduplication floor when a peer has no cached `dialogs` row yet.
-pub(crate) fn latest_receipt_max_id(
-    conn: &Connection,
-    peer_id: i64,
-) -> rusqlite::Result<Option<i32>> {
-    let max_id: Option<i64> = conn
-        .prepare_cached("SELECT MAX(max_id) FROM read_receipts WHERE peer_id = ?1")?
-        .query_row([peer_id], |row| row.get(0))?;
-    Ok(max_id.map(|v| v.clamp(0, i64::from(i32::MAX)) as i32))
-}
-
 /// Maximum of the durable watermark (including snapshots), cached dialog,
-/// and legacy receipt history. The latter two remain authoritative even if
-/// an older database has not yet recorded an outbox_watermarks row.
+/// and legacy receipt history. Each source is an indexed probe in the same
+/// statement/snapshot. Legacy receipt IDs are clamped to Telegram's i32 range.
 pub(crate) fn read_outbox_floor(conn: &Connection, peer_id: i64) -> rusqlite::Result<i32> {
-    let persisted: Option<i32> = conn
-        .prepare_cached("SELECT max_id FROM outbox_watermarks WHERE peer_id = ?1")?
-        .query_row([peer_id], |r| r.get(0))
-        .optional()?;
-    Ok(persisted.unwrap_or(0)
-        .max(dialog_read_outbox(conn, peer_id)?.unwrap_or(0))
-        .max(latest_receipt_max_id(conn, peer_id)?.unwrap_or(0)))
+    conn.prepare_cached(
+        "SELECT MAX(0,
+             COALESCE((SELECT max_id FROM outbox_watermarks WHERE peer_id = ?1), 0),
+             COALESCE((SELECT read_outbox FROM dialogs WHERE peer_id = ?1), 0),
+             MIN(2147483647, COALESCE((SELECT MAX(max_id) FROM read_receipts WHERE peer_id = ?1), 0)))",
+    )?
+    .query_row([peer_id], |r| r.get(0))
 }
 
 /// Records that the other side read own messages up to `max_id`.
@@ -10072,6 +10066,36 @@ mod tests {
         stale_1.read_outbox = 60;
         save_dialog_row(&conn, 0, &stale_1, None).unwrap();
         assert_eq!(dialog_read_outbox(&conn, 1).unwrap(), Some(60));
+    }
+
+    #[test]
+    fn stale_dialog_page_repairs_read_floor_but_preserves_newer_mutation() {
+        let db = store::open(":memory:").unwrap();
+        let conn = db.lock().unwrap();
+        let mut stale = dialog(1, "One");
+        save_dialog_row(&conn, 0, &stale, None).unwrap();
+        save_dialog_row(&conn, 1, &dialog(2, "Two"), None).unwrap();
+        // Page in flight at revision 0; a snapshot had persisted a higher
+        // read floor separately and mute was changed before this page arrived.
+        conn.execute("INSERT INTO outbox_watermarks VALUES (1, 42)", []).unwrap();
+        set_muted(&conn, 1, true).unwrap();
+        stale.last_text = "stale preview".into();
+        let state = || conn.query_row(
+            "SELECT read_outbox, muted, last_text, live_rev FROM dialogs WHERE peer_id = 1",
+            [], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, bool>(1)?,
+                        r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+        ).unwrap();
+        save_dialog_row(&conn, 0, &stale, Some(0)).unwrap();
+        assert_eq!(state(), (42, true, "hi".into(), 1));
+        // Later snapshot may advance the monotonic field even across the same
+        // stale fence; replaying older state cannot lower it or fake activity.
+        stale.read_outbox = 55;
+        save_dialog_row(&conn, 0, &stale, Some(0)).unwrap();
+        stale.read_outbox = 1;
+        save_dialog_row(&conn, 0, &stale, Some(0)).unwrap();
+        assert_eq!(state(), (55, true, "hi".into(), 1));
+        assert_eq!(dialog_read_outbox(&conn, 2).unwrap(), Some(0));
+        assert!(read_receipts(&conn, 1, 20).unwrap().is_empty());
     }
 
     #[test]
