@@ -1875,8 +1875,9 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       if (!known && target.resolveKind && !found && !target.kind) {
         // Cached activity may refer to a peer outside the resident dialog
         // pages. Ask for its actual metadata instead of inventing a DM/group.
+        if (surfaceLocked || isStreamerActive()) return;
         const peer = await api.peerInfo(id, requestSlot);
-        if (destroyed || surfaceLocked || !accountJobIsCurrent(job) || nav !== navGen) return;
+        if (destroyed || surfaceLocked || isStreamerActive() || !accountJobIsCurrent(job) || nav !== navGen) return;
         if (!peer || peer.id !== id || !["user", "saved", "group", "channel"].includes(peer.kind)) {
           showToast("Не удалось определить тип чата", "error");
           return;
@@ -1898,7 +1899,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
       if (stub.kind === "channel") publicChannelStubs.add(stub);
       open(stub, target.messageId, target.topicId);
     } catch (err) {
-      if (!destroyed && nav === navGen && accountJobIsCurrent(job)) showToast(describeError(err), "error");
+      if (!destroyed && nav === navGen && accountJobIsCurrent(job) &&
+          !(target.resolveKind && (surfaceLocked || isStreamerActive()))) showToast(describeError(err), "error");
     }
   }
 

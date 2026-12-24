@@ -4669,6 +4669,40 @@ mod tests {
     }
 
     #[test]
+    fn evicting_list_only_read_watermark_does_not_make_a_late_replay_fresh() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer_id = 199;
+        let mut listed = dialog(peer_id, 12);
+        listed.read_outbox = 12;
+        cache::save_dialogs_generation_page(&mut conn, 0, &[listed], false, false).unwrap();
+        // This is also the v53 -> v54 state: the accepted watermark exists
+        // only in the dialog row, not in the newly introduced side table.
+        let durable: i64 = conn.query_row(
+            "SELECT count(*) FROM outbox_watermarks WHERE peer_id = ?1",
+            [peer_id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(durable, 0);
+        cache::reconcile_dialog_generation(&conn, &Default::default(), false, false).unwrap();
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), None);
+        assert_eq!(cache::read_outbox_floor(&conn, peer_id).unwrap(), 12);
+        for (max_id, at, expected_events) in [(12, 200, 0), (13, 300, 1)] {
+            let mut events = vec![UiEvent::ReadOutbox {
+                peer_id, max_id, source: ReadOutboxSource::Live,
+            }];
+            let ops = coalesce_ops(vec![
+                CacheOp::ReadOutbox { peer_id, max_id },
+                CacheOp::Receipt { peer_id, max_id: i64::from(max_id), at },
+            ]);
+            assert!(commit_batch(&mut conn, ops, &[], &mut events));
+            assert_eq!(events.len(), expected_events);
+        }
+        let receipts = cache::read_receipts(&conn, peer_id, 10).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!((receipts[0].max_id, receipts[0].at), (13, 300));
+    }
+
+    #[test]
     fn read_outbox_snapshot_without_dialog_persists_floor_but_not_time() {
         let db = store::open(":memory:").unwrap();
         let mut conn = db.lock().unwrap();

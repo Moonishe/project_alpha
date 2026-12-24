@@ -381,6 +381,7 @@ describe("profile navigation and activity", () => {
         id: -10042,
         messageId: 731,
         title: "Дизайн-чат",
+        resolveKind: true,
       });
 
       // After switching account, stale panel button must not jump.

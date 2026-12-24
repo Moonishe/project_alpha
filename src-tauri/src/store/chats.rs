@@ -1229,6 +1229,17 @@ pub fn reconcile_dialog_generation_with_revs(
     } else {
         // With retention off, a completed full sync is allowed to purge both
         // the dialog and its stale ghost/pin metadata — but only at the end.
+        // A server list snapshot (including one cached before v54) may be the
+        // only record of a read watermark. Eviction is not an explicit forget:
+        // carry its max forward, without manufacturing a timed receipt.
+        tx.execute(
+            "INSERT INTO outbox_watermarks (peer_id, max_id)
+             SELECT peer_id, read_outbox FROM dialogs
+             WHERE read_outbox > 0 AND peer_id NOT IN (SELECT peer_id FROM _seen_dialogs)
+             ON CONFLICT(peer_id) DO UPDATE SET max_id = excluded.max_id
+             WHERE outbox_watermarks.max_id < excluded.max_id",
+            [],
+        )?;
         tx.execute(
             "DELETE FROM dialogs WHERE peer_id NOT IN (SELECT peer_id FROM _seen_dialogs)",
             [],
