@@ -41,7 +41,7 @@
   resolveAdaptiveGradientForGlass,
 } from "./adaptiveGradient";
   import { desktopAppearance, isWindowsDesktop, normalizeHexAccent } from "./desktopAppearance";
-  import { api, describeError, forgetMediaUrls, formatFileSize, type AccountInfo, type AppSettings, type FilterBatchResponse, type FilterPresetPack, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
+  import { api, describeError, errorCode, forgetMediaUrls, formatFileSize, type AccountInfo, type AppSettings, type FilterBatchResponse, type FilterPresetPack, type Me, type SecurityStatus, type SessionDeviceInfo } from "./ipc";
   import {
     ALL_ACCOUNT_PRIVACY_LOCK_FIELDS,
     GHOST_TRIPLE_KEYS,
@@ -110,7 +110,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     groqKeyVaultState,
     retryGroqKeyVaultSave,
     getSettingsRevision,
-    importSettingsJson,
+    importSettingsJsonWithStatus,
+    retrySettingsPersistence,
+    type PersistStatus,
     validateSettingsJson,
     SETTINGS_BACKUP_MAX_BYTES,
     BACKUP_SIZE_ERROR,
@@ -157,13 +159,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   import TrayIconPreview from "./TrayIconPreview.svelte";
   import { NOTIFY_SOUND_PRESETS, playCustomNotifySound, type NotifySoundPreset } from "./notifySound";
   import {
-    applySettingsPreset,
+    applySettingsPresetWithStatus,
     buildSavedMessagesBackupPayload,
     deleteSettingsPreset,
     formatBackupDate,
     listSettingsPresets,
     LEGACY_SAVED_PRESET_TAG,
     previewSettingsChanges,
+    savedSearchCooldownUntil,
+    rememberSavedSearchCooldown,
     SAVED_PRESET_TAG,
     SAVED_SEARCH_MAX_PAGES,
     SAVED_SEARCH_PAGE_CAP,
@@ -2021,6 +2025,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   let backupDraft = $state("");
   let backupFileInput = $state<HTMLInputElement>();
   let backupStatus = $state("");
+  let backupPersistence = $state<PersistStatus | null>(null);
   let includeBackupTheme = $state(true);
   $effect(() => {
     void me.id;
@@ -2037,6 +2042,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     done: boolean;
     candidate: SavedMessagesBackupCandidate | null;
     pagesScanned: number;
+    requestsMade: number;
+    retryable: boolean;
     error: string;
     floodWaitSec: number | null;
   };
@@ -2085,7 +2092,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       savedSearchContinuation &&
       savedSearchContinuation.slot === backupSlot &&
       savedSearchContinuation.meId === me.id &&
-      savedSearchContinuation.tags.some((t) => !t.done && t.cursor && t.pagesScanned < SAVED_SEARCH_MAX_PAGES),
+      savedSearchContinuation.tags.some(canResumeSavedTag),
     ),
   );
 
@@ -2096,20 +2103,36 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     }
   }
 
-  function startPresetFloodCooldown(waitSec: number) {
-    const safeSec = Math.max(1, Math.ceil(waitSec));
-    const until = Date.now() + safeSec * 1000;
-    presetFloodWaitUntilMs = presetFloodWaitUntilMs !== null ? Math.max(presetFloodWaitUntilMs, until) : until;
+  function canResumeSavedTag(t: SavedTagScanState) {
+    return !t.done && t.retryable && t.requestsMade < SAVED_SEARCH_MAX_PAGES &&
+      (t.cursor !== null || t.pagesScanned === 0);
+  }
+
+  function syncPresetFloodCooldown() {
     presetFloodNowMs = Date.now();
-    if (presetFloodTimer === null) {
-      presetFloodTimer = setInterval(() => {
-        presetFloodNowMs = Date.now();
-        if (presetFloodWaitUntilMs === null || presetFloodNowMs >= presetFloodWaitUntilMs) {
-          presetFloodWaitUntilMs = null;
-          clearPresetFloodTimer();
-        }
-      }, 1000);
+    presetFloodWaitUntilMs = savedSearchCooldownUntil(backupSlot, me.id, presetFloodNowMs);
+    if (presetFloodWaitUntilMs === null) {
+      clearPresetFloodTimer();
+    } else if (presetFloodTimer === null) {
+      presetFloodTimer = setInterval(syncPresetFloodCooldown, 1000);
     }
+  }
+
+  function notePresetFloodCooldown(slot: string, meId: number, waitSec: number) {
+    rememberSavedSearchCooldown(slot, meId, waitSec);
+    if (modalAlive && backupSlot === slot && me.id === meId) syncPresetFloodCooldown();
+  }
+
+  function recordBackupApplied(persistence: PersistStatus, success: string, applied: string, toast = success) {
+    backupPersistence = persistence;
+    backupStatus = persistence === "written" ? success
+      : persistence === "deferred" ? `${applied}, ожидается сохранение на диск`
+      : applied.startsWith("Пресет") ? `${applied}, но не сохранён на диск` : `${applied}, но не сохранены`;
+    showToast(persistence === "written" ? toast : backupStatus, persistence === "written" ? "ok" : "warn");
+  }
+
+  function retryBackupPersistence() {
+    recordBackupApplied(retrySettingsPersistence(), "Настройки сохранены", "Текущие настройки применены");
   }
 
   function releaseSavedContinuation() {
@@ -2129,6 +2152,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     releaseSavedContinuation();
     if (pendingSavedRestore) pendingSavedRestore = null;
     backupStatus = "";
+    backupPersistence = null;
     if (savedBackupBusy === "load") savedBackupBusy = null;
     return ++backupGeneration;
   }
@@ -2142,13 +2166,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     if (!pending) return;
     try {
       releaseSavedContinuation();
-      applyBackupTheme(importSettingsJson(pending.json, { slot: backupSlot }));
-      backupStatus = settingsStorage.failed
-        ? `Пресет «${pending.name}» применён, но не сохранён на диск`
-        : pending.partial
-          ? `Применена найденная копия «${pending.name}» из неполного поиска`
-          : `Загружен пресет «${pending.name}» из «Избранного»`;
-      if (!settingsStorage.failed) showToast(`Пресет «${pending.name}» восстановлен`, "ok");
+      const restored = importSettingsJsonWithStatus(pending.json, { slot: backupSlot });
+      applyBackupTheme(restored.theme);
+      recordBackupApplied(restored.persistence,
+        pending.partial ? `Применена найденная копия «${pending.name}» из неполного поиска`
+          : `Загружен пресет «${pending.name}» из «Избранного»`,
+        `Пресет «${pending.name}» применён`, `Пресет «${pending.name}» восстановлен`);
     } catch (err) {
       backupStatus = err instanceof Error ? err.message : "Не удалось применить найденный пресет";
     } finally {
@@ -2165,7 +2188,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   async function searchSavedPage(tag: string, targetSlot: string, targetMeId: number, cursor: string | null) {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
-    const request = api.searchChat(targetMeId, tag, targetSlot, cursor);
+    const request = api.searchChat(targetMeId, tag, targetSlot, cursor).catch(error => {
+      // Register immediately, even when the foreground request timed out or closed.
+      const floodSec = parseFloodWaitSec(error);
+      if (floodSec !== null) notePresetFloodCooldown(targetSlot, targetMeId, floodSec);
+      throw error;
+    });
     void request.then(page => {
       if (timedOut && page.nextCursor) {
         api.releaseSearchCursor(page.nextCursor, targetSlot, tag, targetMeId);
@@ -2217,9 +2245,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   function handleImportSettingsBackup(raw = backupDraft) {
     startBackupAction();
     try {
-      applyBackupTheme(importSettingsJson(raw, { slot: backupSlot }));
-      backupStatus = settingsStorage.failed ? "Настройки применены, но не сохранены" : "Настройки импортированы";
-      if (!settingsStorage.failed) showToast("Настройки импортированы", "ok");
+      const restored = importSettingsJsonWithStatus(raw, { slot: backupSlot });
+      applyBackupTheme(restored.theme);
+      recordBackupApplied(restored.persistence, "Настройки импортированы", "Настройки применены");
     } catch (err) {
       backupStatus = err instanceof Error ? err.message : "Ошибка импорта настроек";
     }
@@ -2250,7 +2278,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       presetSearch?.abort();
       releaseSavedContinuation();
       clearPresetFloodTimer();
-      presetFloodWaitUntilMs = null;
+      syncPresetFloodCooldown();
+      backupPersistence = null;
       pendingSavedRestore = null;
       savedRequest++;
       savedBackupBusy = null;
@@ -2300,8 +2329,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   function handleApplyPreset(id: string) {
     try {
       startBackupAction();
-      const applied = applySettingsPreset(id, applyBackupTheme, backupSlot);
-      showToast(`Применён пресет «${applied.name}»`, "ok");
+      const { preset, persistence } = applySettingsPresetWithStatus(id, applyBackupTheme, backupSlot);
+      recordBackupApplied(persistence, `Применён пресет «${preset.name}»`, `Пресет «${preset.name}» применён`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Ошибка применения пресета", "error");
     }
@@ -2358,6 +2387,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   async function handleLoadPresetFromSavedMessages(continueSearch = false) {
+    syncPresetFloodCooldown();
     if (savedBackupBusy || presetFloodWaitSec > 0) return;
     const prevContinuation =
       continueSearch &&
@@ -2374,6 +2404,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       presetSearch?.abort();
       if (pendingSavedRestore) pendingSavedRestore = null;
       backupStatus = "";
+      backupPersistence = null;
     }
     const gen = prevContinuation ? ++backupGeneration : startBackupAction();
     const request = ++savedRequest;
@@ -2384,13 +2415,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const search = new AbortController();
     presetSearch = search;
     const initialTags: SavedTagScanState[] = prevContinuation
-      ? prevContinuation.tags.map((t) => ({ ...t, error: "", floodWaitSec: null }))
+      ? prevContinuation.tags.map((t) => ({ ...t, error: canResumeSavedTag(t) ? "" : t.error, floodWaitSec: null }))
       : [SAVED_PRESET_TAG, LEGACY_SAVED_PRESET_TAG].map((tag) => ({
           tag,
           cursor: null,
           done: false,
           candidate: null,
           pagesScanned: 0,
+          requestsMade: 0,
+          retryable: true,
           error: "",
           floodWaitSec: null,
         }));
@@ -2403,18 +2436,14 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       const regexDraftAtStart = prevContinuation ? prevContinuation.regexDraftAtStart : regexCustomText;
       const regexDirtyAtStart = prevContinuation ? prevContinuation.regexDirtyAtStart : regexCustomTimer !== null;
       const scanTag = async (state: SavedTagScanState): Promise<SavedTagScanState> => {
-        if (state.done || state.pagesScanned >= SAVED_SEARCH_MAX_PAGES) {
-          if (state.cursor) {
-            api.releaseSearchCursor(state.cursor, targetSlot, state.tag, targetMeId);
-            state.cursor = null;
-          }
-          return { ...state, done: true };
+        if (!canResumeSavedTag(state)) {
+          if (state.cursor) api.releaseSearchCursor(state.cursor, targetSlot, state.tag, targetMeId);
+          return { ...state, cursor: null };
         }
-        let cursor: string | null = state.cursor;
-        let candidate: SavedMessagesBackupCandidate | null = state.candidate;
+        let cursor = state.cursor;
+        let candidate = state.candidate;
         let pagesScanned = state.pagesScanned;
-        let done = false;
-        let hitPassCap = false;
+        let requestsMade = state.requestsMade;
         const release = () => {
           if (cursor) {
             api.releaseSearchCursor(cursor, targetSlot, state.tag, targetMeId);
@@ -2424,52 +2453,35 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         const onAbort = () => release();
         search.signal.addEventListener("abort", onAbort);
         try {
+          let done = false;
           for (let pageIndex = 0; pageIndex < SAVED_SEARCH_PAGE_CAP; pageIndex += 1) {
-            if (pagesScanned >= SAVED_SEARCH_MAX_PAGES) {
-              done = true;
-              break;
-            }
+            // The sibling tag can learn Telegram's wait while this request is in
+            // progress. Never dispatch another page after an observed wait.
+            if (search.signal.aborted || requestsMade >= SAVED_SEARCH_MAX_PAGES ||
+                savedSearchCooldownUntil(targetSlot, targetMeId) !== null) break;
+            requestsMade += 1;
             const page = await searchSavedPage(state.tag, targetSlot, targetMeId, cursor);
-            // Rust consumes the old token on success, even if cancellation raced this reply.
-            cursor = page.nextCursor;
+            cursor = page.nextCursor; // successful Rust page rotates the token
             pagesScanned += 1;
             if (search.signal.aborted) break;
             candidate = selectLatestBackupCandidate(page.messages, candidate, validateSettingsJson);
-            if (!page.hasMore || !cursor) {
-              done = true;
-              break;
-            }
-            if (pagesScanned >= SAVED_SEARCH_MAX_PAGES) {
-              done = true;
-              break;
-            }
-            if (pageIndex === SAVED_SEARCH_PAGE_CAP - 1) {
-              hitPassCap = true;
-              break;
-            }
+            if (!page.hasMore) { done = true; break; }
+            if (!cursor) break; // inconsistent/partial result, not an exhausted scan
           }
-          if (done || search.signal.aborted || !hitPassCap) release();
-          return {
-            tag: state.tag,
-            cursor: hitPassCap && !search.signal.aborted && !done ? cursor : null,
-            done: done || (!hitPassCap && !search.signal.aborted),
-            candidate,
-            pagesScanned,
-            error: "",
-            floodWaitSec: null,
-          };
+          const retryable = !done && !search.signal.aborted && requestsMade < SAVED_SEARCH_MAX_PAGES &&
+            (cursor !== null || pagesScanned === 0);
+          if (!retryable) release();
+          return { tag: state.tag, cursor, done, candidate, pagesScanned, requestsMade, retryable, error: "", floodWaitSec: null };
         } catch (error) {
-          release();
           const floodSec = parseFloodWaitSec(error);
-          return {
-            tag: state.tag,
-            cursor: null,
-            done: false,
-            candidate,
-            pagesScanned,
-            error: describeError(error),
-            floodWaitSec: floodSec,
-          };
+          // Rust retains the live published cursor/buffer on a *returned* network
+          // error. A local timeout or invalid cursor cannot safely resume it;
+          // searchSavedPage releases any late token on a timed-out request.
+          const retryable = !search.signal.aborted && requestsMade < SAVED_SEARCH_MAX_PAGES &&
+            (errorCode(error) === "NETWORK" || floodSec !== null);
+          if (!retryable) release();
+          return { tag: state.tag, cursor, done: false, candidate, pagesScanned, requestsMade, retryable,
+            error: describeError(error), floodWaitSec: floodSec };
         } finally {
           search.signal.removeEventListener("abort", onAbort);
         }
@@ -2487,10 +2499,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         (max, r) => (r.floodWaitSec !== null ? (max === null ? r.floodWaitSec : Math.max(max, r.floodWaitSec)) : max),
         null,
       );
-      if (maxFloodWaitSec !== null) startPresetFloodCooldown(maxFloodWaitSec);
+      syncPresetFloodCooldown();
 
-      const resumable = results.some((r) => !r.done && r.cursor !== null && r.pagesScanned < SAVED_SEARCH_MAX_PAGES);
-      if (resumable && maxFloodWaitSec === null) {
+      const resumable = results.some(canResumeSavedTag);
+      const limitReached = results.some(r => !r.done && r.requestsMade >= SAVED_SEARCH_MAX_PAGES);
+      if (resumable) {
         savedSearchContinuation = {
           slot: targetSlot,
           meId: targetMeId,
@@ -2514,15 +2527,17 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       const parsed = candidates.sort((a, b) => b.id - a.id)[0] ?? null;
       const incomplete = results.some((result) => !result.done);
       const errors = results.map((result) => result.error).filter(Boolean);
-      const floodNote = maxFloodWaitSec !== null
-        ? `Ограничение Telegram (FLOOD_WAIT): повторите через ${maxFloodWaitSec} с`
-        : "";
+      const floodNote = presetFloodWaitSec > 0
+        ? "Ограничение Telegram (FLOOD_WAIT): поиск прерван"
+        : maxFloodWaitSec !== null ? "Ограничение Telegram (FLOOD_WAIT): поиск прерван" : "";
 
       if (!parsed) {
         if (floodNote) {
           backupStatus = floodNote;
         } else if (errors.length) {
           backupStatus = `Ошибка поиска в «Избранном»: ${errors.join("; ")}`;
+        } else if (limitReached && !resumable) {
+          backupStatus = "Достигнут предел поиска пресетов. Поиск неполный: совместимая копия может оставаться в «Избранном».";
         } else if (resumable) {
           backupStatus = `Проверено ${results.reduce((s, r) => s + r.pagesScanned, 0)} стр. — пресет не найден. Можно продолжить поиск.`;
         } else if (incomplete) {
@@ -2539,14 +2554,16 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         date: parsed.date,
         partial: incomplete,
         floodWait: maxFloodWaitSec !== null,
-        canContinue: resumable && maxFloodWaitSec === null,
+        canContinue: resumable,
       };
       if (incomplete) {
         pendingSavedRestore = selected;
         if (floodNote) {
           backupStatus = `Поиск прерван. ${floodNote}. Найдена копия «${parsed.name}» — проверьте её перед применением`;
         } else if (resumable) {
-          backupStatus = `Поиск завершился не полностью (достигнут лимит страниц). Найдена копия «${parsed.name}» — можно продолжить поиск или применить её`;
+          backupStatus = `Поиск завершился не полностью. Найдена копия «${parsed.name}» — можно продолжить поиск или применить её`;
+        } else if (limitReached) {
+          backupStatus = `Достигнут предел поиска. Найдена копия «${parsed.name}», но она может быть не последней — проверьте её перед применением`;
         } else {
           backupStatus = `Поиск завершился не полностью. Найдена копия «${parsed.name}»; проверьте её перед применением`;
         }
@@ -2564,16 +2581,15 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
         return;
       }
 
-      applyBackupTheme(importSettingsJson(parsed.json, { slot: targetSlot }));
-      backupStatus = settingsStorage.failed
-        ? `Пресет «${parsed.name}» применён, но не сохранён на диск`
-        : `Загружен пресет «${parsed.name}» из «Избранного»`;
-      if (!settingsStorage.failed) showToast(`Пресет «${parsed.name}» восстановлен`, "ok");
+      const restored = importSettingsJsonWithStatus(parsed.json, { slot: targetSlot });
+      applyBackupTheme(restored.theme);
+      recordBackupApplied(restored.persistence, `Загружен пресет «${parsed.name}» из «Избранного»`,
+        `Пресет «${parsed.name}» применён`, `Пресет «${parsed.name}» восстановлен`);
     } catch (err) {
       if (currentBackup(gen)) {
         const floodSec = parseFloodWaitSec(err);
         if (floodSec !== null) {
-          startPresetFloodCooldown(floodSec);
+          notePresetFloodCooldown(targetSlot, targetMeId, floodSec);
           backupStatus = `Ограничение Telegram (FLOOD_WAIT): повторите через ${floodSec} с`;
         } else {
           backupStatus = err instanceof Error ? err.message : "Не удалось загрузить из «Избранного»";
@@ -8331,6 +8347,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   </div>
                   {#if backupStatus}
                     <span class="pref-note" role="status">{backupStatus}</span>
+                  {/if}
+                  {#if backupPersistence === "deferred" || backupPersistence === "failed"}
+                    <button type="button" class="ghost" onclick={retryBackupPersistence}>Повторить сохранение настроек</button>
                   {/if}
                   {#if presetFloodWaitSec > 0}
                     <span class="pref-note" data-testid="preset-flood-wait" role="alert">

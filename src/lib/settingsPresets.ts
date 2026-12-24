@@ -2,8 +2,9 @@ import { getCurrentAccountSlot } from "./ipc";
 import {
   exportSettingsJson,
   getSettingsDefaultsSnapshot,
-  importSettingsJson,
-  settings as liveSettings,
+  importSettingsJsonWithStatus,
+  previewSettingsImport,
+  type PersistStatus,
   validateSettingsJson,
 } from "./settings.svelte";
 import type { Theme } from "./theme";
@@ -198,13 +199,17 @@ export function saveSettingsPreset(name: string, theme?: Theme, slot = getCurren
 }
 
 export function applySettingsPreset(id: string, applyTheme?: (theme: Theme | undefined) => void, slot = getCurrentAccountSlot()): SettingsPreset {
+  return applySettingsPresetWithStatus(id, applyTheme, slot).preset;
+}
+
+export function applySettingsPresetWithStatus(id: string, applyTheme?: (theme: Theme | undefined) => void, slot = getCurrentAccountSlot()): { preset: SettingsPreset; persistence: PersistStatus } {
   const found = readPresets(slot).find((p) => p.id === id);
   if (!found) {
     throw new Error("Пресет не найден");
   }
-  const theme = importSettingsJson(found.json, { slot });
+  const { theme, persistence } = importSettingsJsonWithStatus(found.json, { slot });
   applyTheme?.(theme);
-  return found;
+  return { preset: found, persistence };
 }
 
 export function deleteSettingsPreset(id: string, slot = getCurrentAccountSlot()): SettingsPreset[] {
@@ -354,90 +359,39 @@ export function formatBackupDate(unixSeconds: number | undefined): string {
   }
 }
 
-const PREVIEW_SKIP_KEYS = new Set(["groqApiKey", "photoPickerCustomFolders", "chatWallpaperCustom"]);
-
-// Must match the security keys preserved by `importSettingsJson` when `includeSecurity` is false/unset.
-const PREVIEW_SECURITY_KEYS = new Set([
-  "pluginProtectionLevel",
-  "pluginBlockedHashes",
-  "adBlockEnabled",
-  "hideBotsInBlacklist",
-  "linkGuardMode",
-  "linkGuardAllowlist",
-  "scamRegistryEnabled",
-  "hidePhoneMode",
-  "streamerMode",
-  "zalgoFilter",
-]);
-
-// Must match `BACKUP_APPEARANCE_KEYS` preserved by `importSettingsJson` when `themeIncluded === false`.
-const PREVIEW_APPEARANCE_KEYS = new Set([
-  "textSize", "textScalePct", "highQuality", "glassTier", "glassTransparency", "atmosphere",
-  "chatWallpaperPattern", "chatWallpaperOpacity", "chatWallpaperCustom",
-  "glassGlareEnabled", "glassGlareIntensity", "pressStyle", "animSpeed", "glassTouchShine",
-  "glassSelectionFrame", "peerTintedGlass", "profileAccentBackground", "pauseAnimationsOnScroll",
-  "folderPosition", "accentPalette", "customAccentColor", "iconPack", "iconTint", "iconGradients",
-  "bubbleRadius", "bubbleRadiusPct", "listDensity", "listDensityPct", "avatarRadiusPct",
-  "hideBubbleTails", "chatHeaderStyle", "chatHeaderUnreadBadge", "chatEnterAnim",
-  "overscrollPreset", "overscrollBounce", "overscrollZoom", "roundVideoSize", "stickerSizePx",
-  "systemAccentSync", "neuralTyping", "touchRippleFx", "wideChannelPosts", "replaceEditedWithIcon",
-  "smoothWheelScroll", "smoothWheelSpeed", "photoPickerDatePill", "photoPickerPlus",
-]);
-
 /**
- * Computes a read-only preview of settings that would change if `rawJson` were
- * restored right now (without mutating settings, storage, or theme).
+ * Computes the effective read-only diff with the same normalization/defaults
+ * as importSettingsJson, without mutating settings, storage or theme.
  */
 export function previewSettingsChanges(
   rawJson: string,
   options?: { theme?: Theme; slot?: string; includeSecurity?: boolean },
 ): { themeChange: { from: Theme; to: Theme } | null; changes: BackupSettingChange[] } {
-  let parsed: { schemaVersion?: unknown; themeIncluded?: unknown; theme?: unknown; settings?: unknown };
   try {
-    parsed = JSON.parse(rawJson);
+    return previewSettingsImport(rawJson, options);
   } catch {
+    // Invalid backups never reach the restore offer (validated during search).
     return { themeChange: null, changes: [] };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { themeChange: null, changes: [] };
-  }
-  const wrapped =
-    parsed.schemaVersion === 1 &&
-    Boolean(parsed.settings) &&
-    typeof parsed.settings === "object" &&
-    !Array.isArray(parsed.settings);
-  const payload = wrapped
-    ? (parsed.settings as Record<string, unknown>)
-    : (parsed as Record<string, unknown>);
-  const themeIncluded = wrapped ? parsed.themeIncluded !== false : false;
-  const excludeAppearance = wrapped && parsed.themeIncluded === false;
-  const includeSecurity = options?.includeSecurity === true;
-  const targetTheme: Theme | undefined =
-    themeIncluded && (parsed.theme === "dark" || parsed.theme === "light")
-      ? parsed.theme
-      : undefined;
-  const themeChange =
-    options?.theme && targetTheme && targetTheme !== options.theme
-      ? { from: options.theme, to: targetTheme }
-      : null;
+}
 
-  const current = liveSettings as unknown as Record<string, unknown>;
-  const changes: BackupSettingChange[] = [];
-  for (const [key, nextVal] of Object.entries(payload)) {
-    if (PREVIEW_SKIP_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(current, key)) continue;
-    if (!includeSecurity && PREVIEW_SECURITY_KEYS.has(key)) continue;
-    if (excludeAppearance && PREVIEW_APPEARANCE_KEYS.has(key)) continue;
-    const prevVal = current[key];
-    if (key === "quickChatsBarPeersBySlot" && options?.slot) {
-      const nextSlotPeers = (nextVal as Record<string, unknown> | null)?.[options.slot];
-      const prevSlotPeers = (prevVal as Record<string, unknown> | null)?.[options.slot];
-      if (!Array.isArray(nextSlotPeers)) continue;
-      if (JSON.stringify(prevSlotPeers ?? []) === JSON.stringify(nextSlotPeers)) continue;
-      changes.push({ key, from: prevSlotPeers ?? [], to: nextSlotPeers });
-      continue;
-    }
-    if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue;
-    changes.push({ key, from: prevVal, to: nextVal });
+// In-memory per-account/method deadline: remounting settings must not bypass
+// the last Telegram wait. No writes containing account identifiers to disk.
+const savedSearchCooldowns = new Map<string, number>();
+function cooldownKey(slot: string, meId: number) {
+  return JSON.stringify([slot, meId]);
+}
+export function savedSearchCooldownUntil(slot: string, meId: number, now = Date.now()): number | null {
+  for (const [key, until] of savedSearchCooldowns) {
+    if (until <= now) savedSearchCooldowns.delete(key);
   }
-  return { themeChange, changes };
+  return savedSearchCooldowns.get(cooldownKey(slot, meId)) ?? null;
+}
+export function rememberSavedSearchCooldown(slot: string, meId: number, waitSec: number, now = Date.now()): number {
+  const until = Math.max(savedSearchCooldownUntil(slot, meId, now) ?? 0, now + Math.max(1, Math.ceil(waitSec)) * 1000);
+  savedSearchCooldowns.set(cooldownKey(slot, meId), until);
+  return until;
+}
+export function _resetSavedSearchCooldownsForTest(): void {
+  savedSearchCooldowns.clear();
 }

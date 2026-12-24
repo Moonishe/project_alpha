@@ -286,10 +286,34 @@ describe("settingsPresets & Saved Messages backup", () => {
     expect(validations).toBe(2);
   });
 
+
+  it("previews omitted defaults and normalization, preserving theme opt-out, account bindings and secrets", () => {
+    importSettingsJson('{"schemaVersion":1,"delta":true,"settings":{}}');
+    settings.textScalePct = 170;
+    settings.textSize = "large";
+    settings.quickChatsBarPeersBySlot = { A:[12], B:[34] };
+    const before = JSON.stringify(settings);
+    const raw = JSON.stringify({schemaVersion:1,delta:true,settings:{}});
+    const diff = previewSettingsChanges(raw, {slot:"A"});
+    expect(diff.changes).toContainEqual({key:"textScalePct",from:170,to:100});
+    expect(diff.changes.some(change => change.key === "groqApiKey" || change.key === "quickChatsBarPeersBySlot")).toBe(false);
+    expect(JSON.stringify(settings)).toBe(before);
+    const withoutTheme = previewSettingsChanges(JSON.stringify({schemaVersion:1,delta:true,themeIncluded:false,settings:{}}),{slot:"A"});
+    expect(withoutTheme.changes.some(change => change.key === "textScalePct")).toBe(false);
+    const clamped = JSON.stringify({schemaVersion:1,settings:{textScalePct:10000,quickChatsBarPeersBySlot:{A:[],B:[77]},groqApiKey:"foreign"}});
+    expect(previewSettingsChanges(clamped,{slot:"A"}).changes).toContainEqual({key:"quickChatsBarPeersBySlot",from:[12],to:[]});
+    const scale = previewSettingsChanges(clamped,{slot:"A"}).changes.find(change => change.key === "textScalePct");
+    importSettingsJson(clamped,{slot:"A"});
+    expect(scale?.to).toBe(settings.textScalePct);
+    expect(settings.quickChatsBarPeersBySlot).toEqual({B:[34]});
+    expect(settings.groqApiKey).toBe("gsk_super_secret_12345");
+  });
+
   it("formats backup dates and produces a read-only diff preview without mutating settings (#18)", () => {
     expect(formatBackupDate(0)).toBe("");
     expect(formatBackupDate(1735000000).length).toBeGreaterThan(0);
 
+    importSettingsJson('{"schemaVersion":1,"delta":true,"settings":{}}', {includeSecurity: true});
     settings.atmosphere = "aurora";
     settings.stickerSizePx = 168;
     const preview = previewSettingsChanges(
@@ -320,6 +344,7 @@ describe("settingsPresets & Saved Messages backup", () => {
       zalgoFilter: settings.zalgoFilter,
     };
     try {
+      importSettingsJson('{"schemaVersion":1,"delta":true,"settings":{}}', {includeSecurity: true});
       settings.atmosphere = "aurora";
       settings.stickerSizePx = 168;
       settings.doubleTapIncoming = "reply";
@@ -336,7 +361,7 @@ describe("settingsPresets & Saved Messages backup", () => {
 
       const securityPatch = {
         pluginProtectionLevel: "standard",
-        pluginBlockedHashes: ["deadbeef"],
+        pluginBlockedHashes: ["a".repeat(64)],
         adBlockEnabled: false,
         hideBotsInBlacklist: true,
         linkGuardMode: "off",

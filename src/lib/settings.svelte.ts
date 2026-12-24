@@ -1800,7 +1800,7 @@ export function _flushSettingsSecretsForTest(): Promise<void> {
 
 export const settingsStorage = $state({ failed: false });
 
-type PersistStatus = "written" | "deferred" | "failed";
+export type PersistStatus = "written" | "deferred" | "failed";
 
 function persistSettingsNow(): PersistStatus {
   persistTimer.cancel();
@@ -1915,7 +1915,12 @@ function saveSettingsWithTheme(themeOverride?: "dark" | "light") {
   settingsRevision += 1;
   applyTextSize();
   applyVisualSettings(themeOverride);
-  persistSettingsNow();
+  return persistSettingsNow();
+}
+
+/** Retry writing the current settings without applying an older backup again. */
+export function retrySettingsPersistence(): PersistStatus {
+  return persistSettingsNow();
 }
 
 hydrateCustomWallpaper();
@@ -2050,10 +2055,10 @@ export function exportSettingsJson(
   return compact;
 }
 
-export function importSettingsJson(
+function buildSettingsImportPlan(
   rawJson: string,
   options?: { includeSecurity?: boolean; slot?: string },
-): "dark" | "light" | undefined {
+) {
   if (exceedsBackupLimit(rawJson)) throw new Error(BACKUP_SIZE_ERROR);
   if (!rawJson.trim()) {
     throw new Error("Некорректный размер файла настроек");
@@ -2126,7 +2131,7 @@ export function importSettingsJson(
     next.streamerMode = settings.streamerMode;
     next.zalgoFilter = settings.zalgoFilter;
   }
-  const importedTheme =
+  const importedTheme: "dark" | "light" | undefined =
     wrapped && parsed.themeIncluded !== false && (parsed.theme === "light" || parsed.theme === "dark")
       ? parsed.theme
       : undefined;
@@ -2147,9 +2152,6 @@ export function importSettingsJson(
   const importedWallpaperPattern = next.chatWallpaperPattern;
   const wallpaperChanged = importedWallpaper !== preservedWallpaperCustom ||
     (wallpaperHydrationPending && hasImportedWallpaperAsset);
-  const revision = preserveWallpaperHydration
-    ? wallpaperStorageRevision
-    : cancelPendingWallpaperPersistence();
   if (preserveWallpaperHydration) {
     // The IndexedDB result is still authoritative for the missing asset. Avoid
     // treating its temporary empty in-memory value as a request to remove it.
@@ -2157,6 +2159,52 @@ export function importSettingsJson(
       next.chatWallpaperPattern = preservedWallpaperPattern;
     }
   }
+  return { next, importedTheme, explicitKeys: Object.keys(payload), preserveWallpaperHydration, wallpaperChanged, importedWallpaper,
+    importedWallpaperPattern, preservedWallpaperCustom, preservedWallpaperPattern };
+}
+
+/** Read-only effective diff. Never expose secret values or device-local asset/path contents. */
+export function previewSettingsImport(rawJson: string, options?: { theme?: "dark" | "light"; slot?: string; includeSecurity?: boolean }) {
+  const { next, importedTheme, explicitKeys } = buildSettingsImportPlan(rawJson, options);
+  const changes: { key: string; from: unknown; to: unknown }[] = [];
+  const keys = [...new Set([...explicitKeys.filter(key => Object.prototype.hasOwnProperty.call(next, key)), ...Object.keys(next)])] as (keyof Stored)[];
+  for (const key of keys) {
+    if (key === "groqApiKey") continue; // never imported
+    let from: unknown = settings[key];
+    let to: unknown = next[key];
+    if (key === "quickChatsBarPeersBySlot") {
+      if (!options?.slot) continue;
+      from = settings.quickChatsBarPeersBySlot[options.slot] ?? [];
+      to = next.quickChatsBarPeersBySlot[options.slot] ?? [];
+    }
+    if (JSON.stringify(from) === JSON.stringify(to)) continue;
+    if (key === "chatWallpaperCustom" || key === "photoPickerCustomFolders") {
+      changes.push({ key, from: null, to: null });
+    } else {
+      changes.push({ key, from, to });
+    }
+  }
+  return {
+    themeChange: options?.theme && importedTheme && options.theme !== importedTheme
+      ? { from: options.theme, to: importedTheme } : null,
+    changes,
+  };
+}
+
+export function importSettingsJson(
+  rawJson: string,
+  options?: { includeSecurity?: boolean; slot?: string },
+): "dark" | "light" | undefined {
+  return importSettingsJsonWithStatus(rawJson, options).theme;
+}
+
+export function importSettingsJsonWithStatus(
+  rawJson: string,
+  options?: { includeSecurity?: boolean; slot?: string },
+): { theme: "dark" | "light" | undefined; persistence: PersistStatus } {
+  const { next, importedTheme, preserveWallpaperHydration, wallpaperChanged, importedWallpaper,
+    importedWallpaperPattern, preservedWallpaperCustom, preservedWallpaperPattern } = buildSettingsImportPlan(rawJson, options);
+  const revision = preserveWallpaperHydration ? wallpaperStorageRevision : cancelPendingWallpaperPersistence();
   if (wallpaperChanged) {
     next.chatWallpaperCustom = preservedWallpaperCustom;
     next.chatWallpaperPattern = preservedWallpaperPattern;
@@ -2178,8 +2226,7 @@ export function importSettingsJson(
       persistSettingsNow();
     });
   }
-  saveSettingsWithTheme(importedTheme);
-  return importedTheme;
+  return { theme: importedTheme, persistence: saveSettingsWithTheme(importedTheme) };
 }
 
 /** Checks backup structure without changing settings, storage or theme. */
