@@ -1318,6 +1318,54 @@ describe("SettingsModal", () => {
       }
     });
 
+    it("clears stale wallpaper retry state when applying a pending Saved Messages restore", async () => {
+      const { wallpaperIndexedDbMock } = await import("../test-setup/wallpaper");
+      const { normalizeWallpaperCustom } = await import("../wallpaperUpload");
+      const { cancelPendingWallpaperPersistence } = await import("../settings.svelte");
+      const storage = wallpaperIndexedDbMock();
+      const svg = normalizeWallpaperCustom("data:image/svg+xml," + encodeURIComponent("<svg viewBox='0 0 20 20'><circle r='5'/></svg>"));
+      const previous = { pattern: settings.chatWallpaperPattern, asset: settings.chatWallpaperCustom };
+      let rejectWrite!: (e: Error) => void;
+      storage.beforeWrite = () => new Promise<void>((_, no) => { rejectWrite = no; });
+      vi.stubGlobal("indexedDB", storage.indexedDB);
+      settings.chatWallpaperPattern = "waves";
+      settings.chatWallpaperCustom = "";
+      const view = await mountBackup();
+      const search = vi.spyOn(api, "searchChat").mockImplementation(async (_, tag) => {
+        if (tag !== "#project_alpha_preset") return { messages: [], nextCursor: null, hasMore: false };
+        // Trigger conflict during search so pendingSavedRestore is offered.
+        settings.textScalePct = 140;
+        return {
+          messages: [makeMessage(91, { text: `#project_alpha_preset Cloud\n${JSON.stringify({ schemaVersion: 1, name: "Cloud", settings: { textScalePct: 155 } })}` })],
+          nextCursor: null,
+          hasMore: false,
+        };
+      });
+      try {
+        await fireEvent.input(view.getByLabelText("JSON настроек"), {
+          target: { value: JSON.stringify({ schemaVersion: 1, settings: { chatWallpaperPattern: "custom", chatWallpaperCustom: svg } }) },
+        });
+        await fireEvent.click(view.getByText("Применить JSON"));
+        await waitFor(() => expect(storage.writes).toHaveLength(1));
+        rejectWrite(Error("idb-locked"));
+        await waitFor(() => expect(view.getByText("Повторить сохранение узора")).toBeTruthy());
+
+        await fireEvent.click(view.getByText("Загрузить из «Избранного»"));
+        await waitFor(() => expect(view.getByText("Применить найденную копию")).toBeTruthy());
+        await fireEvent.click(view.getByText("Применить найденную копию"));
+        await waitFor(() => expect(view.container.textContent).toContain("Загружен пресет «Cloud» из «Избранного»"));
+        expect(settings.textScalePct).toBe(155);
+        expect(view.queryByText("Повторить сохранение узора")).toBeNull();
+      } finally {
+        search.mockRestore();
+        rejectWrite?.(Error("cancelled fixture"));
+        cancelPendingWallpaperPersistence();
+        settings.chatWallpaperPattern = previous.pattern;
+        settings.chatWallpaperCustom = previous.asset;
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("reports failed local preset storage and retries writing the current settings", async () => {
       settings.textScalePct = 155;
       saveSettingsPreset("local", "light", "A");

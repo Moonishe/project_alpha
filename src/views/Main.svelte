@@ -7968,7 +7968,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     waitingForWrite={folderWritePending}
     getFolderRevision={() => foldersGen}
     onrefreshneeded={(order) => {
-      if (folderManagerOpen && !switchingAccount && !surfaceLocked) reconcileFolderWrite(order);
+      if (folderManagerOpen && !switchingAccount && !securityCurtain && !passcodePending) reconcileFolderWrite(order);
     }}
     refreshStatus={folderRefreshStatus}
     onretryrefresh={retryFolderRefresh}
@@ -7976,7 +7976,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
     selfId={me.id}
     slot={activeSlot}
     onupdated={(next?: Folder[]) => {
-      if (!folderManagerOpen || switchingAccount || surfaceLocked) return;
+      if (!folderManagerOpen || switchingAccount || securityCurtain || passcodePending) return;
       if (Array.isArray(next)) publishFolderSnapshot(next);
       else void loadFolders();
     }}

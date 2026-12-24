@@ -210,8 +210,8 @@
       if (!q) return true;
       return (
         normalizeListQuery(post.peerTitle).includes(q) ||
-        normalizeListQuery(post.message.text).includes(q) ||
-        normalizeListQuery(post.message.fileName).includes(q)
+        normalizeListQuery(feedCardText(post.message)).includes(q) ||
+        (post.message.kind !== "todo" && normalizeListQuery(post.message.fileName).includes(q))
       );
     });
   });

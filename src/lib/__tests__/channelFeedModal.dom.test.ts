@@ -532,4 +532,40 @@ describe("ChannelFeedModal", () => {
     expect(chipBar.contains(emptyEl)).toBe(false);
     expect(emptyEl.closest(".feed-list")).toBeTruthy();
   });
+
+  it("searches masked preview text and structured todo cards without revealing spoiler text", async () => {
+    const spoilerPost = makePost({ id: 101, peerTitle: "News" });
+    Object.assign(spoilerPost.message, {
+      text: "Visible secret-code tail",
+      entities: [{ kind: "spoiler", offset: 8, length: 11 }],
+    });
+    const todoPost = makePost({ id: 102, peerTitle: "Tasks" });
+    Object.assign(todoPost.message, {
+      text: "",
+      kind: "todo",
+      fileName: "legacy-hidden-needle",
+      todo: {
+        title: "Release checklist",
+        titleEntities: [],
+        items: [{ id: 1, text: "Verify launch", entities: [], completed: false }],
+      },
+    });
+    stubCommand("channel_feed", () => [spoilerPost, todoPost]);
+
+    render(ChannelFeedModal, {
+      props: { accountSlot: "0", onopenpost: vi.fn(), onclose: vi.fn() },
+    });
+    await screen.findByText(/Visible/);
+
+    const searchInput = screen.getByPlaceholderText("Поиск по ленте…");
+    await fireEvent.input(searchInput, { target: { value: "secret-code" } });
+    expect(screen.getByText("Нет публикаций по выбранным фильтрам.")).toBeTruthy();
+
+    await fireEvent.input(searchInput, { target: { value: "legacy-hidden-needle" } });
+    expect(screen.getByText("Нет публикаций по выбранным фильтрам.")).toBeTruthy();
+
+    await fireEvent.input(searchInput, { target: { value: "Verify launch" } });
+    expect(screen.getByText(/Release checklist/)).toBeTruthy();
+    expect(screen.queryByText(/Visible/)).toBeNull();
+  });
 });

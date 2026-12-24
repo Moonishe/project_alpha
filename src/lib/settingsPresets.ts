@@ -5,6 +5,7 @@ import {
   importSettingsJsonWithStatus,
   previewSettingsImport,
   type PersistStatus,
+  type WallpaperImport,
   validateSettingsJson,
 } from "./settings.svelte";
 import type { Theme } from "./theme";
@@ -202,14 +203,18 @@ export function applySettingsPreset(id: string, applyTheme?: (theme: Theme | und
   return applySettingsPresetWithStatus(id, applyTheme, slot).preset;
 }
 
-export function applySettingsPresetWithStatus(id: string, applyTheme?: (theme: Theme | undefined) => void, slot = getCurrentAccountSlot()): { preset: SettingsPreset; persistence: PersistStatus } {
+export function applySettingsPresetWithStatus(
+  id: string,
+  applyTheme?: (theme: Theme | undefined) => void,
+  slot = getCurrentAccountSlot(),
+): { preset: SettingsPreset; persistence: PersistStatus; wallpaper: WallpaperImport | null } {
   const found = readPresets(slot).find((p) => p.id === id);
   if (!found) {
     throw new Error("Пресет не найден");
   }
-  const { theme, persistence } = importSettingsJsonWithStatus(found.json, { slot });
+  const { theme, persistence, wallpaper } = importSettingsJsonWithStatus(found.json, { slot });
   applyTheme?.(theme);
-  return { preset: found, persistence };
+  return { preset: found, persistence, wallpaper };
 }
 
 export function deleteSettingsPreset(id: string, slot = getCurrentAccountSlot()): SettingsPreset[] {

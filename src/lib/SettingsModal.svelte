@@ -152,6 +152,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     type OverscrollPreset,
     type QuickContextActionId,
     type UndoSendMode,
+    type WallpaperImport,
     DOUBLE_RMB_ACTIONS,
     QUICK_CONTEXT_ACTION_IDS,
   } from "./settings.svelte";
@@ -2237,13 +2238,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     return modalAlive && gen === backupGeneration;
   }
 
+  function trackBackupWallpaper(gen: number, wallpaper: WallpaperImport | null | undefined) {
+    if (!wallpaper) return;
+    backupWallpaperState = "pending";
+    backupWallpaperRetry = wallpaper.retry;
+    void finishBackupWallpaper(gen, wallpaper.completion);
+  }
+
   function applyPendingSavedRestore() {
     const pending = pendingSavedRestore;
     if (!pending) return;
+    const gen = startBackupAction();
     try {
-      releaseSavedContinuation();
       const restored = importSettingsJsonWithStatus(pending.json, { slot: backupSlot });
       applyBackupTheme(restored.theme);
+      trackBackupWallpaper(gen, restored.wallpaper);
       recordBackupApplied(restored.persistence,
         pending.partial ? `Применена найденная копия «${pending.name}» из неполного поиска`
           : `Загружен пресет «${pending.name}» из «Избранного»`,
@@ -2323,11 +2332,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     try {
       const restored = importSettingsJsonWithStatus(raw, { slot: backupSlot });
       applyBackupTheme(restored.theme);
-      if (restored.wallpaper) {
-        backupWallpaperState = "pending";
-        backupWallpaperRetry = restored.wallpaper.retry;
-        void finishBackupWallpaper(gen, restored.wallpaper.completion);
-      }
+      trackBackupWallpaper(gen, restored.wallpaper);
       recordBackupApplied(restored.persistence, "Настройки импортированы", "Настройки применены");
     } catch (err) {
       backupStatus = err instanceof Error ? err.message : "Ошибка импорта настроек";
@@ -2409,8 +2414,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   function handleApplyPreset(id: string) {
     try {
-      startBackupAction();
-      const { preset, persistence } = applySettingsPresetWithStatus(id, applyBackupTheme, backupSlot);
+      const gen = startBackupAction();
+      const { preset, persistence, wallpaper } = applySettingsPresetWithStatus(id, applyBackupTheme, backupSlot);
+      trackBackupWallpaper(gen, wallpaper);
       recordBackupApplied(persistence, `Применён пресет «${preset.name}»`, `Пресет «${preset.name}» применён`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Ошибка применения пресета", "error");
@@ -2668,6 +2674,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
       const restored = importSettingsJsonWithStatus(parsed.json, { slot: targetSlot });
       applyBackupTheme(restored.theme);
+      trackBackupWallpaper(gen, restored.wallpaper);
       recordBackupApplied(restored.persistence, `Загружен пресет «${parsed.name}» из «Избранного»`,
         `Пресет «${parsed.name}» применён`, `Пресет «${parsed.name}» восстановлен`);
     } catch (err) {

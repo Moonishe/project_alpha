@@ -602,7 +602,7 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
         };
         let missing = |name: &str| !columns.iter().any(|col| col == name);
         if table == "dialogs" {
-            repair_dialog_previews = missing("preview_unverified");
+            repair_dialog_previews = !missing("last_text") && missing("preview_unverified");
             if !missing("last_id") && missing("last_sender_id") && missing("last_reply_to_id") {
                 backfills.push(FILL_DIALOG_ORIGIN);
             }
@@ -613,7 +613,7 @@ fn salvage_into(source: &Connection, target: &mut Connection) -> rusqlite::Resul
                 backfills.push(FILL_SERVER_PIN);
             }
         } else if table == "local_channels" {
-            repair_channel_previews = missing("preview_unverified");
+            repair_channel_previews = !missing("last_text") && missing("preview_unverified");
             if !missing("last_msg_id") && missing("initial_synced") {
                 backfills.push(FILL_CHANNEL_SYNCED);
             }
@@ -1422,7 +1422,21 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
         }
     }
     if version < 53 {
-        for table in ["dialogs", "local_channels"] {
+        let mut has_dialogs = false;
+        let mut has_channels = false;
+        for (table, flag) in [
+            ("dialogs", &mut has_dialogs),
+            ("local_channels", &mut has_channels),
+        ] {
+            let table_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )?;
+            if !table_exists {
+                continue;
+            }
+            *flag = true;
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'preview_unverified')",
                 [table], |row| row.get(0),
@@ -1433,7 +1447,7 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
                 ))?;
             }
         }
-        chats::migrate_legacy_spoiler_previews(&tx, true, true)?;
+        chats::migrate_legacy_spoiler_previews(&tx, has_dialogs, has_channels)?;
     }
     if version < 54 {
         // Snapshot watermarks with no dialog row must survive restart without
