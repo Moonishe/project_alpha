@@ -5622,6 +5622,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
               chatTitle: dialogTitle(chatRow),
               action: event.action,
               at: Date.now(),
+              topicId: event.topicId ?? undefined,
               direct: true,
             });
           } else if (chatRow && chatRow.kind !== "user") {
@@ -5630,6 +5631,7 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
               chatTitle: dialogTitle(chatRow),
               action: event.action,
               at: Date.now(),
+              topicId: event.topicId ?? undefined,
             });
           }
         }
@@ -5736,6 +5738,8 @@ import type { Contact, Folder, FolderMembershipPreview, FolderMembershipResult, 
                 chatTitle: title,
                 action: "message",
                 at: event.message.date * 1000,
+                messageId: event.message.id,
+                topicId: event.topicId ?? event.message.topicId ?? undefined,
               });
             }
           }

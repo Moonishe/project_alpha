@@ -1312,6 +1312,7 @@ const FORGET_CHAT_TABLES: &[&str] = &[
     "dialogs",
     "edited_message",
     "read_receipts",
+    "outbox_watermarks",
     "last_seen",
     "ghost_exceptions",
     "ghost_typing_exceptions",
@@ -2607,6 +2608,19 @@ pub(crate) fn latest_receipt_max_id(
     Ok(max_id.map(|v| v.clamp(0, i64::from(i32::MAX)) as i32))
 }
 
+/// Maximum of the durable watermark (including snapshots), cached dialog,
+/// and legacy receipt history. The latter two remain authoritative even if
+/// an older database has not yet recorded an outbox_watermarks row.
+pub(crate) fn read_outbox_floor(conn: &Connection, peer_id: i64) -> rusqlite::Result<i32> {
+    let persisted: Option<i32> = conn
+        .prepare_cached("SELECT max_id FROM outbox_watermarks WHERE peer_id = ?1")?
+        .query_row([peer_id], |r| r.get(0))
+        .optional()?;
+    Ok(persisted.unwrap_or(0)
+        .max(dialog_read_outbox(conn, peer_id)?.unwrap_or(0))
+        .max(latest_receipt_max_id(conn, peer_id)?.unwrap_or(0)))
+}
+
 /// Records that the other side read own messages up to `max_id`.
 /// Returns `true` only when the stored watermark strictly advanced.
 pub(crate) fn set_read_outbox_checked(
@@ -2614,12 +2628,24 @@ pub(crate) fn set_read_outbox_checked(
     peer_id: i64,
     max_id: i32,
 ) -> rusqlite::Result<bool> {
-    let changed = conn
-        .prepare_cached(
-            "UPDATE dialogs SET read_outbox = ?2, live_rev = live_rev + 1 WHERE peer_id = ?1 AND read_outbox < ?2",
-        )?
-        .execute(params![peer_id, max_id])?;
-    Ok(changed > 0)
+    atomic_write(conn, |conn| {
+        let floor = read_outbox_floor(conn, peer_id)?;
+        let max_id = floor.max(max_id);
+        if max_id > 0 {
+            conn.prepare_cached(
+                "INSERT INTO outbox_watermarks (peer_id, max_id) VALUES (?1, ?2)
+                 ON CONFLICT(peer_id) DO UPDATE SET max_id = excluded.max_id
+                 WHERE outbox_watermarks.max_id < excluded.max_id",
+            )?
+            .execute(params![peer_id, max_id])?;
+        }
+        let changed = conn
+            .prepare_cached(
+                "UPDATE dialogs SET read_outbox = ?2, live_rev = live_rev + 1 WHERE peer_id = ?1 AND read_outbox < ?2",
+            )?
+            .execute(params![peer_id, max_id])?;
+        Ok(changed > 0)
+    })
 }
 
 /// Records that the other side read own messages up to `max_id`.
@@ -3126,13 +3152,38 @@ pub struct ApproxActivity {
     pub at: i64,
     pub source: String,
     pub chat_title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub peer_id: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message_id: Option<i32>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub topic_id: Option<i32>,
 }
 
-/// Returns the freshest recorded activity timestamp (> 0) for `user_id`
-/// across cached messages, read receipts, and last-seen records.
+/// Return the freshest observation, preserving the existing chat subtitle
+/// behavior. Profile history can instead request the freshest actionable
+/// event without letting a later presence timestamp hide it.
 pub fn approximate_user_activity(
     conn: &Connection,
     user_id: i64,
+) -> rusqlite::Result<Option<ApproxActivity>> {
+    approximate_user_activity_inner(conn, user_id, true)
+}
+
+pub fn approximate_user_action(
+    conn: &Connection,
+    user_id: i64,
+) -> rusqlite::Result<Option<ApproxActivity>> {
+    approximate_user_activity_inner(conn, user_id, false)
+}
+
+fn approximate_user_activity_inner(
+    conn: &Connection,
+    user_id: i64,
+    include_presence: bool,
 ) -> rusqlite::Result<Option<ApproxActivity>> {
     let mut best: Option<ApproxActivity> = None;
     let mut consider = |candidate: ApproxActivity| {
@@ -3141,9 +3192,9 @@ pub fn approximate_user_activity(
         }
     };
 
-    if let Some((at, title, kind, peer_id)) = conn
+    if let Some((at, title, kind, peer_id, message_id, topic_id)) = conn
         .prepare_cached(
-            "SELECT m.date, d.title, d.kind, m.peer_id
+            "SELECT m.date, d.title, d.kind, m.peer_id, m.id, m.topic_id
              FROM messages m
              LEFT JOIN dialogs d ON d.peer_id = m.peer_id
              WHERE m.sender_id = ?1
@@ -3156,6 +3207,8 @@ pub fn approximate_user_activity(
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, i32>(4)?,
+                row.get::<_, Option<i32>>(5)?,
             ))
         })
         .optional()?
@@ -3169,6 +3222,9 @@ pub fn approximate_user_activity(
             at,
             source,
             chat_title: title,
+            peer_id: Some(peer_id),
+            message_id: Some(message_id),
+            topic_id,
         });
     }
 
@@ -3180,19 +3236,27 @@ pub fn approximate_user_activity(
             at,
             source: "read".to_owned(),
             chat_title: None,
+            peer_id: Some(user_id),
+            message_id: None,
+            topic_id: None,
         });
     }
 
-    if let Some(at) = conn
-        .prepare_cached("SELECT at FROM last_seen WHERE peer_id = ?1 AND at > 0")?
-        .query_row([user_id], |row| row.get::<_, i64>(0))
-        .optional()?
-    {
-        consider(ApproxActivity {
-            at,
-            source: "online".to_owned(),
-            chat_title: None,
-        });
+    if include_presence {
+        if let Some(at) = conn
+            .prepare_cached("SELECT at FROM last_seen WHERE peer_id = ?1 AND at > 0")?
+            .query_row([user_id], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            consider(ApproxActivity {
+                at,
+                source: "online".to_owned(),
+                chat_title: None,
+                peer_id: None,
+                message_id: None,
+                topic_id: None,
+            });
+        }
     }
 
     Ok(best)
@@ -8408,12 +8472,14 @@ mod tests {
         msg.peer_id = -100;
         msg.sender_id = Some(uid);
         msg.date = 1000;
+        msg.topic_id = Some(21);
         save_messages(&mut conn, &[msg]).unwrap();
 
         let act = approximate_user_activity(&conn, uid).unwrap().unwrap();
         assert_eq!(act.at, 1000);
         assert_eq!(act.source, "group");
         assert_eq!(act.chat_title.as_deref(), Some("Dev Chat"));
+        assert_eq!((act.peer_id, act.message_id, act.topic_id), (Some(-100), Some(1), Some(21)));
 
         // Newer read receipt wins.
         log_read_receipt(&conn, uid, 5, 1500).unwrap();
@@ -8428,6 +8494,8 @@ mod tests {
         assert_eq!(act.at, 2000);
         assert_eq!(act.source, "online");
         assert_eq!(act.chat_title, None);
+        let action = approximate_user_action(&conn, uid).unwrap().unwrap();
+        assert_eq!((action.at, action.source.as_str(), action.peer_id), (1500, "read", Some(uid)));
 
         // Even newer group message wins again.
         let mut msg2 = message(2);
@@ -10260,6 +10328,7 @@ mod tests {
             set_ghost_exception(&mut conn, peer, true).unwrap();
             set_ghost_typing_exception(&mut conn, peer, true).unwrap();
             log_read_receipt(&conn, peer, 10, 100).unwrap();
+            set_read_outbox(&conn, peer, 12).unwrap();
             note_last_seen(&conn, peer, "offline", 100).unwrap();
             save_revision(&conn, peer, 1, "old", "[]", 100, 200).unwrap();
         }
@@ -10271,6 +10340,7 @@ mod tests {
             "dialogs",
             "edited_message",
             "read_receipts",
+            "outbox_watermarks",
             "last_seen",
             "ghost_exceptions",
             "ghost_typing_exceptions",

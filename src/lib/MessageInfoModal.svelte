@@ -119,7 +119,7 @@
     if (
       info.lastSeen &&
       info.lastSeen.at > 0 &&
-      !(info.lastSeen.kind === "online" && info.lastSeen.at > effectiveNow)
+      info.lastSeen.kind !== "online"
     ) {
       return info.lastSeen.at;
     }

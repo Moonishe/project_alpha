@@ -43,7 +43,7 @@
   import { sanitizeDisplayLabel, stripZalgo } from "../lib/textSanitize";
   import { allowedLinkHref } from "../lib/richText";
   import { fallbackPeerTint } from "../lib/peerTint";
-  import { formatLookerReactionLabel, getLookerHistory, getPeerActivitySignal, type LookerAction } from "../lib/theLooker.svelte";
+  import { formatLookerReactionLabel, getLookerHistory, subscribePeerActivitySignal, type LookerAction } from "../lib/theLooker.svelte";
   import { estimateAccountRegistration, extractPeerIdPair } from "../lib/accountAge";
   import Avatar from "../lib/Avatar.svelte";
   import CustomEmoji from "../lib/CustomEmoji.svelte";
@@ -728,7 +728,6 @@
     info = null;
     seen = null;
     observedActivity = null;
-    activityReq += 1;
     clearActivityPress();
     activityExpanded = false;
     scamMatch = null;
@@ -781,7 +780,7 @@
         info = result;
         if (result.kind === "user") {
           scheduleSeen();
-          document.addEventListener("visibilitychange", scheduleSeen);
+          document.addEventListener("visibilitychange", onVisibility);
         }
       },
       (err) => {
@@ -794,26 +793,48 @@
     let requested = false;
     let idleHandle: number | null = null;
     let fallbackHandle: ReturnType<typeof setTimeout> | null = null;
-    seenActivitySignal = untrack(() => getPeerActivitySignal(accountSlot, id));
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let activityInFlight = false;
+    let dirtyActivity = true;
+    const visible = () => document.visibilityState === "visible";
+    const activityCurrent = () => profileCurrent() && !masked && info?.id === id && info.kind === "user";
+    const refresh = () => {
+      refreshTimer = null;
+      if (!activityCurrent() || !visible() || activityInFlight || !dirtyActivity) return;
+      dirtyActivity = false;
+      activityInFlight = true;
+      // Preserve the newest completed snapshot while a subsequent request is
+      // queued; serializing requests prevents stale responses from overtaking.
+      api.userApproxActivity(id, accountSlot, true).then(
+        result => { if (activityCurrent()) observedActivity = result; },
+        () => {},
+      ).finally(() => {
+        activityInFlight = false;
+        scheduleRefresh();
+      });
+    };
+    const scheduleRefresh = () => {
+      if (!requested || !activityCurrent() || !visible() || activityInFlight || !dirtyActivity || refreshTimer !== null) return;
+      // Coalesce for a fixed interval; continuous signals cannot reset it.
+      refreshTimer = setTimeout(refresh, 150);
+    };
+    const unsubscribe = subscribePeerActivitySignal(accountSlot, id, () => {
+      dirtyActivity = true;
+      scheduleRefresh();
+    });
     const loadSeen = () => {
       idleHandle = null;
       fallbackHandle = null;
-      if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
+      if (!activityCurrent() || requested || !visible()) return;
       requested = true;
-      seenActivitySignal = untrack(() => getPeerActivitySignal(accountSlot, id));
-      const req = ++activityReq;
-      api.userApproxActivity(id, accountSlot).then(result => {
-        if (profileCurrent() && req === activityReq) observedActivity = result;
-      }, () => {});
+      refresh();
       api.contactLastSeen(id, accountSlot).then(
-        (result) => {
-          if (profileCurrent()) seen = result;
-        },
+        result => { if (activityCurrent()) seen = result; },
         () => {},
       );
     };
     const scheduleSeen = () => {
-      if (!profileCurrent() || requested || document.visibilityState !== "visible") return;
+      if (!activityCurrent() || requested || !visible()) return;
       if (idleHandle !== null || fallbackHandle !== null) return;
       if (typeof window.requestIdleCallback === "function") {
         idleHandle = window.requestIdleCallback(loadSeen, { timeout: 1000 });
@@ -821,67 +842,23 @@
         fallbackHandle = setTimeout(loadSeen, 0);
       }
     };
+    const onVisibility = () => {
+      scheduleSeen();
+      scheduleRefresh();
+    };
     return () => {
       current = false;
+      unsubscribe();
       if (generation === gen) generation++;
       linkOpenSeq += 1;
       linkConfirmReturn = null;
       resolvePendingLinkConfirm(false);
-      document.removeEventListener("visibilitychange", scheduleSeen);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (idleHandle !== null && typeof window.cancelIdleCallback === "function") {
         window.cancelIdleCallback(idleHandle);
       }
       if (fallbackHandle !== null) clearTimeout(fallbackHandle);
-    };
-  });
-
-  let seenActivitySignal = 0;
-  let activityReq = 0;
-  const isUserPeer = $derived(info?.id === peerId && info?.kind === "user");
-
-  $effect(() => {
-    const id = peerId;
-    const currentSlot = slot;
-    const isUser = isUserPeer;
-    const signal = getPeerActivitySignal(currentSlot, id);
-    if (masked || !isUser) return;
-    if (signal < seenActivitySignal) {
-      seenActivitySignal = signal;
-      return;
-    }
-    if (signal === seenActivitySignal) return;
-    let current = true;
-    const gen = generation;
-    const job = startAccountJob(currentSlot);
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const valid = () =>
-      current &&
-      gen === generation &&
-      id === peerId &&
-      currentSlot === slot &&
-      accountJobIsCurrent(job);
-    const run = () => {
-      timer = null;
-      if (!valid() || document.visibilityState !== "visible") return;
-      seenActivitySignal = signal;
-      const req = ++activityReq;
-      api.userApproxActivity(id, currentSlot).then(
-        (result) => {
-          if (valid() && req === activityReq) observedActivity = result;
-        },
-        () => {},
-      );
-    };
-    const schedule = () => {
-      if (!valid() || document.visibilityState !== "visible" || timer !== null) return;
-      timer = setTimeout(run, 150);
-    };
-    schedule();
-    document.addEventListener("visibilitychange", schedule);
-    return () => {
-      current = false;
-      document.removeEventListener("visibilitychange", schedule);
-      if (timer !== null) clearTimeout(timer);
+      if (refreshTimer !== null) clearTimeout(refreshTimer);
     };
   });
 
@@ -934,12 +911,33 @@
   );
   const person = $derived(displayed?.kind === "user" || (profile && displayed?.kind === "saved"));
   const showcase = $derived(person ? info?.showcase : undefined);
+  let emojiExpiryTick = $state(0);
+  $effect(() => {
+    const until = info?.id === peerId ? info.emojiStatus?.until : undefined;
+    if (masked || until === undefined || !Number.isSafeInteger(until) || until <= Math.floor(Date.now() / 1000)) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      const delay = until * 1000 - Date.now();
+      if (delay <= 0) { emojiExpiryTick += 1; return; }
+      // A setTimeout above 2^31-1 may fire immediately in WebView.
+      timer = setTimeout(schedule, Math.min(delay, 2_147_483_647));
+    };
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  });
   const activeEmojiStatus = $derived.by(() => {
+    void emojiExpiryTick;
     if (masked || !info || info.id !== peerId) return null;
     if (info.kind === "saved" && !profile) return null;
     const status = info.emojiStatus;
     if (!status || !status.documentId) return null;
-    if (status.until !== undefined && status.until <= now) return null;
+    if (status.until !== undefined && status.until <= Math.max(now, Math.floor(Date.now() / 1000))) return null;
     return status;
   });
   const profileTint = $derived(info ? (showcase?.accent ?? fallbackPeerTint(info.id)) : undefined);
@@ -992,31 +990,40 @@
     peerId?: number;
     chatTitle?: string;
     messageId?: number;
+    topicId?: number;
     emoji?: string;
     slot?: string;
+    key: string;
   };
   function activityActionText(row: ActivityEvidenceRow): string {
     return row.action === "reaction" ? formatLookerReactionLabel(row.emoji) : actionNames[row.action];
   }
   function openActivitySource(row: ActivityEvidenceRow) {
     if (masked || !profileIsCurrent() || row.slot !== accountSlot || !row.peerId || !onopenchat) return;
-    const target: { id: number; messageId?: number; title?: string } = { id: row.peerId };
+    if (!Number.isSafeInteger(row.peerId)) return;
+    const target: { id: number; messageId?: number; topicId?: number; title?: string } = { id: row.peerId };
     if (row.messageId && Number.isSafeInteger(row.messageId) && row.messageId > 0) target.messageId = row.messageId;
+    if (row.topicId && Number.isSafeInteger(row.topicId) && row.topicId > 0) target.topicId = row.topicId;
     if (row.chatTitle) target.title = row.chatTitle;
     onopenchat(target);
   }
   const activityRows = $derived.by(() => {
     const rows: ActivityEvidenceRow[] = [];
+    const keys = new Set<string>();
     if (!showPresence) return rows;
     // `now` is a coarse display clock. Live observations can legitimately be
     // newer than its last tick; reject future evidence against wall time.
     const observedNow = Math.max(now, Math.floor(Date.now() / 1000));
-    function add(row: ActivityEvidenceRow) {
-      if (Number.isSafeInteger(row.at) && row.at > 0 && row.at <= observedNow) rows.push(row);
+    function add(row: Omit<ActivityEvidenceRow, "key">, origin: string) {
+      if (!Number.isSafeInteger(row.at) || row.at <= 0 || row.at > observedNow) return;
+      const key = [accountSlot, peerId, origin, row.action, row.peerId ?? "", row.topicId ?? "", row.messageId ?? "", row.at].join(":");
+      if (keys.has(key)) return;
+      keys.add(key);
+      rows.push({ ...row, key });
     }
     // Only offline carries a last-visit timestamp. Never reuse an online expiry.
     for (const p of [livePresence, seen]) {
-      if (p?.kind === "offline") add({ at: p.at, action: "status", source: "Точный статус Telegram" });
+      if (p?.kind === "offline") add({ at: p.at, action: "status", source: "Точный статус Telegram" }, "status");
     }
     if (settings.theLookerEnabled) {
       for (const item of getLookerHistory(accountSlot, peerId)) {
@@ -1030,17 +1037,33 @@
             peerId: item.peerId,
             chatTitle: cleanTitle,
             messageId: item.messageId,
+            topicId: item.topicId,
             emoji: item.emoji,
             slot: accountSlot,
           } : {}),
-        });
+        }, "live");
       }
     }
     const event = observedActivity;
     if (event?.source === "group" || event?.source === "dm") {
-      const chat = event.source === "dm" ? "Личная переписка" : event.chatTitle ? `«${sanitizeDisplayLabel(event.chatTitle)}»` : "Общая группа";
-      if (!rows.some(r => r.action === "message" && r.at === event.at && r.source.endsWith(`· ${chat}`))) add({ at: event.at, action: "message", source: chat });
-    } else if (event?.source === "read") add({ at: event.at, action: "read", source: "Отметка о прочтении в личном чате" });
+      const chatTitle = sanitizeDisplayLabel(event.chatTitle || "");
+      const chat = event.source === "dm" ? "Личная переписка" : chatTitle ? `«${chatTitle}»` : "Общая группа";
+      const sourcePeer = event.peerId ?? undefined;
+      const sourceMessage = event.messageId ?? undefined;
+      const sameLive = rows.some(r => r.action === "message" && (
+        sourcePeer && sourceMessage
+          ? r.peerId === sourcePeer && r.messageId === sourceMessage
+          : r.at === event.at && r.source.endsWith(`· ${chat}`)
+      ));
+      if (!sameLive) add({
+        at: event.at, action: "message", source: chat, peerId: sourcePeer,
+        messageId: sourceMessage, topicId: event.topicId ?? undefined,
+        chatTitle, slot: accountSlot,
+      }, "cache");
+    } else if (event?.source === "read") add({
+      at: event.at, action: "read", source: "Отметка о прочтении в личном чате",
+      peerId: event.peerId ?? undefined, slot: accountSlot,
+    }, "cache");
     rows.sort((a, b) => b.at - a.at);
     return rows.filter((row, i) => row.action !== "status" || i === rows.findIndex(r => r.action === "status"));
   });
@@ -1902,7 +1925,7 @@
 
     {#if activityExpanded && activityRows.length}
       <section class="presence-evidence" aria-label="Последняя активность">
-        {#each activityRows as row, idx (`${row.action}:${row.peerId ?? "none"}:${row.at}:${row.source}:${idx}`)}
+        {#each activityRows as row (row.key)}
           <div class="evidence-row">
             <time datetime={new Date(row.at * 1000).toISOString()}>{formatTime(row.at)}</time>
             <div>
@@ -1912,6 +1935,7 @@
                   type="button"
                   class="link evidence-jump"
                   aria-label={`Открыть источник активности: ${row.chatTitle || row.source}`}
+                  title={row.messageId ? "Перейти к сообщению" : row.topicId ? "Открыть тему" : "Открыть чат"}
                   onclick={() => openActivitySource(row)}
                 >{formatDay(row.at)} · {row.source}</button>
               {:else}

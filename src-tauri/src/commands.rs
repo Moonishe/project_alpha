@@ -2571,11 +2571,16 @@ pub async fn user_approx_activity(
     tg: State<'_, Telegram>,
     slot: Option<String>,
     user_id: i64,
+    actionable_only: Option<bool>,
 ) -> Result<Option<ApproxActivity>, UiError> {
     ensure_main_window(&window)?;
     let handles = actions::handles_for_action(&tg, slot.as_deref()).await?;
     chats::with_db_async(&handles.db, move |conn| {
-        crate::store::chats::approximate_user_activity(conn, user_id)
+        if actionable_only.unwrap_or(false) {
+            crate::store::chats::approximate_user_action(conn, user_id)
+        } else {
+            crate::store::chats::approximate_user_activity(conn, user_id)
+        }
     })
     .await
 }

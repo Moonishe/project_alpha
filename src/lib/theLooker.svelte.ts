@@ -27,6 +27,7 @@ export type LookerEntry = {
   source?: "telegram-status";
   statusAt?: number;
   messageId?: number;
+  topicId?: number;
   emoji?: string;
 };
 
@@ -49,6 +50,7 @@ const slotUsers = new Map<string, Map<number, LookerEntry[]>>();
  *  never evicts or hides real group/channel activity. */
 const slotStatuses = new Map<string, Map<number, LookerEntry>>();
 const slotActivitySignals = new Map<string, Map<number, number>>();
+const activitySubscribers = new Map<string, Set<() => void>>();
 /** Active-expiry index keyed by `${slotKey}:${userId}:${peerId}` -> expiry timestamp (ms). */
 const activeExpiries = new Map<string, number>();
 let lookerVersion = $state(0);
@@ -198,6 +200,7 @@ export function recordLookerEvent(
     ...(entry.source ? { source: entry.source } : {}),
     ...(Number.isFinite(entry.statusAt) && entry.statusAt! > 0 ? { statusAt: entry.statusAt } : {}),
     ...(nextMessageId ? { messageId: nextMessageId } : {}),
+    ...(Number.isSafeInteger(entry.topicId) && entry.topicId! > 0 ? { topicId: entry.topicId } : {}),
     ...(nextEmoji ? { emoji: nextEmoji } : {}),
   };
   const sorted = [nextEntry, ...existing.filter((item) => !sameRecord(item))]
@@ -435,6 +438,21 @@ export function notifyPeerActivitySignal(slot: string | undefined, peerId: numbe
   }
   peers.set(peerId, next);
   activitySignalVersion += 1;
+  for (const listener of activitySubscribers.get(`${slotKey}:${peerId}`) ?? []) listener();
+}
+
+/** Only mounted consumers of this exact slot/peer are invalidated. */
+export function subscribePeerActivitySignal(slot: string | undefined, peerId: number, listener: () => void): () => void {
+  const slotKey = normalizeSlot(slot);
+  if (!slotKey || !Number.isSafeInteger(peerId) || peerId <= 0) return () => {};
+  const key = `${slotKey}:${peerId}`;
+  let listeners = activitySubscribers.get(key);
+  if (!listeners) activitySubscribers.set(key, listeners = new Set());
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size && activitySubscribers.get(key) === listeners) activitySubscribers.delete(key);
+  };
 }
 
 export function getPeerActivitySignal(slot: string | undefined, peerId: number): number {
@@ -450,8 +468,17 @@ export function getLookerActiveExpiryCount(): number {
 
 export function recordLookerReactions(slot: string, peerId: number, chatTitle: string, messageId: number, reactions: { emoji: string; recent?: { peerId: number; date: number }[] }[], selfId: number): void {
   if (!Number.isSafeInteger(messageId) || messageId <= 0) return;
+  // The actual reaction list keeps every emoji. This compact activity view
+  // needs just one deterministic newest representative per actor.
+  const newest = new Map<number, { date: number; emoji: string }>();
   for (const reaction of reactions) for (const actor of reaction.recent ?? []) {
     if (!Number.isSafeInteger(actor.peerId) || actor.peerId <= 0 || actor.peerId === selfId || !Number.isSafeInteger(actor.date) || actor.date <= 0 || actor.date * 1000 > Date.now() + 2000) continue;
-    recordLookerEvent(slot, actor.peerId, { peerId, chatTitle, action: "reaction", at: actor.date * 1000, messageId, emoji: reaction.emoji });
+    const prev = newest.get(actor.peerId);
+    if (!prev || actor.date > prev.date || (actor.date === prev.date && reaction.emoji > prev.emoji)) {
+      newest.set(actor.peerId, { date: actor.date, emoji: reaction.emoji });
+    }
+  }
+  for (const [actor, item] of newest) {
+    recordLookerEvent(slot, actor, { peerId, chatTitle, action: "reaction", at: item.date * 1000, messageId, emoji: item.emoji });
   }
 }

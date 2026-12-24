@@ -1915,27 +1915,14 @@ fn commit_batch_with_media_edits(
         }
     }
     for peer_id in touched_outbox {
-        let dialog_prev = match cache::dialog_read_outbox(&tx, peer_id) {
-            Ok(prev) => prev,
+        let floor = match cache::read_outbox_floor(&tx, peer_id) {
+            Ok(floor) => floor,
             Err(err) => {
-                tracing::warn!("read_outbox lookup failed; batch rolled back: {err}");
+                tracing::warn!("read_outbox floor lookup failed; batch rolled back: {err}");
                 return (false, Vec::new());
             }
         };
-        let floor = match dialog_prev {
-            Some(prev) if prev > 0 => Some(prev),
-            opt_prev => match cache::latest_receipt_max_id(&tx, peer_id) {
-                Ok(Some(receipt_max)) => Some(opt_prev.unwrap_or(0).max(receipt_max)),
-                Ok(None) => opt_prev,
-                Err(err) => {
-                    tracing::warn!("read_receipts floor lookup failed; batch rolled back: {err}");
-                    return (false, Vec::new());
-                }
-            },
-        };
-        if let Some(prev) = floor {
-            ctx.outbox_floor.insert(peer_id, prev);
-        }
+        ctx.outbox_floor.insert(peer_id, floor);
     }
     for op in merged {
         // Poll updates produce their refresh HERE, after the merge is written:
@@ -4633,6 +4620,20 @@ mod tests {
         ));
         assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(0));
 
+        // A stale event must never poison the floor by populating a positive
+        // but smaller dialog watermark.
+        let mut stale = vec![UiEvent::ReadOutbox {
+            peer_id,
+            max_id: 5,
+            source: ReadOutboxSource::Live,
+        }];
+        assert!(commit_batch(&mut conn, coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 5 },
+            CacheOp::Receipt { peer_id, max_id: 5, at: 501 },
+        ]), &[], &mut stale));
+        assert!(stale.is_empty());
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(10));
+
         // 3. Repeated watermark (10) after stub-to-dialog transition must NOT emit
         // a duplicate event or receipt, while syncing `dialogs.read_outbox` to 10.
         let mut ev2 = vec![UiEvent::ReadOutbox {
@@ -4665,6 +4666,44 @@ mod tests {
         assert_eq!(ev3.len(), 1);
         assert_eq!(cache::read_receipts(&conn, peer_id, 10).unwrap().len(), 2);
         assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), Some(11));
+    }
+
+    #[test]
+    fn read_outbox_snapshot_without_dialog_persists_floor_but_not_time() {
+        let db = store::open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        let peer_id = 199;
+        let mut snapshot = vec![UiEvent::ReadOutbox {
+            peer_id, max_id: 12, source: ReadOutboxSource::Snapshot,
+        }];
+        assert!(commit_batch(&mut conn, coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 12 },
+        ]), &[], &mut snapshot));
+        assert_eq!(snapshot.len(), 1);
+        assert!(cache::read_receipts(&conn, peer_id, 10).unwrap().is_empty());
+        assert_eq!(cache::dialog_read_outbox(&conn, peer_id).unwrap(), None);
+        let mut stale = vec![UiEvent::ReadOutbox {
+            peer_id, max_id: 8, source: ReadOutboxSource::Live,
+        }];
+        assert!(commit_batch(&mut conn, coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 8 },
+            CacheOp::Receipt { peer_id, max_id: 8, at: 200 },
+        ]), &[], &mut stale));
+        assert!(stale.is_empty());
+        assert!(cache::read_receipts(&conn, peer_id, 10).unwrap().is_empty());
+
+        let mut fresh = vec![UiEvent::ReadOutbox {
+            peer_id, max_id: 13, source: ReadOutboxSource::Live,
+        }];
+        assert!(commit_batch(&mut conn, coalesce_ops(vec![
+            CacheOp::ReadOutbox { peer_id, max_id: 13 },
+            CacheOp::Receipt { peer_id, max_id: 13, at: 300 },
+        ]), &[], &mut fresh));
+        assert_eq!(fresh.len(), 1);
+        let receipts = cache::read_receipts(&conn, peer_id, 10).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!((receipts[0].max_id, receipts[0].at), (13, 300));
+        assert_eq!(cache::read_outbox_floor(&conn, peer_id + 1).unwrap(), 0);
     }
 
     #[test]

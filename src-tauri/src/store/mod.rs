@@ -205,7 +205,7 @@ where
     .map_err(crate::error::UiError::internal)?
 }
 
-const SCHEMA_VERSION: i64 = 52;
+const SCHEMA_VERSION: i64 = 54;
 
 pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Db> {
     let path = path.as_ref();
@@ -492,7 +492,7 @@ fn sync_parent(_path: &Path) -> rusqlite::Result<()> {
 /// Session/auth state plus every durable local-only capability. Live messages
 /// are refetchable, but deleted/preserved rows are not; dialogs are retained
 /// because older schemas carry removed/ghost/local-pin state only in that row.
-const SALVAGE_QUERIES: [(&str, &str); 22] = [
+const SALVAGE_QUERIES: [(&str, &str); 23] = [
     ("dc_home", "SELECT * FROM dc_home"),
     ("dc_option", "SELECT * FROM dc_option"),
     ("peer_info", "SELECT * FROM peer_info"),
@@ -510,6 +510,7 @@ const SALVAGE_QUERIES: [(&str, &str); 22] = [
     ("edited_message", "SELECT * FROM edited_message"),
     ("message_tombstones", "SELECT * FROM message_tombstones"),
     ("read_receipts", "SELECT * FROM read_receipts"),
+    ("outbox_watermarks", "SELECT * FROM outbox_watermarks"),
     ("last_seen", "SELECT * FROM last_seen"),
     ("ghost_exceptions", "SELECT * FROM ghost_exceptions"),
     (
@@ -1412,6 +1413,15 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             tx.execute_batch("ALTER TABLE messages ADD COLUMN todo_json TEXT;")?;
         }
     }
+    if version < 54 {
+        // Snapshot watermarks with no dialog row must survive restart without
+        // masquerading as a time-stamped live read receipt.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS outbox_watermarks (
+                peer_id INTEGER NOT NULL PRIMARY KEY,
+                max_id INTEGER NOT NULL);",
+        )?;
+    }
     // PRAGMA arguments cannot be bound; the value is a constant, not user input.
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1618,6 +1628,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn v54_outbox_watermark_migration_preserves_legacy_receipt_floor() {
+        let db = open(":memory:").unwrap();
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "DROP TABLE outbox_watermarks;
+             INSERT INTO read_receipts VALUES (7, 12, 100);
+             PRAGMA user_version = 52;",
+        ).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(chats::read_outbox_floor(&conn, 7).unwrap(), 12);
+        chats::set_read_outbox(&conn, 7, 5).unwrap();
+        assert_eq!(chats::read_outbox_floor(&conn, 7).unwrap(), 12);
+        assert!(chats::read_receipts(&conn, 8, 1).unwrap().is_empty());
+        chats::set_read_outbox(&conn, 8, 9).unwrap();
+        assert_eq!(chats::read_outbox_floor(&conn, 8).unwrap(), 9);
+        assert!(chats::read_receipts(&conn, 8, 1).unwrap().is_empty());
     }
 
     #[test]
@@ -2301,6 +2330,7 @@ mod tests {
         .unwrap();
         conn.execute("INSERT INTO read_receipts VALUES (7, 1, 2)", [])
             .unwrap();
+        conn.execute("INSERT INTO outbox_watermarks VALUES (7, 5)", []).unwrap();
         conn.execute("INSERT INTO last_seen VALUES (7, 'offline', 2)", [])
             .unwrap();
         conn.execute("INSERT INTO ghost_exceptions VALUES (7)", [])
@@ -2328,6 +2358,7 @@ mod tests {
             "messages",
             "edited_message",
             "read_receipts",
+            "outbox_watermarks",
             "last_seen",
             "ghost_exceptions",
             "ghost_typing_exceptions",

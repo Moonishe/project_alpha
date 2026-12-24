@@ -200,6 +200,7 @@ impl SqliteSession {
              DELETE FROM update_state;
              DELETE FROM channel_state;
              DELETE FROM dialogs;
+             DELETE FROM outbox_watermarks;
              DELETE FROM messages;
              COMMIT;",
         )?;

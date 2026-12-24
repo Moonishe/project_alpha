@@ -221,6 +221,54 @@ describe("Chat & modal audit regression fixes", () => {
     expect(host.textContent).not.toContain("хотя был(а) в сети");
   });
 
+  it("does not turn a lease into a visit on expiry while the same modal stays mounted", async () => {
+    const now = 2_000_000;
+    const msg = makeMessage(6, { outgoing: true, date: now - 100 });
+    const info: MessageInfoViewState = {
+      message: msg,
+      readAt: null,
+      lastSeen: { kind: "online", at: now + 300 },
+      participants: [],
+      reactions: [],
+      reactionsTotal: 0,
+      reactionsNextOffset: null,
+      reactionsLoadingMore: false,
+      reactionsError: "",
+      reactionsPartial: false,
+      loadingExtra: false,
+      techOpen: false,
+      techLoading: false,
+      techError: "",
+      techDetails: null,
+      exportBusy: false,
+    };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const props = {
+        info,
+        peerId: 7,
+        dialogKind: "user",
+        presence: { kind: "online" as const, at: now + 300 },
+        now,
+        readOutboxMax: 0,
+        deletedAtLabel: "Удалено",
+        resolvePeerTitle: () => "User",
+        onclose: () => {},
+        oncopy: () => {},
+        onloadmorereactions: () => {},
+        ontoggletech: () => {},
+        oncopyjson: () => {},
+    }; const {render} = await import("@testing-library/svelte"); const view = render(MessageInfoModal, {target:host,props});
+    onTestCleanup(() => {
+      view.unmount();
+      host.remove();
+    });
+    flushSync();
+
+    expect(host.textContent).toContain("сейчас в сети"); await view.rerender({...props, now: now+301}); await settle(); expect(host.textContent).not.toContain("сейчас в сети");
+    expect(host.textContent).not.toContain("хотя был(а) в сети");
+  });
+
   it("keeps light-theme .special-media.todo-special override after .special-media (#27)", () => {
     const src = fs.readFileSync(
       path.resolve(process.cwd(), "src/views/Chat.svelte"),

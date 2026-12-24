@@ -302,6 +302,43 @@ describe("profile navigation and activity", () => {
     expect(savedView.container.querySelector(".profile-emoji-status")).toBeNull();
   });
 
+  it("keeps the existing source focused when a newer row is inserted", async () => {
+    const prev = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    const at = Date.now() - 40_000;
+    stubCommand("peer_info", makePeerInfo(7, []));
+    try {
+      recordLookerEvent("111", 7, { peerId: -410, chatTitle: "Первый", action: "reaction", at, messageId: 41, emoji: "⭐" });
+      const { container } = mountPanel(7, { onopenchat: vi.fn() });
+      await settle();
+      container.querySelector<HTMLButtonElement>(".activity-peek")!.click();
+      await settle();
+      const old = container.querySelector<HTMLButtonElement>(".evidence-jump")!;
+      old.focus();
+      recordLookerEvent("111", 7, { peerId: -420, chatTitle: "Второй", action: "reaction", at: at + 10_000, messageId: 42, emoji: "❤" });
+      await settle();
+      const rows = [...container.querySelectorAll<HTMLButtonElement>(".evidence-jump")];
+      expect(rows).toHaveLength(2);
+      expect(rows[1]).toBe(old);
+      expect(document.activeElement).toBe(old);
+    } finally { settings.theLookerEnabled = prev; clearLookerSlot(); }
+  });
+
+  it("clears a temporary emoji status at its actual deadline before the parent clock ticks", async () => {
+    vi.useFakeTimers();
+    const t = Math.floor(Date.now() / 1000);
+    vi.setSystemTime(t * 1000);
+    stubCommand("peer_info", makePeerInfo(7, [], { emojiStatus: { documentId: "777", kind: "collectible", title: "Test", until: t + 2 } }));
+    const view = render(InfoPanel, { props: { peerId: 7, slot: "111", now: t, onclose: vi.fn() } });
+    try {
+      await settle();
+      expect(view.container.querySelector(".profile-emoji-status")).toBeTruthy();
+      vi.advanceTimersByTime(2001);
+      await settle();
+      expect(view.container.querySelector(".profile-emoji-status")).toBeNull();
+    } finally { view.unmount(); vi.useRealTimers(); }
+  });
+
   it("restores jump-to-source-chat in activity history with slot guard and human-readable reaction labels", async () => {
     const prevLooker = settings.theLookerEnabled;
     settings.theLookerEnabled = true;
@@ -443,20 +480,31 @@ describe("profile navigation and activity", () => {
       await settle();
       expect(pendingCalls).toHaveLength(1); // initial loadSeen call
 
-      // Trigger signal refresh before loadSeen finishes, then toggle mute while refresh is in flight.
-      notifyPeerActivitySignal("111", 7);
-      await settle();
-      vi.advanceTimersByTime(200);
-      await settle();
-      expect(pendingCalls).toHaveLength(2); // signal refresh call
+      // Signals arriving during the initial request coalesce behind it.
+      for (let i = 0; i < 10; i++) {
+        notifyPeerActivitySignal("111", 7);
+        await settle();
+        vi.advanceTimersByTime(200);
+        await settle();
+      }
+      expect(pendingCalls).toHaveLength(1);
 
       getByRole("switch", { name: "Уведомления" }).click();
       await settle();
-
-      // Newer signal refresh resolves first, older loadSeen resolves second -> newer value wins!
-      pendingCalls[1].resolve({ at: at - 5, source: "read", chatTitle: null });
-      await settle();
       pendingCalls[0].resolve({ at: at - 600, source: "dm", chatTitle: null });
+      await settle();
+      // One pending refresh becomes eligible; unrelated traffic cannot
+      // postpone its fixed deadline or invalidate the in-flight response.
+      for (let i = 0; i < 4; i++) {
+        notifyPeerActivitySignal("111", 8);
+        await settle();
+        vi.advanceTimersByTime(50);
+        await settle();
+      }
+      expect(pendingCalls).toHaveLength(2);
+      notifyPeerActivitySignal("222", 99);
+      await settle();
+      pendingCalls[1].resolve({ at: at - 5, source: "read", chatTitle: null });
       await settle();
 
       container.querySelector<HTMLButtonElement>(".activity-peek")!.click();
@@ -479,6 +527,26 @@ describe("profile navigation and activity", () => {
       clearLookerSlot();
       vi.useRealTimers();
     }
+  });
+
+  it("refreshes during continuous matching activity without waiting for the burst to finish", async () => {
+    vi.useFakeTimers();
+    stubCommand("peer_info", makePeerInfo(7, []));
+    stubCommand("user_approx_activity", null);
+    const view = mountPanel(7);
+    try {
+      await settle();
+      vi.advanceTimersByTime(10); await settle();
+      expect(callsOf("user_approx_activity")).toHaveLength(1);
+      for (let i = 0; i < 10; i++) {
+        notifyPeerActivitySignal("111", 7);
+        await settle();
+        vi.advanceTimersByTime(100); await settle();
+      }
+      expect(callsOf("user_approx_activity").length).toBeGreaterThan(1);
+      expect(callsOf("user_approx_activity").length).toBeLessThan(9);
+      expect(callsOf("user_approx_activity")[0]?.args[0]).toMatchObject({ actionableOnly: true });
+    } finally { view.unmount(); clearLookerSlot(); vi.useRealTimers(); }
   });
 
   it("opens details only after a deliberate hold and cancels a short press", async () => {

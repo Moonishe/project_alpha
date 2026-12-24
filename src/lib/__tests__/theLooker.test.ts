@@ -562,3 +562,19 @@ describe("theLooker store", () => {
     expect(getPeerActivitySignal("slot1", 7)).toBeGreaterThan(afterClear);
   });
 });
+
+it("replaying a multi-emoji snapshot in either order does not move its actor to the LRU tail", () => {
+  clearLookerSlot();
+  const reactions = [
+    { emoji: "🟡", recent: [{ peerId: 2, date: 300 }] },
+    { emoji: "🟣", recent: [{ peerId: 2, date: 300 }] },
+  ];
+  try {
+    recordLookerReactions("s", -77, "Группа", 37, reactions, 888);
+    for (let id = 3; id <= 501; id++) recordLookerEvent("s", id, { peerId: -77, chatTitle: "Группа", action: "message", at: 330000 });
+    recordLookerReactions("s", -77, "Группа", 37, [...reactions].reverse(), 888);
+    recordLookerEvent("s", 502, { peerId: -77, chatTitle: "Группа", action: "message", at: 340000 });
+    expect(getLookerEntry("s", 2)).toBeNull();
+    expect(getLookerEntry("s", 3)).not.toBeNull();
+  } finally { clearLookerSlot(); }
+});

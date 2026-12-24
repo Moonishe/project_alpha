@@ -2661,8 +2661,8 @@ export const api = {
     invoke<ChannelStatus>("channel_status", { slot, peerId }),
   joinChannel: (peerId: number, slot = currentAccountSlot) =>
     invoke<ChannelStatus>("join_channel", { slot, peerId }),
-  userApproxActivity: (userId: number, slot = currentAccountSlot) =>
-    invoke<ApproxActivity | null>("user_approx_activity", { slot, userId }),
+  userApproxActivity: (userId: number, slot = currentAccountSlot, actionableOnly = false) =>
+    invoke<ApproxActivity | null>("user_approx_activity", { slot, userId, actionableOnly }),
   currentSessionDevice: (slot = currentAccountSlot) =>
     invoke<SessionDeviceInfo>("current_session_device", { slot }),
   groupMembers: (peerId: number, limit?: number, slot = currentAccountSlot, verifiedOnly = false) =>

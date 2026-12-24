@@ -525,3 +525,23 @@ it("keeps a manually selected topic when a previous result's topic arrives late"
   expect(callsOf("forum_topic_history").at(-1)?.args[0]).toMatchObject({ topicId: 21 });
   expect(view.queryByRole("button", { name: "Заметки" })).toBeNull();
 });
+
+it("forum message history source retains known message/topic across Main and InfoPanel", async () => {
+  const { getLookerHistory, clearLookerSlot } = await import("../../lib/theLooker.svelte");
+  const { settings } = await import("../../lib/settings.svelte");
+  const InfoPanel = (await import("../InfoPanel.svelte")).default;
+  const was = settings.theLookerEnabled;
+  settings.theLookerEnabled = true; clearLookerSlot("42");
+  try {
+    const { onEvent }=await openTopics(true);
+    onEvent.onmessage?.([{account:"42",event:{type:"message",peer:{kind:"group",title:"Проект",photoId:null},topicId:21,message:makeMessage(731,{peerId,senderId:7,outgoing:false,topicId:21,text:"Проверка",date:Math.floor(Date.now()/1000)-1})}}]); await settle();
+    const row=getLookerHistory("42",7).find(x=>x.action==="message")!;
+    expect(row.peerId).toBe(peerId);
+    stubCommand("peer_info",{id:7,kind:"user",title:"Сосед",photoId:null,username:null,phone:null,about:"",members:null,online:null,birthday:null,commonChats:null,inviteLink:null,muted:false,media:[],telegramWarnings:null});
+    const onopenchat=vi.fn();
+    const view=render(InfoPanel,{props:{peerId:7,slot:"42",profile:false,onclose:vi.fn(),onopenchat}});
+    await settle(); await fireEvent.click(await view.findByRole("button",{name:/^Подробности активности:/})); await settle();
+    await fireEvent.click(await view.findByRole("button",{name:"Открыть источник активности: Проект"}));
+    expect(onopenchat).toHaveBeenCalledWith(expect.objectContaining({id:peerId,messageId:731,topicId:21}));
+  } finally {clearLookerSlot("42"); settings.theLookerEnabled=was;}
+});

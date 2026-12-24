@@ -224,7 +224,7 @@ aiComposeEnabled: boolean, llmTemperatureTenths: number, autoTranslateChats: Arr
  * Approximate user activity inferred from local messages, read receipts, and
  * last-seen records when Telegram only reveals a fuzzy "recently" status.
  */
-export type ApproxActivity = { at: number, source: string, chatTitle: string | null, };
+export type ApproxActivity = { at: number, source: string, chatTitle: string | null, peerId?: number | null, messageId?: number | null, topicId?: number | null, };
 
 /**
  * One contact's birthday entry from `contacts.getBirthdays`.
