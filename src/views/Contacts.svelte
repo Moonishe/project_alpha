@@ -434,7 +434,7 @@
     border-color: var(--accent);
   }
 
-  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .contact {
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .contact {
     transition: none;
   }
 

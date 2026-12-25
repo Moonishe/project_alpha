@@ -156,5 +156,7 @@ describe("profile and contacts presence", () => {
     expect(infoCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*:global\(:root:not\(\[data-reduced-motion="true"\],[^{}]*\[data-eco="true"\][^{}]*\)\)\s*\.panel\.docked\s*\{\s*animation:\s*docked-profile-opacity/);
     expect(infoCss).not.toContain("docked-panel-content-in");
     expect(infoCss).toMatch(/\.profile-workspace\.home\s*>\s*\.profile-scroll,\s*\.activity-scroll\s*\{\s*scrollbar-gutter:\s*stable/);
+    expect(infoCss).toMatch(/@keyframes profile-contact-arrive\s*\{\s*from\s*\{\s*opacity:\s*0;\s*translate:\s*0 5px;\s*\}\s*to\s*\{\s*opacity:\s*1;\s*translate:\s*0 0;\s*\}\s*\}/);
+    expect(infoCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*no-preference\)[\s\S]*?\.contact-basics > \.row\s*\{\s*animation:\s*profile-contact-arrive/);
   });
 });

@@ -149,12 +149,94 @@ it("does not reload the storage breakdown when cached media bytes change", async
 
 it("keeps new-chat muting opt-in and sends the backend setting key", async () => {
   const ontoggleSetting = vi.fn();
-  mountSettingsModal("settings", { initialTab: "tools", ontoggleSetting });
+  mountSettingsModal("settings", { initialTab: "interface", ontoggleSetting });
   await settle();
+  await fireEvent.click(document.getElementById("acc-trig-interface-notifications")!);
   const input = findSwitchByTitle("Новые чаты без звука");
+  expect(input.closest(".acc-card")?.getAttribute("data-search-key")).toBe("interface-notifications");
   expect(input.checked).toBe(false);
   await fireEvent.click(input);
   expect(ontoggleSetting).toHaveBeenCalledWith("autoMuteNewChats", true, expect.anything());
+});
+
+it("jumps to a group without closing siblings and matches the menu to each tab", async () => {
+  const key = "pa.settings.sections.v1";
+  const saved = sessionStorage.getItem(key);
+  sessionStorage.removeItem(key);
+  try {
+    mountSettingsModal("settings", { initialTab: "interface" });
+    await settle();
+    const jump = document.querySelector<HTMLSelectElement>(".stage-jump")!;
+    for (const label of ["Интерфейс и папки", "Оформление", "Инструменты", "Память и сеть", "Аккаунт и устройство"]) {
+      await fireEvent.click(findTab(label));
+      await settle();
+      const keys = [...jump.options].map((o) => o.value).filter(Boolean);
+      const cards = [...document.querySelectorAll<HTMLElement>(".stage-section:not([hidden]) .acc-card")];
+      expect(keys).toEqual(cards.map((card) => card.dataset.searchKey));
+      const last = keys[keys.length - 1];
+      expect(last).toBeTruthy();
+      await fireEvent.change(jump, { target: { value: last } });
+      await settle();
+      const trigger = document.getElementById("acc-trig-" + last)!;
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(document.activeElement).toBe(trigger);
+      expect(jump.value).toBe("");
+      if (label === "Интерфейс и папки") {
+        expect(document.getElementById("acc-trig-interface-folders")?.getAttribute("aria-expanded")).toBe("true");
+      }
+    }
+    await fireEvent.click(findTab("Приватность"));
+    await fireEvent.change(jump, { target: { value: "access" } });
+    await settle();
+    expect(document.querySelector('[data-search-key="access"]')?.classList.contains("open")).toBe(true);
+    expect(document.activeElement?.getAttribute("aria-expanded")).toBe("true");
+  } finally {
+    if (saved === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, saved);
+  }
+});
+
+it("indexes moved settings under their new owners and restores the original tab", async () => {
+  mountSettingsModal("settings", { initialTab: "account" });
+  await settle();
+  const search = document.querySelector<HTMLInputElement>('input[role="searchbox"]')!;
+  for (const [term, owner, tab] of [
+    ["Ночной режим", "appearance-text", "Оформление"],
+    ["Quick Chats Dock", "interface-folders", "Интерфейс и папки"],
+    ["Keyword Radar", "interface-notifications", "Интерфейс и папки"],
+    ["Панель статусов", "interface-chat", "Интерфейс и папки"],
+    ["Crossfade", "tools-media", "Инструменты"],
+    ["Currency Lens", "tools-content", "Инструменты"],
+    ["Локальные каналы", "tools-channels", "Инструменты"],
+  ]) {
+    await fireEvent.input(search, { target: { value: term } });
+    await settleSearch();
+    const hits = [...document.querySelectorAll<HTMLElement>(".stage-panel > .stage-section")]
+      .filter((section) => !section.hidden && section.style.display !== "none")
+      .map((section) => section.querySelector<HTMLElement>(".acc-open")?.dataset.searchKey);
+    expect(hits, term).toEqual([owner]);
+    expect(document.querySelector(".search-categories")?.textContent).toContain(tab);
+    expect(document.querySelector(".stage-jump")).toBeNull();
+  }
+  await fireEvent.input(search, { target: { value: "" } });
+  await settleSearch();
+  expect(findTab("Аккаунт и устройство").getAttribute("aria-selected")).toBe("true");
+});
+
+it("links the JPEG controls to the one EXIF toggle without changing its value", async () => {
+  const before = settings.stripMediaMetadata;
+  mountSettingsModal("settings", { initialTab: "memory" });
+  await settle();
+  const jump = document.querySelector<HTMLSelectElement>(".stage-jump")!;
+  await fireEvent.change(jump, { target: { value: "memory-media" } });
+  await settle();
+  await fireEvent.click(document.querySelector<HTMLButtonElement>("#acc-panel-memory-media button.ghost")!);
+  await settle();
+  expect(findTab("Приватность").getAttribute("aria-selected")).toBe("true");
+  const input = findSwitchByTitle("Очищать метаданные фото");
+  expect(document.activeElement).toBe(input);
+  expect(input.closest("[inert]")).toBeNull();
+  expect(settings.stripMediaMetadata).toBe(before);
 });
 
 function findSwitchByTitle(titleText: string): HTMLInputElement {
@@ -275,13 +357,13 @@ describe("SettingsModal", () => {
     }
   });
 
-  it("offers a saved choice of send shortcut in message settings", async () => {
+  it("offers a saved choice of send shortcut in input settings", async () => {
     const previous = settings.sendWithCtrlEnter;
     try {
       settings.sendWithCtrlEnter = false;
       const view = mountSettingsModal("settings", { initialTab: "interface" });
       await settle();
-      await fireEvent.click(view.getByRole("button", { name: "Сообщения, метаданные и антиспам" }));
+      await fireEvent.click(view.getByRole("button", { name: "Ввод, клавиши и жесты" }));
       const ctrl = view.getByRole("radio", { name: /^(Ctrl|⌘) \+ Enter$/ }) as HTMLInputElement;
       expect(ctrl.checked).toBe(false);
       await fireEvent.click(ctrl);
@@ -2651,7 +2733,7 @@ describe("SettingsModal", () => {
       // Hold-description popover must render as a sibling OUTSIDE .settings-hub so overflow:hidden never clips it.
       const hub = document.querySelector<HTMLElement>(".settings-hub");
       const overlay = document.querySelector<HTMLElement>(".settings-overlay");
-      const row = document.querySelector<HTMLElement>("label.pref-row");
+      const row = findSwitchByTitle("Высококачественные текстуры").closest("label");
       expect(hub).not.toBeNull();
       expect(overlay).not.toBeNull();
       expect(row).not.toBeNull();
@@ -3879,7 +3961,7 @@ describe("SettingsModal", () => {
     });
     await settle();
     const toggle = [...demoView.container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("Взаимодействия и текст"),
+      b.textContent?.includes("Ввод, клавиши и жесты"),
     );
     if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
       await fireEvent.click(toggle);
@@ -3899,7 +3981,7 @@ describe("SettingsModal", () => {
     });
     await settle();
     const toggle2 = [...wiredView.container.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("Взаимодействия и текст"),
+      b.textContent?.includes("Ввод, клавиши и жесты"),
     );
     if (toggle2 && toggle2.getAttribute("aria-expanded") !== "true") {
       await fireEvent.click(toggle2);

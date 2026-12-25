@@ -502,7 +502,7 @@
       </div>
     {/if}
     {#if rows.length > 0}
-      <div class="menu-items glass-surface" use:liquidGlass={{ radius: 18, tier: "menu", chromatic: true }}>
+      <div class="menu-items glass-surface" use:liquidGlass={{ radius: 18, tier: "menu" }}>
         <div
           class="menu-items-scroll"
           role="none"
@@ -757,7 +757,6 @@
     margin-bottom: 0;
     border: none;
     border-radius: 22px;
-    background-color: var(--glass-bg-elevated);
     overflow: visible;
   }
 
@@ -797,7 +796,6 @@
     padding: 4px 6px;
     container-type: inline-size;
     border-radius: 18px;
-    background-color: var(--glass-bg-elevated);
   }
 
   .quick-btn {
@@ -900,8 +898,7 @@
     left: 0;
     z-index: 0;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--text) 11%, transparent);
-    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--contour-top) 45%, transparent);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
     pointer-events: none;
     opacity: 0;
     transition: opacity 120ms ease, background-color 140ms ease;

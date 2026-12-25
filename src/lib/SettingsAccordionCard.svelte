@@ -150,11 +150,16 @@
     flex-direction: column;
     gap: 0;
     min-width: 0;
-    border-radius: var(--radius-md, 14px);
-    background: var(--bg-raised);
-    border: 1px solid var(--border);
-    box-shadow: none;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+    border: 1px solid var(--hairline, var(--border));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%);
     overflow: hidden;
+  }
+
+  :global(:root[data-theme="light"]) .card-group {
+    background: var(--bg-raised);
+    box-shadow: 0 1px 3px rgb(15 23 42 / 5%), inset 0 1px 0 rgb(255 255 255 / 70%);
   }
 
   .acc-card {
@@ -165,18 +170,18 @@
   }
 
   .acc-card.acc-open {
-    border-color: color-mix(in srgb, var(--accent) 22%, var(--border));
+    border-color: color-mix(in srgb, var(--accent) 20%, var(--hairline, var(--border)));
   }
 
   .acc-card.acc-open::before {
     content: "";
     position: absolute;
-    inset: 0 12px auto 12px;
+    inset: 0 16px auto 16px;
     height: 1px;
     background: linear-gradient(
       90deg,
       transparent,
-      color-mix(in srgb, var(--accent) 32%, rgb(255 255 255 / 26%)),
+      color-mix(in srgb, var(--accent) 28%, rgb(255 255 255 / 18%)),
       transparent
     );
     pointer-events: none;
@@ -187,20 +192,20 @@
     background: linear-gradient(
       90deg,
       transparent,
-      color-mix(in srgb, var(--accent) 26%, rgb(15 23 42 / 10%)),
+      color-mix(in srgb, var(--accent) 22%, rgb(15 23 42 / 8%)),
       transparent
     );
   }
 
   .cat-badge {
-    width: 28px;
-    height: 28px;
-    border-radius: 9px;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex: none;
-    background: var(--cat-slate-bg, rgb(148 163 184 / 15%));
+    background: var(--cat-slate-bg, rgb(148 163 184 / 14%));
     color: var(--cat-slate-fg, #cbd5e1);
     transition: transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
@@ -218,8 +223,8 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 10px 12px;
+    gap: 11px;
+    padding: 12px 15px;
     min-width: 0;
     cursor: pointer;
     user-select: none;
@@ -228,15 +233,11 @@
   }
 
   .acc-head:hover {
-    background: rgb(255 255 255 / 4%);
-  }
-
-  :global(:root[data-theme="light"]) .acc-head:hover {
-    background: rgb(15 23 42 / 3.5%);
+    background: color-mix(in srgb, var(--text) 3.5%, transparent);
   }
 
   .acc-head:hover .cat-badge {
-    transform: scale(1.06);
+    transform: scale(1.05);
   }
 
   .acc-heading {
@@ -316,61 +317,42 @@
     display: inline-flex;
     align-items: center;
     padding: 3px 8px;
-    border-radius: 12px;
+    border-radius: 999px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-weight: 600;
     color: var(--text-dim);
-    background: rgb(255 255 255 / 6%);
-    border: 1px solid rgb(255 255 255 / 10%);
+    background: color-mix(in srgb, var(--text) 5.5%, transparent);
+    border: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
     pointer-events: none;
   }
 
   .acc-pill.on {
     color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 15%, transparent);
-    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
-  }
-
-  :global(:root[data-theme="light"]) .acc-pill {
-    background: rgb(15 23 42 / 5%);
-    border-color: rgb(15 23 42 / 10%);
-  }
-
-  :global(:root[data-theme="light"]) .acc-pill.on {
     background: color-mix(in srgb, var(--accent) 13%, transparent);
-    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   }
 
   .acc-chevron {
     flex: none;
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: 999px;
-    border: 1px solid rgb(255 255 255 / 11%);
-    background: rgb(255 255 255 / 4.5%);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--text-dim);
     pointer-events: none;
     transition:
-      transform calc(210ms * var(--anim-speed-scale, 1)) cubic-bezier(0.34, 1.56, 0.64, 1),
+      transform calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
       background-color calc(140ms * var(--anim-speed-scale, 1)) ease,
       color calc(140ms * var(--anim-speed-scale, 1)) ease;
   }
 
   .acc-head:hover .acc-chevron {
-    background: rgb(255 255 255 / 11%);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
     color: var(--text);
-  }
-
-  :global(:root[data-theme="light"]) .acc-chevron {
-    background: rgb(15 23 42 / 5%);
-    border-color: rgb(15 23 42 / 11%);
-  }
-
-  :global(:root[data-theme="light"]) .acc-head:hover .acc-chevron {
-    background: rgb(15 23 42 / 10%);
   }
 
   .acc-chevron.open {
@@ -449,11 +431,14 @@
   }
 
   .acc-inner > :global(* + *) {
-    border-top: 1px solid rgb(255 255 255 / 8%);
+    border-top: 1px solid color-mix(in srgb, var(--text) 7%, transparent);
   }
 
-  :global(:root[data-theme="light"]) .acc-inner > :global(* + *) {
-    border-top-color: rgb(15 23 42 / 8%);
+  /* Flatten nested card-groups inside an already-boxed accordion to eliminate double borders. */
+  .acc-inner :global(.card-group) {
+    border-radius: 10px;
+    border-color: color-mix(in srgb, var(--text) 7%, transparent);
+    box-shadow: none;
   }
 
   .acc-embedded .acc-collapse {
@@ -482,6 +467,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .acc-card,
     .acc-collapse,
     .acc-chevron,
     .acc-head,

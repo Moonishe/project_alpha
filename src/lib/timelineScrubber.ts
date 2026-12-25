@@ -23,6 +23,18 @@ const KINDS: readonly TimelineMarkerKind[] = ["deleted", "edited", "pin", "react
 export const TIMELINE_MARKER_TARGET_PX = 28;
 export const TIMELINE_RAIL_INSET_PX = TIMELINE_MARKER_TARGET_PX / 2;
 
+/** Shared endpoints for the track, thumb and marker projections. */
+export function timelineRailGeometry(top: number, height: number) {
+  const size = Number.isFinite(height) ? Math.max(0, height) : 0;
+  const inset = Math.min(TIMELINE_RAIL_INSET_PX, size / 4);
+  return { start: top + inset, travel: size - 2 * inset };
+}
+
+export function timelinePointerRatio(clientY: number, geometry: ReturnType<typeof timelineRailGeometry>, offset = 0) {
+  if (geometry.travel <= 0 || !Number.isFinite(clientY)) return 1;
+  return Math.min(1, Math.max(0, (clientY - geometry.start - offset) / geometry.travel));
+}
+
 export type TimelineItemLike = {
   first: {
     id: number;
@@ -100,7 +112,7 @@ export function projectTimelineMarkerGroups(
   totalHeight?: number,
 ): TimelineMarkerGroup[] {
   if (!items.length || !rows.length) return [];
-  const usable = Math.max(0, (Number.isFinite(railHeight) && railHeight > 0 ? railHeight : 600) - 2 * TIMELINE_RAIL_INSET_PX);
+  const usable = timelineRailGeometry(0, railHeight > 0 ? railHeight : 600).travel;
   const minGap = usable > 0 ? Math.max(TIMELINE_MARKER_TARGET_PX / usable, 1 / 31) : Infinity;
   const groups: TimelineMarkerGroup[] = [];
   for (const row of rows) {
@@ -139,7 +151,7 @@ export function ratioToItemIndex(
 ): number {
   if (count <= 1) return 0;
   const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 1;
-  if (cumHeights && cumHeights.length >= count && typeof totalHeight === "number" && totalHeight > 0) {
+  if (cumHeights && cumHeights.length >= count && typeof totalHeight === "number" && Number.isFinite(totalHeight) && totalHeight > 0) {
     const targetY = clamped * totalHeight;
     let lo = 0;
     let hi = count - 1;

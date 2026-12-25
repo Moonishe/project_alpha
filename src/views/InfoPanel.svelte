@@ -809,7 +809,8 @@
     seen = null;
     observedActivity = null;
     clearActivityPress();
-    suppressActivityClick = false;
+    suppressLongPressClick = false;
+    suppressDragClickUntil = 0;
     activityExpanded = false;
     scamMatch = null;
     error = "";
@@ -1092,33 +1093,43 @@
     message: "Сообщение", read: "Прочтение", reaction: "Реакция",
   };
   let activityExpanded = $state(false);
+  let activityPressing = $state(false);
+  let activityPeekEl = $state<HTMLButtonElement>();
   let activityPressTimer: ReturnType<typeof setTimeout> | null = null;
   let activityPressOrigin: { x: number; y: number } | null = null;
-  let suppressActivityClick = false;
+  let suppressLongPressClick = false;
+  let suppressDragClickUntil = 0;
   function clearActivityPress() {
     if (activityPressTimer) clearTimeout(activityPressTimer);
     activityPressTimer = null;
+    activityPressing = false;
   }
   function beginActivityPress(event: PointerEvent) {
     if (event.button !== 0) return;
     clearActivityPress();
-    suppressActivityClick = false;
+    suppressLongPressClick = false;
+    suppressDragClickUntil = 0;
+    activityPressing = true;
     activityPressOrigin = { x: event.clientX, y: event.clientY };
     activityPressTimer = setTimeout(() => {
       activityPressOrigin = null;
-      suppressActivityClick = true;
+      activityPressing = false;
+      suppressLongPressClick = true;
       activityExpanded = !activityExpanded;
       activityPressTimer = null;
-    }, 480);
+    }, 320);
   }
   function finishActivityPress(event?: PointerEvent) {
     if (event?.type === "pointermove") {
       if (activityPressOrigin && Math.hypot(event.clientX - activityPressOrigin.x, event.clientY - activityPressOrigin.y) > 10) {
         clearActivityPress();
-        suppressActivityClick = true;
+        suppressDragClickUntil = performance.now() + 350;
         activityPressOrigin = null;
       }
       return;
+    }
+    if (event?.type === "pointercancel") {
+      suppressLongPressClick = false;
     }
     clearActivityPress();
     activityPressOrigin = null;
@@ -1232,10 +1243,21 @@
     // Keep an exact Telegram visit visibly separate from approximate activity
     // based on an actual local observation: neither changes the server status.
     switch (row.sourceKind) {
-      case "telegram": return `(${dateTime} · Telegram)`;
-      case "saved-telegram": return `(${dateTime} · ранее)`;
-      case "looker": return `(~${dateTime} · TheLooker)`;
-      case "local": return `(~${dateTime} · по чату)`;
+      case "telegram":
+      case "saved-telegram":
+        return `(${dateTime})`;
+      case "looker":
+      case "local":
+        return `(~${dateTime})`;
+    }
+  }
+
+  function activityPeekSourceSuffix(row: ActivityEvidenceRow): string {
+    switch (row.sourceKind) {
+      case "telegram": return " · Telegram";
+      case "saved-telegram": return " · ранее";
+      case "looker": return " · TheLooker";
+      case "local": return " · по чату";
     }
   }
 
@@ -2214,17 +2236,22 @@
           {info ? subtitle : error ? "Данные из списка чатов" : "Загружаем профиль…"}
         {#if activityRows.length}
           {@const latest = activityRows[0]}
-          <button type="button" class="activity-peek" aria-expanded={activityExpanded}
+          <button type="button" bind:this={activityPeekEl} class="activity-peek" class:pressing={activityPressing} class:looker={latest.sourceKind === "looker"} aria-expanded={activityExpanded}
             aria-label={`Подробности активности: ${activityPeekDescription(latest)}`}
             title={activityPeekDescription(latest)} onpointerdown={beginActivityPress}
             onpointermove={finishActivityPress} onpointerup={finishActivityPress}
             onpointercancel={finishActivityPress} onpointerleave={finishActivityPress}
             onclick={(event) => {
-              if (event.detail === 0 || !suppressActivityClick) activityExpanded = !activityExpanded;
-              suppressActivityClick = false;
+              const suppressed = event.detail !== 0 && (suppressLongPressClick || performance.now() < suppressDragClickUntil);
+              suppressLongPressClick = false;
+              suppressDragClickUntil = 0;
+              if (!suppressed) activityExpanded = !activityExpanded;
             }}>
-            <span>{activityPeekText(latest)}</span>
-            <Icon name={activityExpanded ? "chevron-up" : "chevron-down"} size={12} />
+            <span class="activity-peek-time">{activityPeekText(latest)}<span class="sr-only">{activityPeekSourceSuffix(latest)}</span></span>
+            {#if latest.sourceKind === "looker"}
+              <span class="activity-peek-eye" aria-hidden="true"><Icon name="eye" size={11} /></span>
+            {/if}
+            <span class="activity-peek-chevron" class:open={activityExpanded} aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
           </button>
         {/if}
         </p>
@@ -2268,9 +2295,32 @@
     </div>
 
     {#if activityExpanded && activityRows.length}
+      {@const hasLookerRows = activityRows.some(row => row.sourceKind === "looker")}
       <section class="presence-evidence" aria-label="Последняя активность">
-        {#each activityRows as row (row.key)}
-          <div class="evidence-row">
+        <header class="evidence-head">
+          <span class="evidence-head-title">
+            <span class="evidence-head-ico" class:looker={hasLookerRows} aria-hidden="true">
+              <Icon name={hasLookerRows ? "eye" : "activity"} size={13} />
+            </span>
+            <span>{hasLookerRows ? "TheLooker" : "Активность"}</span>
+            <span class="evidence-count">{activityRows.length}</span>
+          </span>
+          <button
+            type="button"
+            class="evidence-close"
+            aria-label="Скрыть подробности активности"
+            title="Скрыть"
+            onclick={() => {
+              activityExpanded = false;
+              activityPeekEl?.focus({ preventScroll: true });
+            }}
+          >
+            <Icon name="close" size={13} />
+          </button>
+        </header>
+        <div class="evidence-list">
+        {#each activityRows as row, idx (row.key)}
+          <div class="evidence-row" style:--row-i={Math.min(idx, 6)}>
             <time datetime={new Date(row.at * 1000).toISOString()}>{formatTime(row.at)}</time>
             <div>
               <strong>{activityActionText(row)}</strong>
@@ -2288,6 +2338,7 @@
             </div>
           </div>
         {/each}
+        </div>
         {#if activityRows.some(row => row.action !== "status")}
           <p>Время действия может отличаться от времени последнего посещения.</p>
         {/if}
@@ -3843,6 +3894,22 @@
     padding-block: 6px;
     align-items: center;
   }
+  @keyframes profile-contact-arrive {
+    from { opacity: 0; translate: 0 5px; }
+    to { opacity: 1; translate: 0 0; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"]))
+    .contact-basics > .row {
+      animation: profile-contact-arrive calc(190ms * var(--anim-speed-scale, 1)) var(--ease-out-expo) both;
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"]))
+    .contact-basics > .row:nth-child(2) { animation-delay: 24ms; }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"]))
+    .contact-basics > .row:nth-child(3) { animation-delay: 48ms; }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"]))
+    .contact-basics > .row:nth-child(n + 4) { animation-delay: 68ms; }
+  }
   .contact-basics .row > .ico { margin-top: 0; }
   .contact-basics .row > div { padding-top: 0; }
   .contact-basics .about-row {
@@ -3864,6 +3931,38 @@
     max-width: 100%;
     justify-self: start;
     overflow-wrap: anywhere;
+  }
+  /* Give the username a genuinely shrinkable track. max-content made long
+     handles push the QR action out of line in narrow drawers. */
+  .contact-basics .username-dd {
+    grid-template-columns: minmax(0, 1fr) auto;
+    width: 100%;
+    max-width: 100%;
+    gap: 6px;
+  }
+  .contact-basics .username-row > div { min-width: 0; }
+  .contact-basics .username-dd .link {
+    display: block;
+    padding: 3px 8px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    line-height: 1.3;
+    text-align: start;
+  }
+  .contact-basics .username-dd .link:hover,
+  .contact-basics .username-dd .link:focus-visible {
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
+  }
+  .contact-basics .qr-inline-btn { flex: none; }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"]))
+    .contact-basics .username-dd :is(.link, .qr-inline-btn) {
+      transition: background-color var(--dur-ui) var(--ease-ui),
+        border-color var(--dur-ui) var(--ease-ui), color var(--dur-ui) var(--ease-ui),
+        scale var(--dur-press) ease-out;
+    }
+    :global(:root:not([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"]))
+    .contact-basics .username-dd :is(.link, .qr-inline-btn):active { scale: .97; }
   }
   @media (pointer: coarse) {
     .contact-basics .qr-inline-btn {
@@ -4228,27 +4327,120 @@
   .identity-label { opacity: .7; font-size: .9em; }
   .profile-presence { min-width: 0; overflow-wrap: anywhere; }
   .activity-peek {
-    display: inline-flex; align-items: center; gap: 2px; vertical-align: baseline; margin: 0 0 0 3px; padding: 0; border: 0; border-radius: 4px;
-    color: inherit; background: transparent; font: inherit; font-weight: 550;
+    display: inline-flex; align-items: center; gap: 3px; vertical-align: baseline; margin: 0 0 0 4px; padding: 1px 7px 1px 6px;
+    border: 1px solid transparent; border-radius: 999px;
+    color: color-mix(in srgb, var(--accent) 82%, var(--text));
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    font: inherit; font-size: 0.94em; font-weight: 560; line-height: 1.35;
     font-variant-numeric: tabular-nums; max-inline-size: 100%; min-width: 0; cursor: pointer;
     touch-action: pan-y; -webkit-touch-callout: none; user-select: none;
+    transition:
+      background-color calc(160ms * var(--anim-speed-scale, 1)) ease,
+      border-color calc(160ms * var(--anim-speed-scale, 1)) ease,
+      color calc(160ms * var(--anim-speed-scale, 1)) ease,
+      transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
   }
-  .activity-peek > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-  .activity-peek:hover, .activity-peek[aria-expanded="true"] { color: var(--accent); }
+  .activity-peek-time { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .activity-peek.looker {
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  .activity-peek-eye, .activity-peek-chevron { display: inline-flex; align-items: center; opacity: 0.78; flex: none; }
+  .activity-peek-chevron {
+    transition: transform calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)), opacity 140ms ease;
+  }
+  .activity-peek-chevron.open { transform: rotate(180deg); opacity: 1; }
+  .activity-peek:hover {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+  .activity-peek[aria-expanded="true"] {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  }
+  .activity-peek.pressing, .activity-peek:active {
+    transform: scale(0.95);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  }
   .activity-peek:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .presence-evidence { margin: 0 var(--info-gutter) 10px; padding: 4px 12px; background: var(--profile-card); border-radius: var(--radius-card); min-width: 0; animation: activity-reveal 170ms cubic-bezier(.22,1,.36,1) both; transform-origin: top center; }
-  .evidence-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; font-size: var(--fs-sm); text-align: start; }
-  .evidence-row time { padding-block: 9px; font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
-  .evidence-row > div { display: grid; gap: 2px; padding: 9px 0 9px 12px; border-inline-start: 1px solid var(--contour-edge); position: relative; overflow-wrap: anywhere; }
-  .evidence-row > div::before { content: ""; position: absolute; left: -4px; top: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
-  .evidence-row:first-child > div::before { background: var(--accent); }
+  .presence-evidence {
+    margin: 2px var(--info-gutter) 12px;
+    padding: 8px 12px 6px;
+    background: color-mix(in srgb, var(--profile-card) 92%, var(--accent) 3%);
+    border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--contour-edge));
+    border-radius: var(--radius-card);
+    box-shadow: 0 10px 24px -12px rgb(0 0 0 / 28%), inset 0 1px 0 rgb(255 255 255 / 6%);
+    min-width: 0;
+    animation: activity-reveal calc(230ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(.16,1,.3,1)) both;
+    transform-origin: top center;
+  }
+  :global(:root[data-theme="light"]) .presence-evidence {
+    box-shadow: 0 8px 20px -10px rgb(15 28 48 / 12%), inset 0 1px 0 rgb(255 255 255 / 65%);
+  }
+  .evidence-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding-bottom: 6px; margin-bottom: 2px;
+    border-bottom: 1px solid var(--contour-edge);
+  }
+  .evidence-head-title {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: var(--fs-xs); font-weight: 650; letter-spacing: 0.01em; color: var(--text);
+  }
+  .evidence-head-ico {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border-radius: 6px;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+  .evidence-head-ico.looker {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+  .evidence-count {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    font-size: calc(11px * var(--text-scale, var(--scale, 1))); font-weight: 650; font-variant-numeric: tabular-nums;
+    background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-dim);
+  }
+  .evidence-close {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 24px; padding: 0; border: 0; border-radius: 7px;
+    background: transparent; color: var(--text-dim); cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  @media (pointer: coarse) {
+    .evidence-close { min-width: var(--hit-touch, 44px); min-height: var(--hit-touch, 44px); }
+  }
+  .evidence-close:hover { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+  .evidence-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .evidence-list { display: flex; flex-direction: column; }
+  .evidence-row {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; font-size: var(--fs-sm); text-align: start;
+    animation: evidence-row-in calc(200ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(.16,1,.3,1)) both;
+    animation-delay: calc(var(--row-i, 0) * 28ms);
+  }
+  .evidence-row time { padding-block: 8px; font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; font-size: var(--fs-xs); }
+  .evidence-row > div { display: grid; gap: 2px; padding-block: 8px; padding-inline: 12px 0; border-inline-start: 1px solid var(--contour-edge); position: relative; overflow-wrap: anywhere; }
+  .evidence-row > div::before { content: ""; position: absolute; inset-inline-start: -4px; top: calc(8px + 0.45em); width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
+  .evidence-row:first-child > div::before { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
   .evidence-row span, .evidence-jump, .presence-evidence p { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; }
   .evidence-jump { justify-self: start; padding: 0; border: 0; background: none; cursor: pointer; text-align: start; overflow-wrap: anywhere; }
   .evidence-jump:hover, .evidence-jump:focus-visible { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-  .presence-evidence p { padding-block: 8px; border-top: 1px solid var(--contour-edge); }
-  @keyframes activity-reveal { from { opacity: 0; transform: translateY(-5px) scaleY(.96); } to { opacity: 1; transform: none; } }
-  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"])) .presence-evidence { animation: none; }
-  @media (prefers-reduced-motion: reduce) { .presence-evidence { animation: none; } }
+  .presence-evidence p { padding-block: 7px 2px; margin: 2px 0 0; border-top: 1px solid var(--contour-edge); }
+  @keyframes activity-reveal { from { opacity: 0; transform: translateY(-6px) scale(0.985); } to { opacity: 1; transform: none; } }
+  @keyframes evidence-row-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .presence-evidence,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .evidence-row { animation: none; }
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .activity-peek,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .activity-peek-chevron,
+  :global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .evidence-close { transition: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .presence-evidence, .evidence-row { animation: none; }
+    .activity-peek, .activity-peek-chevron, .evidence-close { transition: none; }
+  }
 
   .category-empty {
     display: grid;

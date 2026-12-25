@@ -113,6 +113,14 @@ async function expandGhostCard() {
   }
 }
 
+async function chooseGhostAccount(slot: string) {
+  const select = document.querySelector<HTMLSelectElement>('select[aria-label="Выбор аккаунта для Ghost-профиля"]');
+  expect(select).not.toBeNull();
+  await fireEvent.change(select!, { target: { value: slot } });
+  await settle();
+  expect(select!.value).toBe(slot);
+}
+
 function clickScopeTab(label: "По умолчанию" | "Этот аккаунт") {
   const id = label === "По умолчанию" ? "ghost-scope-tab-global" : "ghost-scope-tab-account";
   const tab = document.getElementById(id) as HTMLButtonElement | null;
@@ -165,11 +173,7 @@ describe("ui-recheck-2026-12-19 independent regression suite", () => {
       // Switch to per-account tab and select B while global IPC is still pending
       await clickScopeTab("Этот аккаунт");
       await settle();
-      const select = document.querySelector<HTMLSelectElement>("select.ps-slot-select, select");
-      if (select) {
-        await fireEvent.change(select, { target: { value: "222" } });
-        await settle();
-      }
+      await chooseGhostAccount("222");
 
       // Resolve the global request after user navigated away
       deferred.resolve(makeSettings({
@@ -284,11 +288,7 @@ describe("ui-recheck-2026-12-19 independent regression suite", () => {
       await settle();
 
       // Switch dropdown to B (222), then collapse card
-      const select = document.querySelector<HTMLSelectElement>("select.ps-slot-select, select");
-      if (select) {
-        await fireEvent.change(select, { target: { value: "222" } });
-        await settle();
-      }
+      await chooseGhostAccount("222");
       const collapseBtn = document.querySelector<HTMLButtonElement>('.ghost-master-row button[aria-expanded="true"]');
       if (collapseBtn) {
         await fireEvent.click(collapseBtn);
@@ -356,11 +356,7 @@ describe("ui-recheck-2026-12-19 independent regression suite", () => {
       await clickScopeTab("Этот аккаунт");
       await settle();
 
-      const select = document.querySelector<HTMLSelectElement>("select.ps-slot-select, select");
-      if (select) {
-        await fireEvent.change(select, { target: { value: "222" } });
-        await settle();
-      }
+      await chooseGhostAccount("222");
 
       expect(document.body.textContent).toMatch(/Наследует общие настройки/i);
       await fireEvent.click(getGhostMasterCheckbox());
@@ -400,11 +396,7 @@ describe("ui-recheck-2026-12-19 independent regression suite", () => {
       await settle();
 
       // Switch to B before A's IPC finishes
-      const select = document.querySelector<HTMLSelectElement>("select.ps-slot-select, select");
-      if (select) {
-        await fireEvent.change(select, { target: { value: "222" } });
-        await settle();
-      }
+      await chooseGhostAccount("222");
 
       const committed = makeSettings({
         revision: 2,

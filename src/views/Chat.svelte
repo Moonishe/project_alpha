@@ -7927,16 +7927,25 @@
   let headerCollapsed = $state(false);
   let timelineVisible = $state(false);
   let timelineRatio = $state(1);
+  let timelineScrollable = $state(false);
   const timelineHideTimer = createIdleTimer(1400, () => { timelineVisible = false; });
 
-  const timelineDialogId = $derived(dialog.id);
+  const timelineScopeKey = $derived(`${dialog.id}:${topicId ?? ""}`);
   $effect(() => {
-    void timelineDialogId;
+    void timelineScopeKey;
     headerScrolled = false;
     headerCollapsed = false;
     timelineVisible = false;
     timelineRatio = 1;
+    timelineScrollable = false;
     timelineHideTimer.cancel();
+  });
+
+  $effect(() => {
+    void layout.total;
+    if (scroller) {
+      timelineScrollable = scroller.scrollHeight > scroller.clientHeight + 4;
+    }
   });
 
   $effect(() => {
@@ -7944,6 +7953,31 @@
       headerCollapsed = false;
     }
   });
+
+  let timelineViewportRatio = $state(0.2);
+
+  function scrubToRatio(ratio: number) {
+    cancelTimelineJourney();
+    if (!scroller || items.length === 0) return;
+    const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 1));
+    if (clamped < 0.998) {
+      resetBottomPin();
+    } else {
+      bottomPinSuppressed = false;
+    }
+    const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    setScrollTop(scroller, clamped * maxScrollTop);
+    syncScrollWindow(scroller);
+    showFloatingDay();
+    timelineRatio = maxScrollTop > 0 ? clamped : 1;
+    timelineViewportRatio = scroller.scrollHeight > 0
+      ? Math.min(1, Math.max(0.05, scroller.clientHeight / scroller.scrollHeight))
+      : 1;
+    if (prefs.chatTimelineScrubber && (items.length >= 25 || maxScrollTop > 40)) {
+      timelineVisible = true;
+      timelineHideTimer.schedule();
+    }
+  }
 
   function scrubToItemIndex(idx: number) {
     cancelTimelineJourney();
@@ -7959,8 +7993,12 @@
           : 0;
     setScrollTop(scroller, ratio * maxScrollTop);
     syncScrollWindow(scroller);
+    showFloatingDay();
     timelineRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, scroller.scrollTop / maxScrollTop)) : 1;
-    if (prefs.chatTimelineScrubber && items.length >= 25) {
+    timelineViewportRatio = scroller.scrollHeight > 0
+      ? Math.min(1, Math.max(0.05, scroller.clientHeight / scroller.scrollHeight))
+      : 1;
+    if (prefs.chatTimelineScrubber && (items.length >= 25 || maxScrollTop > 40)) {
       timelineVisible = true;
       timelineHideTimer.schedule();
     }
@@ -7997,11 +8035,15 @@
         headerCollapsed = false;
       }
     }
-    if (prefs.chatTimelineScrubber && items.length >= 25) {
+    if (prefs.chatTimelineScrubber && (items.length >= 25 || scrollHeight - clientHeight > 40)) {
       const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
       const nextRatio = maxScrollTop > 0 ? Math.min(1, Math.max(0, curScrollTop / maxScrollTop)) : 1;
-      if (Math.abs(nextRatio - timelineRatio) >= 0.004) {
+      if (Math.abs(nextRatio - timelineRatio) >= 0.0008) {
         timelineRatio = nextRatio;
+      }
+      const nextVp = scrollHeight > 0 ? Math.min(1, Math.max(0.05, clientHeight / scrollHeight)) : 1;
+      if (Math.abs(nextVp - timelineViewportRatio) >= 0.01) {
+        timelineViewportRatio = nextVp;
       }
       if (!timelineVisible) timelineVisible = true;
       timelineHideTimer.schedule();
@@ -8068,6 +8110,18 @@
     } else if (scrollPauseTimer.pending) {
       scrollPauseTimer.cancel();
       scroller?.removeAttribute("data-scrolling");
+    }
+    // Keep timeline thumb locked to real scroll position without waiting for rAF.
+    if (prefs.chatTimelineScrubber && scroller) {
+      const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const isScrollable = maxScrollTop > 4;
+      if (isScrollable !== timelineScrollable) timelineScrollable = isScrollable;
+      if (isScrollable) {
+        const nextRatio = Math.min(1, Math.max(0, scroller.scrollTop / maxScrollTop));
+        if (Math.abs(nextRatio - timelineRatio) >= 0.0004) {
+          timelineRatio = nextRatio;
+        }
+      }
     }
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
@@ -10352,7 +10406,7 @@
   <div class="chat-top-chrome" bind:this={topChromeEl}>
     <div class="chat-header-slot">
       {#if !masked && selecting}
-        <div class="select-bar glass-surface" use:liquidGlass={{ radius: 22, tier: "bar", chromatic: true }}>
+        <div class="select-bar glass-surface" use:liquidGlass={{ radius: 22, tier: "bar", chromatic: false }}>
           <button class="sb-x" use:squish={{ dragPull: true, scale: 0.92 }} onclick={clearSelection} aria-label="Отменить выделение" title="Отменить выделение"><Icon name="close" size={17} /></button>
           <span class="sb-count" role="status" aria-label={`Выбрано: ${selectedItems.length}`}><span class="sb-label">Выбрано:</span> {selectedItems.length}</span>
           {#if selected.size >= 2}
@@ -10513,14 +10567,14 @@
         class:hidden={!masked && (selecting || searchOpen)}
         class:search-replacing={!masked && (searchOpen || selecting)}
         inert={!masked && (selecting || searchOpen)}
-        use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle === "capsule" }}
+        use:liquidGlass={{ radius: 22, tier: "bar", chromatic: false, disabled: prefs.chatHeaderStyle === "capsule" }}
       >
         {#if prefs.chatHeaderUnreadBadge && otherUnreadCount > 0}
           {#if prefs.chatHeaderStyle === "capsule"}
             <button
               type="button"
               class="header-unread-pill glass-surface"
-              use:liquidGlass={{ radius: 20, tier: "capsule" }}
+              use:liquidGlass={{ radius: 20, tier: "capsule", chromatic: true }}
               use:squish={{ dragPull: true, scale: 0.92 }}
               onclick={() => onnextunread?.()}
               aria-label="Непрочитанные чаты"
@@ -10546,7 +10600,7 @@
         <div
           class="header-peer-slot"
           class:glass-surface={prefs.chatHeaderStyle === "capsule"}
-          use:liquidGlass={{ radius: 22, tier: "bar", disabled: prefs.chatHeaderStyle !== "capsule" }}
+          use:liquidGlass={{ radius: 22, tier: "bar", chromatic: false, disabled: prefs.chatHeaderStyle !== "capsule" }}
         >
           <div class="peer-heading">
             <button class="peer" use:squish={{ dragPull: true, scale: 0.93 }} onclick={oninfo} aria-label="Информация о чате">
@@ -10631,7 +10685,7 @@
           class="header-actions-slot"
           inert={masked}
           class:glass-surface={prefs.chatHeaderStyle === "capsule"}
-          use:liquidGlass={{ radius: 22, tier: "capsule", disabled: prefs.chatHeaderStyle !== "capsule" }}
+          use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: false, disabled: prefs.chatHeaderStyle !== "capsule" }}
         >
           {#if onforum}
             <button type="button" class="header-icon-btn header-secondary-action" onclick={onforum} aria-label="Темы форума" title="Темы форума">
@@ -10720,7 +10774,7 @@
     </div>
 
     {#if (pinned || localPins.length > 0) && !pinnedHidden}
-      <div inert={masked} class="pinned glass-surface" use:liquidGlass={{ radius: 18, tier: "bar" }}>
+      <div inert={masked} class="pinned glass-surface" use:liquidGlass={{ radius: 16, tier: "bar" }}>
         <span class="pin-accent" aria-hidden="true"></span>
         <button
           class="pin-body"
@@ -10925,7 +10979,7 @@
         class="floating-day glass-surface"
         data-day-key={floatingDayInfo.dayKey}
         aria-expanded={dateJumpOpen}
-        use:liquidGlass={{ radius: 16, tier: "capsule", chromatic: true }}
+        use:liquidGlass={{ radius: 13, tier: "capsule" }}
         use:squish={{ dragPull: true, scale: 0.93 }}
         onclick={() => toggleDateJump()}
         onpointerenter={() => {
@@ -10982,7 +11036,7 @@
       class="messages"
       tabindex="-1"
       class:selecting={selecting}
-      class:has-scrubber={prefs.chatTimelineScrubber}
+      class:has-scrubber={prefs.chatTimelineScrubber && (timelineScrollable || items.length >= 25)}
       bind:this={scroller}
       onscroll={scheduleScroll}
       onwheelcapture={(e) => {
@@ -11661,7 +11715,7 @@
         type="button"
         class="to-reactions glass-surface"
         class:with-bottom={!atBottom || pinReturn !== null}
-        use:liquidGlass={{ tier: "orb", radius: 22 }}
+        use:liquidGlass={{ tier: "orb", radius: 22, chromatic: true }}
         use:squish={{ scale: 0.9 }}
         onclick={scrollToUnreadReaction}
         title="Перейти к реакциям"
@@ -11687,7 +11741,7 @@
       >
         <span
           class="orb-surface glass-surface"
-          use:liquidGlass={{ tier: "orb", radius: 24 }}
+          use:liquidGlass={{ tier: "orb", radius: 22, chromatic: true }}
           use:squish={{ scale: 0.9, dragPull: true }}
         >
           <span class="orb-chevron" aria-hidden="true">
@@ -11707,13 +11761,16 @@
     <ChatTimelineScrubber
       {items}
       scrollRatio={timelineRatio}
+      viewportRatio={timelineViewportRatio}
+      scrollable={timelineScrollable || items.length >= 25}
       visible={timelineVisible}
       pinnedId={pinned?.id ?? null}
       localPinIds={localPinnedIds}
       cumHeights={layout.cum}
       totalHeight={layout.total}
       onscrub={scrubToItemIndex}
-      onjump={(messageId) => void revealMessage(messageId, false, true)}
+      onscrubratio={scrubToRatio}
+      onjump={(messageId, animated) => void revealMessage(messageId, false, animated)}
     />
   {/if}
 
@@ -13022,6 +13079,24 @@
     gap: 6px;
   }
 
+  /* Whisper-soft edge scrim on realistic HQ glass so scrolling messages & wallpaper refract clearly. */
+  @media (prefers-reduced-transparency: no-preference) and (forced-colors: none) {
+    :global(:root[data-hq="true"][data-glass="realistic"]:not([data-eco="true"])) .chat {
+      --chat-fade-strength: calc(0.32 * (1 - var(--glass-transparency, 0.65)));
+      --chat-bar-blur: var(--glass-blur);
+      --chat-bar-tint: clamp(0.24, calc(var(--glass-surface-alpha, 0.34) * 0.78), 0.60);
+    }
+
+    :global(:root[data-theme="light"][data-hq="true"][data-glass="realistic"]:not([data-eco="true"])) .chat {
+      --chat-bar-tint: clamp(0.42, calc(var(--glass-surface-alpha, 0.50) * 0.84), 0.78);
+    }
+  }
+
+  .chat-top-chrome::before,
+  .chat-bottom-chrome::before {
+    opacity: var(--chat-fade-strength, 1);
+  }
+
   .chat-top-chrome::before {
     content: "";
     position: absolute;
@@ -13129,7 +13204,7 @@
     gap: 8px;
     padding: 6px 12px;
     border-radius: 999px;
-    background: var(--glass-bg-elevated);
+    background-color: var(--glass-bg);
     animation: chat-surface-in var(--dur-reveal, 180ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
     color: var(--text);
   }
@@ -13629,33 +13704,48 @@
   header.ios-capsule .header-peer-slot.glass-surface,
   header.ios-capsule .header-actions-slot.glass-surface,
   header.ios-capsule .header-unread-pill.glass-surface,
+  .select-bar.glass-surface,
+  .chat-search.glass-surface,
   .pinned.glass-surface,
+  .audio-mini-player.glass-surface,
   .composer-pill.glass-surface {
-    --chat-header-surface-alpha: clamp(0.54, calc(var(--glass-surface-alpha, 0.38) * 0.62 + 0.40), 0.98);
+    --chat-header-surface-alpha: var(--chat-bar-tint, clamp(0.54, calc(var(--glass-surface-alpha, 0.38) * 0.62 + 0.40), 0.98));
     background-color: rgb(
-      var(--glass-rgb, 16 22 34) / var(--chat-header-surface-alpha)
+      var(--glass-rgb, 18 23 33) / var(--chat-header-surface-alpha)
     );
-    -webkit-backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
-    backdrop-filter: var(--glass-panel-blur, var(--glass-blur));
+    -webkit-backdrop-filter: var(--lg-filter, var(--chat-bar-blur, var(--glass-panel-blur, var(--glass-blur))));
+    backdrop-filter: var(--lg-filter, var(--chat-bar-blur, var(--glass-panel-blur, var(--glass-blur))));
   }
 
   :global(:root[data-theme="light"]) header:not(.ios-capsule).glass-surface,
   :global(:root[data-theme="light"]) header.ios-capsule .header-peer-slot.glass-surface,
   :global(:root[data-theme="light"]) header.ios-capsule .header-actions-slot.glass-surface,
   :global(:root[data-theme="light"]) header.ios-capsule .header-unread-pill.glass-surface,
+  :global(:root[data-theme="light"]) .select-bar.glass-surface,
+  :global(:root[data-theme="light"]) .chat-search.glass-surface,
   :global(:root[data-theme="light"]) .pinned.glass-surface,
+  :global(:root[data-theme="light"]) .audio-mini-player.glass-surface,
   :global(:root[data-theme="light"]) .composer-pill.glass-surface {
-    --chat-header-surface-alpha: clamp(0.66, calc(var(--glass-surface-alpha, 0.56) * 0.56 + 0.46), 0.99);
+    --chat-header-surface-alpha: var(--chat-bar-tint, clamp(0.66, calc(var(--glass-surface-alpha, 0.56) * 0.56 + 0.46), 0.99));
     background-color: rgb(
-      var(--glass-rgb, 255 255 255) / var(--chat-header-surface-alpha)
+      var(--glass-rgb, 250 252 255) / var(--chat-header-surface-alpha)
     );
+  }
+
+  /* Subtle dark-mode legibility anchor when bright media scrolls under translucent chrome. */
+  :global(:root:not([data-theme="light"])[data-glass="realistic"][data-hq="true"]:not([data-eco="true"])) :is(header, .pinned) :is(.title, .status, .pin-title, .pin-text) {
+    text-shadow: 0 0.5px 1px rgb(0 0 0 / 22%);
   }
 
   header.ios-capsule .header-peer-slot:has(.peer:hover),
   header.ios-capsule .header-peer-slot:has(.peer:focus-visible),
   header:not(.ios-capsule).glass-surface:has(.peer:hover),
   header:not(.ios-capsule).glass-surface:has(.peer:focus-visible) {
-    filter: brightness(1.06);
+    box-shadow:
+      0 0 0 0.5px color-mix(in srgb, var(--accent) 32%, var(--glass-outer-stroke, rgb(0 0 0 / 46%))),
+      0 2px 6px rgb(0 0 0 / 22%),
+      0 10px 26px -8px rgb(0 0 0 / 38%),
+      inset 0 1px 0 rgb(255 255 255 / 16%);
   }
 
   .header-actions-slot {
@@ -13824,7 +13914,8 @@
   }
 
   .messages.has-scrubber .content {
-    padding-right: 56px;
+    /* The 28px slider sits 6px from the edge, outside the message column. */
+    padding-right: 44px;
   }
 
   /* On a wide window the conversation stays a readable column in the
@@ -13857,7 +13948,7 @@
     max-width: min(80%, 320px);
     padding: 4px 12px;
     border-radius: 13px;
-    color: #e3eaf1;
+    color: var(--text);
     font-family: inherit;
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
     line-height: 1.35;
@@ -14006,7 +14097,7 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    contain: style;
+    contain: layout style;
     transition: background-color 200ms ease;
   }
 
@@ -15222,18 +15313,18 @@
   .looker-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    max-width: 240px;
+    gap: 4px;
+    max-width: 210px;
     min-width: 0;
     flex-shrink: 1;
     margin-top: 0;
-    padding: 4px 10px;
+    padding: 3px 8px;
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--contour-edge));
-    background: color-mix(in srgb, var(--accent) 12%, rgb(var(--glass-rgb, 16 22 34) / 42%));
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--contour-edge));
+    background: color-mix(in srgb, var(--accent) 9%, rgb(var(--glass-rgb, 16 22 34) / 36%));
     color: var(--text);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+    font-weight: 520;
     line-height: 1.25;
     cursor: pointer;
     overflow: hidden;
@@ -15250,9 +15341,9 @@
     white-space: nowrap;
   }
 
-  .looker-pill:hover {
-    background: color-mix(in srgb, var(--accent) 20%, rgb(var(--glass-rgb, 16 22 34) / 56%));
-    border-color: color-mix(in srgb, var(--accent) 56%, var(--contour-edge));
+  button.looker-pill:hover {
+    background: color-mix(in srgb, var(--accent) 18%, rgb(var(--glass-rgb, 16 22 34) / 52%));
+    border-color: color-mix(in srgb, var(--accent) 48%, var(--contour-edge));
   }
 
   :global(:root[data-theme="light"]) .looker-pill {
@@ -15338,16 +15429,13 @@
     align-items: center;
     justify-content: center;
     padding: 0;
-    border: 1px solid var(--contour-edge);
+    border: 0;
     border-radius: 50%;
-    background:
-      radial-gradient(90% 80% at 50% 12%, color-mix(in srgb, var(--contour-top) 48%, transparent), transparent 68%),
-      var(--glass-bg-elevated);
     color: var(--text);
     overflow: visible;
     z-index: 9;
     cursor: pointer;
-    animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
   }
 
   .to-reactions.with-bottom {
@@ -15355,7 +15443,10 @@
   }
 
   .to-reactions:hover {
-    border-color: color-mix(in srgb, var(--text) 32%, var(--contour-edge));
+    background-color: color-mix(in srgb, var(--accent) 14%, rgb(var(--glass-rgb, 18 23 33) / var(--glass-effective-alpha, 0.5)));
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 36%, var(--contour-edge)),
+      0 6px 18px -6px rgb(0 0 0 / 34%);
   }
 
   .to-reactions:focus-visible {
@@ -15384,7 +15475,7 @@
     color: var(--text);
     overflow: visible;
     z-index: 9;
-    animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
   }
 
   @keyframes orb-pop-in {
@@ -15399,12 +15490,6 @@
     align-items: center;
     justify-content: center;
     border-radius: 50%;
-    background: var(--glass-bg-elevated);
-    background-image: radial-gradient(
-      90% 80% at 50% 12%,
-      color-mix(in srgb, var(--contour-top) 48%, transparent) 0%,
-      transparent 62%
-    );
   }
 
   .orb-chevron {
@@ -15423,6 +15508,10 @@
     top: -6px;
     right: -4px;
     z-index: 4;
+    display: grid;
+    place-items: center;
+    min-height: 18px;
+    font-variant-numeric: tabular-nums;
     min-width: 18px;
     padding: 1px 5px;
     border-radius: var(--radius-pill, 9999px);
@@ -15524,10 +15613,8 @@
     position: absolute;
     inset: -2px;
     border-radius: inherit;
-    border: 2.5px solid var(--accent);
+    border: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
     pointer-events: none;
-    filter: blur(1px);
-    box-shadow: 0 0 9px color-mix(in srgb, var(--accent) 55%, transparent);
     animation: flash-ring 300ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
   }
 
@@ -16277,12 +16364,12 @@
     gap: 10px;
     padding: 8px 12px;
     border-radius: 16px;
-    background: rgb(var(--glass-elevated-rgb, 18 24 36) / var(--glass-panel-alpha, 0.72));
+    background-color: rgb(var(--glass-elevated-rgb, 22 28 39) / var(--glass-panel-alpha, 0.72));
     animation: pin-emerge var(--dur-modal) var(--ease-out-expo) backwards;
   }
 
   :global(:root[data-theme="light"]) .pinned {
-    background: rgb(var(--glass-elevated-rgb, 255 255 255) / var(--glass-panel-alpha, 0.86));
+    background-color: rgb(var(--glass-elevated-rgb, 252 253 255) / var(--glass-panel-alpha, 0.86));
   }
 
   @keyframes pin-emerge {
@@ -16541,7 +16628,7 @@
     padding: 4px 10px 4px 6px;
     border-radius: 24px;
     outline: 1.5px solid transparent;
-    outline-offset: -1px;
+    outline-offset: 0;
     transition: outline-color calc(140ms * var(--anim-speed-scale, 1)) var(--ease-ui);
   }
 
@@ -17141,7 +17228,7 @@
     margin: 0 0 6px;
     padding: 4px;
     border-radius: 16px;
-    background: var(--glass-bg-elevated);
+    background-color: var(--glass-bg);
   }
 
   /* Split and docked panes can be much narrower than the WebView. Secondary

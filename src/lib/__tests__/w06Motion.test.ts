@@ -129,8 +129,8 @@ describe("W06 motion timing & feedback targets", () => {
     const reactions = ruleBody(chatCss, ".to-reactions");
     const chevron = ruleBody(chatCss, ".orb-chevron");
     const badge = ruleBody(chatCss, ".badge");
-    expect(orb).toContain("animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both");
-    expect(reactions).toContain("animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both");
+    expect(orb).toContain("animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) backwards");
+    expect(reactions).toContain("animation: orb-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) backwards");
     expect(chevron).toContain("transition: transform 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1))");
     expect(badge).toContain("animation: badge-pop 120ms ease-out both");
     expect(chatCss).toMatch(/@keyframes orb-pop-in\s*\{[\s\S]*?translateY\(5px\) scale\(0\.95\)[\s\S]*?opacity:\s*1[\s\S]*?transform:\s*none/);

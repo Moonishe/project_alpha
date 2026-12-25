@@ -97,7 +97,9 @@ it.each(["pointerup", "pointercancel", "lostpointercapture"])("completes the act
   rail.setPointerCapture = vi.fn();
   rail.hasPointerCapture = id => id === 3 && type !== "lostpointercapture";
   rail.releasePointerCapture = vi.fn();
-  const finish = (pointerId: number) => fireEvent(rail, new PointerEvent(type, { pointerId, bubbles: true }));
+  const finish = (pointerId: number) => fireEvent(rail, new PointerEvent(type, {
+    pointerId, bubbles: true, clientY: 166,
+  }));
   await fireEvent.pointerDown(rail, { pointerId: 3, isPrimary: true, button: 0, clientY: 20 });
   expect(rail.setPointerCapture).toHaveBeenCalledWith(3);
   await finish(8);
@@ -138,7 +140,7 @@ it("releases the timeline pointer when hidden and ignores stale moves", async ()
   }
 });
 
-it("coalesces pointermove geometry reads into one rAF and flushes synchronously on pointerup/pointercancel", async () => {
+it("coalesces pointermove geometry reads and uses pointerup instead of a queued move", async () => {
   const rafQueue: FrameRequestCallback[] = [];
   let nextId = 1;
   const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
@@ -175,13 +177,14 @@ it("coalesces pointermove geometry reads into one rAF and flushes synchronously 
     expect(rectSpy).toHaveBeenCalledTimes(2);
     expect(onscrub).toHaveBeenCalledTimes(2);
 
-    // Queue another move and immediately release with pointerup -> synchronous flush + cancelAnimationFrame.
-    await fireEvent.pointerMove(rail, { pointerId: 1, clientY: 166 });
+    // Release at the bottom before the queued move to the middle is rendered.
+    await fireEvent.pointerMove(rail, { pointerId: 1, clientY: 91 });
     expect(rafQueue).toHaveLength(1);
-    await fireEvent(rail, new PointerEvent("pointerup", { pointerId: 1, bubbles: true }));
+    await fireEvent(rail, new PointerEvent("pointerup", { pointerId: 1, clientY: 166, bubbles: true }));
     expect(cafSpy).toHaveBeenCalled();
     expect(rectSpy).toHaveBeenCalledTimes(3);
     expect(onscrub).toHaveBeenLastCalledWith(10);
+    expect(onscrub).toHaveBeenCalledTimes(2);
 
     // Queue a move during a new drag and unmount -> cancels pending rAF without scrubbing.
     await fireEvent.pointerDown(rail, { pointerId: 2, isPrimary: true, button: 0, clientY: 20 });
@@ -225,6 +228,14 @@ it("shows semantic precedence and opens a dense group with exact targets instead
   expect(contextMenu.items).toHaveLength(0);
   expect(onjump).toHaveBeenCalledTimes(1);
   view.unmount();
+});
+
+it("keeps the full accessible total when the visible cluster count is capped", () => {
+  const parts = Array.from({ length: 105 }, (_, i) => ({ id: i + 1, date: 1700000000, edited: true }));
+  const view = render(ChatTimelineScrubber, { items: [{ first: parts[0], parts }], onjump: vi.fn(), onscrub: vi.fn() });
+  const cluster = view.getByRole("button", { name: /Отметки рядом: 105/ });
+  expect(cluster.textContent?.trim()).toBe("99+");
+  expect(cluster.querySelector(".marker-count")?.getAttribute("aria-hidden")).toBe("true");
 });
 
 it("paginates an exceptionally crowded group without dropping any album target", async () => {
@@ -273,5 +284,111 @@ it("promotes vertical pointer drags on a centered marker into rail scrubbing wit
   await fireEvent.pointerUp(marker, { pointerId: 2, isPrimary: true, button: 0, clientY: 100 });
   await fireEvent.click(marker);
   expect(onjump).toHaveBeenCalledWith(51, true);
+  view.unmount();
+});
+
+it.each([0, 1])("grabs the painted thumb without a jump at scrollRatio=%i", async scrollRatio => {
+  const onscrubratio = vi.fn();
+  const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+  try {
+    const view = render(ChatTimelineScrubber, {
+      items: [1, 2].map(id => ({ first: { id, date: 1700000000 } })),
+      visible: true, scrollRatio, viewportRatio: 0.5, onscrub: vi.fn(), onscrubratio,
+    });
+    const rail = view.getByRole("slider");
+    rail.getBoundingClientRect = () => new DOMRect(0, 20, 30, 400);
+    const thumb = view.container.querySelector<HTMLElement>(".timeline-thumb")!;
+    expect(thumb.style.getPropertyValue("--thumb-h")).toBe("54px");
+    // The 54px thumb has 4px clearance. Grab 20px off centre, towards the rail middle.
+    const direction = scrollRatio === 0 ? 1 : -1;
+    const clientY = 20 + (scrollRatio === 0 ? 31 : 369) + direction * 20;
+    const pointer = { pointerId: 7, isPrimary: true, button: 0 };
+    await fireEvent.pointerDown(rail, { ...pointer, clientY });
+    expect(onscrubratio).not.toHaveBeenCalled();
+    const endY = clientY + direction * 338;
+    await fireEvent.pointerMove(rail, { ...pointer, clientY: endY });
+    await fireEvent.pointerUp(rail, { ...pointer, clientY: endY });
+    expect(onscrubratio).toHaveBeenLastCalledWith(1 - scrollRatio);
+    view.unmount();
+  } finally {
+    height.mockRestore();
+  }
+});
+
+it("keeps off-centre track clicks and drags aligned with the date preview", async () => {
+  const onscrubratio = vi.fn();
+  const view = render(ChatTimelineScrubber, {
+    items: Array.from({ length: 101 }, (_, id) => ({ first: { id, date: 1700000000 } })),
+    scrollRatio: 1, visible: true, onscrub: vi.fn(), onscrubratio,
+  });
+  const rail = view.getByRole("slider");
+  rail.getBoundingClientRect = () => new DOMRect(0, 20, 30, 128);
+  // Track starts at 20 + 14 and has 100px of travel.
+  const pointer = { pointerId: 9, isPrimary: true, button: 0, clientY: 59 };
+  await fireEvent.pointerEnter(rail.parentElement!);
+  await fireEvent.pointerEnter(rail);
+  await fireEvent.pointerMove(rail, pointer);
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  expect(view.container.querySelector(".timeline-date-pos")?.textContent).toBe("26/101");
+  expect(onscrubratio).not.toHaveBeenCalled();
+  await fireEvent.pointerDown(rail, pointer);
+  expect(onscrubratio).toHaveBeenCalledWith(0.25);
+  await fireEvent.pointerMove(rail, { ...pointer, clientY: 74 });
+  await fireEvent.pointerUp(rail, { ...pointer, clientY: 74 });
+  expect(onscrubratio).toHaveBeenLastCalledWith(0.4);
+  view.unmount();
+});
+
+it.each([[94, 0.6], [0, 0]])("uses pointerup at clientY=%i without a final pointermove", async (clientY, expected) => {
+  const onscrubratio = vi.fn();
+  const view = render(ChatTimelineScrubber, {
+    items: Array.from({ length: 101 }, (_, id) => ({ first: { id, date: 1700000000 } })),
+    scrollRatio: 1, visible: true, onscrub: vi.fn(), onscrubratio,
+  });
+  const rail = view.getByRole("slider");
+  rail.getBoundingClientRect = () => new DOMRect(0, 20, 30, 128);
+  await fireEvent.pointerDown(rail, { pointerId: 10, isPrimary: true, button: 0, clientY: 34 });
+  await fireEvent.pointerMove(rail, { pointerId: 10, clientY: 59 });
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  expect(onscrubratio).toHaveBeenLastCalledWith(0.25);
+  await fireEvent(rail, new PointerEvent("pointerup", {
+    pointerId: 10, clientY, bubbles: true,
+  }));
+  expect(onscrubratio).toHaveBeenLastCalledWith(expected);
+  view.unmount();
+});
+
+it("streams continuous ratios via onscrubratio and previews hovered dates without scrubbing", async () => {
+  const onscrub = vi.fn();
+  const onscrubratio = vi.fn();
+  const items = [
+    { first: { id: 1, date: 1700000000 } }, // Nov 2023
+    { first: { id: 2, date: 1740000000 } }, // Feb 2025
+  ];
+  const view = render(ChatTimelineScrubber, {
+    items,
+    scrollRatio: 1,
+    viewportRatio: 0.25,
+    visible: true,
+    onscrub,
+    onscrubratio,
+  });
+  const rail = view.getByRole("slider", { name: "Шкала времени чата" });
+  rail.getBoundingClientRect = () => new DOMRect(0, 0, 30, 128);
+
+  // Hover near the top of the rail previews the older date without calling onscrubratio.
+  await fireEvent.pointerEnter(rail.parentElement!);
+  await fireEvent.pointerEnter(rail);
+  await fireEvent.pointerMove(rail, { clientY: 14 });
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  const pill = view.container.querySelector(".timeline-date-pill");
+  expect(pill?.textContent).toMatch(/2023/);
+  expect(onscrubratio).not.toHaveBeenCalled();
+
+  // Clicking/dragging streams continuous ratio through onscrubratio (not discrete onscrub).
+  await fireEvent.pointerDown(rail, { pointerId: 7, isPrimary: true, button: 0, clientY: 64 });
+  expect(onscrubratio).toHaveBeenCalledWith(0.5);
+  expect(onscrub).not.toHaveBeenCalled();
+  await fireEvent.pointerUp(rail, { pointerId: 7, clientY: 64 });
   view.unmount();
 });

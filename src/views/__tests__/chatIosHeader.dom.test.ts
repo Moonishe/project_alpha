@@ -12,7 +12,7 @@ import { click, messageMenuAction, settle, typeInto } from "../../lib/test-setup
 import { onTestCleanup } from "../../lib/test-setup/cleanup";
 import { makeDialog, makeMessage } from "../../lib/test-setup/fixtures";
 import { deferredInvoke, stubCommand } from "../../lib/test-setup/tauri";
-import { componentCss, declaration, ruleBody } from "../../lib/test-setup/styleCheck";
+import { componentCss, declaration, mediaBlock, ruleBody } from "../../lib/test-setup/styleCheck";
 import Chat from "../Chat.svelte";
 import chatSource from "../Chat.svelte?raw";
 
@@ -253,14 +253,26 @@ describe("Chat iOS adaptive header, search navigation & selection bar", () => {
     expect(declaration(ruleBody(css, ".peer:focus-visible"), "outline")).toBe("2px solid var(--accent)");
 
     const hoverLift = ruleBody(css, "header.ios-capsule .header-peer-slot:has(.peer:hover)");
-    expect(declaration(hoverLift, "filter")).toBe("brightness(1.06)");
+    expect(declaration(hoverLift, "box-shadow")).toContain("var(--accent)");
+    expect(declaration(hoverLift, "filter")).toBeNull();
 
     const glassHeader = ruleBody(css, "header:not(.ios-capsule).glass-surface");
     expect(declaration(glassHeader, "--chat-header-surface-alpha")).toContain(
       "clamp(0.54, calc(var(--glass-surface-alpha, 0.38) * 0.62 + 0.40), 0.98)",
     );
     expect(declaration(glassHeader, "background-color")).toContain("var(--chat-header-surface-alpha)");
-    expect(declaration(glassHeader, "backdrop-filter")).toBe("var(--glass-panel-blur, var(--glass-blur))");
+    for (const property of ["backdrop-filter", "-webkit-backdrop-filter"]) {
+      expect(declaration(glassHeader, property)).toBe(
+        "var(--lg-filter, var(--chat-bar-blur, var(--glass-panel-blur, var(--glass-blur))))",
+      );
+    }
+    const glassMedia = mediaBlock(css, "(prefers-reduced-transparency: no-preference) and (forced-colors: none)");
+    const realistic = ruleBody(glassMedia, ':global(:root[data-hq="true"][data-glass="realistic"]:not([data-eco="true"])) .chat');
+    expect(declaration(realistic, "--chat-bar-blur")).toBe("var(--glass-blur)");
+    expect(declaration(realistic, "--chat-fade-strength")).toContain("var(--glass-transparency");
+    expect(declaration(realistic, "--chat-bar-tint")).toContain("clamp(0.24,");
+    const lightRealistic = ruleBody(glassMedia, ':global(:root[data-theme="light"][data-hq="true"][data-glass="realistic"]:not([data-eco="true"])) .chat');
+    expect(declaration(lightRealistic, "--chat-bar-tint")).toContain("clamp(0.42,");
 
     const lightGlassHeader = ruleBody(
       css,

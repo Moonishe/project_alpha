@@ -964,13 +964,12 @@
   .viewer-nav.glass-surface,
   .viewer-caption.glass-surface {
     --glass-rgb: 14 19 29;
-    --glass-surface-alpha: 0.72;
+    --glass-surface-alpha: 0.50;
     --glass-panel-solid: #151c26;
-    --contour-top: rgb(255 255 255 / 72%);
-    --contour-edge: rgb(255 255 255 / 22%);
-    --contour-bottom: rgb(0 0 0 / 48%);
-    --irid-cyan: rgb(110 225 255 / 38%);
-    --irid-violet: rgb(192 146 255 / 32%);
+  }
+
+  .viewer-caption.glass-surface {
+    --glass-surface-alpha: 0.72;
   }
 
   :global(:root[data-theme="light"]) .viewer-toolbar.glass-surface,
@@ -1104,7 +1103,8 @@
   }
 
   .viewer-nav.glass-surface:hover {
-    --glass-surface-alpha: 0.52;
+    --glass-effective-alpha: 0.66;
+    --glass-surface-alpha: 0.66;
   }
 
   .viewer-prev {

@@ -127,6 +127,7 @@ describe("ProfileNavigation narrow layout", () => {
     expect(navigationSource).toMatch(/\.sections\s*\{[^}]*repeat\(auto-fit, minmax\(min\(100%, [\d.]+em\), 1fr\)\)/);
     expect(navigationSource).toMatch(/\.tab-strip\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
     expect(navigationSource).toMatch(/@container nav \(width >= 268px\) and \(width >= 20em\)\s*\{[^}]*\.tab-strip\.multiple\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+    expect(navigationSource).toMatch(/\.tab-strip\.multiple \.notification-setting \.notify[\s\S]*?grid-column:\s*1 \/ -1;/);
     expect(navigationSource).toMatch(/\.tabs, \.notification-setting\s*\{[^}]*display: contents/);
     expect(infoPanelSource).toMatch(/@container profile-panel \(max-width: 479\.98px\)\s*\{\s*\.hero \{[^}]*justify-items: center; text-align: center;/);
   });

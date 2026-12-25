@@ -2,9 +2,8 @@ import { isMotionRestricted, subscribeMotionPolicy } from "./motionPolicy";
 
 const SHINE_RADIUS_PX = 110;
 const SHINE_SIZE_PX = SHINE_RADIUS_PX * 2;
-const DARK_SHINE_GRADIENT = "radial-gradient(circle, rgba(255, 255, 255, 0.14), transparent 70%)";
-const LIGHT_SHINE_GRADIENT =
-  "radial-gradient(circle, color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.45)), transparent 70%)";
+const DARK_SHINE_GRADIENT = "radial-gradient(circle, rgba(255, 255, 255, 0.045), transparent 68%)";
+const LIGHT_SHINE_GRADIENT = "radial-gradient(circle, rgba(255, 255, 255, 0.14), transparent 68%)";
 
 /**
  * Lightweight cursor-following specular shine overlay for Glass Touch.

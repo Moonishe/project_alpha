@@ -10,6 +10,8 @@ export type GlassOptions = {
   chromatic?: boolean;
   tier?: "capsule" | "orb" | "menu" | "bar" | "panel";
   disabled?: boolean;
+  /** Live-backdrop dual-zone refraction lens (defaults true for bar/capsule/orb/menu on realistic tier). */
+  refract?: boolean;
 };
 
 type GlassTier = "realistic" | "natural" | "soft";
@@ -37,12 +39,29 @@ type SurfaceMeta = {
   lastKey: string;
   lastRimKey: string;
   lastStateKey: string;
+  lensKey: string;
+  lensChromatic: boolean;
+  lensFilter: SVGFilterElement | null;
+  lensImage: SVGFEImageElement | null;
+  lensDispG: SVGFEDisplacementMapElement | null;
+  lensDispR: SVGFEDisplacementMapElement | null;
+  lensDispB: SVGFEDisplacementMapElement | null;
+  lensFrostBlur: SVGFEGaussianBlurElement | null;
+  lensVibrance: SVGFEColorMatrixElement | null;
+  lensObserved: boolean;
+  lensW: number;
+  lensH: number;
 };
 
 const DEFS_SVG_ID = "project-alpha-lg-defs";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
 const SHAPE_STEP = 8;
-const MAX_CACHE_ENTRIES = 8;
+const MAX_CACHE_ENTRIES = 24;
 const MAX_BAKE_PIXELS = 240_000;
+const MAX_LENS_W = 2048;
+const MAX_LENS_H = 1024;
+const MAX_LENS_PIXELS = 1_500_000;
 const LIGHT_DIR = { x: -0.35, y: -0.94 } as const;
 
 const LIGHT_OPACITY = [0, 0.435, 31, 0.514, 50, 0.565, 62, 0.6, 100, 0.733] as const;
@@ -52,11 +71,15 @@ const dispCache = new Map<string, BakedMap>();
 const rimCache = new Map<string, BakedRim>();
 const registry = new WeakMap<HTMLElement, SurfaceMeta>();
 const surfaceRefs = new Map<SurfaceMeta, WeakRef<HTMLElement>>();
+let sharedLensObserver: ResizeObserver | null = null;
+const observedLensMetas = new Set<SurfaceMeta>();
 
 let idCounter = 0;
 let sharedCanvas: HTMLCanvasElement | null = null;
 let cachedCssRef: unknown = null;
+let cachedUaStr: string | null = null;
 let cachedSvgSupport = false;
+let mediaListenersBound = false;
 
 function clamp(x: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, x));
@@ -126,6 +149,33 @@ export function restSource(u: number, corner: number): number {
   const v = 1 - u;
   const straight = u + 0.06 * v * v;
   return mix(straight, restSourceLegacy(u), clamp(corner, 0, 1));
+}
+
+/** Exact iOS 26 cubic-Bezier meniscus curve from iOSExp AGSL shader: flat interior, rich outer liquid lip. */
+export function iosBezier(xIn: number): number {
+  const x = clamp(xIn, 0, 1);
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const x1 = 0.816137566137566;
+  const y1 = 0.20502645502645533;
+  const x2 = 0.5806878306878306;
+  const y2 = 0.873015873015873;
+  const ax = 1 - 3 * x2 + 3 * x1;
+  const bx = 3 * x2 - 6 * x1;
+  const cx = 3 * x1;
+  let t = x;
+  for (let i = 0; i < 4; i++) {
+    const slope = 3 * ax * t * t + 2 * bx * t + cx;
+    if (slope !== 0) {
+      const fx = ((ax * t + bx) * t + cx) * t;
+      t = clamp(t - (fx - x) / slope, 0, 1);
+    }
+  }
+  const ay = 1 - 3 * y2 + 3 * y1;
+  const by = 3 * y2 - 6 * y1;
+  const cy = 3 * y1;
+  const v = ((ay * t + by) * t + cy) * t;
+  return v >= 0.997 ? 1 : clamp(v, 0, 1);
 }
 
 /** Superellipse bevel slope dh/ds at normalized rim depth e in [0, 1]. */
@@ -305,27 +355,52 @@ export function highlightAt(
   return { light: clamp(light, 0, 1), shadow: clamp(shadow, 0, 1), facing };
 }
 
-/** Whether the runtime supports SVG backdrop-filter URLs and 2D canvas baking. */
+/** Whether the runtime reliably supports SVG backdrop-filter URLs (Chromium/WebView2) and 2D canvas baking. */
 export function supportsSvgBackdrop(): boolean {
   if (typeof window === "undefined" || typeof document === "undefined") return false;
   if (typeof CSS === "undefined" || typeof CSS.supports !== "function") return false;
-  if (cachedCssRef === CSS) return cachedSvgSupport;
-  if (
-    !CSS.supports("backdrop-filter", "url(#project-alpha-lg)") &&
-    !CSS.supports("-webkit-backdrop-filter", "url(#project-alpha-lg)")
-  ) {
+  const ua = typeof navigator !== "undefined" && typeof navigator.userAgent === "string" ? navigator.userAgent : "";
+  if (cachedCssRef === CSS && cachedUaStr === ua) return cachedSvgSupport;
+
+  // Check unprefixed backdrop-filter ONLY: WebKitGTK parses -webkit-backdrop-filter: url(#...)
+  // as supported yet drops the entire backdrop-filter chain (including blur) at composite time.
+  if (!CSS.supports("backdrop-filter", "url(#project-alpha-lg)")) {
     cachedCssRef = CSS;
+    cachedUaStr = ua;
     cachedSvgSupport = false;
     return false;
   }
+
+  // Exclude pure WebKit (Linux WebKitGTK / Safari) and Gecko (Firefox) engines where
+  // SVG backdrop-filter URLs either blank out or drop backdrop blur.
+  if (ua) {
+    const uaData = (
+      navigator as Navigator & { userAgentData?: { brands?: Array<{ brand: string }> } }
+    ).userAgentData;
+    const isChromiumBrand = Boolean(
+      uaData?.brands?.some((b) => /Chromium|Google Chrome|Microsoft Edge/i.test(b.brand)),
+    );
+    const isChromiumUA = /(?:Chrome|Chromium|CriOS|Edg|Electron)\/\d+/i.test(ua);
+    const isPureWebKit = /AppleWebKit\//i.test(ua) && !isChromiumUA && !isChromiumBrand;
+    const isGecko = /Gecko\/\d+/i.test(ua) && /Firefox\//i.test(ua);
+    if (isPureWebKit || isGecko) {
+      cachedCssRef = CSS;
+      cachedUaStr = ua;
+      cachedSvgSupport = false;
+      return false;
+    }
+  }
+
   try {
     const canvas = document.createElement("canvas");
     const ok = Boolean(canvas && typeof canvas.getContext === "function" && canvas.getContext("2d"));
     cachedCssRef = CSS;
+    cachedUaStr = ua;
     cachedSvgSupport = ok;
     return ok;
   } catch {
     cachedCssRef = CSS;
+    cachedUaStr = ua;
     cachedSvgSupport = false;
     return false;
   }
@@ -354,9 +429,12 @@ function removeFilterElement(filterId: string): void {
 }
 
 function adaptiveBakeScale(totalW: number, totalH: number): number {
-  if (totalW <= 240 && totalH <= 240) return 1.0;
-  if (totalW <= 560 && totalH <= 560) return 0.5;
-  return 0.35;
+  const pixels = totalW * totalH;
+  const minDim = Math.max(1, Math.min(totalW, totalH));
+  // Wide thin bars (e.g. 780x48 composer/pinned = 37k px) bake at full 1.0x vertical precision.
+  if (pixels <= 96_000) return 1.0;
+  if (pixels <= 240_000) return clamp(64 / minDim, 0.65, 1.0);
+  return Math.max(0.4, Math.sqrt(160_000 / pixels));
 }
 
 /**
@@ -371,8 +449,10 @@ export function bakeDisplacementMap(
   pad = 0,
   transparencyPct = 65,
 ): BakedMap {
-  const sw = quantizeDim(w);
-  const sh = quantizeDim(h);
+  // Use 4px quantization on compact pills/orbs (<=64px) so 44x44 orbs bake as true circles.
+  const qStep = Math.min(w, h) <= 64 ? 4 : SHAPE_STEP;
+  const sw = Math.max(qStep, Math.round(w / qStep) * qStep);
+  const sh = Math.max(qStep, Math.round(h / qStep) * qStep);
   const sr = Math.min(Math.max(2, Math.round(radius)), Math.floor(Math.min(sw, sh) * 0.5));
   const safePad = Math.max(0, Math.round(pad));
   const tBucket = Math.round(clamp(transparencyPct, 0, 100) / 10) * 10;
@@ -397,9 +477,16 @@ export function bakeDisplacementMap(
   }
 
   const t = clamp(tBucket / 100, 0, 1);
-  const clarityGain = 0.68 + 0.52 * t;
-  const maxShift = (isRealistic ? 28 : 16) * clarityGain;
-  const mapScale = Math.max(1, 2 * Math.ceil(maxShift + 0.5));
+  const hx = sw * 0.5;
+  const hy = sh * 0.5;
+  const inradius = Math.max(1, Math.min(hx, hy));
+  const clarityGain = 0.78 + 0.42 * t;
+  const sizeScale = clamp((inradius - 16) / 72, 0, 1);
+  const rawDepth = (isRealistic ? mix(8.5, 13.0, sizeScale) : 11) * clarityGain;
+  // Cap pull depth cleanly (<=38% inradius) so glyphs curve smoothly without vertical barcode streaking.
+  const maxPull = Math.min(rawDepth, inradius * 0.38);
+  const maxShift = Math.max(1, Math.ceil(maxPull * 1.18) + 2);
+  const mapScale = Math.max(2, 2 * maxShift);
   const halfScale = mapScale * 0.5;
 
   const canvas = getSharedCanvas();
@@ -420,14 +507,11 @@ export function bakeDisplacementMap(
   try {
     const img = ctx.createImageData(cw, ch);
     const dd = img.data;
-    const hx = sw * 0.5;
-    const hy = sh * 0.5;
+    // Always keep band / inradius <= 0.54 < 0.75 so geometryAt uses analytical gradSdRoundedRect (domeWeight = 0).
     const band = isRealistic
-      ? Math.min(28, Math.max(14, 0.72 * sr))
-      : Math.max(12, Math.min(sr * 0.6, Math.min(hx, hy)));
-    const rimMax = Math.max(snellShift(bevelSlope(0, 2.2), 1.52), 1e-4);
-    const sizeScale = clamp((Math.min(sw, sh) - 56) / 264, 0, 1);
-    const lensDepth = (isRealistic ? 16 : 12) * mix(0.85, 1.25, sizeScale) * clarityGain;
+      ? clamp(Math.min(Math.max(sr * 0.72, inradius * 0.22), inradius * 0.54), 9, 16)
+      : Math.max(10, Math.min(sr * 0.55, inradius * 0.54));
+    const lipBand = Math.max(4, band * 0.48);
 
     for (let cy = 0; cy < ch; cy++) {
       const py = ((cy + 0.5) / ch) * totalH - safePad - hy;
@@ -439,20 +523,28 @@ export function bakeDisplacementMap(
         let gByte = 128;
         let bByte = 0;
 
-        if (Math.abs(px) <= hx + 1 && Math.abs(py) <= hy + 1) {
+        // When safePad === 0, evaluate across all texels (clamping depth >= 0) so Chromium's subpixel
+        // border-radius clip never bilinearly blends interior displacement against exterior neutral (128,128,0).
+        const inEvalBounds = safePad === 0 || (Math.abs(px) <= hx + 1 && Math.abs(py) <= hy + 1);
+        if (inEvalBounds) {
           const g = geometryAt(px, py, hx, hy, sr, band, !isRealistic);
-          if (g.d < 0.5 && g.depth > 0) {
+          if (safePad === 0 || (g.d < 0.5 && g.depth > 0)) {
             let dx = 0;
             let dy = 0;
             if (isRealistic) {
-              // Outward Snell deviation compresses surrounding backdrop into the rim bevel.
-              const slope = bevelSlope(g.e, 2.2);
-              let bend = snellShift(slope, 1.52) / rimMax;
-              bend *= smoothstep(1.0, 0.75, g.e) * g.axisFade * smoothstep(0, 1.5, g.depth);
-              bend = clamp(bend, 0, 1);
-              dx = g.n[0] * bend * lensDepth;
-              dy = g.n[1] * bend * lensDepth;
-              const crisp = (1 - g.e) * (1 - g.e);
+              // iOS 26 cubic-Bezier convex meniscus + outer lip boost (C-infinity smooth, zero interior warp).
+              // NEGATIVE outward normal pulls interior pixels outward so 100% of samples stay inside [0, w] x [0, h].
+              const wRim = clamp(1 - g.e, 0, 1);
+              const m = iosBezier(wRim);
+              const lipT = clamp((lipBand - g.depth) / lipBand, 0, 1);
+              const boost = 1 + lipT * lipT * (3 - 2 * lipT) * 0.5;
+              const bend = clamp(((m * boost) / 1.5) * g.axisFade, 0, 1);
+              const corner = cornerWeight(px, py, hx, hy, sr);
+              const shift = bend * maxPull * (1 + 0.04 * corner);
+              dx = -g.n[0] * shift;
+              dy = -g.n[1] * shift;
+              // Crisp-rim mask: smooth outer meniscus lip taper without a harsh blur seam.
+              const crisp = smoothstep(0.38, 0.08, g.e);
               bByte = Math.round(clamp(crisp, 0, 1) * 255);
             } else {
               // Measured iOS 27 resting-corner inward fold.
@@ -461,7 +553,7 @@ export function bakeDisplacementMap(
               const corner = cornerWeight(px, py, hx, hy, sr);
               const src = restSource(u, corner);
               let shift = g.depth < W ? src * W - g.depth : 0;
-              shift = Math.max(shift, 0) * g.axisFade * smoothstep(0, 1.5, g.depth) * clarityGain;
+              shift = Math.max(shift, 0) * g.axisFade * clarityGain;
               dx = -g.n[0] * shift;
               dy = -g.n[1] * shift;
               const crisp = clamp((1 - u) * 0.75, 0, 1);
@@ -476,6 +568,7 @@ export function bakeDisplacementMap(
         dd[idx] = rByte;
         dd[idx + 1] = gByte;
         dd[idx + 2] = bByte;
+        // Alpha MUST stay 255 everywhere so Skia premultiplication never shifts neutral (128, 128).
         dd[idx + 3] = 255;
       }
     }
@@ -664,7 +757,7 @@ export function bakeRimMap(
   return entry;
 }
 
-// GPU-composited backdrop-filter + resolution-independent vector specular bevel runs without SVG feImage overrides.
+// Dual-zone live SVG refraction engine (crisp refracted rim + frosted interior platen).
 
 function readEnvironment(): {
   eco: boolean;
@@ -692,14 +785,454 @@ function readEnvironment(): {
   return { eco, hq, glass, theme, transparencyPct };
 }
 
+function prefersSolidGlass(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  try {
+    return Boolean(
+      window.matchMedia("(prefers-reduced-transparency: reduce)").matches ||
+        window.matchMedia("(forced-colors: active)").matches,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function bindMediaListenersOnce(): void {
+  if (mediaListenersBound || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+  mediaListenersBound = true;
+  const onChange = () => refreshAllGlass();
+  for (const query of ["(prefers-reduced-transparency: reduce)", "(forced-colors: active)"]) {
+    try {
+      const mql = window.matchMedia(query);
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+      }
+    } catch {
+      // Ignore stubbed environments without full MediaQueryList.
+    }
+  }
+}
+
+function shouldRefract(opts: GlassOptions): boolean {
+  if (typeof opts.refract === "boolean") return opts.refract;
+  // Dense multi-row menus & large sheets stay crisp frosted; floating bars/capsules/orbs refract live backdrop.
+  return opts.tier === "capsule" || opts.tier === "orb" || opts.tier === "bar";
+}
+
+function interiorFrostSigma(tier: GlassOptions["tier"], transparencyPct: number): number {
+  const t = clamp(transparencyPct / 100, 0, 1);
+  if (tier === "menu") return Math.round((9.0 + 5.5 * (1 - t)) * 100) / 100;
+  if (tier === "orb" || tier === "capsule") return Math.round((6.4 + 4.2 * (1 - t)) * 100) / 100;
+  return Math.round((8.0 + 4.8 * (1 - t)) * 100) / 100;
+}
+
+function ensureDefs(): SVGDefsElement | null {
+  if (typeof document === "undefined" || !document.body) return null;
+  let svg = document.getElementById(DEFS_SVG_ID) as SVGSVGElement | null;
+  if (!svg) {
+    svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("id", DEFS_SVG_ID);
+    svg.setAttribute("width", "0");
+    svg.setAttribute("height", "0");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    svg.style.position = "absolute";
+    svg.style.width = "0";
+    svg.style.height = "0";
+    svg.style.overflow = "hidden";
+    svg.style.pointerEvents = "none";
+    document.body.appendChild(svg);
+  }
+  let defs = svg.querySelector("defs");
+  if (!defs) {
+    defs = document.createElementNS(SVG_NS, "defs");
+    svg.appendChild(defs);
+  }
+  return defs;
+}
+
+function createLensFilter(meta: SurfaceMeta, chromatic: boolean): boolean {
+  const defs = ensureDefs();
+  if (!defs) return false;
+  removeFilterElement(meta.id);
+
+  const filter = document.createElementNS(SVG_NS, "filter");
+  filter.setAttribute("id", meta.id);
+  filter.setAttribute("x", "0");
+  filter.setAttribute("y", "0");
+  filter.setAttribute("width", "100%");
+  filter.setAttribute("height", "100%");
+  filter.setAttribute("filterUnits", "userSpaceOnUse");
+  filter.setAttribute("primitiveUnits", "userSpaceOnUse");
+  filter.setAttribute("color-interpolation-filters", "sRGB");
+
+  // 1. Baked displacement & crisp-rim LUT (R=dx, G=dy, B=crispRimMask, A=255)
+  const image = document.createElementNS(SVG_NS, "feImage");
+  image.setAttribute("result", "map");
+  image.setAttribute("x", "0");
+  image.setAttribute("y", "0");
+  image.setAttribute("preserveAspectRatio", "none");
+  filter.appendChild(image);
+
+  // 2. Soft pre-polish prevents sharp glyph barcode streaking at the refracted edge.
+  const preBlur = document.createElementNS(SVG_NS, "feGaussianBlur");
+  preBlur.setAttribute("in", "SourceGraphic");
+  preBlur.setAttribute("stdDeviation", "1.0");
+  preBlur.setAttribute("edgeMode", "duplicate");
+  preBlur.setAttribute("result", "pre");
+  filter.appendChild(preBlur);
+
+  let dispR: SVGFEDisplacementMapElement | null = null;
+  let dispG: SVGFEDisplacementMapElement;
+  let dispB: SVGFEDisplacementMapElement | null = null;
+
+  if (chromatic) {
+    // 3B. Real crown-glass R/G/B dispersion at the curved rim (zero shift in flat interior).
+    dispR = document.createElementNS(SVG_NS, "feDisplacementMap");
+    dispR.setAttribute("in", "pre");
+    dispR.setAttribute("in2", "map");
+    dispR.setAttribute("xChannelSelector", "R");
+    dispR.setAttribute("yChannelSelector", "G");
+    dispR.setAttribute("result", "dR");
+    const mR = document.createElementNS(SVG_NS, "feColorMatrix");
+    mR.setAttribute("in", "dR");
+    mR.setAttribute("type", "matrix");
+    mR.setAttribute("values", "1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0");
+    mR.setAttribute("result", "cR");
+
+    dispG = document.createElementNS(SVG_NS, "feDisplacementMap");
+    dispG.setAttribute("in", "pre");
+    dispG.setAttribute("in2", "map");
+    dispG.setAttribute("xChannelSelector", "R");
+    dispG.setAttribute("yChannelSelector", "G");
+    dispG.setAttribute("result", "dG");
+    const mG = document.createElementNS(SVG_NS, "feColorMatrix");
+    mG.setAttribute("in", "dG");
+    mG.setAttribute("type", "matrix");
+    mG.setAttribute("values", "0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0");
+    mG.setAttribute("result", "cG");
+
+    dispB = document.createElementNS(SVG_NS, "feDisplacementMap");
+    dispB.setAttribute("in", "pre");
+    dispB.setAttribute("in2", "map");
+    dispB.setAttribute("xChannelSelector", "R");
+    dispB.setAttribute("yChannelSelector", "G");
+    dispB.setAttribute("result", "dB");
+    const mB = document.createElementNS(SVG_NS, "feColorMatrix");
+    mB.setAttribute("in", "dB");
+    mB.setAttribute("type", "matrix");
+    mB.setAttribute("values", "0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0");
+    mB.setAttribute("result", "cB");
+
+    const blendRG = document.createElementNS(SVG_NS, "feBlend");
+    blendRG.setAttribute("in", "cR");
+    blendRG.setAttribute("in2", "cG");
+    blendRG.setAttribute("mode", "screen");
+    blendRG.setAttribute("result", "cRG");
+
+    const blendRGB = document.createElementNS(SVG_NS, "feBlend");
+    blendRGB.setAttribute("in", "cRG");
+    blendRGB.setAttribute("in2", "cB");
+    blendRGB.setAttribute("mode", "screen");
+    blendRGB.setAttribute("result", "refracted");
+
+    filter.appendChild(dispR);
+    filter.appendChild(mR);
+    filter.appendChild(dispG);
+    filter.appendChild(mG);
+    filter.appendChild(dispB);
+    filter.appendChild(mB);
+    filter.appendChild(blendRG);
+    filter.appendChild(blendRGB);
+  } else {
+    // 3A. Clean single-pass convex Snell refraction.
+    dispG = document.createElementNS(SVG_NS, "feDisplacementMap");
+    dispG.setAttribute("in", "pre");
+    dispG.setAttribute("in2", "map");
+    dispG.setAttribute("xChannelSelector", "R");
+    dispG.setAttribute("yChannelSelector", "G");
+    dispG.setAttribute("result", "refracted");
+    filter.appendChild(dispG);
+  }
+
+  // 4. Calm interior platen frost for crisp text legibility (reads directly from pre-polish to avoid double-refraction muddiness).
+  const frostBlur = document.createElementNS(SVG_NS, "feGaussianBlur");
+  frostBlur.setAttribute("in", "pre");
+  frostBlur.setAttribute("edgeMode", "duplicate");
+  frostBlur.setAttribute("result", "frosted");
+  filter.appendChild(frostBlur);
+
+  // 5. Extract Blue channel of map -> Alpha mask (1 at outer meniscus lip, 0 in center).
+  const rimMask = document.createElementNS(SVG_NS, "feColorMatrix");
+  rimMask.setAttribute("in", "map");
+  rimMask.setAttribute("type", "matrix");
+  rimMask.setAttribute("values", "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0");
+  rimMask.setAttribute("result", "rimMask");
+  filter.appendChild(rimMask);
+
+  // 6. Composite crisp refracted rim OVER softly frosted interior.
+  const crispRim = document.createElementNS(SVG_NS, "feComposite");
+  crispRim.setAttribute("in", "refracted");
+  crispRim.setAttribute("in2", "rimMask");
+  crispRim.setAttribute("operator", "in");
+  crispRim.setAttribute("result", "crispRim");
+  filter.appendChild(crispRim);
+
+  const merged = document.createElementNS(SVG_NS, "feComposite");
+  merged.setAttribute("in", "crispRim");
+  merged.setAttribute("in2", "frosted");
+  merged.setAttribute("operator", "over");
+  merged.setAttribute("result", "merged");
+  filter.appendChild(merged);
+
+  // 7. Calibrated iOS optical vibrance matrix (luminous blues/reds, calm greens, zero neon skin tones).
+  const vibrance = document.createElementNS(SVG_NS, "feColorMatrix");
+  vibrance.setAttribute("in", "merged");
+  vibrance.setAttribute("type", "matrix");
+  vibrance.setAttribute("values", vibranceMatrixValues("dark"));
+  filter.appendChild(vibrance);
+
+  defs.appendChild(filter);
+  meta.lensFilter = filter;
+  meta.lensImage = image;
+  meta.lensDispG = dispG;
+  meta.lensDispR = dispR;
+  meta.lensDispB = dispB;
+  meta.lensFrostBlur = frostBlur;
+  meta.lensVibrance = vibrance;
+  meta.lensChromatic = chromatic;
+  return true;
+}
+
+/** Calibrated iOS optical vibrance matrix blended at 15% (dark) / 11% (light) from iOSExp AGSL. */
+function vibranceMatrixValues(theme: ThemeMode): string {
+  if (theme === "light") {
+    return "1.1838 -0.1220 -0.0123 0 0.0015  -0.0362 1.0981 -0.0123 0 0.0015  -0.0363 -0.1220 1.2077 0 0.0015  0 0 0 1 0";
+  }
+  return "1.2506 -0.1663 -0.0168 0 0.0020  -0.0494 1.1337 -0.0168 0 0.0020  -0.0495 -0.1663 1.2832 0 0.0020  0 0 0 1 0";
+}
+
+/** Pure SVG backdrop-filter URL (spatial blur & calibrated vibrance run inside the single SVG filter pass). */
+function lensFilterString(meta: SurfaceMeta): string {
+  return `url(#${meta.id})`;
+}
+
+function readLensSize(node: HTMLElement, entry?: ResizeObserverEntry): { w: number; h: number } {
+  const box = entry?.borderBoxSize?.[0];
+  if (box && box.inlineSize > 0 && box.blockSize > 0) {
+    return { w: box.inlineSize, h: box.blockSize };
+  }
+  const ow = (node as HTMLElement & { offsetWidth?: number }).offsetWidth ?? 0;
+  const oh = (node as HTMLElement & { offsetHeight?: number }).offsetHeight ?? 0;
+  if (ow > 0 && oh > 0) {
+    return { w: ow, h: oh };
+  }
+  const rect = node.getBoundingClientRect();
+  return { w: rect.width, h: rect.height };
+}
+
+function lensSizeOk(w: number, h: number): boolean {
+  return w >= 8 && h >= 8 && w <= MAX_LENS_W && h <= MAX_LENS_H && w * h <= MAX_LENS_PIXELS;
+}
+
+/** Removes active lens DOM/CSS while keeping ResizeObserver attached for transient 0x0 mounts. */
+function clearLensVisuals(node: HTMLElement, meta: SurfaceMeta): void {
+  node.removeAttribute("data-lensing");
+  node.style.removeProperty("--lg-filter");
+  if (meta.lensFilter) {
+    removeFilterElement(meta.id);
+    meta.lensFilter = null;
+    meta.lensImage = null;
+    meta.lensDispG = null;
+    meta.lensDispR = null;
+    meta.lensDispB = null;
+    meta.lensFrostBlur = null;
+    meta.lensVibrance = null;
+    meta.lensChromatic = false;
+  }
+  meta.lensKey = "";
+  meta.lensW = 0;
+  meta.lensH = 0;
+}
+
+function unobserveLensNode(node: HTMLElement | null, meta: SurfaceMeta): void {
+  if (!meta.lensObserved) return;
+  meta.lensObserved = false;
+  observedLensMetas.delete(meta);
+  if (node) {
+    sharedLensObserver?.unobserve(node);
+  }
+  if (observedLensMetas.size === 0 && sharedLensObserver) {
+    sharedLensObserver.disconnect();
+    sharedLensObserver = null;
+  }
+}
+
+/** Fully tears down lens visuals AND detaches from the shared ResizeObserver. */
+function clearLens(node: HTMLElement, meta: SurfaceMeta): void {
+  unobserveLensNode(node, meta);
+  clearLensVisuals(node, meta);
+}
+
+function updateLensGeometry(
+  meta: SurfaceMeta,
+  w: number,
+  h: number,
+  map: BakedMap,
+  frostSigma: number,
+  theme: ThemeMode,
+): void {
+  const image = meta.lensImage;
+  const dispG = meta.lensDispG;
+  const frostBlur = meta.lensFrostBlur;
+  if (!image || !dispG || !frostBlur) return;
+  const rw = String(Math.round(w * 100) / 100);
+  const rh = String(Math.round(h * 100) / 100);
+  if (meta.lensFilter) {
+    meta.lensFilter.setAttribute("width", rw);
+    meta.lensFilter.setAttribute("height", rh);
+  }
+  image.setAttribute("href", map.dispUrl);
+  image.setAttributeNS(XLINK_NS, "xlink:href", map.dispUrl);
+  image.setAttribute("x", "0");
+  image.setAttribute("y", "0");
+  image.setAttribute("width", rw);
+  image.setAttribute("height", rh);
+  dispG.setAttribute("scale", String(map.mapScale));
+  if (meta.lensDispR && meta.lensDispB) {
+    // Delicate sub-pixel crown-glass dispersion: <=0.6px prism edge, zero CRT fringing on text.
+    const spread = theme === "light" ? 0.03 : 0.035;
+    meta.lensDispR.setAttribute("scale", String(Math.round(map.mapScale * (1 - spread) * 100) / 100));
+    meta.lensDispB.setAttribute("scale", String(Math.round(map.mapScale * (1 + spread) * 100) / 100));
+  }
+  frostBlur.setAttribute("stdDeviation", String(frostSigma));
+  if (meta.lensVibrance) {
+    meta.lensVibrance.setAttribute("values", vibranceMatrixValues(theme));
+  }
+  meta.lensW = w;
+  meta.lensH = h;
+}
+
+function ensureLensObserver(node: HTMLElement, meta: SurfaceMeta): void {
+  if (meta.lensObserved || typeof ResizeObserver === "undefined") return;
+  if (!sharedLensObserver) {
+    sharedLensObserver = new ResizeObserver((entries) => {
+      const env = readEnvironment();
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement;
+        const targetMeta = registry.get(target);
+        if (!targetMeta) continue;
+        if (
+          targetMeta.opts.disabled ||
+          env.eco ||
+          !env.hq ||
+          env.transparencyPct === 0 ||
+          !shouldRefract(targetMeta.opts) ||
+          env.glass !== "realistic" ||
+          prefersSolidGlass() ||
+          !supportsSvgBackdrop()
+        ) {
+          clearLens(target, targetMeta);
+          continue;
+        }
+        const { w, h } = readLensSize(target, entry);
+        if (!lensSizeOk(w, h)) {
+          // Keep observer alive so hidden/collapsed elements reactivate once laid out.
+          clearLensVisuals(target, targetMeta);
+          continue;
+        }
+        if (targetMeta.lensFilter && Math.abs(targetMeta.lensW - w) < 0.5 && Math.abs(targetMeta.lensH - h) < 0.5) continue;
+        applyLens(target, targetMeta, env, entry);
+      }
+    });
+  }
+  sharedLensObserver.observe(node);
+  observedLensMetas.add(meta);
+  meta.lensObserved = true;
+}
+
+function applyLens(
+  node: HTMLElement,
+  meta: SurfaceMeta,
+  env: { eco: boolean; hq: boolean; glass: GlassTier; theme: ThemeMode; transparencyPct: number },
+  entry?: ResizeObserverEntry,
+): void {
+  if (
+    meta.opts.disabled ||
+    env.eco ||
+    !env.hq ||
+    env.transparencyPct === 0 ||
+    !shouldRefract(meta.opts) ||
+    env.glass !== "realistic" ||
+    prefersSolidGlass() ||
+    !supportsSvgBackdrop()
+  ) {
+    clearLens(node, meta);
+    return;
+  }
+
+  ensureLensObserver(node, meta);
+  const { w, h } = readLensSize(node, entry);
+  if (!lensSizeOk(w, h)) {
+    clearLensVisuals(node, meta);
+    return;
+  }
+
+  const radius = Math.max(2, meta.opts.radius ?? 20);
+  const chromatic = Boolean(meta.opts.chromatic);
+  const qStep = Math.min(w, h) <= 64 ? 4 : SHAPE_STEP;
+  const qW = Math.max(qStep, Math.round(w / qStep) * qStep);
+  const qH = Math.max(qStep, Math.round(h / qStep) * qStep);
+  const tBucket = Math.round(clamp(env.transparencyPct, 0, 100) / 10) * 10;
+  const frostSigma = interiorFrostSigma(meta.opts.tier, env.transparencyPct);
+  const lensKey = `${qW}x${qH}r${Math.round(radius)}_t${tBucket}_${chromatic ? "c" : "p"}`;
+
+  if (meta.lensFilter && meta.lensChromatic === chromatic && meta.lensKey === lensKey) {
+    // Fast path: update frost sigma / dispersion / CSS filter / exact size in place without tearing down <filter>.
+    if (Math.abs(meta.lensW - w) >= 0.5 || Math.abs(meta.lensH - h) >= 0.5) {
+      const map = bakeDisplacementMap(w, h, radius, true, 0, env.transparencyPct);
+      if (map.dispUrl) updateLensGeometry(meta, w, h, map, frostSigma, env.theme);
+    } else {
+      if (meta.lensFrostBlur) meta.lensFrostBlur.setAttribute("stdDeviation", String(frostSigma));
+      if (meta.lensVibrance) meta.lensVibrance.setAttribute("values", vibranceMatrixValues(env.theme));
+      if (meta.lensDispR && meta.lensDispB && meta.lensDispG) {
+        const baseScale = Number(meta.lensDispG.getAttribute("scale")) || 0;
+        if (baseScale > 0) {
+          const spread = env.theme === "light" ? 0.03 : 0.035;
+          meta.lensDispR.setAttribute("scale", String(Math.round(baseScale * (1 - spread) * 100) / 100));
+          meta.lensDispB.setAttribute("scale", String(Math.round(baseScale * (1 + spread) * 100) / 100));
+        }
+      }
+    }
+    node.setAttribute("data-lensing", "on");
+    node.style.setProperty("--lg-filter", lensFilterString(meta));
+    return;
+  }
+
+  const map = bakeDisplacementMap(w, h, radius, true, 0, env.transparencyPct);
+  if (!map.dispUrl) {
+    clearLensVisuals(node, meta);
+    return;
+  }
+  if (!meta.lensFilter || meta.lensChromatic !== chromatic) {
+    if (!createLensFilter(meta, chromatic)) {
+      clearLensVisuals(node, meta);
+      return;
+    }
+  }
+  updateLensGeometry(meta, w, h, map, frostSigma, env.theme);
+  meta.lensKey = lensKey;
+  node.setAttribute("data-lensing", "on");
+  node.style.setProperty("--lg-filter", lensFilterString(meta));
+}
+
 function clearSurfaceFilter(node: HTMLElement, meta: SurfaceMeta): void {
   node.removeAttribute("data-glass-active");
   node.removeAttribute("data-glass-tier");
   node.removeAttribute("data-glass-chromatic");
-  node.removeAttribute("data-lensing");
   node.removeAttribute("data-rim");
-  node.style.removeProperty("--lg-filter");
   node.style.removeProperty("--lg-rim-url");
+  clearLens(node, meta);
   if (meta.lastKey) {
     removeFilterElement(meta.id);
     meta.lastKey = "";
@@ -712,7 +1245,8 @@ function updateSurface(node: HTMLElement): void {
   const meta = registry.get(node);
   if (!meta) return;
 
-  const { eco, hq, glass, transparencyPct } = readEnvironment();
+  const env = readEnvironment();
+  const { eco, hq, glass, theme, transparencyPct } = env;
   if (meta.opts.disabled || eco || !hq || transparencyPct === 0) {
     if (meta.lastStateKey === "off") return;
     clearSurfaceFilter(node, meta);
@@ -722,13 +1256,14 @@ function updateSurface(node: HTMLElement): void {
 
   const tier = meta.opts.tier ?? "surface";
   const chromatic = Boolean(meta.opts.chromatic && glass === "realistic");
-  const stateKey = `on|${tier}|${chromatic ? "1" : "0"}`;
+  const refract = shouldRefract(meta.opts);
+  const solidPref = prefersSolidGlass() ? "1" : "0";
+  const lensPart = refract ? `|${glass}|${theme}|${transparencyPct}|${solidPref}|${Math.round(meta.opts.radius ?? 20)}` : "";
+  const stateKey = `on|${tier}|${chromatic ? "1" : "0"}|${refract ? "1" : "0"}${lensPart}`;
   if (meta.lastStateKey === stateKey) return;
   meta.lastStateKey = stateKey;
 
-  node.removeAttribute("data-lensing");
   node.removeAttribute("data-rim");
-  node.style.removeProperty("--lg-filter");
   node.style.removeProperty("--lg-rim-url");
   if (meta.lastKey) {
     removeFilterElement(meta.id);
@@ -743,12 +1278,14 @@ function updateSurface(node: HTMLElement): void {
   } else {
     node.removeAttribute("data-glass-chromatic");
   }
+  applyLens(node, meta, env);
 }
 
 function forEachSurface(visit: (node: HTMLElement, meta: SurfaceMeta) => void): void {
   for (const [meta, ref] of surfaceRefs) {
     const node = ref.deref();
     if (!node) {
+      unobserveLensNode(null, meta);
       removeFilterElement(meta.id);
       surfaceRefs.delete(meta);
       continue;
@@ -757,11 +1294,12 @@ function forEachSurface(visit: (node: HTMLElement, meta: SurfaceMeta) => void): 
   }
 }
 
-/** Svelte 5 action attaching GPU-composited Liquid Glass state and optical edge metadata. */
+/** Svelte 5 action attaching dual-zone Liquid Glass optical lensing and state metadata. */
 export function liquidGlass(
   node: HTMLElement,
   opts: GlassOptions = {},
 ): { update(next?: GlassOptions): void; destroy(): void } {
+  bindMediaListenersOnce();
   const existing = registry.get(node);
   if (existing) {
     clearSurfaceFilter(node, existing);
@@ -769,7 +1307,25 @@ export function liquidGlass(
     surfaceRefs.delete(existing);
   }
   const id = `ox-lg-f-${++idCounter}`;
-  const meta: SurfaceMeta = { id, opts: { ...opts }, lastKey: "", lastRimKey: "", lastStateKey: "" };
+  const meta: SurfaceMeta = {
+    id,
+    opts: { ...opts },
+    lastKey: "",
+    lastRimKey: "",
+    lastStateKey: "",
+    lensKey: "",
+    lensChromatic: false,
+    lensFilter: null,
+    lensImage: null,
+    lensDispG: null,
+    lensDispR: null,
+    lensDispB: null,
+    lensFrostBlur: null,
+    lensVibrance: null,
+    lensObserved: false,
+    lensW: 0,
+    lensH: 0,
+  };
   registry.set(node, meta);
   surfaceRefs.set(meta, new WeakRef(node));
 
@@ -806,6 +1362,11 @@ export function refreshAllGlass(): void {
 export function evictAllGlass(): void {
   trimGlassCaches();
   forEachSurface(clearSurfaceFilter);
+  if (sharedLensObserver) {
+    sharedLensObserver.disconnect();
+    sharedLensObserver = null;
+  }
+  observedLensMetas.clear();
   const defsSvg = typeof document !== "undefined" ? document.getElementById(DEFS_SVG_ID) : null;
   const defs = defsSvg?.querySelector("defs");
   if (defs) {

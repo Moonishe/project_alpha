@@ -25,7 +25,7 @@
     oncompositionend={() => { composing = false; selection(); }}
     onselect={selection} onmouseup={selection} onkeyup={selection} onfocus={selection}
     {onblur} {onpaste} {onkeydown} {oncontextmenu} {disabled}
-    rows="1" placeholder="Сообщение" maxlength={Math.max(4096, value.length)}></textarea>
+    rows="1" aria-label="Сообщение" placeholder="Сообщение" maxlength={Math.max(4096, value.length)}></textarea>
 </div>
 {#if value.length >= 3500}
   <span class="composer-counter near" class:danger={value.length >= 3950} aria-hidden="true">{value.length}/4096</span>
@@ -63,7 +63,11 @@
 
   .composer-counter {
     flex: none;
-    align-self: center;
+    align-self: flex-end;
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    white-space: nowrap;
     padding: 0 4px;
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     font-variant-numeric: tabular-nums;
@@ -74,7 +78,7 @@
     color: #f59e0b;
   }
 
-  :global(:root[data-theme="light"]) .composer-counter.near {
+  :global(:root[data-theme="light"]) .composer-counter.near:not(.danger) {
     color: #b45309;
   }
 

@@ -589,11 +589,11 @@
   }
 
   .recorder.glass-surface {
-    background: rgb(var(--glass-rgb, 16 22 34) / var(--glass-surface-alpha, 0.44));
+    background-color: rgb(var(--glass-rgb, 18 23 33) / var(--glass-effective-alpha, 0.34));
   }
 
   :global(:root[data-theme="light"]) .recorder.glass-surface {
-    background: rgb(var(--glass-rgb, 255 255 255) / var(--glass-surface-alpha, 0.78));
+    background-color: rgb(var(--glass-rgb, 255 255 255) / var(--glass-effective-alpha, 0.50));
   }
 
   @keyframes recorder-in {

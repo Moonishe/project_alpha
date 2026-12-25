@@ -387,6 +387,36 @@ describe("profile navigation and activity", () => {
     }
   });
 
+  it("keeps TheLooker expanded after a long press (>1s) without closing on release click", async () => {
+    const enabled = settings.theLookerEnabled;
+    settings.theLookerEnabled = true;
+    vi.useFakeTimers();
+    const at = Math.floor(Date.now() / 1000);
+    vi.setSystemTime(at * 1000);
+    stubCommand("peer_info", makePeerInfo(7, []));
+    recordLookerEvent("111", 7, { peerId: 7, chatTitle: "Alice", direct: true, action: "typing", at: (at - 10) * 1000 });
+    const { container, unmount } = mountPanel(7);
+    try {
+      await settle();
+      const button = container.querySelector<HTMLButtonElement>(".activity-peek")!;
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      button.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 10, clientY: 10, bubbles: true }));
+      vi.advanceTimersByTime(1200);
+      await settle();
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      button.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 10, clientY: 10, bubbles: true }));
+      button.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true }));
+      await settle();
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      expect(container.querySelector(".presence-evidence")).not.toBeNull();
+    } finally {
+      unmount();
+      clearLookerSlot("111");
+      settings.theLookerEnabled = enabled;
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps fresh observations visible between the parent's coarse clock ticks", async () => {
     const enabled = settings.theLookerEnabled;
     settings.theLookerEnabled = true;

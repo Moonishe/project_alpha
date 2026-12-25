@@ -1458,12 +1458,12 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
   const { surfaceAlpha, panelAlpha, elevatedAlpha, drawerAlpha } =
     computeGlassSurfaceAlphas(tier, transparencyPct, currentTheme);
 
-  const baseBlur = tier === "realistic" ? 8 : tier === "natural" ? 16 : 24;
-  const blurPx = Math.max(tier === "realistic" ? 7 : 12, Math.round((baseBlur + (tier === "realistic" ? 8 : 6) * (1 - t)) * 10) / 10);
+  const baseBlur = tier === "realistic" ? 8 : tier === "natural" ? 15 : 24;
+  const blurPx = Math.max(tier === "realistic" ? 7 : 12, Math.round((baseBlur + (tier === "realistic" ? 7 : 6) * (1 - t)) * 10) / 10);
   const panelBlurPx = Math.max(14, Math.round((baseBlur + 7 + 8 * (1 - t)) * 10) / 10);
-  const sat = tier === "realistic" ? (isLight ? 2.0 : 2.2) : tier === "natural" ? (isLight ? 1.6 : 1.75) : 1.15;
-  const bright = tier === "realistic" ? (isLight ? 1.04 : 1.08) : isLight ? 1.01 : 1.03;
-  const contrastPart = tier === "realistic" ? (isLight ? " contrast(1.03)" : " contrast(1.06)") : "";
+  const sat = tier === "realistic" ? (isLight ? 1.38 : 1.36) : tier === "natural" ? (isLight ? 1.32 : 1.34) : 1.15;
+  const bright = tier === "realistic" ? 1.02 : isLight ? 1.01 : 1.02;
+  const contrastPart = tier === "realistic" ? " contrast(1.01)" : "";
 
   setVar("--glass-surface-alpha", surfaceAlpha.toFixed(3));
   setVar("--glass-panel-alpha", panelAlpha.toFixed(3));
@@ -1478,7 +1478,7 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
     setVar("--glass-panel-blur", "none");
   } else {
     setVar("--glass-blur", `blur(${blurPx}px) saturate(${sat})${contrastPart} brightness(${bright})`);
-    setVar("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.1, sat - 0.1).toFixed(2)})${contrastPart} brightness(${bright})`);
+    setVar("--glass-panel-blur", `blur(${panelBlurPx}px) saturate(${Math.max(1.12, sat - 0.1).toFixed(2)}) brightness(${bright})`);
   }
   setData("atmosphere", nextAtm);
   lastAtmosphere = nextAtm;
@@ -1536,7 +1536,7 @@ export function applyVisualSettings(themeOverride?: "dark" | "light") {
   setData("glassSelection", settings.glassSelectionFrame ? "on" : "off");
   setVar("--anim-speed-scale", animSpeed === "fast" ? "0.72" : animSpeed === "smooth" ? "1.35" : "1");
   // perfEco evicts on hide and refreshes once on restore, using the current settings.
-  const glassInputs = [glassEnabled, tier].join("|");
+  const glassInputs = [glassEnabled, tier, transparencyPct, currentTheme].join("|");
   if (lastGlassInputs !== glassInputs) {
     if (ds.eco !== "true") refreshAllGlass();
     lastGlassInputs = glassInputs;

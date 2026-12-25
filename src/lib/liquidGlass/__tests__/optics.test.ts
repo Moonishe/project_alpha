@@ -10,6 +10,7 @@ let {
   evictAllGlass,
   gradSdRoundedRect,
   highlightAt,
+  iosBezier,
   liquidGlass,
   measuredOpacity,
   quantizeDim,
@@ -145,6 +146,7 @@ describe("liquidGlass optics math & engine", () => {
       evictAllGlass,
       gradSdRoundedRect,
       highlightAt,
+      iosBezier,
       liquidGlass,
       measuredOpacity,
       quantizeDim,
@@ -186,6 +188,9 @@ describe("liquidGlass optics math & engine", () => {
     });
 
     vi.stubGlobal("window", { devicePixelRatio: 1 });
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+    });
     vi.stubGlobal("CSS", {
       supports: (prop: string, val: string) => prop === "backdrop-filter" && val.startsWith("url("),
     });
@@ -248,9 +253,31 @@ describe("liquidGlass optics math & engine", () => {
     expect(computeMapScale(false)).toBe(34);
     expect(quantizeDim(163)).toBe(160);
     expect(quantizeDim(165)).toBe(168);
+
+    // iOS 26 cubic-Bezier meniscus: monotonically increasing, calm inner half, steeper outer lip.
+    expect(iosBezier(0)).toBe(0);
+    expect(iosBezier(1)).toBe(1);
+    expect(iosBezier(0.5)).toBeGreaterThan(0.15);
+    expect(iosBezier(0.5)).toBeLessThan(0.45);
+    expect(iosBezier(0.85)).toBeGreaterThan(iosBezier(0.5));
   });
 
-  it("detects SVG backdrop support cleanly and handles missing globals", () => {
+  it("detects SVG backdrop support on Chromium/WebView2 and blocks WebKitGTK/Firefox/missing globals", () => {
+    expect(supportsSvgBackdrop()).toBe(true);
+    // Linux WebKitGTK passes CSS.supports yet drops backdrop-filter blur when url(#...) is present.
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+    });
+    expect(supportsSvgBackdrop()).toBe(false);
+    // Firefox/Gecko must also fall back cleanly.
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+    });
+    expect(supportsSvgBackdrop()).toBe(false);
+    // Restore Chromium/WebView2 UA.
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    });
     expect(supportsSvgBackdrop()).toBe(true);
     vi.stubGlobal("CSS", undefined);
     expect(supportsSvgBackdrop()).toBe(false);
@@ -258,29 +285,66 @@ describe("liquidGlass optics math & engine", () => {
     expect(supportsSvgBackdrop()).toBe(false);
   });
 
-  it("quantizes to 8px, ignores DPR on canvas bake, caps at 120k px, shrinks canvas to 1x1, and enforces 8-entry LRU", () => {
+  it("quantizes compact pills to 4px, bakes wide bars at 1.0x, keeps A=255 and negative convex pull, and enforces 24-entry LRU", () => {
     vi.stubGlobal("window", { devicePixelRatio: 3 });
 
-    const small = bakeDisplacementMap(163, 47, 20, true);
-    expect(small.w).toBe(160);
-    expect(small.h).toBe(48);
-    expect(small.cw).toBe(160);
-    expect(small.ch).toBe(48);
+    const lastPixels: Uint8ClampedArray[] = [];
+    activeCanvas.getContext = (type: string) => {
+      if (type !== "2d") return null;
+      return {
+        createImageData(w: number, h: number) {
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+        },
+        putImageData(img: { data: Uint8ClampedArray }) {
+          lastPixels.push(img.data);
+        },
+      };
+    };
+
+    // 44x44 orb quantizes to exact 44x44 (4px step) instead of 48x48.
+    const orb = bakeDisplacementMap(44, 44, 22, true);
+    expect(orb.w).toBe(44);
+    expect(orb.h).toBe(44);
+    expect(orb.cw).toBe(44);
+    expect(orb.ch).toBe(44);
+
+    // Wide thin 780x48 composer bar (37k px <= 96k) bakes at full 1.0x vertical precision.
+    const wideBar = bakeDisplacementMap(780, 48, 24, true);
+    expect(wideBar.w).toBe(780);
+    expect(wideBar.h).toBe(48);
+    expect(wideBar.cw).toBe(780);
+    expect(wideBar.ch).toBe(48);
     expect(activeCanvas.width).toBe(1);
     expect(activeCanvas.height).toBe(1);
-    expect(canvasHistory[0]).toEqual({ w: 160, h: 48 });
 
-    // Large element (>240px uses 0.5x/0.35x scale, and >240_000 px caps cleanly)
+    // Verify convex negative-normal pull (right edge R < 128, left edge R > 128), crisp rim B > 0, center B = 0, A === 255.
+    const buf = lastPixels[lastPixels.length - 1];
+    const midY = Math.floor(wideBar.ch / 2);
+    const outerLeftIdx = (midY * wideBar.cw + 0) * 4;
+    const leftIdx = (midY * wideBar.cw + 2) * 4;
+    const rightIdx = (midY * wideBar.cw + (wideBar.cw - 3)) * 4;
+    const centerIdx = (midY * wideBar.cw + Math.floor(wideBar.cw / 2)) * 4;
+    expect(buf[leftIdx]).toBeGreaterThan(128);
+    expect(buf[rightIdx]).toBeLessThan(128);
+    // Tight crisp lip (~3.5-4.5px): outer lip is near-255, tapers cleanly by cx=2, and reaches 0 in the center.
+    expect(buf[outerLeftIdx + 2]).toBeGreaterThan(220);
+    expect(buf[leftIdx + 2]).toBeGreaterThan(80);
+    expect(buf[centerIdx + 2]).toBe(0);
+    for (let i = 3; i < buf.length; i += 4) {
+      if (buf[i] !== 255) throw new Error(`Expected A=255 at byte ${i}, got ${buf[i]}`);
+    }
+
+    // Huge element caps cleanly under MAX_BAKE_PIXELS.
     const huge = bakeDisplacementMap(1200, 1000, 24, true);
     expect(huge.cw * huge.ch).toBeLessThanOrEqual(240_000);
     expect(activeCanvas.width).toBe(1);
     expect(activeCanvas.height).toBe(1);
 
-    // LRU cap is 8 entries to keep WebView2 map RAM tight
-    for (let i = 1; i <= 16; i++) {
+    // LRU cap is 24 entries.
+    for (let i = 1; i <= 32; i++) {
       bakeDisplacementMap(80 + i * 16, 40, 12, true);
     }
-    expect(_getGlassCacheSize()).toBe(8);
+    expect(_getGlassCacheSize()).toBe(24);
     trimGlassCaches();
     expect(_getGlassCacheSize()).toBe(0);
   });
@@ -313,22 +377,56 @@ describe("liquidGlass optics math & engine", () => {
     expect(activeCanvas.height).toBe(1);
   });
 
-  it("applies GPU-safe CSS glass state without broken SVG filter or raster rim overrides, and cleans up on destroy", () => {
+  it("mounts dual-zone SVG lens with refract-first --lg-filter, chromatic R/G/B dispersion, in-place transparency updates, and clean destroy", () => {
     const node = makeFakeElement("div", { width: 200, height: 48 }) as unknown as HTMLElement;
-    const handle = liquidGlass(node, { chromatic: true, tier: "capsule" });
+    const handle = liquidGlass(node, { chromatic: true, tier: "capsule", radius: 22 });
 
     expect(node.getAttribute("data-glass-active")).toBe("on");
     expect(node.getAttribute("data-glass-tier")).toBe("capsule");
     expect(node.getAttribute("data-glass-chromatic")).toBe("on");
-    expect(node.getAttribute("data-lensing")).toBeNull();
+    expect(node.getAttribute("data-lensing")).toBe("on");
     expect(node.getAttribute("data-rim")).toBeNull();
-    expect(node.style.getPropertyValue("--lg-filter")).toBe("");
-    expect(node.style.getPropertyValue("--lg-rim-url")).toBe("");
 
+    const lgFilter = node.style.getPropertyValue("--lg-filter");
+    expect(lgFilter).toMatch(/^url\(#ox-lg-f-\d+\)$/);
+    expect(lgFilter).not.toContain("blur(");
+
+    const filterId = lgFilter.match(/#(ox-lg-f-\d+)/)?.[1] ?? "";
+    const filterEl = document.getElementById(filterId) as unknown as FakeElement;
+    expect(filterEl).not.toBeNull();
+    expect(filterEl.getAttribute("color-interpolation-filters")).toBe("sRGB");
+    const tags = filterEl.children.map((c) => c.tagName);
+    expect(tags.filter((t) => t === "fedisplacementmap")).toHaveLength(3);
+    expect(tags.filter((t) => t === "feblend")).toHaveLength(2);
+    expect(tags.filter((t) => t === "fegaussianblur")).toHaveLength(2);
+    expect(tags.filter((t) => t === "fecomposite")).toHaveLength(2);
+    // 3 RGB channel matrices + 1 rimMask + 1 final calibrated iOS vibrance matrix.
+    const matrices = filterEl.children.filter((c) => c.tagName === "fecolormatrix");
+    expect(matrices).toHaveLength(5);
+    expect(matrices[matrices.length - 1].getAttribute("values")).toContain("1.2506");
+
+    // Switching to light theme updates the calibrated vibrance matrix in place without recreating <filter>.
+    docRoot.dataset.theme = "light";
+    handle.update({ chromatic: true, tier: "capsule", radius: 22 });
+    expect(document.getElementById(filterId)).toBe(filterEl);
+    expect(matrices[matrices.length - 1].getAttribute("values")).toContain("1.1838");
+    docRoot.dataset.theme = "dark";
+
+    // 1% transparency slider tick updates frost stdDeviation in place without tearing down <filter> or ResizeObserver.
+    roDisconnected = false;
+    docRoot.dataset.glassTransparency = "64";
+    handle.update({ chromatic: true, tier: "capsule", radius: 22 });
+    expect(document.getElementById(filterId)).toBe(filterEl);
+    expect(roDisconnected).toBe(false);
+
+    // Switching to soft tier removes the live lens cleanly.
     docRoot.dataset.glass = "soft";
-    handle.update({ chromatic: true, tier: "capsule" });
+    handle.update({ chromatic: true, tier: "capsule", radius: 22 });
     expect(node.getAttribute("data-glass-active")).toBe("on");
     expect(node.getAttribute("data-glass-chromatic")).toBeNull();
+    expect(node.getAttribute("data-lensing")).toBeNull();
+    expect(node.style.getPropertyValue("--lg-filter")).toBe("");
+    expect(document.getElementById(filterId)).toBeNull();
 
     handle.destroy();
     expect(node.getAttribute("data-glass-active")).toBeNull();
@@ -336,14 +434,40 @@ describe("liquidGlass optics math & engine", () => {
     expect(node.getAttribute("data-glass-chromatic")).toBeNull();
   });
 
-  it("supports panels of any size cleanly and obeys eco/hq/disabled guards", () => {
+  it("keeps ResizeObserver alive on transient 0x0 mounts and activates lens once laid out", () => {
+    const rect = { width: 0, height: 0 };
+    const node = makeFakeElement("div", rect) as unknown as HTMLElement;
+    const handle = liquidGlass(node, { tier: "bar", radius: 20 });
+
+    expect(node.getAttribute("data-lensing")).toBeNull();
+    expect(roDisconnected).toBe(false);
+    expect(roCallback).not.toBeNull();
+
+    // Element later becomes visible with real layout size.
+    rect.width = 420;
+    rect.height = 48;
+    roCallback?.([{ target: node as unknown as FakeElement }]);
+    expect(node.getAttribute("data-lensing")).toBe("on");
+    expect(node.style.getPropertyValue("--lg-filter")).toMatch(/^url\(#ox-lg-f-\d+\)/);
+
+    handle.destroy();
+    expect(roDisconnected).toBe(true);
+  });
+
+  it("keeps dense menu and panel tiers frosted (no SVG lensing by default) and obeys eco/hq/disabled guards", () => {
     const barRect = { width: 1300, height: 820 };
     const barNode = makeFakeElement("div", barRect);
     const handle = liquidGlass(barNode as unknown as HTMLElement, { tier: "panel" });
     expect(barNode.getAttribute("data-glass-active")).toBe("on");
     expect(barNode.getAttribute("data-glass-tier")).toBe("panel");
+    expect(barNode.getAttribute("data-lensing")).toBeNull();
     expect(barNode.style.getPropertyValue("--lg-filter")).toBe("");
     expect(barNode.style.getPropertyValue("--lg-rim-url")).toBe("");
+
+    const menuNode = makeFakeElement("div", { width: 220, height: 280 });
+    const menuHandle = liquidGlass(menuNode as unknown as HTMLElement, { tier: "menu" });
+    expect(menuNode.getAttribute("data-lensing")).toBeNull();
+    menuHandle.destroy();
 
     docRoot.dataset.eco = "true";
     handle.update({ tier: "panel" });

@@ -46,7 +46,7 @@
       data-kind={toastState.kind}
       role="status"
       aria-live={toastState.kind === "error" ? "assertive" : "polite"}
-      use:liquidGlass={{ radius: 22, tier: "capsule", chromatic: true }}
+      use:liquidGlass={{ radius: 26, tier: "capsule", chromatic: true }}
     >
       <span class="toast-icon" aria-hidden="true">
         <Icon name={iconName} size={anchoredPos ? 14 : 16} tone="solid" />
@@ -99,26 +99,22 @@
 
   .toast.glass-surface {
     isolation: isolate;
-    background-color: rgb(var(--glass-elevated-rgb, 18 24 36) / max(0.92, var(--glass-elevated-alpha, 0.86)));
-    background-image: linear-gradient(
-      180deg,
-      rgb(255 255 255 / 9%) 0%,
-      transparent 55%,
-      rgb(0 0 0 / 10%) 100%
-    );
-    -webkit-backdrop-filter: var(--glass-panel-blur);
-    backdrop-filter: var(--glass-panel-blur);
+    background-color: rgb(var(--glass-elevated-rgb, 22 28 39) / max(0.84, var(--glass-elevated-alpha, 0.80)));
+    -webkit-backdrop-filter: var(--lg-filter, var(--glass-panel-blur));
+    backdrop-filter: var(--lg-filter, var(--glass-panel-blur));
     animation: toast-island-in calc(240ms * var(--anim-speed-scale, 1)) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  }
+
+  .toast.glass-surface:global([data-lensing="on"]) {
+    background-color: rgb(var(--glass-rgb, 18 23 33) / clamp(0.46, calc(var(--glass-surface-alpha, 0.34) * 0.85 + 0.24), 0.78));
   }
 
   :global(:root[data-theme="light"]) .toast.glass-surface {
     background-color: rgb(var(--glass-elevated-rgb, 255 255 255) / max(0.94, var(--glass-elevated-alpha, 0.84)));
-    background-image: linear-gradient(
-      180deg,
-      rgb(255 255 255 / 50%) 0%,
-      transparent 55%,
-      rgb(15 25 40 / 4%) 100%
-    );
+  }
+
+  :global(:root[data-theme="light"]) .toast.glass-surface:global([data-lensing="on"]) {
+    background-color: rgb(var(--glass-elevated-rgb, 255 255 255) / clamp(0.66, calc(var(--glass-surface-alpha, 0.50) * 0.72 + 0.34), 0.88));
   }
 
   .toast.anchored.glass-surface {

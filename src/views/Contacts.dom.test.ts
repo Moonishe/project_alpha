@@ -3,7 +3,9 @@ import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { callsOf, deferredInvoke, stubCommand } from "../lib/test-setup/tauri";
 import Contacts from "./Contacts.svelte";
+import contactsSource from "./Contacts.svelte?raw";
 import { settings } from "../lib/settings.svelte";
+import { componentCss } from "../lib/test-setup/styleCheck";
 
 vi.mock("@tauri-apps/api/core", async () => {
   const mock = await import("../lib/test-setup/tauri");
@@ -14,6 +16,11 @@ afterEach(cleanup);
 const alice = { id: 1, title: "Alice", username: "alice_test", phone: "79991112233", presence: null, photoId: null };
 const bob = { ...alice, id: 2, title: "Bob", username: null, phone: null };
 const mountContacts = () => render(Contacts, { props: { now: 0, slot: "A", onclose: vi.fn(), onpick: vi.fn() } });
+
+it("disables contact-row motion in low-quality mode", () => {
+  const css = componentCss(contactsSource);
+  expect(css).toContain(':global(:root:is([data-reduced-motion="true"], [data-eco="true"], [data-bg-idle="true"], [data-hq="false"])) .contact');
+});
 
 it("preserves the new chat focus after choosing a contact and restores the launcher only on cancel", async () => {
   stubCommand("contacts", [alice]);

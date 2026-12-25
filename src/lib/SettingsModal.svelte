@@ -394,9 +394,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     tone: CatTone;
   }[] = [
     { id: "privacy", label: "Приватность", heroTitle: "Приватность и защита", subtitle: "Невидимка, PIN-код, скрытие номера, очистка ссылок и фильтр рекламы", icon: "shield", tone: "indigo" },
-    { id: "appearance", label: "Оформление", heroTitle: "Оформление", subtitle: "Тема, акцентная палитра, стекло, иконки, шрифты и стиль сообщений", icon: "palette", tone: "violet" },
-    { id: "interface", label: "Интерфейс и папки", heroTitle: "Интерфейс и папки", subtitle: "Папки чатов, уведомления и звуки, список диалогов, контекстное меню и жесты", icon: "layout", tone: "blue" },
-    { id: "tools", label: "Инструменты", heroTitle: "Инструменты", subtitle: "Отмена отправки, автоархив, расшифровка голосовых и конвертер валют", icon: "wrench", tone: "amber" },
+    { id: "appearance", label: "Оформление", heroTitle: "Оформление", subtitle: "Тема, размер текста, стекло, иконки и анимации", icon: "palette", tone: "violet" },
+    { id: "interface", label: "Интерфейс и папки", heroTitle: "Интерфейс и папки", subtitle: "Чаты, уведомления, сообщения, клавиши и жесты", icon: "layout", tone: "blue" },
+    { id: "tools", label: "Инструменты", heroTitle: "Инструменты", subtitle: "Отправка, автоархив, перевод, голосовые, музыка и валюты", icon: "wrench", tone: "amber" },
     { id: "memory", label: "Память и сеть", heroTitle: "Память и сеть", subtitle: "Кэш, скорость загрузки, встроенный WS-обход, прокси и автозапуск", icon: "globe", tone: "cyan" },
     { id: "account", label: "Аккаунт и устройство", heroTitle: "Аккаунт и устройство", subtitle: "Профиль, ID аккаунта, резервная копия настроек и параметры устройства", icon: "user", tone: "emerald" },
   ];
@@ -620,46 +620,50 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   const ACCORDION_STORAGE_KEY = "pa.settings.sections.v1";
-  const DEFAULT_SECTION_OPEN: Record<string, boolean> = {
-    // Appearance: Glass & Palette open by default; secondary visual modules collapsed
-    "appearance-glass": true,
-    "appearance-icons": false,
-    "appearance-motion": false,
-    "appearance-typing": false,
-    // Interface: Folders & Dialog List open by default; deep sub-systems collapsed
-    "interface-folders": true,
-    "interface-notifications": false,
-    "interface-messages": false,
-    "interface-rounds": false,
-    "interface-context": false,
-    "interface-gestures": false,
-    // Tools: Sending & Auto-Archive open by default; heavy services collapsed
-    "tools-sending": true,
-    "tools-translation": false,
-    "tools-media": false,
-    "tools-utils": false,
-    "tools-advanced": false,
-    // Memory & Network: Storage open by default; Proxy/Launch/Media collapsed
-    "memory-storage": true,
-    "memory-network": false,
-    "memory-launch": false,
-    "memory-media": false,
-    // Account: Device spoofing & Backup collapsed by default
-    "account-device": false,
-    "account-backup": false,
-  };
-
-  const TAB_SECTION_KEYS: Record<SettingsTab, readonly string[]> = {
-    privacy: ["ghost", "retention", "access", "protection"],
-    appearance: ["appearance-glass", "appearance-icons", "appearance-motion", "appearance-typing"],
-    interface: ["interface-folders", "interface-notifications", "interface-messages", "interface-rounds", "interface-context", "interface-gestures"],
-    tools: ["tools-sending", "tools-translation", "tools-media", "tools-utils", "tools-advanced"],
-    memory: ["memory-storage", "memory-network", "memory-launch", "memory-media"],
-    account: ["account-device", "account-backup"],
+  // One ordered directory for navigation, search ownership and fold-all.
+  const TAB_SECTIONS: Record<SettingsTab, Record<string, string>> = {
+    privacy: { ghost: "Ghost Mode", retention: "Сохранение и удаление", access: "PIN и блокировка", protection: "Защита" },
+    appearance: {
+      "appearance-text": "Тема и размер текста",
+      "appearance-glass": "Стекло и палитра",
+      "appearance-icons": "Иконки и пузыри",
+      "appearance-motion": "Нажатия и анимации",
+      "appearance-typing": "Анимация тайпинга",
+    },
+    interface: {
+      "interface-folders": "Папки и список диалогов",
+      "interface-notifications": "Уведомления и звуки",
+      "interface-chat": "Окно чата",
+      "interface-messages": "Сообщения и антиспам",
+      "interface-rounds": "Видеокружки и выбор медиа",
+      "interface-context": "Контекстное меню",
+      "interface-gestures": "Ввод, клавиши и жесты",
+    },
+    tools: {
+      "tools-sending": "Отправка и автоархив",
+      "tools-translation": "Переводчик",
+      "tools-media": "Голосовые и музыка",
+      "tools-content": "Валюты и ссылки",
+      "tools-channels": "Локальные каналы",
+      "tools-utils": "Утилиты и плагины",
+      "tools-advanced": "Дополнительные функции",
+    },
+    memory: {
+      "memory-storage": "Загрузка и память",
+      "memory-network": "Сеть и прокси",
+      "memory-launch": "Запуск и окно",
+      "memory-media": "Качество фото",
+    },
+    account: { "account-device": "Подмена устройства", "account-backup": "Резервная копия и пресеты" },
   };
 
   function loadSessionSectionOpen(): Record<string, boolean> {
-    const base = { ...DEFAULT_SECTION_OPEN };
+    const base: Record<string, boolean> = {};
+    const defaults = new Set(["appearance-glass", "interface-folders", "tools-sending", "memory-storage"]);
+    for (const { id } of TABS) {
+      if (id === "privacy") continue;
+      for (const key of Object.keys(TAB_SECTIONS[id])) base[key] = defaults.has(key);
+    }
     try {
       const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem(ACCORDION_STORAGE_KEY) : null;
       if (raw) {
@@ -701,12 +705,42 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   const activeTabAnyOpen = $derived.by(() => {
-    const keys = TAB_SECTION_KEYS[activeTab];
+    const keys = Object.keys(TAB_SECTIONS[activeTab]);
     if (activeTab === "privacy") {
       return privacyOpen.ghost || privacyOpen.retention || privacyOpen.access || privacyOpen.protection;
     }
     return keys.some((k) => Boolean(sectionOpen[k]));
   });
+
+  // A direct jump needs the final panel height before scrollIntoView measures
+  // the scroll range, especially when opening the very last group.
+  let jumpingToSection = $state(false);
+
+  async function jumpToSection(key: string) {
+    const tab = activeTab;
+    if (isSearching || !Object.hasOwn(TAB_SECTIONS[tab], key)) return;
+    jumpingToSection = true;
+    if (tab === "privacy") setPrivacyOpen(key as keyof typeof privacyOpen, true);
+    else if (!isSectionOpen(key)) toggleSection(key);
+    await tick();
+    jumpingToSection = false;
+    if (activeTab !== tab || isSearching) return;
+    const section = hubStageEl?.querySelector('[data-search-key="' + key + '"]')?.closest(".stage-section");
+    const trigger = section?.querySelector<HTMLElement>(".acc-trigger, [aria-expanded]");
+    trigger?.focus({ preventScroll: true });
+    section?.scrollIntoView?.({ block: "start", inline: "nearest" });
+  }
+
+  async function jumpToExif() {
+    jumpingToSection = true;
+    selectTab("privacy");
+    setPrivacyOpen("protection", true);
+    await tick();
+    jumpingToSection = false;
+    const row = hubStageEl?.querySelector<HTMLElement>("#settings-exif");
+    row?.querySelector("input")?.focus({ preventScroll: true });
+    row?.scrollIntoView?.({ block: "center", inline: "nearest" });
+  }
 
   function toggleAllSectionsInActiveTab() {
     const expand = !activeTabAnyOpen;
@@ -717,7 +751,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
       privacyOpen.protection = expand;
       return;
     }
-    for (const k of TAB_SECTION_KEYS[activeTab]) {
+    for (const k of Object.keys(TAB_SECTIONS[activeTab])) {
       sectionOpen[k] = expand;
     }
     persistSessionSectionOpen();
@@ -1221,7 +1255,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     const keys = new Set([...section.querySelectorAll<HTMLElement>("[data-search-key]")]
       .map((element) => element.dataset.searchKey)
       .filter((key): key is string => Boolean(key)));
-    return TABS.find(({ id }) => TAB_SECTION_KEYS[id].some((key) => keys.has(key)))?.id ?? null;
+    return TABS.find(({ id }) => Object.keys(TAB_SECTIONS[id]).some((key) => keys.has(key)))?.id ?? null;
   }
   function cacheSettingsTabIndex(tab: SettingsTab, container: HTMLElement, sections: readonly HTMLElement[]) {
     const contained = sections.filter((section) => container.contains(section));
@@ -1282,7 +1316,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
           ? "Выкл"
           : "Мягко",
   );
-  const appearanceMotionPill = $derived(`${pressStyleLabel} · ${prefs.textScalePct}%`);
+
   const appearanceTypingPill = $derived(
     prefs.neuralTyping.enabled
       ? (NEURAL_PRESETS.find((p) => p.id === prefs.neuralTyping.preset)?.name ?? "Свой")
@@ -1308,14 +1342,14 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   const interfaceRoundsPill = $derived(
     [
       prefs.floatingRoundVideo ? "Плавающие" : null,
-      prefs.keywordRadarEnabled ? "Радар" : null,
-      prefs.localChannelsBarButton ? "Локальные" : null,
+      prefs.roundClientBadge ? "Устройство" : null,
+      prefs.roundClientDetails ? "Отчёт" : null,
     ]
       .filter(Boolean)
       .join(" · ") || "Базовые",
   );
   const toolsSendingPill = $derived(
-    `${prefs.undoSendEnabled ? `Отмена ${prefs.undoSendSeconds}с` : "Отмена выкл"} · ${privacy?.autoMuteNewChats ? "Без звука" : prefs.autoArchiveEnabled ? "Архив вкл" : "Архив выкл"}`,
+    `${prefs.undoSendEnabled ? `Отмена ${prefs.undoSendSeconds}с` : "Отмена выкл"} · ${prefs.autoArchiveEnabled ? "Архив вкл" : "Архив выкл"}`,
   );
   const toolsTranslationPill = $derived(
     `${(privacy?.translationProvider || "google").toUpperCase()} · ${(privacy?.translationTargetLang || "ru").toUpperCase()}`,
@@ -1323,12 +1357,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   const toolsMediaPill = $derived(
     [
       prefs.groqApiKey ? "Whisper" : null,
-      prefs.currencyLensEnabled ? "Валюты" : null,
-      prefs.betterPreviews ? "Превью" : null,
+      prefs.muteSystemOnRecord ? "Запись без помех" : null,
       prefs.audioCrossfadeMs > 0 ? "Crossfade" : null,
     ]
       .filter(Boolean)
-      .join(" · ") || "Настроено",
+      .join(" · ") || "Выкл",
   );
   const memoryStoragePill = $derived(
     cacheBytes === null ? "Кэш …" : `Кэш: ${formatFileSize(cacheBytes)}`,
@@ -2860,6 +2893,20 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     };
   });
 
+  // Capture the offset while the original cards are still expanded. Once the
+  // results replace them the browser can clamp scrollTop to zero.
+  $effect.pre(() => {
+    const container = hubStageEl;
+    if (!container) return;
+    if (isSearching && !wasSearching) {
+      preSearchScrollTop = container.scrollTop;
+      tabScrollPositions.set(activeTab, container.scrollTop);
+      wasSearching = true;
+    } else if (!isSearching && wasSearching) {
+      jumpingToSection = true;
+    }
+  });
+
   $effect(() => {
     const container = hubStageEl;
     const q = normalizedQuery;
@@ -2887,14 +2934,10 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
           if (hubStageEl === container && !normalizedQuery) {
             restoreStageScroll(container, savedTop);
           }
+          jumpingToSection = false;
         });
       }
       return;
-    }
-    if (!wasSearching) {
-      preSearchScrollTop = container.scrollTop;
-      tabScrollPositions.set(activeTab, container.scrollTop);
-      wasSearching = true;
     }
     container.scrollTop = 0;
 
@@ -3509,6 +3552,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     >
         <div
           class="stage-panel"
+          class:jumping={jumpingToSection}
           class:compact={compactLayout}
           class:entering={enteringTab}
           onanimationend={(event) => { if (event.target === event.currentTarget) enteringTab = false; }}
@@ -3541,6 +3585,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                 <div class="stage-hero-title">{activeTabMeta.heroTitle}</div>
                 <p class="stage-hero-sub">{activeTabMeta.subtitle}</p>
               </div>
+              <select
+                class="stage-jump"
+                aria-label="Перейти к разделу вкладки"
+                onchange={(event) => {
+                  const select = event.currentTarget;
+                  const key = select.value;
+                  select.value = "";
+                  void jumpToSection(key);
+                }}
+              >
+                <option value="" disabled selected>К разделу</option>
+                {#each Object.entries(TAB_SECTIONS[activeTab]) as [key, title] (key)}
+                  <option value={key}>{title}</option>
+                {/each}
+              </select>
               <button
                 type="button"
                 class="stage-fold-btn"
@@ -4578,7 +4637,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </span>
                     {@render settingSwitch("cleanUrlsOnSend")}
                   </label>
-                  <label class="pref-row compact">
+                  <label id="settings-exif" class="pref-row compact">
                     <span class="pref-copy">
                       <span class="pref-title">Очищать метаданные фото (EXIF / GPS)</span>
                       <span class="pref-note">Без перекодирования удаляет EXIF, GPS и XMP из JPEG, PNG и WebP</span>
@@ -4942,6 +5001,78 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
             </div>
           {/if}
   {#if shouldRenderTab("appearance")}
+            <SettingsAccordionCard
+              id="appearance-text"
+              searchKey="appearance-text"
+              searchNotes="ночной режим тема светлая тёмная размер текста шрифт масштаб"
+              title="Тема и размер текста"
+              subtitle="Ночной режим и масштаб текста от 80 до 200%"
+              icon="palette"
+              tone="violet"
+              pill={prefs.textScalePct + "%"}
+              open={isSectionOpen("appearance-text")}
+              ontoggle={() => toggleSection("appearance-text")}
+            >
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title" data-search-notes="тёмная тема светлая тема">Ночной режим</span>
+                    <span class="pref-note">Переключает тёмную и светлую тему оформления</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={theme === "dark"}
+                    onchange={ontoggleTheme}
+                  />
+                  <span class="os-switch" class:on={theme === "dark"} aria-hidden="true"></span>
+                </label>
+
+                <div class="pref-stack">
+                  <div class="range-head">
+                    <label for="text-scale-pct" class="pref-title">Размер текста</label>
+                    <span class="text-scale-meta">
+                      <span class="pref-note" data-essential="true">{prefs.textScalePct}%</span>
+                      <button
+                        type="button"
+                        class="ghost compact-reset"
+                        disabled={prefs.textScalePct === 100}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => setTextScalePct(100)}
+                      >
+                        Сброс
+                      </button>
+                    </span>
+                  </div>
+                  <div class="range-control-row">
+                    <input
+                      id="text-scale-pct"
+                      class="os-range"
+                      use:rangeFill={prefs.textScalePct}
+                      aria-valuetext="{prefs.textScalePct}%"
+                      type="range"
+                      min={MIN_TEXT_SCALE_PCT}
+                      max={MAX_TEXT_SCALE_PCT}
+                      step="1"
+                      value={prefs.textScalePct}
+                      oninput={(event) => setTextScalePct(Number(event.currentTarget.value), false)}
+                      onchange={(event) => setTextScalePct(Number(event.currentTarget.value), true)}
+                    />
+                    <div class="chip-row">
+                      {#each [80, 100, 125, 150, 200] as pct (pct)}
+                        <button
+                          type="button"
+                          class="chip-pill"
+                          class:on={prefs.textScalePct === pct}
+                          use:squish={{ dragPull: true, scale: 0.94 }}
+                          onclick={() => setTextScalePct(pct)}
+                        >
+                          {pct}%
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                </div>
+            </SettingsAccordionCard>
             <TelegramAppearance {theme} bind:undo={undoTelegramAppearance} />
             <WallpaperPattern {theme} />
             <div class="stage-section">
@@ -5739,12 +5870,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
             <SettingsAccordionCard
               id="appearance-motion"
               searchKey="appearance-motion"
-              searchNotes="тактильность glass touch нажатие пружина желе скорость анимаций приветственная блик волна интерфейс физика шапка чата ночной режим тема размер текста масштаб"
-              title="Тактильность, интерфейс и физика"
-              subtitle="Отклик нажатий, скорость анимаций, шапка чата, тема и размер текста"
+              searchNotes="тактильность glass touch нажатие пружина желе скорость анимаций приветственная блик волна интерфейс физика прокрутка скролл"
+              title="Нажатия и анимации"
+              subtitle="Отклик кнопок, скорость эффектов и плавная прокрутка"
               icon="sliders"
               tone="emerald"
-              pill={appearanceMotionPill}
+              pill={pressStyleLabel}
               open={isSectionOpen("appearance-motion")}
               ontoggle={() => toggleSection("appearance-motion")}
             >
@@ -5824,47 +5955,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   {@render settingSwitch("touchRippleFx")}
                 </label>
 
-              <div class="sec-divider-head">Интерфейс, тема и текст</div>
-                <div class="pref-stack">
-                  <span class="pref-title">Шапка чата</span>
-                  <span class="pref-note">Стиль верхней панели переписки</span>
-                  <div class="chip-row" role="radiogroup" aria-label="Шапка чата">
-                    {#each CHAT_HEADER_STYLE_OPTIONS as opt (opt.id)}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={prefs.chatHeaderStyle === opt.id}
-                        tabindex={prefs.chatHeaderStyle === opt.id ? 0 : -1}
-                        onkeydown={onVisualRadioKeydown}
-                        class="chip-pill"
-                        class:on={prefs.chatHeaderStyle === opt.id}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => {
-                          prefs.chatHeaderStyle = opt.id;
-                          saveSettings();
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    {/each}
-                  </div>
-                </div>
-
+              <div class="sec-divider-head">Прокрутка и переходы</div>
                 <div class="pref-grid-2">
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Счётчик непрочитанных в шапке</span>
-                      <span class="pref-note">Показывает число непрочитанных чатов на кнопке «Назад»</span>
-                    </span>
-                    {@render settingSwitch("chatHeaderUnreadBadge")}
-                  </label>
-
                   <label class="pref-row compact">
                     <span class="pref-copy">
                       <span class="pref-title">Анимация открытия чата</span>
                       <span class="pref-note">Плавный переход при переключении между диалогами</span>
                     </span>
                     {@render settingSwitch("chatEnterAnim")}
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Пауза анимаций при прокрутке</span>
+                      <span class="pref-note">Снижает нагрузку на GPU при быстром скролле</span>
+                    </span>
+                    {@render settingSwitch("pauseAnimationsOnScroll")}
                   </label>
                 </div>
 
@@ -5948,86 +6053,6 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                       />
                     </div>
                   {/if}
-                </div>
-
-                <div class="pref-grid-2">
-                  <label class="pref-row compact" class:pref-span-full={!prefs.photoPickerPlus}>
-                    <span class="pref-copy">
-                      <span class="pref-title" data-search-notes={prefs.photoPickerPlus ? undefined : "Плашка даты при скролле"}
-                        data-search-hint="Плашка даты доступна при включённом быстром медиа-пикере.">Быстрый медиа-пикер</span>
-                      <span class="pref-note">Улучшенная галерея с плавной прокруткой и выбором фото</span>
-                    </span>
-                    {@render settingSwitch("photoPickerPlus")}
-                  </label>
-
-                  {#if prefs.photoPickerPlus}
-                    <label class="pref-row compact">
-                      <span class="pref-copy">
-                        <span class="pref-title">Плашка даты при скролле</span>
-                        <span class="pref-note">Показывает дату просматриваемых фото поверх галереи</span>
-                      </span>
-                      {@render settingSwitch("photoPickerDatePill")}
-                    </label>
-                  {/if}
-                </div>
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title" data-search-notes="тёмная тема светлая тема">Ночной режим</span>
-                    <span class="pref-note">Переключает тёмную и светлую тему оформления</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={theme === "dark"}
-                    onchange={ontoggleTheme}
-                  />
-                  <span class="os-switch" class:on={theme === "dark"} aria-hidden="true"></span>
-                </label>
-
-                <div class="pref-stack">
-                  <div class="range-head">
-                    <label for="text-scale-pct" class="pref-title">Размер текста</label>
-                    <span class="text-scale-meta">
-                      <span class="pref-note" data-essential="true">{prefs.textScalePct}%</span>
-                      <button
-                        type="button"
-                        class="ghost compact-reset"
-                        disabled={prefs.textScalePct === 100}
-                        use:squish={{ dragPull: true, scale: 0.94 }}
-                        onclick={() => setTextScalePct(100)}
-                      >
-                        Сброс
-                      </button>
-                    </span>
-                  </div>
-                  <div class="range-control-row">
-                    <input
-                      id="text-scale-pct"
-                      class="os-range"
-                      use:rangeFill={prefs.textScalePct}
-                      aria-valuetext="{prefs.textScalePct}%"
-                      type="range"
-                      min={MIN_TEXT_SCALE_PCT}
-                      max={MAX_TEXT_SCALE_PCT}
-                      step="1"
-                      value={prefs.textScalePct}
-                      oninput={(event) => setTextScalePct(Number(event.currentTarget.value), false)}
-                      onchange={(event) => setTextScalePct(Number(event.currentTarget.value), true)}
-                    />
-                    <div class="chip-row">
-                      {#each [80, 100, 125, 150, 200] as pct (pct)}
-                        <button
-                          type="button"
-                          class="chip-pill"
-                          class:on={prefs.textScalePct === pct}
-                          use:squish={{ dragPull: true, scale: 0.94 }}
-                          onclick={() => setTextScalePct(pct)}
-                        >
-                          {pct}%
-                        </button>
-                      {/each}
-                    </div>
-                  </div>
                 </div>
             </SettingsAccordionCard>
 
@@ -6292,109 +6317,11 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
           {/if}
   {#if shouldRenderTab("interface")}
             <SettingsAccordionCard
-              id="interface-notifications"
-              searchKey="interface-notifications"
-              searchNotes="уведомления звуки звук мелодия колокольчик всплывающие карточки легкий встроенный сигнал без задержки"
-              title="Уведомления и звуки"
-              subtitle="Карточки уведомлений, предпросмотр, задержка и звук сигнала"
-              icon="bell"
-              tone="amber"
-              pill={NOTIFY_SOUND_LABELS[prefs.customNotifySound]}
-              pillActive={prefs.customNotifySound !== "mute"}
-              open={isSectionOpen("interface-notifications")}
-              ontoggle={() => toggleSection("interface-notifications")}
-            >
-              <div class="pref-grid-2">
-                <label class="pref-row compact">
-                  <span class="pref-copy">
-                    <span class="pref-title">Кастомные уведомления</span>
-                    <span class="pref-note">Всплывающие карточки в стиле приложения вместо системных Windows</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    aria-label="Кастомные уведомления"
-                    checked={prefs.customNotifications}
-                    onchange={(event) => {
-                      prefs.customNotifications = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.customNotifications} aria-hidden="true"></span>
-                </label>
-                <div class="pref-row compact notification-preview-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Предпросмотр карточки</span>
-                    <span class="pref-note">
-                      {prefs.customNotifications
-                        ? "Показывает тестовое всплывающее уведомление"
-                        : "Включите кастомные уведомления, чтобы проверить"}
-                    </span>
-                  </span>
-                  <div class="pref-actions">
-                    <button
-                      type="button"
-                      class="ghost notify-preview-btn"
-                      disabled={!prefs.customNotifications || notifyPreviewBusy}
-                      title={prefs.customNotifications
-                        ? "Показать тестовое уведомление"
-                        : "Включите кастомные уведомления, чтобы проверить"}
-                      onclick={previewCustomNotification}
-                    >
-                      <Icon name="bell" size={14} tone="solid" />
-                      <span>Проверить</span>
-                    </button>
-                  </div>
-                </div>
-                <label class="pref-row compact">
-                  <span class="pref-copy">
-                    <span class="pref-title">Без задержки уведомлений</span>
-                    <span class="pref-note">Мгновенно показывает системное уведомление при свёрнутом окне</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    aria-label="Без задержки уведомлений"
-                    checked={prefs.zeroNotifyDelay}
-                    onchange={(event) => {
-                      prefs.zeroNotifyDelay = event.currentTarget.checked;
-                      saveSettings();
-                    }}
-                  />
-                  <span class="os-switch" class:on={prefs.zeroNotifyDelay} aria-hidden="true"></span>
-                </label>
-                <div class="pref-row compact notification-sound-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Звук уведомлений</span>
-                    <span class="pref-note">Лёгкий встроенный сигнал Web Audio (0 МБ в простое)</span>
-                  </span>
-                  <div class="pref-actions">
-                    <Icon name={prefs.customNotifySound === "mute" ? "mute" : "volume"} size={16} tone="solid" />
-                    <select
-                      class="os-select"
-                      aria-label="Звук уведомлений"
-                      value={prefs.customNotifySound}
-                      onchange={(event) => {
-                        prefs.customNotifySound = event.currentTarget.value as NotifySoundPreset;
-                        saveSettings();
-                        playCustomNotifySound(prefs.customNotifySound);
-                      }}
-                    >
-                      {#each NOTIFY_SOUND_PRESETS as preset (preset)}
-                        <option value={preset}>{NOTIFY_SOUND_LABELS[preset]}</option>
-                      {/each}
-                    </select>
-                  </div>
-                </div>
-              </div>
-            </SettingsAccordionCard>
-
-            <SettingsAccordionCard
               id="interface-folders"
               searchKey="interface-folders"
-              searchNotes="папки расположение сбоку сверху плотность списка чатов ширина сбросить колонка разделитель дни рождения кольца ждут ответа аватар собеседника лс шапка"
+              searchNotes="папки расположение сбоку сверху плотность списка чатов ширина сбросить колонка разделитель дни рождения кольца ждут ответа аватар собеседника лс шапка quick chats dock док быстрая панель чатов"
               title="Папки и список диалогов"
-              subtitle="Панель папок, плотность списка, кольца «Ждут ответа» и аватары"
+              subtitle="Папки, плотность списка, аватары и быстрая панель чатов"
               icon="folder"
               tone="blue"
               pill={interfaceFoldersPill}
@@ -6588,14 +6515,247 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     <span class="os-switch" class:on={prefs.hideDmHeaderAvatar} aria-hidden="true"></span>
                   </label>
                 </div>
+              <div class="sec-divider-head">Быстрая панель чатов (Quick Chats Dock)</div>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title" data-search-notes={prefs.quickChatsBarEnabled ? undefined : "Названия чатов в доке"}
+                        data-search-hint="Названия чатов в доке доступны, когда включена быстрая панель.">Показывать быструю панель</span>
+                      <span class="pref-note">Закреплённые чаты над перепиской (Alt+1..9, СКМ — рядом)</span>
+                    </span>
+                    {@render settingSwitch("quickChatsBarEnabled")}
+                  </label>
+
+                  {#if prefs.quickChatsBarEnabled}
+                    <label class="pref-row compact">
+                      <span class="pref-copy">
+                        <span class="pref-title">Названия чатов в доке</span>
+                        <span class="pref-note">Выключите для компактного ряда одних аватарок</span>
+                      </span>
+                      {@render settingSwitch("quickChatsBarShowNames")}
+                    </label>
+                  {/if}
+                </div>
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="interface-notifications"
+              searchKey="interface-notifications"
+              searchNotes="уведомления звуки звук мелодия колокольчик всплывающие карточки легкий встроенный сигнал без задержки беззвучка новые чаты каналы радар упоминаний пинг слова keyword radar"
+              title="Уведомления и звуки"
+              subtitle="Сигнал, предпросмотр, новые чаты и радар ключевых слов"
+              icon="bell"
+              tone="amber"
+              pill={NOTIFY_SOUND_LABELS[prefs.customNotifySound]}
+              pillActive={prefs.customNotifySound !== "mute"}
+              open={isSectionOpen("interface-notifications")}
+              ontoggle={() => toggleSection("interface-notifications")}
+            >
+              <div class="pref-grid-2">
+                <label class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Кастомные уведомления</span>
+                    <span class="pref-note">Всплывающие карточки в стиле приложения вместо системных Windows</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    aria-label="Кастомные уведомления"
+                    checked={prefs.customNotifications}
+                    onchange={(event) => {
+                      prefs.customNotifications = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.customNotifications} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row compact notification-preview-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Предпросмотр карточки</span>
+                    <span class="pref-note">
+                      {prefs.customNotifications
+                        ? "Показывает тестовое всплывающее уведомление"
+                        : "Включите кастомные уведомления, чтобы проверить"}
+                    </span>
+                  </span>
+                  <div class="pref-actions">
+                    <button
+                      type="button"
+                      class="ghost notify-preview-btn"
+                      disabled={!prefs.customNotifications || notifyPreviewBusy}
+                      title={prefs.customNotifications
+                        ? "Показать тестовое уведомление"
+                        : "Включите кастомные уведомления, чтобы проверить"}
+                      onclick={previewCustomNotification}
+                    >
+                      <Icon name="bell" size={14} tone="solid" />
+                      <span>Проверить</span>
+                    </button>
+                  </div>
+                </div>
+                <label class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Без задержки уведомлений</span>
+                    <span class="pref-note">Мгновенно показывает системное уведомление при свёрнутом окне</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    aria-label="Без задержки уведомлений"
+                    checked={prefs.zeroNotifyDelay}
+                    onchange={(event) => {
+                      prefs.zeroNotifyDelay = event.currentTarget.checked;
+                      saveSettings();
+                    }}
+                  />
+                  <span class="os-switch" class:on={prefs.zeroNotifyDelay} aria-hidden="true"></span>
+                </label>
+                <div class="pref-row compact notification-sound-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Звук уведомлений</span>
+                    <span class="pref-note">Лёгкий встроенный сигнал Web Audio (0 МБ в простое)</span>
+                  </span>
+                  <div class="pref-actions">
+                    <Icon name={prefs.customNotifySound === "mute" ? "mute" : "volume"} size={16} tone="solid" />
+                    <select
+                      class="os-select"
+                      aria-label="Звук уведомлений"
+                      value={prefs.customNotifySound}
+                      onchange={(event) => {
+                        prefs.customNotifySound = event.currentTarget.value as NotifySoundPreset;
+                        saveSettings();
+                        playCustomNotifySound(prefs.customNotifySound);
+                      }}
+                    >
+                      {#each NOTIFY_SOUND_PRESETS as preset (preset)}
+                        <option value={preset}>{NOTIFY_SOUND_LABELS[preset]}</option>
+                      {/each}
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="sec-divider-head">Новые чаты</div>
+                <label class="pref-row auto-mute-row" class:enabled={privacy?.autoMuteNewChats ?? false}>
+                  <span class="pref-copy">
+                    <span class="pref-title">Новые чаты без звука</span>
+                    <span class="pref-note">Автоматически выключает уведомления у новых личных чатов, групп и каналов. Существующие чаты сохраняют свои настройки. Начинает работать после первой полной загрузки списка чатов.</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    class="sr-only-input"
+                    checked={privacy?.autoMuteNewChats ?? false}
+                    onchange={(event) => ontoggleSetting("autoMuteNewChats", event.currentTarget.checked, event)}
+                  />
+                  <span class="os-switch" class:on={privacy?.autoMuteNewChats ?? false} aria-hidden="true"></span>
+                </label>
+              <div class="sec-divider-head">Радар упоминаний (Keyword Radar)</div>
+                <label class="pref-row">
+                  <span class="pref-copy">
+                    <span class="pref-title">Включить радар пинг-слов</span>
+                    <span class="pref-note">Подсветка сообщений, падежи и защита от подмены букв</span>
+                  </span>
+                  {@render settingSwitch("keywordRadarEnabled")}
+                </label>
+
+                <label class="pref-stack">
+                  <span class="pref-title">Слова и фразы (через запятую)</span>
+                  <span class="pref-note">Триггеры, на которые срабатывает подсветка сообщений</span>
+                  <input
+                    class="os-input"
+                    maxlength="2048"
+                    value={prefs.keywordRadarWords}
+                    placeholder="релиз, дедлайн, срочно"
+                    onchange={(event) => {
+                      prefs.keywordRadarWords = event.currentTarget.value.slice(0, 2048);
+                      saveSettings();
+                    }}
+                  />
+                </label>
+
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Авто-детект моего имени/ника</span><span class="pref-note">Автоматически добавляет ваше имя и @username в радар</span></span>
+                    {@render settingSwitch("keywordRadarAutoSelf")}
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Пробивать мьют уведомлений</span><span class="pref-note">Показывать уведомление при совпадении даже в чатах без звука</span></span>
+                    {@render settingSwitch("keywordRadarBreakMute")}
+                  </label>
+                </div>
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="interface-chat"
+              searchKey="interface-chat"
+              searchNotes="шапка чата панель статусов pillstack шкала времени"
+              title="Окно чата"
+              subtitle="Шапка, непрочитанные сообщения, статусы и шкала времени"
+              icon="layout"
+              tone="blue"
+              open={isSectionOpen("interface-chat")}
+              ontoggle={() => toggleSection("interface-chat")}
+            >
+                <div class="pref-stack">
+                  <span class="pref-title">Шапка чата</span>
+                  <span class="pref-note">Стиль верхней панели переписки</span>
+                  <div class="chip-row" role="radiogroup" aria-label="Шапка чата">
+                    {#each CHAT_HEADER_STYLE_OPTIONS as opt (opt.id)}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={prefs.chatHeaderStyle === opt.id}
+                        tabindex={prefs.chatHeaderStyle === opt.id ? 0 : -1}
+                        onkeydown={onVisualRadioKeydown}
+                        class="chip-pill"
+                        class:on={prefs.chatHeaderStyle === opt.id}
+                        use:squish={{ dragPull: true, scale: 0.94 }}
+                        onclick={() => {
+                          prefs.chatHeaderStyle = opt.id;
+                          saveSettings();
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Счётчик непрочитанных в шапке</span>
+                      <span class="pref-note">Показывает число непрочитанных чатов на кнопке «Назад»</span>
+                    </span>
+                    {@render settingSwitch("chatHeaderUnreadBadge")}
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Панель статусов (PillStack)</span><span class="pref-note">Компактная стопка плашек закреплённых и активных событий</span></span>
+                    {@render settingSwitch("showPillStack")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Прятать шапку чата при прокрутке</span>
+                      <span class="pref-note">Сворачивает шапку вверх в компактную плашку</span>
+                    </span>
+                    {@render settingSwitch("collapseHeaderOnScroll")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Шкала времени в чатах</span>
+                      <span class="pref-note">Правый ползунок навигации с датами и закрепами</span>
+                    </span>
+                    {@render settingSwitch("chatTimelineScrubber")}
+                  </label>
+                </div>
             </SettingsAccordionCard>
 
             <SettingsAccordionCard
               id="interface-messages"
               searchKey="interface-messages"
-              searchNotes="отправка сообщения клавиша отправки отправлять по enter ctrl+enter cmd+enter перенос строки клавиатура метаданные антиспам спам флуд txt md код калькулятор математика секунды пересылка дата опросы закрепления прочтение счётчик упоминания аватары реакции"
+              searchNotes="сообщения день недели даты фильтр zalgo код latex формулы метаданные антиспам спам флуд txt md код калькулятор математика секунды пересылка дата опросы закрепления прочтение счётчик упоминания аватары реакции"
               title="Сообщения, метаданные и антиспам"
-              subtitle="Клавиша отправки, фильтры спама, реакции и упоминания"
+              subtitle="Фильтры, форматирование текста, даты, реакции и упоминания"
               icon="chat"
               tone="indigo"
               pill={`Активно: ${interfaceMessagesActiveCount}`}
@@ -6603,28 +6763,43 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
               open={isSectionOpen("interface-messages")}
               ontoggle={() => toggleSection("interface-messages")}
             >
-                <div class="pref-stack">
-                  <span class="pref-title" id="send-shortcut-label">Клавиша отправки</span>
-                  <div class="segmented undo-modes" role="radiogroup" aria-labelledby="send-shortcut-label" aria-describedby="send-shortcut-note">
-                    {#each [false, true] as modified (modified)}
-                      <label class="undo-mode-option">
-                        <input
-                          type="radio"
-                          class="sr-only-input"
-                          name="send-shortcut"
-                          checked={prefs.sendWithCtrlEnter === modified}
-                          onchange={() => {
-                            prefs.sendWithCtrlEnter = modified;
-                            saveSettingsOnly();
-                          }}
-                        />
-                        <span>{modified ? sendModifier + " + Enter" : "Enter"}</span>
-                      </label>
-                    {/each}
-                  </div>
-                  <span class="pref-note" id="send-shortcut-note">
-                    {prefs.sendWithCtrlEnter ? "Enter и Shift + Enter переводят строку" : "Для новой строки нажмите Shift + Enter"}
+                <div class="pref-row wrap">
+                  <span class="pref-copy">
+                    <span class="pref-title">День недели в разделителях дат</span>
+                    <span class="pref-note">Добавляет день недели рядом с датой в ленте сообщений</span>
                   </span>
+                  <select
+                    class="os-select"
+                    aria-label="День недели в разделителях дат"
+                    value={prefs.chatWeekdayMode}
+                    onchange={(event) => {
+                      prefs.chatWeekdayMode = event.currentTarget.value as ChatWeekdayMode;
+                      saveSettings();
+                    }}
+                  >
+                    <option value="off">Выкл</option>
+                    <option value="long">Полное (понедельник)</option>
+                    <option value="short">Краткое (пн)</option>
+                    <option value="iso">Номер дня (1–7)</option>
+                  </select>
+                </div>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Фильтр Zalgo и краш-символов</span>
+                      <span class="pref-note">Блокирует Cuneiform/Arabic-краш, bidi, Zalgo и невидимый флуд</span>
+                    </span>
+                    {@render settingSwitch("zalgoFilter")}
+                  </label>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Подсветка синтаксиса кода</span><span class="pref-note">Выделяет ключевые слова, строки и код в сообщениях</span></span>
+                    {@render settingSwitch("codeSyntaxHighlight")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Рендерить формулы LaTeX</span><span class="pref-note">Показывает формулы в сообщениях; неподдерживаемые команды остаются текстом</span></span>
+                    {@render settingSwitch("renderLatex")}
+                  </label>
                 </div>
                 <div class="ghost-subhead">Фильтры спама и флуда</div>
                 <div class="pref-grid-2">
@@ -6818,17 +6993,17 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
             <SettingsAccordionCard
               id="interface-rounds"
               searchKey="interface-rounds"
-              searchNotes="видеокружки кружок устройство ios android плавающий масштаб день недели даты локальные каналы радар упоминаний пинг слова keyword radar"
-              title="Видеокружки, каналы и радар"
-              subtitle="Плавающие кружки, даты, каналы и пинг-слова"
+              searchNotes="видеокружки кружок устройство ios android плавающий масштаб видеосообщения быстрый медиа-пикер фото"
+              title="Видеокружки и выбор медиа"
+              subtitle="Устройство записи, плавающие кружки и выбор фото"
               icon="rss"
               tone="violet"
               pill={interfaceRoundsPill}
-              pillActive={prefs.floatingRoundVideo || prefs.keywordRadarEnabled || prefs.localChannelsBarButton}
+              pillActive={prefs.floatingRoundVideo || prefs.roundClientBadge || prefs.roundClientDetails}
               open={isSectionOpen("interface-rounds")}
               ontoggle={() => toggleSection("interface-rounds")}
             >
-                <div class="ghost-subhead">Видеосообщения и даты</div>
+              <div class="sec-divider-head">Видеосообщения</div>
                 <div class="pref-grid-2">
                   <label
                     class="pref-row compact"
@@ -6852,27 +7027,6 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </span>
                     {@render settingSwitch("roundClientDetails")}
                   </label>
-                </div>
-
-                <div class="pref-row wrap">
-                  <span class="pref-copy">
-                    <span class="pref-title">День недели в разделителях дат</span>
-                    <span class="pref-note">Добавляет день недели рядом с датой в ленте сообщений</span>
-                  </span>
-                  <select
-                    class="os-select"
-                    aria-label="День недели в разделителях дат"
-                    value={prefs.chatWeekdayMode}
-                    onchange={(event) => {
-                      prefs.chatWeekdayMode = event.currentTarget.value as ChatWeekdayMode;
-                      saveSettings();
-                    }}
-                  >
-                    <option value="off">Выкл</option>
-                    <option value="long">Полное (понедельник)</option>
-                    <option value="short">Краткое (пн)</option>
-                    <option value="iso">Номер дня (1–7)</option>
-                  </select>
                 </div>
 
                 <label
@@ -6916,127 +7070,26 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </div>
                   </div>
                 </div>
-
-              <div class="sec-divider-head">Локальные каналы</div>
-                <div class="ghost-subhead">Кнопки доступа</div>
+              <div class="sec-divider-head">Выбор фото и видео</div>
                 <div class="pref-grid-2">
-                  <label class="pref-row compact">
+                  <label class="pref-row compact" class:pref-span-full={!prefs.photoPickerPlus}>
                     <span class="pref-copy">
-                      <span class="pref-title">Кнопка «Локальные» в списке чатов</span>
-                      <span class="pref-note">Показывает быстрый доступ к локальным подпискам</span>
+                      <span class="pref-title" data-search-notes={prefs.photoPickerPlus ? undefined : "Плашка даты при скролле"}
+                        data-search-hint="Плашка даты доступна при включённом быстром медиа-пикере.">Быстрый медиа-пикер</span>
+                      <span class="pref-note">Улучшенная галерея с плавной прокруткой и выбором фото</span>
                     </span>
-                    {@render settingSwitch("localChannelsBarButton")}
+                    {@render settingSwitch("photoPickerPlus")}
                   </label>
 
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Кнопка подписки в шапке канала</span>
-                      <span class="pref-note">Позволяет следить за каналом без официальной подписки</span>
-                    </span>
-                    {@render settingSwitch("localChannelsJoinButton")}
-                  </label>
-                </div>
-
-                <div class="ghost-subhead">Фоновая проверка</div>
-                <div class="pref-grid-2">
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Автопроверка обновлений</span>
-                      <span class="pref-note">Периодически запрашивает новые посты локальных каналов</span>
-                    </span>
-                    {@render settingSwitch("localChannelsAutoCheck")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Уведомлять о новых постах</span>
-                      <span class="pref-note">Отправляет уведомление при выходе новых записей</span>
-                    </span>
-                    {@render settingSwitch("localChannelsNotify")}
-                  </label>
-                </div>
-
-                <label
-                  class="pref-row compact"
-                  use:holdDescription={{
-                    title: "Интервал проверки (мин)",
-                    text: "Минимум 2 минуты.",
-                    onshow: (p) => (heldDesc = p),
-                  }}
-                >
-                  <span class="pref-copy">
-                    <span class="pref-title">Интервал проверки (мин)</span>
-                    <span class="pref-note">Пауза между проверками обновлений (минимум 2 минуты)</span>
-                  </span>
-                  <input
-                    class="os-number"
-                    type="number"
-                    min="2"
-                    max="180"
-                    value={prefs.localChannelsIntervalMin}
-                    onchange={(event) => {
-                      const val = Math.max(2, Math.min(180, Number(event.currentTarget.value) || 15));
-                      prefs.localChannelsIntervalMin = val;
-                      saveSettings();
-                    }}
-                  />
-                </label>
-
-              <div class="sec-divider-head">Быстрая панель чатов (Quick Chats Dock)</div>
-                <div class="pref-grid-2">
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title" data-search-notes={prefs.quickChatsBarEnabled ? undefined : "Названия чатов в доке"}
-                        data-search-hint="Названия чатов в доке доступны, когда включена быстрая панель.">Показывать быструю панель</span>
-                      <span class="pref-note">Закреплённые чаты над перепиской (Alt+1..9, СКМ — рядом)</span>
-                    </span>
-                    {@render settingSwitch("quickChatsBarEnabled")}
-                  </label>
-
-                  {#if prefs.quickChatsBarEnabled}
+                  {#if prefs.photoPickerPlus}
                     <label class="pref-row compact">
                       <span class="pref-copy">
-                        <span class="pref-title">Названия чатов в доке</span>
-                        <span class="pref-note">Выключите для компактного ряда одних аватарок</span>
+                        <span class="pref-title">Плашка даты при скролле</span>
+                        <span class="pref-note">Показывает дату просматриваемых фото поверх галереи</span>
                       </span>
-                      {@render settingSwitch("quickChatsBarShowNames")}
+                      {@render settingSwitch("photoPickerDatePill")}
                     </label>
                   {/if}
-                </div>
-
-              <div class="sec-divider-head">Радар упоминаний (Keyword Radar)</div>
-                <label class="pref-row">
-                  <span class="pref-copy">
-                    <span class="pref-title">Включить радар пинг-слов</span>
-                    <span class="pref-note">Подсветка сообщений, падежи и защита от подмены букв</span>
-                  </span>
-                  {@render settingSwitch("keywordRadarEnabled")}
-                </label>
-
-                <label class="pref-stack">
-                  <span class="pref-title">Слова и фразы (через запятую)</span>
-                  <span class="pref-note">Триггеры, на которые срабатывает подсветка сообщений</span>
-                  <input
-                    class="os-input"
-                    maxlength="2048"
-                    value={prefs.keywordRadarWords}
-                    placeholder="релиз, дедлайн, срочно"
-                    onchange={(event) => {
-                      prefs.keywordRadarWords = event.currentTarget.value.slice(0, 2048);
-                      saveSettings();
-                    }}
-                  />
-                </label>
-
-                <div class="pref-grid-2">
-                  <label class="pref-row compact">
-                    <span class="pref-copy"><span class="pref-title">Авто-детект моего имени/ника</span><span class="pref-note">Автоматически добавляет ваше имя и @username в радар</span></span>
-                    {@render settingSwitch("keywordRadarAutoSelf")}
-                  </label>
-                  <label class="pref-row compact">
-                    <span class="pref-copy"><span class="pref-title">Пробивать мьют уведомлений</span><span class="pref-note">Показывать уведомление при совпадении даже в чатах без звука</span></span>
-                    {@render settingSwitch("keywordRadarBreakMute")}
-                  </label>
                 </div>
             </SettingsAccordionCard>
 
@@ -7165,18 +7218,52 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
             <SettingsAccordionCard
               id="interface-gestures"
               searchKey="interface-gestures"
-              searchNotes="взаимодействия текст двойной клик предпросмотр zalgo краш фильтр запись звук nagram exteragram"
-              title="Взаимодействия и текст"
-              subtitle="Двойной клик по сообщениям, фильтр Zalgo и поведение при записи"
+              searchNotes="взаимодействия ввод клавиша отправки отправлять по enter ctrl+enter cmd+enter перенос строки клавиатура двойной клик предпросмотр команды wiki github жесты"
+              title="Ввод, клавиши и жесты"
+              subtitle="Отправка по Enter, горячие клавиши, команды и двойной клик"
               icon="edit"
               tone="emerald"
-              pill="Жесты и ввод"
+              pill={prefs.sendWithCtrlEnter ? sendModifier + "+Enter" : "Enter"}
               open={isSectionOpen("interface-gestures")}
               ontoggle={() => toggleSection("interface-gestures")}
             >
+                <div class="pref-stack">
+                  <span class="pref-title" id="send-shortcut-label">Клавиша отправки</span>
+                  <div class="segmented undo-modes" role="radiogroup" aria-labelledby="send-shortcut-label" aria-describedby="send-shortcut-note">
+                    {#each [false, true] as modified (modified)}
+                      <label class="undo-mode-option">
+                        <input
+                          type="radio"
+                          class="sr-only-input"
+                          name="send-shortcut"
+                          checked={prefs.sendWithCtrlEnter === modified}
+                          onchange={() => {
+                            prefs.sendWithCtrlEnter = modified;
+                            saveSettingsOnly();
+                          }}
+                        />
+                        <span>{modified ? sendModifier + " + Enter" : "Enter"}</span>
+                      </label>
+                    {/each}
+                  </div>
+                  <span class="pref-note" id="send-shortcut-note">
+                    {prefs.sendWithCtrlEnter ? "Enter и Shift + Enter переводят строку" : "Для новой строки нажмите Shift + Enter"}
+                  </span>
+                </div>
+                  <label class="pref-row compact">
+                    <span class="pref-copy"><span class="pref-title">Подсветка разметки в редакторе</span><span class="pref-note">Выделяет Markdown, ссылки и формулы при вводе сообщения</span></span>
+                    {@render settingSwitch("composerMarkdownHighlight")}
+                  </label>
+              <div class="sec-divider-head">Команды и горячие клавиши</div>
                 <CommandsCatalogEditor value={commandOverrides} context={commandContext} capabilities={commandCapabilities} onChange={onCommandOverridesChange ?? oncommandsChanged} />
                 <CommandsTrainer />
-
+                <div class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Быстрые команды (ПКМ и чат)</span>
+                    <span class="pref-note">ПКМ по полю ввода, кнопке отправки или сообщению → «Команды (Wiki / GitHub)», либо текстом <code>.wiki</code> / <code>.gh</code> — запросы идут через ваш прокси</span>
+                  </span>
+                </div>
+              <div class="sec-divider-head">Двойной клик</div>
                 <div class="pref-grid-2">
                   <label class="pref-stack">
                     <span class="pref-title">Двойной клик: входящее сообщение</span>
@@ -7238,81 +7325,19 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     {doubleTapPreview ? doubleTapPreviewLabel : ""}
                   </span>
                 </div>
-
-                <div class="pref-grid-2">
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Фильтр Zalgo и краш-символов</span>
-                      <span class="pref-note">Блокирует Cuneiform/Arabic-краш, bidi, Zalgo и невидимый флуд</span>
-                    </span>
-                    {@render settingSwitch("zalgoFilter")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Пауза анимаций при прокрутке</span>
-                      <span class="pref-note">Снижает нагрузку на GPU при быстром скролле</span>
-                    </span>
-                    {@render settingSwitch("pauseAnimationsOnScroll")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy"><span class="pref-title">Подсветка синтаксиса кода</span><span class="pref-note">Выделяет ключевые слова, строки и код в сообщениях</span></span>
-                    {@render settingSwitch("codeSyntaxHighlight")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy"><span class="pref-title">Рендерить формулы LaTeX</span><span class="pref-note">Показывает формулы в сообщениях; неподдерживаемые команды остаются текстом</span></span>
-                    {@render settingSwitch("renderLatex")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy"><span class="pref-title">Подсветка разметки в редакторе</span><span class="pref-note">Выделяет Markdown, ссылки и формулы при вводе сообщения</span></span>
-                    {@render settingSwitch("composerMarkdownHighlight")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy"><span class="pref-title">Панель статусов (PillStack)</span><span class="pref-note">Компактная стопка плашек закреплённых и активных событий</span></span>
-                    {@render settingSwitch("showPillStack")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Прятать шапку чата при прокрутке</span>
-                      <span class="pref-note">Сворачивает шапку вверх в компактную плашку</span>
-                    </span>
-                    {@render settingSwitch("collapseHeaderOnScroll")}
-                  </label>
-
-                  <label class="pref-row compact">
-                    <span class="pref-copy">
-                      <span class="pref-title">Шкала времени в чатах</span>
-                      <span class="pref-note">Правый ползунок навигации с датами и закрепами</span>
-                    </span>
-                    {@render settingSwitch("chatTimelineScrubber")}
-                  </label>
-
-                  <label class="pref-row compact pref-span-full">
-                    <span class="pref-copy">
-                      <span class="pref-title">Глушить системные звуки при записи</span>
-                      <span class="pref-note">Приглушает звук Windows на время записи голосовых</span>
-                    </span>
-                    {@render settingSwitch("muteSystemOnRecord")}
-                  </label>
-                </div>
             </SettingsAccordionCard>
           {/if}
   {#if shouldRenderTab("tools")}
             <SettingsAccordionCard
               id="tools-sending"
               searchKey="tools-sending"
-              searchNotes="отмена отправки задержка отозвать автоархив архивация архивировать неактивные чаты автоматическая беззвучка новые чаты каналы уведомления"
+              searchNotes="отмена отправки задержка отозвать автоархив архивация архивировать неактивные чаты"
               title="Отправка и автоматизация"
-              subtitle="Отмена отправки, уведомления новых чатов и автоархив"
+              subtitle="Задержка отправки и автоматический архив неактивных чатов"
               icon="clock"
               tone="blue"
               pill={toolsSendingPill}
-              pillActive={prefs.undoSendEnabled || prefs.autoArchiveEnabled || (privacy?.autoMuteNewChats ?? false)}
+              pillActive={prefs.undoSendEnabled || prefs.autoArchiveEnabled}
               open={isSectionOpen("tools-sending")}
               ontoggle={() => toggleSection("tools-sending")}
             >
@@ -7376,20 +7401,6 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </span>
                   </div>
                 </div>
-              <div class="sec-divider-head">Новые чаты</div>
-                <label class="pref-row auto-mute-row" class:enabled={privacy?.autoMuteNewChats ?? false}>
-                  <span class="pref-copy">
-                    <span class="pref-title">Новые чаты без звука</span>
-                    <span class="pref-note">Автоматически выключает уведомления у новых личных чатов, групп и каналов. Существующие чаты сохраняют свои настройки. Начинает работать после первой полной загрузки списка чатов.</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    class="sr-only-input"
-                    checked={privacy?.autoMuteNewChats ?? false}
-                    onchange={(event) => ontoggleSetting("autoMuteNewChats", event.currentTarget.checked, event)}
-                  />
-                  <span class="os-switch" class:on={privacy?.autoMuteNewChats ?? false} aria-hidden="true"></span>
-                </label>
               <div class="sec-divider-bar">
                 <span class="sec-divider-head">Автоархив</span>
                 <button
@@ -7544,16 +7555,45 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
             <SettingsAccordionCard
               id="tools-media"
               searchKey="tools-media"
-              searchNotes="расшифровка голосовых whisper groq валюты currency lens курсы рубль доллар ссылки better previews crossfade музыка wiki github"
-              title="Голосовые, валюты и ссылки"
-              subtitle="Groq Whisper, Currency Lens, умные превью и плавный старт музыки"
+              searchNotes="расшифровка голосовых whisper groq запись звук музыка crossfade плавный старт треков"
+              title="Голосовые и музыка"
+              subtitle="Звук при записи, расшифровка речи и плавный старт треков"
               icon="mic"
               tone="violet"
               pill={toolsMediaPill}
-              pillActive={Boolean(prefs.groqApiKey || prefs.currencyLensEnabled || prefs.betterPreviews || prefs.audioCrossfadeMs > 0)}
+              pillActive={Boolean(prefs.groqApiKey || prefs.muteSystemOnRecord || prefs.audioCrossfadeMs > 0)}
               open={isSectionOpen("tools-media")}
               ontoggle={() => toggleSection("tools-media")}
             >
+              <div class="sec-divider-head">Запись и воспроизведение</div>
+                  <label class="pref-row compact pref-span-full">
+                    <span class="pref-copy">
+                      <span class="pref-title">Глушить системные звуки при записи</span>
+                      <span class="pref-note">Приглушает звук Windows на время записи голосовых</span>
+                    </span>
+                    {@render settingSwitch("muteSystemOnRecord")}
+                  </label>
+                <div class="pref-row compact">
+                  <span class="pref-copy">
+                    <span class="pref-title">Плавный старт треков (Crossfade)</span>
+                    <span class="pref-note">Мягкое нарастание громкости при переключении музыки (не влияет на голосовые)</span>
+                  </span>
+                  <select
+                    class="os-select"
+                    aria-label="Плавный старт треков"
+                    value={String(prefs.audioCrossfadeMs)}
+                    onchange={(event) => {
+                      prefs.audioCrossfadeMs = Number(event.currentTarget.value) as AudioCrossfadeMs;
+                      saveSettings();
+                    }}
+                  >
+                    {#each AUDIO_CROSSFADE_OPTIONS as ms (ms)}
+                      <option value={String(ms)}>
+                        {ms === 0 ? "Выключено" : `${(ms / 1000).toFixed(1)} с`}
+                      </option>
+                    {/each}
+                  </select>
+                </div>
               <div class="sec-divider-head">Расшифровка Groq Whisper</div>
                 <div class="pref-stack">
                   <label for="groq-api-key-input" class="pref-title">API-ключ</label>
@@ -7636,6 +7676,19 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </select>
                   </label>
                 </div>
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="tools-content"
+              searchKey="tools-content"
+              searchNotes="валюты currency lens курсы рубль доллар ссылки better previews превью"
+              title="Валюты и ссылки"
+              subtitle="Конвертация цен и предпросмотр ссылок при отправке"
+              icon="globe"
+              tone="emerald"
+              open={isSectionOpen("tools-content")}
+              ontoggle={() => toggleSection("tools-content")}
+            >
               <div class="sec-divider-head">Конвертер валют (Currency Lens)</div>
                 <label class="pref-row">
                   <span class="pref-copy">
@@ -7686,7 +7739,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     {currencyBusy ? "…" : "Обновить курсы"}
                   </button>
                 </div>
-              <div class="sec-divider-head">Ссылки, поиск и музыка</div>
+              <div class="sec-divider-head">Ссылки</div>
                 <label class="pref-row">
                   <span class="pref-copy">
                     <span class="pref-title">Умные превью ссылок (Better Previews)</span>
@@ -7694,33 +7747,82 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                   </span>
                   {@render settingSwitch("betterPreviews")}
                 </label>
-                <div class="pref-row compact">
+            </SettingsAccordionCard>
+
+            <SettingsAccordionCard
+              id="tools-channels"
+              searchKey="tools-channels"
+              searchNotes="каналы локальные обновления подписка посты"
+              title="Локальные каналы"
+              subtitle="Подписка, проверка обновлений и уведомления о постах"
+              icon="bell"
+              tone="cyan"
+              open={isSectionOpen("tools-channels")}
+              ontoggle={() => toggleSection("tools-channels")}
+            >
+                <div class="ghost-subhead">Кнопки доступа</div>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Кнопка «Локальные» в списке чатов</span>
+                      <span class="pref-note">Показывает быстрый доступ к локальным подпискам</span>
+                    </span>
+                    {@render settingSwitch("localChannelsBarButton")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Кнопка подписки в шапке канала</span>
+                      <span class="pref-note">Позволяет следить за каналом без официальной подписки</span>
+                    </span>
+                    {@render settingSwitch("localChannelsJoinButton")}
+                  </label>
+                </div>
+
+                <div class="ghost-subhead">Фоновая проверка</div>
+                <div class="pref-grid-2">
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Автопроверка обновлений</span>
+                      <span class="pref-note">Периодически запрашивает новые посты локальных каналов</span>
+                    </span>
+                    {@render settingSwitch("localChannelsAutoCheck")}
+                  </label>
+
+                  <label class="pref-row compact">
+                    <span class="pref-copy">
+                      <span class="pref-title">Уведомлять о новых постах</span>
+                      <span class="pref-note">Отправляет уведомление при выходе новых записей</span>
+                    </span>
+                    {@render settingSwitch("localChannelsNotify")}
+                  </label>
+                </div>
+
+                <label
+                  class="pref-row compact"
+                  use:holdDescription={{
+                    title: "Интервал проверки (мин)",
+                    text: "Минимум 2 минуты.",
+                    onshow: (p) => (heldDesc = p),
+                  }}
+                >
                   <span class="pref-copy">
-                    <span class="pref-title">Плавный старт треков (Crossfade)</span>
-                    <span class="pref-note">Мягкое нарастание громкости при переключении музыки (не влияет на голосовые)</span>
+                    <span class="pref-title">Интервал проверки (мин)</span>
+                    <span class="pref-note">Пауза между проверками обновлений (минимум 2 минуты)</span>
                   </span>
-                  <select
-                    class="os-select"
-                    aria-label="Плавный старт треков"
-                    value={String(prefs.audioCrossfadeMs)}
+                  <input
+                    class="os-number"
+                    type="number"
+                    min="2"
+                    max="180"
+                    value={prefs.localChannelsIntervalMin}
                     onchange={(event) => {
-                      prefs.audioCrossfadeMs = Number(event.currentTarget.value) as AudioCrossfadeMs;
+                      const val = Math.max(2, Math.min(180, Number(event.currentTarget.value) || 15));
+                      prefs.localChannelsIntervalMin = val;
                       saveSettings();
                     }}
-                  >
-                    {#each AUDIO_CROSSFADE_OPTIONS as ms (ms)}
-                      <option value={String(ms)}>
-                        {ms === 0 ? "Выключено" : `${(ms / 1000).toFixed(1)} с`}
-                      </option>
-                    {/each}
-                  </select>
-                </div>
-                <div class="pref-row compact">
-                  <span class="pref-copy">
-                    <span class="pref-title">Быстрые команды (ПКМ и чат)</span>
-                    <span class="pref-note">ПКМ по полю ввода, кнопке отправки или сообщению → «Команды (Wiki / GitHub)», либо текстом <code>.wiki</code> / <code>.gh</code> — запросы идут через ваш прокси</span>
-                  </span>
-                </div>
+                  />
+                </label>
             </SettingsAccordionCard>
 
             <SettingsAccordionCard
@@ -8030,8 +8132,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
               id="memory-media"
               searchKey="memory-media"
               searchNotes="отправка медиа фото jpeg качество сжатие exif метаданные геолокация очистка"
-              title="Отправка медиа и EXIF"
-              subtitle="Качество JPEG, сжатие и очистка метаданных"
+              title="Качество фото при отправке"
+              subtitle="Сжатие JPEG и переход к настройке очистки EXIF"
               icon="image"
               tone="violet"
               pill={memoryMediaPill}
@@ -8078,6 +8180,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
                     </div>
                   </div>
                 </div>
+              <button type="button" class="ghost" onclick={jumpToExif}>
+                Настроить очистку EXIF в «Приватности»
+              </button>
             </SettingsAccordionCard>
           {/if}
   {#if shouldRenderTab("account")}
@@ -8645,9 +8750,10 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 10px 14px;
+    gap: 8px;
+    padding: 11px 16px;
     border-bottom: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--bg-raised) 36%, transparent);
     flex: none;
   }
 
@@ -8661,18 +8767,18 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   .hub-head-ico {
     width: 28px;
     height: 28px;
-    border-radius: 9px;
+    border-radius: 8px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
     color: var(--accent);
-    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
   .hub-head h2 {
     margin: 0;
-    font-size: var(--fs-md);
+    font-size: calc(15px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
     letter-spacing: -0.02em;
     flex: none;
@@ -8683,14 +8789,14 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: flex;
     align-items: center;
     flex: 1;
-    max-width: 248px;
+    max-width: 276px;
     margin-left: auto;
     min-width: 0;
   }
 
   .hub-search-ico {
     position: absolute;
-    left: 10px;
+    left: 11px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -8701,15 +8807,16 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   .hub-search-input {
     width: 100%;
     height: 32px;
-    padding: 4px 34px 4px 36px;
-    border-radius: var(--radius-pill);
+    padding: 4px 32px 4px 34px;
+    border-radius: 10px;
     border: 1px solid var(--field-border);
     background: var(--field-bg);
     box-shadow: var(--field-inset);
     color: var(--text);
     font: inherit;
-    font-size: var(--fs-sm);
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     min-width: 0;
+    transition: border-color 140ms ease, background-color 140ms ease;
   }
 
   .hub-search-input:focus-visible {
@@ -8718,23 +8825,25 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .hub-deeplink-btn {
-    width: 30px;
-    height: 30px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: 50%;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background: rgb(255 255 255 / 6%);
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--text-dim);
     cursor: pointer;
     flex: none;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
   }
 
   .hub-deeplink-btn:hover {
     color: var(--text);
-    background: var(--bg-hover);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border-color: var(--hairline);
   }
 
   .hub-notes-btn {
@@ -8742,21 +8851,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     align-items: center;
     gap: 5px;
     flex: 0 0 auto;
-    min-height: 30px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--bg-input);
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 9px;
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--text) 4%, transparent);
     color: var(--text-dim);
     font-size: calc(12px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+    font-weight: 550;
     line-height: 1;
     cursor: pointer;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
   }
 
   .hub-notes-btn:hover {
-    background: var(--hover-quiet, var(--bg-hover));
+    background: color-mix(in srgb, var(--text) 8%, transparent);
     color: var(--text);
   }
 
@@ -8766,9 +8875,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .hub-notes-btn.on {
-    color: var(--text);
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
     font-weight: 600;
   }
 
@@ -8841,19 +8950,17 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: 1px solid rgb(255 255 255 / 10%);
+    border: 1px solid var(--hairline);
     border-radius: var(--radius-pill);
-    background: rgb(255 255 255 / 6%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
     color: var(--text-dim);
     font-size: calc(11px * var(--text-scale, var(--scale, 1)));
     line-height: 1;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
   }
 
   .hub-search-clear:hover {
-    background: rgb(255 255 255 / 14%);
-    border-color: rgb(255 255 255 / 20%);
+    background: color-mix(in srgb, var(--text) 14%, transparent);
     color: var(--text);
   }
 
@@ -8878,15 +8985,19 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .hub-sidebar {
-    width: min(calc(232px * var(--ui-scale, 1)), 33%);
+    width: min(calc(224px * var(--ui-scale, 1)), 31%);
     flex: none;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 8px;
+    gap: 10px;
+    padding: 12px 10px;
     border-right: 1px solid var(--hairline);
-    background: color-mix(in srgb, var(--bg) 46%, transparent);
+    background: color-mix(in srgb, var(--bg) 52%, transparent);
     min-height: 0;
+  }
+
+  :global(:root[data-theme="light"]) .hub-sidebar {
+    background: color-mix(in srgb, var(--text) 2.5%, transparent);
   }
 
   .rail-profile {
@@ -8896,8 +9007,8 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     width: 100%;
     padding: 8px 9px;
     border-radius: 12px;
-    border: 1px solid var(--hairline);
-    background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--text) 4%, transparent);
     color: var(--text);
     text-align: left;
     cursor: pointer;
@@ -8905,13 +9016,13 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .rail-profile:hover {
-    background: var(--bg-hover);
-    border-color: color-mix(in srgb, var(--accent) 34%, var(--hairline));
+    background: color-mix(in srgb, var(--text) 7.5%, transparent);
+    border-color: var(--hairline);
   }
 
   .rail-profile.on {
-    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg-raised));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
   }
 
   .rail-avatar-wrap {
@@ -9009,26 +9120,31 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .cat-badge {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex: none;
-    background: var(--cat-slate-bg, rgb(148 163 184 / 15%));
+    background: var(--cat-slate-bg, rgb(148 163 184 / 14%));
     color: var(--cat-slate-fg, #cbd5e1);
-    transition: transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo);
+    transition: transform calc(180ms * var(--anim-speed-scale, 1)) var(--ease-out-expo), opacity 140ms ease;
+  }
+
+  .rail-tab:not(.on) .cat-badge {
+    opacity: 0.82;
   }
 
   .rail-tab:hover .cat-badge,
   .rail-tab.on .cat-badge {
-    transform: scale(1.07);
+    opacity: 1;
+    transform: scale(1.05);
   }
 
   .cat-badge.sm { width: 22px; height: 22px; border-radius: 6px; }
-  .cat-badge.md { width: 30px; height: 30px; border-radius: 9px; }
-  .cat-badge.lg { width: 40px; height: 40px; border-radius: 12px; }
+  .cat-badge.md { width: 28px; height: 28px; border-radius: 8px; }
+  .cat-badge.lg { width: 34px; height: 34px; border-radius: 10px; }
 
   .cat-badge.tone-blue { background: var(--cat-blue-bg); color: var(--cat-blue-fg); }
   .cat-badge.tone-indigo { background: var(--cat-indigo-bg); color: var(--cat-indigo-fg); }
@@ -9043,20 +9159,52 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 13px;
-    padding: 13px 15px;
-    border-radius: 15px;
-    background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
-    border: 1px solid var(--contour-edge, var(--border));
+    gap: 10px 12px;
+    padding: 2px 2px 12px;
+    border-radius: 0;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--hairline);
   }
 
   .stage-hero-copy {
-    flex: 1 1 min(65%, calc(200px * var(--text-scale, var(--scale, 1))));
+    flex: 1 1 min(60%, calc(200px * var(--text-scale, var(--scale, 1))));
     overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+  }
+
+  .stage-panel.jumping :global(.smooth-collapse.open) {
+    transition: none;
+  }
+
+  .stage-jump {
+    flex: 0 1 auto;
+    min-width: 0;
+    width: 9.6em;
+    max-width: 100%;
+    height: 30px;
+    padding: 0 8px;
+    font: inherit;
+    font-size: calc(12px * var(--text-scale, 1));
+    font-weight: 550;
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 4.5%, var(--bg-raised));
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .stage-jump:hover {
+    background: color-mix(in srgb, var(--text) 8%, var(--bg-raised));
+  }
+
+  .stage-jump:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .stage-fold-btn {
@@ -9065,13 +9213,14 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 5px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--contour-edge, var(--border));
-    background: rgb(255 255 255 / 5%);
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--text) 4.5%, transparent);
     color: var(--text-dim);
-    font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 600;
+    font-size: calc(12px * var(--text-scale, var(--scale, 1)));
+    font-weight: 550;
     cursor: pointer;
     transition:
       background-color calc(140ms * var(--anim-speed-scale, 1)) ease,
@@ -9080,16 +9229,16 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .stage-fold-btn:hover {
-    background: rgb(255 255 255 / 11%);
+    background: color-mix(in srgb, var(--text) 9%, transparent);
     color: var(--text);
   }
 
   :global(:root[data-theme="light"]) .stage-fold-btn {
-    background: rgb(15 23 42 / 5%);
+    background: rgb(15 23 42 / 4.5%);
   }
 
   :global(:root[data-theme="light"]) .stage-fold-btn:hover {
-    background: rgb(15 23 42 / 10%);
+    background: rgb(15 23 42 / 9%);
   }
 
   .stage-fold-btn:focus-visible {
@@ -9112,7 +9261,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 8px 12px 4px;
+    padding: 10px 15px 4px;
   }
 
   .sec-divider-bar > .sec-divider-head {
@@ -9120,27 +9269,27 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .acc-inner-pad {
-    padding: 8px 12px 10px;
+    padding: 10px 15px 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
 
   .acc-pad-grid {
-    padding: 10px 12px;
+    padding: 12px 15px;
   }
 
   .stage-hero-title {
-    font-size: calc(16px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(18px * var(--text-scale, var(--scale, 1)));
     font-weight: 700;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.025em;
     color: var(--text);
     line-height: 1.2;
   }
 
   .stage-hero-sub {
     margin: 0;
-    font-size: calc(12.2px * var(--text-scale, var(--scale, 1)));
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
     color: var(--text-dim);
     line-height: 1.38;
   }
@@ -9151,16 +9300,23 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     top: 0;
     opacity: 0;
     border-radius: 10px;
-    border: 1px solid color-mix(in srgb, var(--accent) 42%, rgb(255 255 255 / 22%));
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, rgb(255 255 255 / 12%));
     background:
-      linear-gradient(180deg, rgb(255 255 255 / 12%) 0%, rgb(255 255 255 / 3%) 100%),
-      color-mix(in srgb, var(--accent) 18%, rgb(20 26 38 / 72%));
+      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2%) 100%),
+      color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 4%));
     box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 20%),
-      inset 0 -1px 0 rgb(0 0 0 / 20%),
-      0 2px 8px rgb(0 0 0 / 18%);
+      inset 0 1px 0 rgb(255 255 255 / 14%),
+      0 2px 8px rgb(0 0 0 / 16%);
     pointer-events: none;
     z-index: 0;
+  }
+
+  :global(:root[data-theme="light"]) .rail-pill {
+    border-color: color-mix(in srgb, var(--accent) 26%, rgb(15 23 42 / 8%));
+    background: color-mix(in srgb, var(--accent) 11%, #ffffff);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 90%),
+      0 2px 6px rgb(15 23 42 / 7%);
   }
 
   .rail-tab {
@@ -9168,25 +9324,22 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     z-index: 1;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     width: 100%;
-    padding: 7px 10px;
+    padding: 7px 9px;
     border: none;
     border-radius: 10px;
     background: transparent;
     color: var(--text-dim);
     font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+    font-weight: 520;
     text-align: left;
-    transition: color var(--dur-ui) var(--ease-ui);
+    transition: color var(--dur-ui) var(--ease-ui), background-color var(--dur-ui) var(--ease-ui);
   }
 
-  .rail-tab:hover {
+  .rail-tab:hover:not(.on) {
     color: var(--text);
-  }
-
-  .rail-tab:hover .rail-ico {
-    filter: brightness(1.08);
+    background: color-mix(in srgb, var(--text) 4.5%, transparent);
   }
 
   .rail-tab.on {
@@ -9195,7 +9348,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   }
 
   .rail-tab.on .rail-ico {
-    box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 32%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 26%, transparent);
   }
 
   .rail-ico {
@@ -9206,7 +9359,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     stroke-width: 1.8;
     stroke-linecap: round;
     stroke-linejoin: round;
-    transition: color var(--dur-ui) var(--ease-ui), filter var(--dur-ui) var(--ease-ui);
+    transition: color var(--dur-ui) var(--ease-ui);
   }
 
   .rail-label {
@@ -9223,13 +9376,13 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     scrollbar-gutter: stable;
     overscroll-behavior: contain;
     scrollbar-width: thin;
-    padding: 12px 18px 18px;
+    padding: 16px 22px 24px;
   }
 
   .stage-panel {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
     min-width: 0;
     container: settings-stage / inline-size;
   }
@@ -9294,19 +9447,24 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     flex-direction: column;
     gap: 0;
     min-width: 0;
-    border-radius: var(--radius-md, 14px);
-    background: var(--bg-raised);
-    border: 1px solid var(--border);
-    box-shadow: none;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+    border: 1px solid var(--hairline);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%);
     overflow: hidden;
   }
 
+  :global(:root[data-theme="light"]) .card-group {
+    background: var(--bg-raised);
+    box-shadow: 0 1px 3px rgb(15 23 42 / 5%), inset 0 1px 0 rgb(255 255 255 / 70%);
+  }
+
   .card-group > * + * {
-    border-top: 1px solid var(--border);
+    border-top: 1px solid color-mix(in srgb, var(--text) 7%, transparent);
   }
 
   .settings-hub :global(.acc-inner > .pref-actions) {
-    padding: 10px 14px;
+    padding: 11px 15px;
   }
 
   .pref-row {
@@ -9314,19 +9472,26 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
+    gap: 14px;
+    padding: 11px 15px;
     min-height: 44px;
     border-radius: 0;
     background: transparent;
     cursor: pointer;
     min-width: 0;
+    transition: background-color 120ms ease;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .pref-row:hover {
+      background: color-mix(in srgb, var(--text) 2.5%, transparent);
+    }
   }
 
   .pref-row.compact {
-    padding: 8px 14px;
-    gap: 10px;
-    min-height: 44px;
+    padding: 9px 15px;
+    gap: 12px;
+    min-height: 42px;
   }
 
   .auto-mute-row {
@@ -9440,9 +9605,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   .pref-grid-2 .pref-row .os-select {
     width: auto;
-    min-width: 148px;
-    max-width: 240px;
-    flex-shrink: 0;
+    min-width: 0;
+    max-width: min(220px, 56%);
+    flex-shrink: 1;
   }
 
   .icon-pack-sample {
@@ -9487,38 +9652,28 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
 
   .preset-chip,
   .mini-chip {
-    padding: 3px 8px;
+    padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 76%, rgb(12 16 24 / 68%));
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--text) 4.5%, transparent);
     color: var(--text-dim);
     font-size: calc(11.5px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+    font-weight: 520;
     cursor: pointer;
-    transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
 
   .preset-chip:hover,
   .mini-chip:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 72%));
-    border-color: rgb(255 255 255 / 18%);
+    background: color-mix(in srgb, var(--text) 9%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
     color: var(--text);
   }
 
   .preset-chip.on,
   .mini-chip.on {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 13%) 0%, rgb(255 255 255 / 3%) 50%, rgb(0 0 0 / 8%) 100%),
-      color-mix(in srgb, var(--accent) 22%, rgb(18 23 34 / 78%));
-    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 44%, transparent);
     color: var(--text);
     font-weight: 600;
   }
@@ -9761,43 +9916,36 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     flex-wrap: wrap;
     min-width: 0;
     max-width: 100%;
-    padding: 2px;
+    padding: 3px;
     gap: 2px;
-    border-radius: var(--radius-pill);
-    background:
-      linear-gradient(180deg, rgb(0 0 0 / 16%) 0%, rgb(255 255 255 / 3%) 100%),
-      color-mix(in srgb, var(--bg-raised) 76%, rgb(8 11 18 / 78%));
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--text) 5%, var(--bg));
     overflow: hidden;
-    border: 1px solid rgb(255 255 255 / 11%);
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / 28%);
+    border: 1px solid var(--hairline);
   }
 
   .segmented button {
     max-width: 100%;
-    padding: 6px 10px;
+    padding: 6px 11px;
     border: 1px solid transparent;
-    border-radius: var(--radius-pill);
+    border-radius: 8px;
     background: transparent;
     color: var(--text-dim);
-    font-size: calc(13px * var(--text-scale, var(--scale, 1)));
-    font-weight: 500;
+    font-size: calc(12.5px * var(--text-scale, var(--scale, 1)));
+    font-weight: 520;
     white-space: nowrap;
-    transition: background 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
 
   .segmented button:hover:not(.on) {
     color: var(--text);
-    background: rgb(255 255 255 / 5%);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
   }
 
   .segmented button.on {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 14%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 10%) 100%),
-      color-mix(in srgb, var(--accent) 24%, rgb(18 23 34 / 82%));
-    border-color: color-mix(in srgb, var(--accent) 48%, rgb(255 255 255 / 26%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 25%);
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-raised));
+    border-color: color-mix(in srgb, var(--accent) 36%, var(--hairline));
+    box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
     color: var(--text);
     font-weight: 600;
   }
@@ -10366,9 +10514,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     padding: 0 12px;
     border-radius: calc(var(--bubble-radius, 18px) + 4px);
     box-shadow:
-      var(--glass-shadow),
-      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 92%, white 18%),
-      inset 0 -1px 0.5px color-mix(in srgb, var(--stage-accent) 26%, var(--contour-mid));
+      0 0 0 0.5px var(--glass-outer-stroke, rgb(0 0 0 / 40%)),
+      0 6px 18px -6px rgb(0 0 0 / 32%),
+      inset 0 -1px 1.5px rgb(0 0 0 / 16%);
     transition: border-radius 180ms var(--ease-out-expo), box-shadow 180ms ease, color 180ms ease;
   }
 
@@ -10377,9 +10525,9 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     height: 36px;
     border-radius: 50%;
     box-shadow:
-      var(--glass-shadow),
-      inset 0 1px 0.5px color-mix(in srgb, var(--contour-top) 92%, white 18%),
-      inset 0 -1px 0.5px color-mix(in srgb, var(--stage-accent) 32%, var(--contour-mid));
+      0 0 0 0.5px var(--glass-outer-stroke, rgb(0 0 0 / 40%)),
+      0 6px 18px -6px rgb(0 0 0 / 32%),
+      inset 0 -1px 1.5px rgb(0 0 0 / 16%);
     transition: box-shadow 180ms ease, color 180ms ease;
   }
 
@@ -10402,36 +10550,26 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
   .tier-row {
     display: flex;
     align-items: flex-start;
-    gap: 6px;
+    gap: 8px;
     width: 100%;
-    padding: 6px 8px;
+    padding: 10px 12px;
     border-radius: 10px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 4.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-input) 72%, rgb(10 14 22 / 64%));
-    border: 1px solid rgb(255 255 255 / 11%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
+    background: color-mix(in srgb, var(--text) 3.5%, transparent);
+    border: 1px solid var(--hairline);
     color: var(--text);
     font-weight: 400;
     text-align: left;
-    transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .tier-row:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 78%, rgb(16 21 30 / 70%));
-    border-color: rgb(255 255 255 / 18%);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--hairline));
   }
 
   .tier-row.selected {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 12%) 0%, rgb(255 255 255 / 3%) 48%, rgb(0 0 0 / 8%) 100%),
-      color-mix(in srgb, var(--accent) 18%, rgb(18 23 34 / 78%));
-    border-color: color-mix(in srgb, var(--accent) 52%, rgb(255 255 255 / 28%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 20%),
-      inset 0 -1px 0 rgb(0 0 0 / 24%);
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 46%, var(--hairline));
   }
 
   .atm-group {
@@ -10680,37 +10818,27 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     flex-direction: column;
     align-items: center;
     gap: 6px;
-    padding: 9px 10px;
-    border-radius: 14px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 76%, rgb(16 22 34 / 72%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 10%),
-      0 2px 10px rgb(0 0 0 / 14%);
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--text) 3.5%, transparent);
     color: var(--text);
     cursor: pointer;
     transition:
-      box-shadow 220ms ease,
-      border-color 180ms ease,
-      background-color 180ms ease;
+      box-shadow 160ms ease,
+      border-color 140ms ease,
+      background-color 140ms ease;
   }
 
   .layout-card:hover {
-    border-color: rgb(255 255 255 / 20%);
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 9%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 80%, rgb(16 22 34 / 76%));
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
+    background: color-mix(in srgb, var(--text) 7%, transparent);
   }
 
   .layout-card.on {
-    border-color: color-mix(in srgb, var(--accent) 68%, rgb(255 255 255 / 26%));
-    background: color-mix(in srgb, var(--accent) 14%, rgb(var(--glass-rgb, 16 22 34) / 68%));
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent),
-      inset 0 1px 0 rgb(255 255 255 / 22%),
-      inset 0 -1px 0 rgb(0 0 0 / 22%);
+    border-color: color-mix(in srgb, var(--accent) 56%, var(--hairline));
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
   }
 
   :global(:root[data-theme="light"]) .layout-card {
@@ -10927,25 +11055,20 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 2px;
+    gap: 3px;
     width: 100%;
-    padding: 9px 12px;
-    border-radius: 14px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 5.5%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
-    border: 1px solid rgb(255 255 255 / 11%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--text) 3.5%, var(--bg-raised));
+    border: 1px solid var(--hairline);
     color: var(--text);
     text-align: left;
-    transition: background 150ms ease, border-color 150ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .action-card:hover {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 8.5%) 0%, rgb(255 255 255 / 2.5%) 100%),
-      color-mix(in srgb, var(--bg-hover) 82%, rgb(16 21 30 / 74%));
-    border-color: rgb(255 255 255 / 18%);
+    background: color-mix(in srgb, var(--text) 7%, var(--bg-raised));
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
   }
 
   .action-title {
@@ -10958,15 +11081,21 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
-    padding: 9px 12px;
-    border-radius: 16px;
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 6%) 0%, rgb(255 255 255 / 1.5%) 100%),
-      color-mix(in srgb, var(--bg-raised) 80%, rgb(12 16 24 / 72%));
-    border: 1px solid rgb(255 255 255 / 12%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 4px 14px rgb(0 0 0 / 16%);
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+    border: 1px solid var(--hairline);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%);
     min-width: 0;
+  }
+
+  @container settings-stage (max-width: 480px) {
+    .account-badge .version-actions {
+      align-items: flex-start;
+      text-align: left;
+      width: 100%;
+    }
   }
 
   .account-meta {
@@ -11543,25 +11672,14 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     overflow-wrap: anywhere;
   }
 
-  :global(:root[data-theme="light"]) .rail-pill {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 92%) 0%, rgb(255 255 255 / 72%) 100%),
-      color-mix(in srgb, var(--accent) 16%, rgb(255 255 255 / 90%));
-    border-color: color-mix(in srgb, var(--accent) 44%, rgb(15 23 42 / 14%));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 96%),
-      0 2px 8px rgb(15 23 42 / 8%);
-  }
-
   :global(:root[data-theme="light"]) .action-card,
   :global(:root[data-theme="light"]) .account-badge,
   :global(:root[data-theme="light"]) .custom-palette-bar,
   :global(:root[data-theme="light"]) .icon-pack-card,
   :global(:root[data-theme="light"]) .tier-row {
-    background:
-      linear-gradient(180deg, rgb(255 255 255 / 84%) 0%, rgb(246 248 252 / 70%) 100%);
-    border-color: rgb(15 23 42 / 11%);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 92%), 0 2px 10px rgb(15 23 42 / 6%);
+    background: var(--bg-raised);
+    border-color: rgb(15 23 42 / 9%);
+    box-shadow: 0 1px 3px rgb(15 23 42 / 4.5%);
   }
 
   :global(:root[data-theme="light"]) .icon-pack-card:hover {
@@ -11573,7 +11691,7 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     border-color: rgb(15 23 42 / 9%);
   }
 
-  :global(:root[data-theme="light"]) .hub-rail {
+  :global(:root[data-theme="light"]) .hub-sidebar {
     border-right-color: rgb(15 23 42 / 9%);
   }
 
@@ -11581,15 +11699,6 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     background: rgb(15 23 42 / 6%);
     border-color: rgb(15 23 42 / 10%);
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 70%);
-  }
-
-  :global(:root[data-theme="light"]) .hub-deeplink-btn {
-    background: rgb(15 23 42 / 5%);
-    border-color: rgb(15 23 42 / 12%);
-  }
-
-  :global(:root[data-theme="light"]) .hub-deeplink-btn:hover {
-    background: rgb(15 23 42 / 10%);
   }
 
   :global(:root[data-theme="light"]) .hub-search-clear:hover {
@@ -12056,19 +12165,19 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     padding: 0;
-    border-radius: 999px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background: rgb(255 255 255 / 5%);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--text-dim);
     cursor: pointer;
-    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .ghost-chevron-btn:hover {
-    background: rgb(255 255 255 / 12%);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
     color: var(--text);
   }
 
@@ -12403,6 +12512,12 @@ import { countIndexedSettingsSections, filterSettingsSections, indexSettingsSect
     padding: 0 2px;
     gap: 6px;
     flex-wrap: nowrap;
+  }
+  .compact-layout .stage-hero-copy { flex: 1 1 0; }
+  .compact-layout .stage-jump { flex-shrink: 0; }
+  @container settings-stage (max-width: 380px) {
+    .compact-layout .stage-hero { flex-wrap: wrap; }
+    .compact-layout .stage-hero-copy { flex-basis: 100%; }
   }
   .compact-layout .stage-hero-title {
     font-size: calc(14.5px * var(--text-scale, var(--scale, 1)));

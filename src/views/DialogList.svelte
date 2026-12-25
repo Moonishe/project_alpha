@@ -5569,10 +5569,7 @@ function finishGhostPointer(event: PointerEvent, canceled = false) {
     place-items: center;
     border: 1px solid var(--contour-edge);
     border-radius: 7px;
-    background:
-      linear-gradient(160deg, color-mix(in srgb, var(--contour-top) 55%, transparent), transparent 68%),
-      color-mix(in srgb, var(--text) 9%, var(--glass-panel-solid));
-    box-shadow: inset 0 1px var(--contour-top);
+    background: color-mix(in srgb, var(--text) 9%, var(--glass-panel-solid));
     color: var(--text);
   }
 

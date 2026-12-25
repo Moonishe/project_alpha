@@ -121,7 +121,8 @@ describe("Glass Touch settings & shine action", () => {
         expect(root.dataset.touchShine).toBe("on");
         expect(el.dataset.glassChromatic).toBe("on");
       }
-      expect(refresh).toHaveBeenCalledTimes(2);
+      // Refreshes on 0 (disable) and each distinct live transparency step (1, 20, 65) to tune dual-zone frost & pull.
+      expect(refresh).toHaveBeenCalledTimes(4);
     } finally {
       surface.destroy();
       refresh.mockRestore();

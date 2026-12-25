@@ -116,7 +116,7 @@
   {#if tabs.length || notifications}
     <div class="attachments">
       {#if tabs.length}<div class="section-title" aria-hidden="true">{notifications ? 'В чате' : 'Вложения'}</div>{/if}
-      <div class="tab-strip" class:multiple={tileCount > 1} class:odd={tileCount % 2 !== 0}>
+      <div class="tab-strip" class:multiple={tileCount > 1} class:odd={tileCount % 2 !== 0} class:tabs-odd={tabs.length % 2 !== 0}>
       {#if tabs.length}
       <div class="tabs" id={prefix + "-tabs"} role="tablist" aria-label="Вложения чата" aria-orientation={axis} bind:this={list}>
         {#each tabs as tab, idx (tab.kind)}
@@ -267,9 +267,9 @@
     justify-self: end;
     display: grid;
     place-items: center;
-    inline-size: 4em;
+    min-inline-size: 4.3em;
     min-block-size: 1.65em;
-    padding: 2px 3px;
+    padding: 2px 6px;
     box-sizing: border-box;
     border-radius: 6px;
     border: 1px solid var(--contour-edge);
@@ -318,20 +318,26 @@
     }
     .tab-strip button :global(.ox-icon) { justify-self: start; align-self: center; }
     .tab-strip .count, .notification-state { align-self: center; }
-    .tab-strip.multiple.odd .notification-setting .notify,
+    .tab-strip.multiple .notification-setting .notify,
+    .tab-strip.multiple.tabs-odd .tabs > button:last-child,
     .tab-strip.multiple.odd:not(:has(.notification-setting)) .tabs > button:last-child {
       grid-column: 1 / -1;
       grid-template-columns: var(--list-icon) minmax(0, 1fr) max-content;
       grid-template-areas: "icon label value";
       grid-template-rows: auto;
       align-items: center;
-      min-block-size: 40px;
-      padding: 6px var(--list-inset);
+      min-block-size: 42px;
+      padding: 7px var(--list-inset);
       row-gap: 0;
+    }
+    .tab-strip.multiple .notification-setting .notify :global(.ox-icon),
+    .tab-strip.multiple.tabs-odd .tabs > button:last-child :global(.ox-icon),
+    .tab-strip.multiple.odd:not(:has(.notification-setting)) .tabs > button:last-child :global(.ox-icon) {
+      justify-self: center;
     }
   }
   /* On genuinely roomy tiles, use their width instead of wasting a row. */
-  @container nav (width >= 28em) {
+  @container nav (width >= 34em) {
     .tab-strip.multiple button {
       grid-template-columns: var(--list-icon) minmax(0, 1fr) max-content;
       grid-template-areas: "icon label value";
@@ -361,7 +367,7 @@
   }
   /* Larger text may not fit label and state side by side. Keep the whole
      label intact and move the compact state to the right of a second line. */
-  @container nav (width >= 200px) and (width < 13.5em) {
+  @container nav (width >= 200px) and (width < 16.5em) {
     .tab-strip button.notify {
       grid-template-columns: var(--list-icon) minmax(0, 1fr);
       grid-template-areas: "icon label" ". value";
